@@ -1,0 +1,91 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The packed package as a consumer sees it: `npm pack`, install the tarball
+ * into a directory of its own, import both entries and answer a call, and
+ * typecheck a file that imports them without `skipLibCheck`. Run after
+ * `npm run build`; the pack does not run the build again.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const here = fileURLToPath(new URL('..', import.meta.url));
+// The npm that runs this gate (`npm run test:package`): where npm itself
+// lies differs by platform (beside node on Windows, under lib/ elsewhere).
+const npmCli = process.env.npm_execpath;
+if (!npmCli)
+{
+    throw new Error(
+        'package gate: run it through npm (npm run test:package), which says where npm is');
+}
+const work = mkdtempSync(join(tmpdir(), 'cellar-package-'));
+try
+{
+    const packed = JSON.parse(/** @type {string} */ (execFileSync(process.execPath,
+        [npmCli, 'pack', '--ignore-scripts', '--json', '--pack-destination', work],
+        { cwd: here, encoding: 'utf8' })));
+    const tarball = join(work, /** @type {{ filename: string }[]} */ (packed)[0].filename);
+    writeFileSync(join(work, 'package.json'), JSON.stringify({ name: 'cellar-consumer',
+        private: true, type: 'module' }));
+    execFileSync(process.execPath,
+        [npmCli, 'install', '--ignore-scripts', '--no-audit', '--no-fund', tarball],
+        { cwd: work, stdio: 'inherit' });
+    writeFileSync(join(work, 'check.mjs'), `
+        import { createAccountMemory, createChannel, openAccount, openClient, openServer }
+            from '@bottlify/cellar';
+        import { decodeValue, encodeValue } from '@bottlify/cellar/advanced';
+        const memory = createChannel({ slots: 2, slotBytes: 32 });
+        const client = openClient(memory);
+        const server = openServer(memory);
+        const answered = client.call([1]);
+        if (server.serve(request=>[request[0] + 1], { timeoutMs: 0 }) !== 1)
+        {
+            throw new Error('the server did not answer');
+        }
+        if ((await answered)[0] !== 2)
+        {
+            throw new Error('the answer was not read');
+        }
+        if (decodeValue(encodeValue([1, 'two', null]))[1] !== 'two')
+        {
+            throw new Error('the codec did not round-trip');
+        }
+        const account = openAccount(createAccountMemory({ limit: 4096,
+            kinds: { a: Infinity } }));
+        if (!account.take(4096, 'a'))
+        {
+            throw new Error('the account did not take');
+        }
+        client.close();
+        console.log('package: both entries imported, a call answered, the account taken');
+    `);
+    execFileSync(process.execPath, [join(work, 'check.mjs')], { cwd: work, stdio: 'inherit' });
+    writeFileSync(join(work, 'check.ts'), `
+        import { createChannel, openClient } from '@bottlify/cellar';
+        import { decodeValue } from '@bottlify/cellar/advanced';
+        const memory = createChannel({ slots: 2, slotBytes: 32 });
+        const client = openClient(memory);
+        const value: unknown = decodeValue(new Uint8Array());
+        void client;
+        void value;
+    `);
+    writeFileSync(join(work, 'tsconfig.json'), JSON.stringify({ compilerOptions: {
+        target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true,
+        noEmit: true, skipLibCheck: false, types: ['node'],
+        typeRoots: [join(here, 'node_modules/@types')] }, include: ['check.ts'] }));
+    execFileSync(process.execPath, [join(here, 'node_modules/typescript/bin/tsc'),
+        '-p', join(work, 'tsconfig.json')], { cwd: work, stdio: 'inherit' });
+    console.log('package: both entries typecheck without skipLibCheck');
+}
+finally
+{
+    rmSync(work, { recursive: true, force: true });
+}

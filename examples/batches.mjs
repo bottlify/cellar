@@ -27,6 +27,7 @@
  *   node examples/batches.mjs [runs] [sizes, e.g. 65536,262144]
  */
 
+/* eslint-disable no-unmodified-loop-condition -- the counters advance through the ring the loop writes to */
 import { MessageChannel, Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createRingMemory, openRing } from '../src/index.js';
 
@@ -114,7 +115,8 @@ if (!isMainThread)
             port.postMessage(buffer, [buffer]);
             if (++n === count)
             {
-                parentPort?.postMessage({ spent: cpu() - start, wall: performance.now() - began, check });
+                parentPort?.postMessage({ spent: cpu() - start, wall: performance.now() - began,
+                    check });
                 port.close();
             }
         });
@@ -196,8 +198,10 @@ else
         else
         {
             const ring = createRingMemory(Math.max(1 << 20, size * 8));
-            reader = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'read', ring } });
-            sender = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'send', ring } });
+            reader = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'read',
+                ring } });
+            sender = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'send',
+                ring } });
         }
         const [sent, read] = await Promise.all([answer(sender), answer(reader)]);
         await Promise.all([sender.terminate(), reader.terminate()]);
@@ -212,7 +216,8 @@ else
         return `${f(sorted[sorted.length >> 1])} (${f(sorted[0])}-${f(sorted.at(-1) ?? 0)})`;
     };
     console.log(`node ${process.version}, ${runs} runs an arm alternated, median (lowest-highest): `
-        + 'wall us a batch (one batch after another, both threads busy), then processor us a batch, '
+        + 'wall us a batch (one batch after another, both threads busy),'
+            + ' then processor us a batch, '
         + 'sender + reader, a wait included (a ring\'s side spins a moment before it sleeps; a '
         + 'posting side sleeps in its event loop)');
     const sizes = process.argv[3] ? process.argv[3].split(',').map(Number) : SIZES;
@@ -232,7 +237,8 @@ else
         }
         for (const arm of ARMS)
         {
-            console.log(`${String(size).padStart(7)} B  ${arm.padEnd(13)} wall ${spread(results[arm].wall).padEnd(26)}`
+            console.log(`${String(size).padStart(7)} B  ${arm.padEnd(13)} wall`
+                + ` ${spread(results[arm].wall).padEnd(26)}`
                 + ` processor ${spread(results[arm].cpu)}`);
         }
     }

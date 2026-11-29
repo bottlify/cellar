@@ -35,19 +35,23 @@ const BANNER = `/*
  */`;
 
 await rm(DIST, { recursive: true, force: true });
-for (const minify of [false, true])
+// The root and the advanced entry, each bundled for a page that loads it by URL.
+for (const [entry, file] of [['index', 'cellar'], ['advanced', 'cellar-advanced']])
 {
-    await build({
-        entryPoints: [join(ROOT, 'src', 'index.js')],
-        outfile: join(DIST, minify ? 'cellar.min.js' : 'cellar.js'),
-        bundle: true,
-        format: 'esm',
-        platform: 'neutral',
-        target: 'es2022',
-        minify,
-        legalComments: 'none',
-        banner: { js: BANNER },
-    });
+    for (const minify of [false, true])
+    {
+        await build({
+            entryPoints: [join(ROOT, 'src', `${entry}.js`)],
+            outfile: join(DIST, minify ? `${file}.min.js` : `${file}.js`),
+            bundle: true,
+            format: 'esm',
+            platform: 'neutral',
+            target: 'es2022',
+            minify,
+            legalComments: 'none',
+            banner: { js: BANNER },
+        });
+    }
 }
 // The declarations of the package's own files, tests and fixtures left out.
 execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
@@ -56,7 +60,8 @@ execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 
 // them uses without importing it would be \`any\` to a consumer that skips them.
 execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
     '--noEmit', '--strict', '--skipLibCheck', 'false', '--target', 'es2022', '--module', 'nodenext',
-    '--lib', 'es2024,dom', join(DIST, 'types', 'index.d.ts')], { stdio: 'inherit' });
+    '--lib', 'es2024,dom', join(DIST, 'types', 'index.d.ts'), join(DIST, 'types', 'advanced.d.ts')],
+{ stdio: 'inherit' });
 
 /** @param {string} dir @returns {Promise<string[]>} */
 const filesUnder = async dir=>(await Promise.all((await readdir(dir, { withFileTypes: true }))
@@ -70,4 +75,5 @@ for (const file of (await filesUnder(DIST)).sort())
 }
 await writeFile(join(DIST, 'checksums.json'), `${JSON.stringify({ version: manifest.version,
     files: sums }, null, 2)}\n`);
-console.log(`cellar ${manifest.version}: ${Object.keys(sums).length} files in dist/`);
+// What was built is said on stderr: stdout is npm pack's, whose --json a gate reads.
+console.error(`cellar ${manifest.version}: ${Object.keys(sums).length} files in dist/`);

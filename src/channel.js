@@ -35,9 +35,15 @@
  * between that look and the wait is either seen by the look or rung for.
  */
 
-import { createSpin, deadlineOf, publish as publishWord, waitFor as waitWord,
+/* eslint-disable no-unmodified-loop-condition -- the counters move through serve and sendQueued, which the rule cannot see */
+import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
+    publish as publishWord, serveHere, servedHere, timerAt, waitFor as waitWord,
     waitForAsync as waitWordAsync } from './bell.js';
 import { bytesOf } from './bytes.js';
+import { readText, writeText } from './text.js';
+
+/** A client's default bound on queued calls, in the channel's slots' bytes, as a Link side's. */
+const UNSENT_SLOTS = 16;
 
 /** The header, in 32-bit words. */
 const HEADER_WORDS = 16;
@@ -96,7 +102,8 @@ export function createChannel({ slots = 16, slotBytes = 4096 } = {}){
     if (!Number.isInteger(slots) || slots < 1 || (slots & (slots - 1)) !== 0
         || !Number.isInteger(slotBytes) || slotBytes < 0)
     {
-        throw new RangeError(`channel: ${slots} slots of ${slotBytes} bytes (slots a power of two)`);
+        throw new RangeError(
+            `channel: ${slots} slots of ${slotBytes} bytes (slots a power of two)`);
     }
     const stride = slotStride(slotBytes);
     const bytes = HEADER_WORDS * 4 + 2 * slots * stride;
@@ -146,6 +153,32 @@ export class ChannelFailed extends Error {
     constructor(message){
         super(`channel: the serving side failed: ${message}`);
         this.name = 'ChannelFailed';
+    }
+}
+
+/**
+ * Why a call ended before its request was written, so the serving side never
+ * runs it: no room for it by its time. Apart from `ChannelClosed`, and from
+ * a call that went and was not answered in time.
+ */
+export class ChannelNotSent extends Error {
+    /** @param {string} what  the call @param {string} why */
+    constructor(what, why){
+        super(`channel: ${what} not sent: ${why}`);
+        this.name = 'ChannelNotSent';
+    }
+}
+
+/**
+ * Why a call that went was not answered by its time: the serving side may
+ * run it still, and its answer, if one comes, is read by nobody. Apart from
+ * `ChannelNotSent`, a call never sent, and `ChannelClosed`.
+ */
+export class ChannelNotAnswered extends Error {
+    /** @param {string} what  the call @param {number | undefined} timeoutMs */
+    constructor(what, timeoutMs){
+        super(`channel: ${what} not answered in ${timeoutMs} ms`);
+        this.name = 'ChannelNotAnswered';
     }
 }
 
@@ -223,10 +256,8 @@ function endOver(memory, { spinMs }){
      * @param {number} n @param {unknown} failure
      */
     const writeFailure = (n, failure)=>{
-        const said = new TextEncoder().encode(sayFailure(failure)).subarray(0, slotBytes);
         const at = answers + (n & (slots - 1)) * stride;
-        bytes.set(said, at + 4);
-        words[at >> 2] = ~said.length;
+        words[at >> 2] = ~writeText(bytes, at + 4, sayFailure(failure), at + 4 + slotBytes);
     };
 
     /**
@@ -237,8 +268,7 @@ function endOver(memory, { spinMs }){
     const failureAt = n=>{
         const at = answers + (n & (slots - 1)) * stride;
         const word = words[at >> 2];
-        // Copied out: a decoder does not read shared memory.
-        return word < 0 ? new TextDecoder().decode(bytes.slice(at + 4, at + 4 + ~word)) : null;
+        return word < 0 ? readText(bytes, at + 4, ~word) : null;
     };
 
     /**
@@ -272,18 +302,12 @@ function endOver(memory, { spinMs }){
      * @param {number} counter @param {number} seen @param {number} sleeps @param {number} deadline
      * @returns {Promise<boolean>}
      */
-    const waitForAsync = async(counter, seen, sleeps, deadline)=>{
-        const end = await waitWordAsync(words, counter, seen, sleeps, deadline, CLOSED,
-            bellOf(counter));
-        if (end === 'closed')
-        {
-            throw new ChannelClosed();
-        }
-        return end !== 'timed-out';
-    };
+    const waitForAsync = (counter, seen, sleeps, deadline)=>waitWordAsync(words, counter, seen,
+        sleeps, deadline, CLOSED, bellOf(counter)).then(movedOrClosed);
 
     return {
-        words, requests, answers, slots, slotAt, writeSlot, writeFailure, failureAt, publish,
+        words, requests, answers, slots, slotBytes, slotAt, writeSlot, writeFailure, failureAt,
+        publish,
         waitFor, waitForAsync,
         /** What this end's blocking waits learnt of their spin; null for a `spinMs` of its own. */
         spin: typeof spin === 'object' ? spin : null,
@@ -314,23 +338,69 @@ function endOver(memory, { spinMs }){
 /**
  * The asking side of a channel.
  *
- * @param {SharedArrayBuffer} memory @param {{ spinMs?: number }} [options]
+ * @param {SharedArrayBuffer} memory
+ * @param {{ spinMs?: number, unsentLimit?: number }} [options]  `unsentLimit`:
+ *     the bytes of calls held unsent - copied into the queue while every slot
+ *     is out, each as it will take a slot (its length word and its bytes to a
+ *     whole word, so a call of no bytes counts) - past which a new call is
+ *     refused, as a Link side's records (sixteen times the channel's slots by
+ *     default, as a Link side's is sixteen times its ring; `Infinity` for no bound)
  */
 export function openClient(memory, options = {}){
     const end = endOver(memory, options);
-    const { words, slots } = end;
+    const { words, slots, slotBytes } = end;
+    const unsentLimit = options.unsentLimit ?? UNSENT_SLOTS * slots * slotStride(slotBytes);
+    checkBound('channel', 'unsentLimit', unsentLimit);
     /** Requests this side wrote, and answers it read. */
     let asked = Atomics.load(words, ASKED);
     let read = Atomics.load(words, READ);
     /**
-     * Who takes each answer still out, in the order the requests went.
+     * Who takes each answer still out, in the order the requests went: a
+     * ring of as many as there are slots (no more requests are out), from
+     * `first`, `takers` of them, each a reader and its promise's two ends.
+     * Kept for the channel's life, not a record a call: a dropped ask's
+     * reader is null.
      *
-     * @type {{ read: ReadAnswer<any>, resolve: (value: any) => void,
-     *     reject: (reason: any) => void }[]}
+     * @type {(ReadAnswer<any> | null)[]}
      */
-    const waiting = [];
-    /** @type {Promise<void> | null} */
-    let pumping = null;
+    const readers = new Array(slots).fill(null);
+    /** @type {((value: any) => void)[]} */
+    const resolves = new Array(slots).fill(IGNORED);
+    /** @type {((reason: any) => void)[]} */
+    const rejects = new Array(slots).fill(IGNORED);
+    /** The deadline of each timed answer, by slot: cleared when the answer is taken. */
+    const timers = createTimers();
+    let first = 0;
+    let takers = 0;
+    /** Whether the pump of answers runs (`pump`). */
+    let pumping = false;
+
+    /**
+     * A taker for the request just sent, last in the ring: its slot.
+     *
+     * @param {ReadAnswer<any> | null} reader
+     * @param {(value: any) => void} resolve @param {(reason: any) => void} reject
+     */
+    const addTaker = (reader, resolve, reject)=>{
+        const at = (first + takers) & (slots - 1);
+        readers[at] = reader;
+        resolves[at] = resolve;
+        rejects[at] = reject;
+        takers++;
+        return at;
+    };
+    /** The reader the next call's promise is made for (`parkCall`), and the slot it took.
+     * @type {ReadAnswer<any>} */
+    let parking = copy;
+    let parkedAt = 0;
+    /**
+     * The executor of every call's promise: one function, not a closure a call.
+     *
+     * @param {(value: any) => void} resolve @param {(reason: any) => void} reject
+     */
+    const parkCall = (resolve, reject)=>{
+        parkedAt = addTaker(parking, resolve, reject);
+    };
 
     /** An answer is being read: a request made from inside its reading would take its slot. */
     let reading = false;
@@ -362,17 +432,26 @@ export function openClient(memory, options = {}){
 
     /** Hands the next answer, read in place, to whoever asked for it. */
     const takeAnswer = ()=>{
-        const taker = /** @type {(typeof waiting)[number]} */ (waiting.shift());
+        const at = first;
+        timers.clear(at);
+        const reader = readers[at] ?? DROPPED;
+        const resolve = resolves[at];
+        const reject = rejects[at];
+        readers[at] = null;
+        resolves[at] = IGNORED;
+        rejects[at] = IGNORED;
+        first = (first + 1) & (slots - 1);
+        takers--;
         let value;
         try
         {
-            value = readNext(taker.read);
+            value = readNext(reader);
         }
         catch (e){
-            taker.reject(e);
+            reject(e);
             return;
         }
-        taker.resolve(value);
+        resolve(value);
     };
 
     const notReading = ()=>{
@@ -388,7 +467,29 @@ export function openClient(memory, options = {}){
      * @param {number | undefined} timeoutMs @returns {never}
      */
     const noAnswer = timeoutMs=>{
-        throw new Error(`channel: no answer in ${timeoutMs} ms`);
+        throw new ChannelNotAnswered('ask', timeoutMs);
+    };
+
+    /**
+     * A taker's time runs out: its answer, if one comes, is read by nobody
+     * (the taker stays, so the answers after it keep their places), and its
+     * promise fails as not answered.
+     *
+     * @param {number} at @param {number} deadline @param {number | undefined} timeoutMs
+     */
+    const armAnswer = (at, deadline, timeoutMs)=>{
+        const reject = rejects[at];
+        timers.arm(at, deadline, ()=>{
+            // Taken meanwhile: its promise is settled.
+            if (rejects[at] !== reject)
+            {
+                return;
+            }
+            readers[at] = null;
+            resolves[at] = IGNORED;
+            rejects[at] = IGNORED;
+            reject(new ChannelNotAnswered('call', timeoutMs));
+        });
     };
 
     /** @param {ArrayLike<number>} message */
@@ -404,33 +505,139 @@ export function openClient(memory, options = {}){
         end.publish(ASKED, asked, SERVER_SLEEPS);
     };
 
-    /** Answers already written, handed to their takers; then waits for more while any are out. */
-    const pump = async()=>{
-        while (waiting.length > 0)
+    /**
+     * Answers already written, handed to their takers; then a sleep on the
+     * answers' word while any are out, and the same again when it ends. A
+     * loop of callbacks made once, not an async function a call: a call made
+     * one, its catch and its finally, and each wait two more promises of its
+     * own, where now a wait is its sleep and the one reaction to it.
+     */
+    const pump = ()=>{
+        try
         {
-            while (waiting.length > 0 && Atomics.load(words, ANSWERED) !== read)
+            for (;;)
             {
-                takeAnswer();
+                while (takers > 0 && Atomics.load(words, ANSWERED) !== read)
+                {
+                    takeAnswer();
+                }
+                sendQueued();
+                if (takers === 0)
+                {
+                    pumping = false;
+                    return;
+                }
+                const sleep = lookAsync(words, ANSWERED, read, CLIENT_SLEEPS, Infinity, CLOSED,
+                    CLIENT_BELL);
+                if (typeof sleep !== 'string')
+                {
+                    sleep.then(pumpWoke);
+                    return;
+                }
+                if (sleep === 'closed')
+                {
+                    throw new ChannelClosed();
+                }
             }
-            if (waiting.length > 0)
+        }
+        catch (e){
+            // Every answer still out fails with the pump: a closed channel
+            // answers none of them.
+            pumping = false;
+            for (const { timer, reject } of queued.splice(0))
             {
-                await end.waitForAsync(ANSWERED, read, CLIENT_SLEEPS, Infinity);
+                timer?.clear();
+                reject(e);
+            }
+            queuedHeld = 0;
+            while (takers > 0)
+            {
+                timers.clear(first);
+                const reject = rejects[first];
+                readers[first] = null;
+                resolves[first] = IGNORED;
+                rejects[first] = IGNORED;
+                first = (first + 1) & (slots - 1);
+                takers--;
+                reject(e);
             }
         }
     };
+    const pumpWoke = ()=>{
+        awake(words, CLIENT_SLEEPS);
+        pump();
+    };
     const startPump = ()=>{
-        pumping ??= pump().catch(reason=>{
-            for (const taker of waiting.splice(0))
+        if (!pumping)
+        {
+            pumping = true;
+            pump();
+        }
+    };
+
+    /**
+     * A call with room for its request: sent, and answered when its answer
+     * comes (`pump`), or refused as not answered once its time runs out.
+     *
+     * @template T @param {ArrayLike<number>} message @param {ReadAnswer<T>} readAnswer
+     * @param {number} deadline @param {number | undefined} timeoutMs
+     * @returns {Promise<T>}
+     */
+    const callNow = (message, readAnswer, deadline, timeoutMs)=>{
+        send(message);
+        parking = readAnswer;
+        const answered = new Promise(parkCall);
+        parking = copy;
+        if (deadline !== Infinity)
+        {
+            armAnswer(parkedAt, deadline, timeoutMs);
+        }
+        startPump();
+        return answered;
+    };
+
+    /**
+     * Calls that came with no room for them, in order, each with a copy of
+     * its request and its time: sent as answers free slots, before any
+     * request made after them, so a call is never overtaken by a later call
+     * or ask; one whose time runs out first is taken back unsent.
+     *
+     * @type {{ message: Uint8Array, reader: ReadAnswer<any>, resolve: (value: any) => void,
+     *     reject: (reason: any) => void, deadline: number, timeoutMs: number | undefined,
+     *     timer: ({ clear: () => void } | null) }[]}
+     */
+    const queued = [];
+    /**
+     * The bytes the queue's copies will take in slots (`slotStride`), so that
+     * a call of no bytes is held too: what `unsentLimit` bounds.
+     */
+    let queuedHeld = 0;
+    const sendQueued = ()=>{
+        while (queued.length > 0 && (asked - read) >>> 0 < slots)
+        {
+            // Taken off the queue once sent: one the channel refused stays to be
+            // failed with the rest.
+            const { message, reader, resolve, reject, deadline, timeoutMs, timer } = queued[0];
+            // The timer is a wake-up, not the decision: a call whose time ran
+            // out while the event loop was held must not be written now.
+            if (deadline !== Infinity && performance.now() >= deadline)
             {
-                taker.reject(reason);
+                queued.shift();
+                queuedHeld -= slotStride(message.length);
+                timer?.clear();
+                reject(new ChannelNotSent('call', `no room in ${timeoutMs} ms`));
+                continue;
             }
-        }).finally(()=>{
-            pumping = null;
-            if (waiting.length > 0)
+            send(message);
+            queued.shift();
+            queuedHeld -= slotStride(message.length);
+            timer?.clear();
+            const at = addTaker(reader, resolve, reject);
+            if (deadline !== Infinity)
             {
-                startPump();
+                armAnswer(at, deadline, timeoutMs);
             }
-        });
+        }
     };
 
     return {
@@ -448,20 +655,39 @@ export function openClient(memory, options = {}){
         ask(message, { read: readAnswer = /** @type {any} */ (copy), timeoutMs } = {}){
             notReading();
             const deadline = deadlineOf(timeoutMs);
-            while ((asked - read) >>> 0 >= slots)
+            // Making room runs readers and a server of this thread, which may
+            // write the caller's bytes again (a client reusing one scratch):
+            // the request is the channel's own before it waits.
+            let request = message;
+            if (queued.length > 0 || (asked - read) >>> 0 >= slots)
             {
-                if (!end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
+                request = Uint8Array.from(bytesOf(message, 'channel'));
+            }
+            for (sendQueued(); queued.length > 0 || (asked - read) >>> 0 >= slots; sendQueued())
+            {
+                // A server of this thread waiting in `serveAsync` makes room only here.
+                if (Atomics.load(words, ANSWERED) === read && servedHere(memory) <= 0
+                    && Atomics.load(words, ANSWERED) === read
+                    && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
                 {
-                    throw new Error(`channel: no room in ${timeoutMs} ms`);
+                    throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
                 }
                 takeAnswer();
+                // As a queued call's: the room is the wake-up, the time decides.
+                // Taking an answer runs its reader, which may outlast the ask's time.
+                if (performance.now() >= deadline)
+                {
+                    throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
+                }
             }
             // Sent before it waits: a request refused leaves nothing behind.
-            send(message);
+            send(request);
+            // A server of this thread waiting in `serveAsync` can answer only here.
+            servedHere(memory);
             try
             {
                 // Calls out before it are answered first: hand them theirs.
-                while (waiting.length > 0)
+                while (takers > 0)
                 {
                     if (Atomics.load(words, ANSWERED) === read
                         && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
@@ -482,7 +708,7 @@ export function openClient(memory, options = {}){
                 // serving side writes one (it answers what was asked before a
                 // close), goes to nobody. Every request out has a taker: one
                 // without would leave the next answer taken by nobody's reader.
-                waiting.push(DROPPED);
+                addTaker(null, IGNORED, IGNORED);
                 throw e;
             }
             return readNext(readAnswer);
@@ -491,44 +717,85 @@ export function openClient(memory, options = {}){
         /**
          * Asks without blocking: the answer, read in place by `readAnswer` (a
          * copy by default), when it comes. As many may be out at once as the
-         * channel has slots; one more waits for room first.
+         * channel has slots; one more waits for room first. `timeoutMs` is
+         * the call's in all: its wait for a slot, its send, and its wait for
+         * the answer. One whose time runs out before its request went is
+         * `ChannelNotSent`; one that went and was not answered in time fails
+         * as not answered, its answer read by nobody.
          *
          * @template [T=Uint8Array]
          * @param {ArrayLike<number>} message
-         * @param {{ read?: ReadAnswer<T> }} [options]
+         * @param {{ read?: ReadAnswer<T>, timeoutMs?: number }} [callOptions]
          * @returns {Promise<T>}
          */
-        async call(message, { read: readAnswer = /** @type {any} */ (copy) } = {}){
-            notReading();
-            while ((asked - read) >>> 0 >= slots)
+        call(message, callOptions){
+            // What fails here rejects, as an async function's would: the
+            // call itself is not one, so that a call with room makes its
+            // answer's promise and nothing else.
+            try
             {
-                // A close fails the calls out and frees no slot: waiting on
-                // would turn this loop for ever, the thread's timers with it.
+                notReading();
+                const readAnswer = /** @type {ReadAnswer<T>} */ (callOptions?.read ?? copy);
+                const timeoutMs = callOptions?.timeoutMs;
+                const deadline = deadlineOf(timeoutMs);
+                if (queued.length === 0 && (asked - read) >>> 0 < slots)
+                {
+                    return callNow(message, readAnswer, deadline, timeoutMs);
+                }
                 if (end.closed())
                 {
                     throw new ChannelClosed();
                 }
-                // A slot frees with each answer: one is waited for, not all.
-                if (Atomics.load(words, ANSWERED) === read)
+                // As a Link side's: one holding its bound already refuses the
+                // next call, before it is copied, and the one call that
+                // crosses it is kept whole.
+                if (queuedHeld >= unsentLimit)
                 {
-                    await end.waitForAsync(ANSWERED, read, CLIENT_SLEEPS, Infinity);
+                    throw new ChannelNotSent('call', `${queuedHeld} bytes wait for a slot already,`
+                        + ` the ${unsentLimit} this client admits`);
                 }
-                while (waiting.length > 0 && Atomics.load(words, ANSWERED) !== read)
+                const bytes = bytesOf(message, 'channel');
+                if (bytes.length > end.slotBytes)
                 {
-                    takeAnswer();
+                    throw new RangeError(
+                        `channel: ${bytes.length} bytes, a slot holds ${end.slotBytes}`);
                 }
+                const copied = Uint8Array.from(bytes);
+                /** @type {typeof queued[0]} */
+                const waiting = { message: copied, reader: readAnswer, resolve: IGNORED,
+                    reject: IGNORED,
+                    deadline, timeoutMs, timer: null };
+                const answered = new Promise((resolve, reject)=>{
+                    waiting.resolve = resolve;
+                    waiting.reject = reject;
+                });
+                queuedHeld += slotStride(copied.length);
+                queued.push(waiting);
+                if (deadline !== Infinity)
+                {
+                    waiting.timer = timerAt(deadline, ()=>{
+                        const at = queued.indexOf(waiting);
+                        if (at < 0)
+                        {
+                            // Sent meanwhile: its taker's own time decides.
+                            return;
+                        }
+                        queued.splice(at, 1);
+                        queuedHeld -= slotStride(waiting.message.length);
+                        waiting.timer = null;
+                        waiting.reject(new ChannelNotSent('call', `no room in ${timeoutMs} ms`));
+                    });
+                }
+                startPump();
+                return answered;
             }
-            send(message);
-            /** @type {Promise<T>} */
-            const answered = new Promise((resolve, reject)=>{
-                waiting.push({ read: readAnswer, resolve, reject });
-            });
-            startPump();
-            return answered;
+            catch (e){
+                return Promise.reject(e);
+            }
         },
 
         /** Requests out, not answered yet. */
-        out: ()=>waiting.length,
+        out: ()=>takers,
         /** What this side's blocking waits learnt of their spin, for diagnostics. */
         spin: end.spin,
         close: end.close,
@@ -539,8 +806,23 @@ export function openClient(memory, options = {}){
 /** @param {Uint8Array} bytes */
 const copy = bytes=>bytes.slice();
 
-/** Who takes the answer of an ask that gave up waiting for it. */
-const DROPPED = Object.freeze({ read: ()=>undefined, resolve: ()=>{}, reject: ()=>{} });
+/**
+ * Whether a wait on a channel's word saw it move: a close is ChannelClosed.
+ *
+ * @param {import('./bell.js').WaitEnd} end
+ */
+const movedOrClosed = end=>{
+    if (end === 'closed')
+    {
+        throw new ChannelClosed();
+    }
+    return end !== 'timed-out';
+};
+
+/** How the answer of an ask that gave up waiting for it is read: not at all. */
+const DROPPED = ()=>undefined;
+/** Where the answer of an ask that gave up waiting for it goes: nowhere. */
+const IGNORED = ()=>{};
 
 /**
  * @typedef {(request: Uint8Array) => ArrayLike<number> | undefined | void} Handler
@@ -581,7 +863,8 @@ export function openServer(memory, options = {}){
             {
                 try
                 {
-                    end.writeSlot(end.answers, taken, handler(end.slotAt(end.requests, taken)) ?? EMPTY);
+                    end.writeSlot(end.answers, taken, handler(end.slotAt(end.requests,
+                        taken)) ?? EMPTY);
                 }
                 catch (e){
                     end.writeFailure(taken, e);
@@ -621,16 +904,29 @@ export function openServer(memory, options = {}){
          * serve without blocking the thread: waits for a request on the event
          * loop.
          *
-         * @param {Handler} handler @param {{ timeoutMs?: number }} [options]
+         * @param {Handler} handler @param {{ timeoutMs?: number }} [serveOptions]
          * @returns {Promise<number>}
          */
-        async serveAsync(handler, { timeoutMs } = {}){
-            if (Atomics.load(words, ASKED) === taken
-                && !await end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadlineOf(timeoutMs)))
+        serveAsync(handler, serveOptions){
+            // Not an async function, as `call`: a serve with requests waiting
+            // makes its answer's promise and nothing else.
+            try
             {
-                return 0;
+                if (Atomics.load(words, ASKED) !== taken)
+                {
+                    return Promise.resolve(answerAll(handler));
+                }
+                // The deadline first: a time that is no time throws before a
+                // serve here is left waiting with no wait to end it.
+                const deadline = deadlineOf(serveOptions?.timeoutMs);
+                const waited = serveHere(memory, ()=>answerAll(handler));
+                return end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadline)
+                    .finally(waited)
+                    .then(moved=>(moved ? answerAll(handler) : 0));
             }
-            return answerAll(handler);
+            catch (e){
+                return Promise.reject(e);
+            }
         },
 
         /** Requests written and not answered yet. */

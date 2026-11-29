@@ -25,6 +25,7 @@
  *   node examples/ring.mjs
  */
 
+/* eslint-disable no-unmodified-loop-condition -- the peer moves the counter the loop waits on */
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { createDoorbell, createRingMemory, openDoorbell, openRing } from '../src/index.js';
 

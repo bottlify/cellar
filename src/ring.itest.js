@@ -136,7 +136,8 @@ async function collectionsWriting(write){
     return collections;
 }
 
-test('a writer makes no garbage, copying records in or building them in the ring', { timeout: 300_000 },
+test('a writer makes no garbage, copying records in or building them in the ring',
+    { timeout: 300_000 },
     async()=>{
         // A view made for each record would be ~100 bytes on the heap a record:
         // tens of megabytes over the gate, a collection every few thousand.
@@ -150,12 +151,12 @@ test('a writer makes no garbage, copying records in or building them in the ring
         assert.ok(copied <= 2, `${copied} collections in ${RECORDS} records copied in`);
         /** @type {DataView | undefined} */
         let inRing;
-        const built = await collectionsWriting((ring, n)=>{
+        const written = await collectionsWriting((ring, n)=>{
             inRing ??= new DataView(ring.bytes.buffer);
             const at = ring.reserveWaiting(8);
             inRing.setUint32(at, n, true);
             inRing.setUint32(at + 4, n * 2, true);
             ring.commit();
         });
-        assert.ok(built <= 2, `${built} collections in ${RECORDS} records built in the ring`);
+        assert.ok(written <= 2, `${written} collections in ${RECORDS} records built in the ring`);
     });

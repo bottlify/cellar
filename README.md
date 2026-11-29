@@ -9,9 +9,13 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 | Primitive | What it does |
 | --- | --- |
 | [Cache](docs/cache.md) | Shared bodies by name, read in place, one memory budget, optional disk storage. |
+| [Account](docs/account.md) | One budget for every byte: the cache's segments and the memory it does not place (a WebAssembly memory, compiled code), by kind and by holder; a take that does not fit has cold bodies go first. |
+| [Remote keeper](docs/remote.md) | The cache's keeper from another thread: one binary protocol over a channel or a link. |
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
+| [Link](docs/link.md) | Calls both ways with values; a waiting side answers the other's calls meanwhile, and small word calls take turns in place. |
 | [Ring](docs/ring.md) | A bounded one-writer, one-reader byte stream, with backpressure and in-place writing. |
 | [Journal](docs/journal.md) | One writer, many readers; older records are overwritten, and the writer never waits for readers. |
+| [Table](docs/table.md) | Named integer counters and rows one thread stores and any thread reads, with no request to the writer; or slots any thread claims and releases, named by handles a reuse makes stale. |
 | [Bell](docs/bell.md) | Wait on a shared word; notify only when a wait is registered. |
 | [Doorbell](docs/bell.md#doorbell) | One wait for several sources of work. |
 
@@ -21,7 +25,11 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 
 ## Install
 
-Not on npm yet. Each [release](https://github.com/bottlify/cellar/releases) contains `cellar.js`, `cellar.min.js`, TypeScript declarations (`types/`) and checksums. The examples use the future package name `@bottlify/cellar`; use your local module path or an import map with the release files today.
+```sh
+npm install @bottlify/cellar
+```
+
+Two entries: `@bottlify/cellar` is the primitives above; `@bottlify/cellar/advanced` is what a host that builds on the cache's own format needs (the saved index's files and packing, the placement words, the value codec). Each [release](https://github.com/bottlify/cellar/releases) also carries `cellar.js`, `cellar.min.js`, the TypeScript declarations and checksums, for a page without a bundler; its notes are the [changelog](CHANGELOG.md). Every thread of a run uses the same version: the shared layouts are part of it.
 
 ## Quick start
 
@@ -68,13 +76,15 @@ A worker may also use `client.ask()` to block for an answer, or `server.serveAsy
 
 - **Cache:** resources used by many workers, under one budget; optionally cold on disk.
 - **Channel:** ask another thread to do something and return an answer.
+- **Link:** two threads that call each other, nested, with values or a few words at a time.
 - **Ring:** deliver commands or batches without overwriting unread data; build directly in shared memory with `reserve()` and `commit()`.
 - **Journal:** logs, traces and measurements; each reader follows its own sequence and can miss old records without stopping the writer.
+- **Table:** counters and figures a reader samples whenever it likes, stored where they change; with slots, a table of handles any thread claims and releases.
 - **Bell / Doorbell:** wait for a change or for work from several rings.
 
 ## Performance
 
-Selected round-trip and memory measurements from Cellar 0.5.9 (Node.js 22, 4-core x86 VM, median of three runs):
+Selected round-trip and memory measurements (Node.js 22, 4-core x86 VM, median of three runs; measured on Cellar 0.5.9):
 
 | Work | postMessage | Cellar |
 | --- | ---: | ---: |
@@ -83,22 +93,23 @@ Selected round-trip and memory measurements from Cellar 0.5.9 (Node.js 22, 4-cor
 | Sum 8 MiB of samples | 5.8 ms | 1.3 ms |
 | Peak RSS, 8 MiB samples | 133 MiB | 77 MiB |
 
-These measurements compare the example workloads, not every use of `postMessage`. The batch benchmarks also compare transferred buffers with copied and in-place ring writes. See [Benchmarks](docs/benchmarks.md) for the full numbers, methods and limitations.
+On 1.1.0 the same examples on the same kind of machine give a small RPC of 2.3 µs against 37.6 µs (three runs) and an idle round trip of 2-5.5 µs against 42-44 µs (three runs, the doorbell's wake varies run to run); 1.0.0 gives the same. These measurements compare the example workloads, not every use of `postMessage`. The batch benchmarks also compare transferred buffers with copied and in-place ring writes. See [Benchmarks](docs/benchmarks.md) for the full numbers, methods and limitations.
 
 ## Requirements and important contracts
 
 - Cross-origin isolation and `SharedArrayBuffer` for sharing memory between browser threads. Without shared memory, the cache can run within one thread.
-- Growable buffers for the cache index. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 22 or later.
+- Growable buffers for the cache index and its segments of one body. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 22 or later at runtime; the development tooling (ESLint 10) needs Node 22.13 or later, and CI uses the latest 22.
 - Never block the browser's main thread. Use the asynchronous APIs there. Views handed out for reading or writing have limited lifetimes; follow each primitive's contract.
 - Journal copies records into private scratch memory. Its cross-thread integrity check relies on how current engines implement sequentially consistent Atomics, not solely on the ECMAScript memory model. See [Journal](docs/journal.md#memory-ordering).
 - Optional disk storage uses a single Keeper per directory. OPFS synchronous handles belong in a worker.
-- A cache write reservation has an expiry; a live writer must finish before it expires. See [Cache](docs/cache.md#writing-and-ownership).
+- The threads that share Cellar's memory are one program's and trust each other: a link's values, the remote keeper's requests and the shared words are read as the other side wrote them, with bounds checked against corruption, not against an adversary. Cellar is not an isolation boundary for untrusted code.
+- A cache write reservation is its writer's until the writer commits it, abandons it or is said gone (`keeper.writerGone`); the host says that only once the writer's thread has stopped. See [Cache](docs/cache.md#writing-and-ownership).
 
 For browser isolation, a common starting configuration is `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`; ensure the page and its resources meet the policy.
 
 ## Documentation and examples
 
-[Cache](docs/cache.md) · [Channel](docs/channel.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Bell and Doorbell](docs/bell.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 
@@ -109,7 +120,11 @@ npm ci
 npm run check
 ```
 
-The check runs type checking, unit tests, integration gates and the build. `npm run build` writes the ES modules, declarations and checksums to `dist/`. GitHub CI runs the checks and publishes new versions as releases.
+The check runs type checking, unit tests, integration gates, the speed gate and the build. `npm run build` writes the ES modules, declarations and checksums to `dist/`. GitHub CI runs the checks and publishes new versions as releases.
+
+`npm run test:browser` runs the gates whose answer depends on the engine in a headless Chrome: the memory-ordering gate and its mutants, and the cases where a browser treats shared memory otherwise than Node.js (its text encoder and decoder refuse a shared view, its page thread may not block, OPFS's synchronous handles take shared views). They are the same case bodies Node.js runs (`src/*.cases.fixture.js`), served cross-origin isolated and driven over the DevTools protocol, so the gate needs a Chrome and no package. `CHROME` names the browser if it is not in a usual place. It is not part of `npm run check`; CI runs it on the arm Mac.
+
+`npm run test:bench` is the speed gate ([`scripts/bench-gate.mjs`](scripts/bench-gate.mjs)): each workload of [`scripts/bench-workloads.mjs`](scripts/bench-workloads.mjs) - a cache put, reserve and hit, a journal commit and read, a ring record, a table add, an account take, a channel and a link round trip - on this tree and on the commit [`bench/reference.json`](bench/reference.json) names, alternated round by round on the same machine. Each is judged alone: slower where the lower quarter of its rounds is above the upper quarter of the reference's and its median by more than 3%, then confirmed by twice the rounds; one the machine moves too much to tell (the reference's middle half spread past 20%) is named as not judged. A change slower on purpose, for a check it must make, moves the reference to it with the reason; any other slower change is not merged. It runs where the change is made, before it is pushed, not on CI's shared runners.
 
 ## License
 

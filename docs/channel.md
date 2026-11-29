@@ -16,13 +16,17 @@ const valueLater = await client.call(request, { read: answer=>answer[0] });
 | API | Behaviour |
 | --- | --- |
 | `createChannel({ slots, slotBytes })` | Creates memory; slots must be a power of two. |
-| `openClient(memory)` | Opens the asking side. |
+| `openClient(memory, { spinMs, unsentLimit })` | Opens the asking side. `unsentLimit` is the bytes of requests held unsent, copied into the queue while every slot is out, each counted as it will take a slot (its length word and its bytes to a whole word, so a request of no bytes counts), past which a new call is refused: sixteen times the channel's slots by default (a Link side's is sixteen times its ring), `Infinity` for no bound; a bound that is not a whole number at least 0 is a `RangeError` at open. |
 | `openServer(memory)` | Opens the serving side. |
-| `ask(request, options)` | Blocking request; optional timeout and in-place read callback. |
-| `call(request, options)` | Asynchronous request; waits for room when full. |
+| `ask(request, options)` | Blocking request; optional timeout and in-place read callback. A request that has no room by its time is not sent (`ChannelNotSent`). It waits for a slot rather than queueing a copy. |
+| `call(request, options)` | Asynchronous request; with no room, copied into the queue and sent once a slot frees, before any request made after it. `timeoutMs` is the call's in all: its wait for a slot, its send, and its wait for the answer. One whose time runs out before its request went is not sent (`ChannelNotSent`); one that went and was not answered in time fails as not answered (`ChannelNotAnswered`), its answer read by nobody. One that finds the queue already holding `unsentLimit` bytes is not sent (`ChannelNotSent`). |
 | `serve(handler, options)` | Answers pending requests; blocks for work if needed. |
 | `serveAsync(handler, options)` | Asynchronous serving. |
 | `close()` | Ends the channel on both sides. |
+
+A blocking `ask` to a server on the same thread that is waiting in `serveAsync` is served in place, and so is one that finds every slot out to such a server, which makes room for it: the event loop that would answer it is the one the ask blocks, so waiting would only time out. A server on the same thread that is not waiting is taken to be served from elsewhere, and the ask waits as usual.
+
+A client holds at most `slots` requests in the channel's slots and about `unsentLimit` more in copies for them. A call that finds no slot is copied into the queue; the queue keeps call order, so a later call never overtakes it. Once the queue holds `unsentLimit` bytes, a new call is refused with `ChannelNotSent` before its copy is kept: the serving side never sees it. The one call that crosses the bound is kept whole, as a [Link](link.md) side keeps the record that crosses its own `unsentLimit`, so the most a client holds is the bound plus one request. A queued call whose time runs out gives its bytes back; a close drops every copy and fails the calls with `ChannelClosed`. The bound is the client's, not the channel's: it bounds what this client holds before it sends, not work the serving side has taken nor the time it takes; `Infinity` leaves it to the host's memory.
 
 The request and answer are read where they lie, valid only inside their synchronous callbacks. The default answer reader returns a copy; use a read callback and reusable input buffers for allocation-sensitive blocking calls. Large payloads can remain in shared memory while the request identifies their location.
 
@@ -32,7 +36,11 @@ Inputs are byte views or arrays of integers 0-255; invalid inputs are refused. I
 
 A handler that throws or returns too many bytes fails its request with `ChannelFailed`; subsequent requests can still be served. Asking from inside an answer reader and serving from inside a handler are prohibited.
 
-An `ask` from a thread that cannot block throws if it would have to sleep. If a request was already sent and the caller stops waiting, its answer is discarded. A timeout does not cancel work already sent.
+A call refused by the bound was not sent, so the serving side never sees it; a host that still wants it calls again after a slot frees. The refusal is not a timeout: it happens at once, however long the call's own time was.
+
+A timeout is the call's in all: the wait for a slot, the send and the wait for the answer count against one deadline. Its outcomes are distinct: a call that did not go is `ChannelNotSent` (the serving side never sees it); one that went and was not answered in time is `ChannelNotAnswered` (an `ask` too), and its answer, when it comes, is read by nobody; one ended by a close is `ChannelClosed`. A timeout is a finite number of milliseconds: `0` is no wait, and so is a negative one (a deadline already past, as a time left counted down gives), `Infinity` (the default) none, and `NaN` or a non-number is a `RangeError`. The deadline decides where a request would go, not the timer nor the room: a queued call whose time passed while the event loop was held is not sent, nor an `ask` whose time ran out while it made room (taking an earlier answer runs that call's reader, which may outlast it); both are `ChannelNotSent`. So `0` sends only into a slot free at once. A timeout does not cancel work already sent.
+
+An `ask` from a thread that cannot block throws if it would have to sleep. If a request was already sent and the caller stops waiting, its answer is discarded.
 
 Closing rejects subsequent calls and ends waits with `ChannelClosed`. Requests sent before close are still served and answers written before close remain available. Create a new channel when replacing a worker; do not reuse an old link as if the old endpoints were still alive.
 

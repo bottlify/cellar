@@ -28,22 +28,25 @@ const resultOf = worker=>new Promise((resolve, reject)=>{
     worker.once('error', reject);
 });
 
-test('a thread that blocks serves another that asks, blocking and not', { timeout: 120_000 }, async()=>{
-    const memory = createChannel({ slots: 8, slotBytes: GATE_SLOT_BYTES });
-    const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
-    const served = resultOf(server);
-    const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 11, count: COUNT } });
-    const { failures } = await resultOf(client);
-    openClient(memory).close();
-    assert.deepEqual(failures, []);
-    assert.equal((await served).served, COUNT);
-    await Promise.all([client.terminate(), server.terminate()]);
-});
+test('a thread that blocks serves another that asks, blocking and not', { timeout: 120_000 },
+    async()=>{
+        const memory = createChannel({ slots: 8, slotBytes: GATE_SLOT_BYTES });
+        const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
+        const served = resultOf(server);
+        const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 11,
+            count: COUNT } });
+        const { failures } = await resultOf(client);
+        openClient(memory).close();
+        assert.deepEqual(failures, []);
+        assert.equal((await served).served, COUNT);
+        await Promise.all([client.terminate(), server.terminate()]);
+    });
 
 test('a thread with an event loop to keep serves on it', { timeout: 120_000 }, async()=>{
     const memory = createChannel({ slots: 4, slotBytes: GATE_SLOT_BYTES });
     const server = openServer(memory);
-    const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 23, count: COUNT } });
+    const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 23,
+        count: COUNT } });
     const done = resultOf(client);
     let served = 0;
     const serving = (async()=>{
@@ -69,37 +72,41 @@ test('a thread with an event loop to keep serves on it', { timeout: 120_000 }, a
     await client.terminate();
 });
 
-test('calls of a thread with an event loop, served by one that blocks', { timeout: 120_000 }, async()=>{
-    const memory = createChannel({ slots: 16, slotBytes: GATE_SLOT_BYTES });
-    const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
-    const served = resultOf(server);
-    const client = openClient(memory);
-    /** @type {string[]} */
-    const failures = [];
-    /** @type {Promise<void>[]} */
-    const calls = [];
-    for (let n = 0; n < COUNT; n++)
-    {
-        const request = requestOf(5, n);
-        const expected = answerTo(request);
-        calls.push(client.call(request, { read: answer=>answer.every((value, at)=>value === expected[at])
-            && answer.length === expected.length }).then(right=>{
-            if (!right)
-            {
-                failures.push(`request ${n}: answered another`);
-            }
-        }));
-        if (calls.length >= 100)
+test('calls of a thread with an event loop, served by one that blocks', { timeout: 120_000 },
+    async()=>{
+        const memory = createChannel({ slots: 16, slotBytes: GATE_SLOT_BYTES });
+        const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
+        const served = resultOf(server);
+        // The gate keeps up to 100 calls in its batch: a host that wants that
+        // many copied while the slots are out says so; the default is one ring.
+        const client = openClient(memory, { unsentLimit: 100 * GATE_SLOT_BYTES });
+        /** @type {string[]} */
+        const failures = [];
+        /** @type {Promise<void>[]} */
+        const calls = [];
+        for (let n = 0; n < COUNT; n++)
         {
-            await Promise.all(calls.splice(0));
+            const request = requestOf(5, n);
+            const expected = answerTo(request);
+            calls.push(client.call(request, { read: answer=>answer.every((value,
+                at)=>value === expected[at])
+            && answer.length === expected.length }).then(right=>{
+                if (!right)
+                {
+                    failures.push(`request ${n}: answered another`);
+                }
+            }));
+            if (calls.length >= 100)
+            {
+                await Promise.all(calls.splice(0));
+            }
         }
-    }
-    await Promise.all(calls);
-    client.close();
-    assert.deepEqual(failures, []);
-    assert.equal((await served).served, COUNT);
-    await server.terminate();
-});
+        await Promise.all(calls);
+        client.close();
+        assert.deepEqual(failures, []);
+        assert.equal((await served).served, COUNT);
+        await server.terminate();
+    });
 
 /**
  * Asks `count` times of a server whose handler takes `holdMs`: the
@@ -147,4 +154,44 @@ test('an ask makes no garbage, answered at once or after its handler worked: a c
     assert.ok(quick <= 2, `${quick} collections in 200 000 asks answered at once`);
     const worked = await collectionsOf(50_000, 0.1);
     assert.ok(worked <= 2, `${worked} collections in 50 000 asks answered after 0.1 ms`);
+});
+
+test('a call that waits for room is sent before every request made after'
+    + ' it, a blocking ask included', { timeout: 60_000 }, async()=>{
+    const memory = createChannel({ slots: 2, slotBytes: 8 });
+    // A server slow enough that the channel is full: it answers each request
+    // with the order it came in.
+    const server = new Worker(`
+        const { workerData } = require('node:worker_threads');
+        import(workerData.url).then(({ openServer, ChannelClosed })=>{
+            const server = openServer(workerData.memory);
+            let n = 0;
+            try
+            {
+                for (;;)
+                {
+                    server.serve(request=>{
+                        const until = performance.now() + 2;
+                        while (performance.now() < until) {}
+                        return [request[0], n++];
+                    });
+                }
+            }
+            catch (e) { if (!(e instanceof ChannelClosed)) throw e; }
+        });`, { eval: true,
+        workerData: { memory, url: new URL('./channel.js', import.meta.url).href } });
+    const client = openClient(memory);
+    try
+    {
+        const read = (/** @type {Uint8Array} */ answer)=>[answer[0], answer[1]];
+        const calls = Array.from({ length: 6 }, (_, tag)=>client.call([tag], { read }));
+        const asked = client.ask([6], { read });
+        assert.deepEqual(asked, [6, 6], 'the ask went after the six calls before it');
+        assert.deepEqual(await Promise.all(calls), Array.from({ length: 6 }, (_, tag)=>[tag, tag]));
+    }
+    finally
+    {
+        client.close();
+        await server.terminate();
+    }
 });

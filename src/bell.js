@@ -116,7 +116,8 @@ export const learnt = (spin, looks, slept)=>slept
  * or not the sleep itself began), the deadline passed (`timed-out`), or the
  * closed word was set with the word not moved (`closed`): a word moved
  * before the close is what the wait was for, and the close after it takes
- * nothing from it (an answer written, then the channel closed). `woke` is what a mover's notifies are
+ * nothing from it (an answer written,
+     then the channel closed). `woke` is what a mover's notifies are
  * held to, not a count of the times the thread slept: a wait that counted
  * itself asleep and found its word moved at its last look never slept.
  *
@@ -130,7 +131,8 @@ const clock = globalThis.performance ?? Date;
 const NODE = typeof (/** @type {any} */ (globalThis).process)?.versions?.node === 'string';
 
 /**
- * The deadline of a wait of `timeoutMs`, on the clock waits read.
+ * The deadline of a wait of `timeoutMs`, on the clock waits read: a negative
+ * one is a deadline already past, as `0` (a time left counted down gives it).
  *
  * @param {number | undefined} timeoutMs
  */
@@ -147,6 +149,90 @@ export const deadlineOf = timeoutMs=>{
     return clock.now() + timeoutMs;
 };
 
+/**
+ * Throws where `limit` is no bound: a whole number of what it bounds, at
+ * least 0, or `Infinity` for none. One domain for every queue's bound.
+ *
+ * @param {string} owner @param {string} name @param {number} limit
+ */
+export const checkBound = (owner, name, limit)=>{
+    if (limit !== Infinity && !(Number.isInteger(limit) && limit >= 0))
+    {
+        throw new RangeError(`${owner}: ${name} ${String(limit)} is not a count or Infinity`);
+    }
+};
+
+/**
+ * Calls `fire` on the event loop once `deadline` passes, a finite one: a
+ * watch whose `clear()` ends it. A timer past 2^31-1 ms fires at once, so a
+ * longer wait is armed in steps of that.
+ *
+ * @param {number} deadline @param {() => void} fire
+ * @returns {{ clear: () => void }}
+ */
+export function timerAt(deadline, fire){
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    let timer = null;
+    let cleared = false;
+    const arm = ()=>{
+        const left = deadline - clock.now();
+        timer = setTimeout(()=>{
+            timer = null;
+            if (cleared)
+            {
+                return;
+            }
+            if (clock.now() < deadline)
+            {
+                arm();
+                return;
+            }
+            fire();
+        }, Math.min(Math.max(left, 0), 0x7fffffff));
+    };
+    arm();
+    return {
+        clear(){
+            cleared = true;
+            if (timer !== null)
+            {
+                clearTimeout(timer);
+                timer = null;
+            }
+        },
+    };
+}
+
+/**
+ * Timers by key - a call's slot or its number - each armed for a deadline
+ * (`timerAt`) and cleared when what it watches settles: the one table a
+ * Channel and a Link keep their calls' deadlines in. A timer that fires is
+ * out of the table before `fire` runs; arming a key clears what it had.
+ */
+export function createTimers(){
+    /** @type {Map<number, { clear: () => void }>} */
+    const timers = new Map();
+    return {
+        /** @param {number} key @param {number} deadline @param {() => void} fire */
+        arm(key, deadline, fire){
+            timers.get(key)?.clear();
+            timers.set(key, timerAt(deadline, ()=>{
+                timers.delete(key);
+                fire();
+            }));
+        },
+        /** @param {number} key */
+        clear(key){
+            const timer = timers.get(key);
+            if (timer !== undefined)
+            {
+                timer.clear();
+                timers.delete(key);
+            }
+        },
+    };
+}
+
 /** @param {number} deadline @param {number} spinMs */
 const checkTimes = (deadline, spinMs)=>{
     // A deadline may be Infinity (none); a spin is a time up to a second, or
@@ -159,8 +245,31 @@ const checkTimes = (deadline, spinMs)=>{
 };
 
 /**
+ * Whether this thread may block on a shared word (`waitFor`): a worker may;
+ * a page's own thread may not, even cross-origin isolated, where it has
+ * `SharedArrayBuffer` but `Atomics.wait` throws. Asked of the thread by a
+ * wait that ends at once.
+ *
+ * @returns {boolean}
+ */
+export function mayWait(){
+    if (typeof SharedArrayBuffer !== 'function')
+    {
+        return false;
+    }
+    try
+    {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+
+/**
  * Blocks until `words[index]` is no longer `seen`: for a thread that may
- * block (a worker, never a page's own thread).
+ * block (`mayWait`: a worker, never a page's own thread).
  *
  * @param {Int32Array} words @param {number} index @param {number} seen
  * @param {number} sleeps  the word counting the waits asleep on `index`
@@ -172,11 +281,13 @@ const checkTimes = (deadline, spinMs)=>{
  * @returns {WaitEnd}
  */
 export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs = SPIN_MS,
-    closed = -1, bell = index){
+    closed = -1, bell = index)
+{
     seen |= 0;
     const spin = typeof spinMs === 'object' ? spinMs : null;
     checkTimes(deadline, spin === null ? /** @type {number} */ (spinMs) : 0);
-    let most = 0;
+    /** @type {number} */
+    let most;
     if (spin === null)
     {
         most = /** @type {number} */ (spinMs) > 0 ? looksFor(/** @type {number} */ (spinMs)) : 0;
@@ -189,9 +300,22 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
     {
         return sleepFor(words, index, seen, sleeps, deadline, closed, bell);
     }
-    // The clock is read only for a wait with a deadline, once in a few hundred
-    // looks: each answer of it is a number made on the heap.
-    const timed = deadline !== Infinity;
+    // A wait with a deadline reads the clock once, here, and spins no more
+    // looks than the time left holds: each answer of the clock is a number
+    // made on the heap, and read every few hundred looks a timed wait that
+    // spun its whole millisecond made 5.6 KB of them. The sleep after it reads
+    // the clock again, so a processor slower than `LOOKS_PER_MS` passes the
+    // deadline by a spin's length at most, never by a sleep.
+    let reach = most;
+    if (deadline !== Infinity)
+    {
+        const left = deadline - clock.now();
+        if (left <= 0)
+        {
+            return sleepFor(words, index, seen, sleeps, deadline, closed, bell);
+        }
+        reach = Math.min(most, looksFor(Math.min(left, MAX_SPIN_MS)));
+    }
     let looks = 1;
     for (; Atomics.load(words, index) === seen; looks++)
     {
@@ -205,8 +329,10 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
                 }
                 return 'closed';
             }
-            if (looks >= most || (timed && clock.now() >= deadline))
+            if (looks >= reach)
             {
+                // A spin the deadline cut short says nothing of how long the
+                // side's waits are.
                 if (spin !== null && looks >= most)
                 {
                     spin.looks = learnt(spin, looks, true);
@@ -278,11 +404,77 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
  * @param {number} [bell]  as `waitFor`'s
  * @returns {Promise<WaitEnd>}
  */
-export async function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
-    closed = -1, bell = index){
-    seen |= 0;
-    checkTimes(deadline, 0);
-    let slept = false;
+export function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
+    closed = -1, bell = index)
+{
+    // Not an async function: a wait that ends without sleeping - its word
+    // moved, its deadline passed, its channel closed - answers a promise made
+    // once (`ENDED`), and one that sleeps makes only its sleep and the one
+    // promise it is answered with: a graphics worker waiting on a channel
+    // tens of thousands of times a second made most of its garbage here.
+    try
+    {
+        seen |= 0;
+        checkTimes(deadline, 0);
+        const first = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
+        return typeof first === 'string' ? ENDED[first]
+            : sleptAsync(first, words, index, seen, sleeps, deadline, closed, bell);
+    }
+    catch (e){
+        return Promise.reject(e);
+    }
+}
+
+/** What a wait on the event loop that ended without sleeping answers, by how. */
+const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
+    moved: Promise.resolve('moved'),
+    woke: Promise.resolve('woke'),
+    'timed-out': Promise.resolve('timed-out'),
+    closed: Promise.resolve('closed'),
+}));
+
+/**
+ * The rest of a wait on the event loop that sleeps: each sleep awaited, then
+ * looked again (`lookAsync`).
+ *
+ * @param {Promise<unknown>} sleeping @param {Int32Array} words @param {number} index
+ * @param {number} seen @param {number} sleeps @param {number} deadline @param {number} closed
+ * @param {number} bell
+ * @returns {Promise<WaitEnd>}
+ */
+async function sleptAsync(sleeping, words, index, seen, sleeps, deadline, closed, bell){
+    for (;;)
+    {
+        try
+        {
+            await sleeping;
+        }
+        finally
+        {
+            awake(words, sleeps);
+        }
+        const end = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
+        if (typeof end === 'string')
+        {
+            // It counted itself asleep: a move now is a wake.
+            return end === 'moved' ? 'woke' : end;
+        }
+        sleeping = end;
+    }
+}
+
+/**
+ * One look of a wait on the event loop, with no await: how it ended, or the
+ * promise its sleep ends with, the wait counted asleep (and the thread held)
+ * until its caller calls `awake`. The shared half of `waitForAsync` and of a
+ * caller that keeps a loop of its own (a channel's pump of answers).
+ *
+ * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
+ * @param {number} deadline @param {number} closed @param {number} bell
+ * @returns {WaitEnd | Promise<unknown>}
+ */
+export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
+    let counted = false;
     while (Atomics.load(words, index) === seen)
     {
         if (closed >= 0 && Atomics.load(words, closed) !== 0)
@@ -299,7 +491,7 @@ export async function waitForAsync(words, index, seen, sleeps, deadline = Infini
             return 'timed-out';
         }
         Atomics.add(words, sleeps, 1);
-        slept = true;
+        counted = true;
         try
         {
             const rung = bell === index ? seen : Atomics.load(words, bell);
@@ -308,38 +500,57 @@ export async function waitForAsync(words, index, seen, sleeps, deadline = Infini
             {
                 const waited = /** @type {any} */ (Atomics).waitAsync?.(words, bell, rung,
                     left === Infinity ? undefined : left);
-                if (waited?.async)
+                if (waited?.async || !waited)
                 {
-                    // Node lets a thread whose loop has only this wait end:
-                    // something of the loop's own keeps it while it waits. A
-                    // browser keeps its threads, and the wait costs no timer there.
-                    const holding = NODE ? setInterval(()=>{}, 1 << 30) : null;
-                    try
-                    {
-                        await waited.value;
-                    }
-                    finally
-                    {
-                        if (holding !== null)
-                        {
-                            clearInterval(holding);
-                        }
-                    }
-                }
-                else if (!waited)
-                {
+                    hold();
                     // No waitAsync here: look again on a later turn of the loop.
-                    await new Promise(resolve=>setTimeout(resolve, 1));
+                    return waited ? waited.value : new Promise(resolve=>setTimeout(resolve, 1));
                 }
             }
         }
-        finally
-        {
+        catch (e){
             Atomics.sub(words, sleeps, 1);
+            throw e;
         }
+        // The bell moved before the sleep began: off the count, and look again.
+        Atomics.sub(words, sleeps, 1);
     }
-    return slept ? 'woke' : 'moved';
+    return counted ? 'woke' : 'moved';
 }
+
+/**
+ * Ends a sleep `lookAsync` began: the wait off the count of `sleeps`, and the
+ * thread let go.
+ *
+ * @param {Int32Array} words @param {number} sleeps
+ */
+export function awake(words, sleeps){
+    Atomics.sub(words, sleeps, 1);
+    letGo();
+}
+
+/** The waits on the event loop asleep in this thread, and what holds it for them. */
+let held = 0;
+/** @type {ReturnType<typeof setInterval> | null} */
+let holding = null;
+/**
+ * Node lets a thread whose loop has only async waits end: something of the
+ * loop's own keeps it while any sleeps, one for all of them, not a timer
+ * made a sleep. A browser keeps its threads, and a wait costs no timer there.
+ */
+const hold = ()=>{
+    if (NODE && held++ === 0)
+    {
+        holding = setInterval(()=>{}, 1 << 30);
+    }
+};
+const letGo = ()=>{
+    if (NODE && --held === 0 && holding !== null)
+    {
+        clearInterval(holding);
+        holding = null;
+    }
+};
 
 /**
  * Wakes the waits asleep on `words[index]`, which the caller has just stored,
@@ -447,3 +658,38 @@ export function openDoorbell(memory){
 }
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
+
+/**
+ * The servers of this thread a blocking wait of the same thread would wait
+ * for, by the memory their requests are written to: the loop that would
+ * answer them is the one the wait blocks, so the wait serves them in place.
+ * One for every kind of server (a channel's, a link's side).
+ *
+ * @type {WeakMap<object, () => number>}
+ */
+const servers = new WeakMap();
+
+/**
+ * Has a blocking wait of this thread for `memory` run `serve` (which says how
+ * many requests it answered) until the function returned is called.
+ *
+ * @param {object} memory @param {() => number} serve
+ * @returns {() => void}
+ */
+export function serveHere(memory, serve){
+    servers.set(memory, serve);
+    return ()=>{
+        if (servers.get(memory) === serve)
+        {
+            servers.delete(memory);
+        }
+    };
+}
+
+/**
+ * Serves `memory` in place where its server is in this thread: how many it
+ * answered, or -1 where it is not here.
+ *
+ * @param {object} memory
+ */
+export const servedHere = memory=>servers.get(memory)?.() ?? -1;

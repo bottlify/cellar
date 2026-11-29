@@ -9,8 +9,27 @@
     "strict": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
-    "lib": ["ES2022", "DOM"],
-    "types": ["node"]
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "types": [
+      "node"
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "punycode": [
+        "./node_modules/@types/node/punycode.d.ts"
+      ]
+    }
   },
-  "include": ["src/**/*.js", "scripts/**/*.mjs", "examples/**/*.mjs"]
+  "include": [
+    "src/**/*.js",
+    "scripts/**/*.mjs",
+    "examples/**/*.mjs"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ]
 }

@@ -22,8 +22,8 @@ test('bytes over a buffer that cannot grow are copied as they are, nothing made 
     assert.equal(taken.length, 8);
 });
 
-test('bytes are a view of one-byte elements or an array of integers from 0 to 255; nothing else '
-    + 'passes as bytes', ()=>{
+test('bytes are a view of one-byte elements or an array of integers from 0 to 255;'
+    + ' nothing else passes as bytes', ()=>{
     for (const bytes of [Uint8Array.of(1), Int8Array.of(-1), Uint8ClampedArray.of(255), [],
         [0, 255, 7], [-0]])
     {
@@ -31,7 +31,10 @@ test('bytes are a view of one-byte elements or an array of integers from 0 to 25
     }
     // A string and an object with a length were written as zeros, a number
     // past a byte as its low byte; an array with a hole has `undefined` in it.
-    for (const bytes of ['hello', new String('hi'), { length: 3 }, { length: 0 }, [256], [-1], [1.5],
+    for (const bytes of ['hello', new String('hi'), { length: 3 }, { length: 0 }, [256], [-1],
+        [1.5],
+        // A hole is the case this line tests.
+        // eslint-disable-next-line no-sparse-arrays
         [NaN], ['1'], [true], [1, , 3], Uint16Array.of(1), new BigUint64Array(1),
         new DataView(new ArrayBuffer(4)), new ArrayBuffer(4), null, undefined, 3])
     {

@@ -4,10 +4,12 @@
  * See LICENSE for details
  */
 
+/* eslint-disable no-unmodified-loop-condition -- `finished` is set by the worker's message handler */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { EPOCH_WORDS, HEAD_WORD, WRITTEN_WORD, createJournalMemory, openJournal } from './journal.js';
+import { EPOCH_WORDS, HEAD_WORD, WRITTEN_WORD, createJournalMemory,
+    openJournal } from './journal.js';
 
 /** @param {number} seed */
 function random(seed){
@@ -21,7 +23,7 @@ function random(seed){
 }
 
 /** A record whose bytes say which it is. @param {number} n @param {number} length */
-function record(n, length){
+function recordOf(n, length){
     const bytes = new Uint8Array(length);
     for (let at = 0; at < length; at++)
     {
@@ -45,8 +47,8 @@ const put = (journal, bytes)=>{
     return journal.commit();
 };
 
-test('a reader finds exactly the records the writer has not written over, whole, across every '
-    + 'wrap of the buffer', ()=>{
+test('a reader finds exactly the records the writer has not written over, whole, across'
+    + ' every wrap of the buffer', ()=>{
     for (let seed = 1; seed <= 40; seed++)
     {
         const next = random(seed);
@@ -67,7 +69,7 @@ test('a reader finds exactly the records the writer has not written over, whole,
                 start += 256 - (start % 256);
             }
             head = start + need;
-            const bytes = record(sent.length, length);
+            const bytes = recordOf(sent.length, length);
             assert.equal(put(journal, bytes), sent.length, 'sequences count from the first');
             sent.push({ bytes, start, need });
             assert.equal(journal.written(), sent.length);
@@ -76,9 +78,9 @@ test('a reader finds exactly the records the writer has not written over, whole,
                 const kept = sequence < sent.length && sent.length - sequence <= records
                     && head - sent[sequence].start <= 256;
                 let handed = 0;
-                const got = journal.read(sequence, (view, length)=>{
+                const got = journal.read(sequence, (view, size)=>{
                     handed++;
-                    return copy(view, length);
+                    return copy(view, size);
                 });
                 assert.deepEqual(got, kept ? sent[sequence].bytes : undefined,
                     `seed ${seed}, step ${step}, sequence ${sequence}`);
@@ -101,7 +103,7 @@ test('a record is handed on as a copy of the reader\'s own, made before take see
         assert.notEqual(view.buffer, memory.buffer, 'not the journal\'s memory');
         for (let n = 0; n < 8; n++)
         {
-            put(journal, record(n, 24));
+            put(journal, recordOf(n, 24));
         }
         return [view.getFloat64(0, true), length];
     });
@@ -153,10 +155,10 @@ test('a writer lapping a record between any two loads of its read: the read answ
         {
             const memory = createJournalMemory({ records: 8, bytes: 64 });
             const journal = openJournal(memory);
-            put(journal, record(0, 8));
-            const wanted = record(1, 24);
+            put(journal, recordOf(0, 8));
+            const wanted = recordOf(1, 24);
             const a = put(journal, wanted);
-            put(journal, record(2, 8));
+            put(journal, recordOf(2, 8));
             const lap = ()=>{
                 const view = journal.draft(40);
                 new Uint8Array(view.buffer, view.byteOffset, 40).fill(0xee);
@@ -169,7 +171,8 @@ test('a writer lapping a record between any two loads of its read: the read answ
             const loads = injectAfterLoad(memory.buffer, at, lap, ()=>{
                 got = journal.read(a, (view, length)=>{
                     const bytes = copy(view, length);
-                    assert.deepEqual(bytes, wanted, `${planted}: handed only A, whole (lap after load ${at})`);
+                    assert.deepEqual(bytes, wanted,
+                        `${planted}: handed only A, whole (lap after load ${at})`);
                     return bytes;
                 });
             });
@@ -206,16 +209,20 @@ test('the writer moves the count of bytes and loads it again before a word of a 
     let before = words.slice();
     /** Run once at the reader's store of its own word: a writer's word landing then. */
     let atOwnStore = ()=>{};
-    const changed = ()=>[...words.keys()].filter(index=>index >= 8 + 16 && words[index] !== before[index]);
+    const changed = ()=>[...words.keys()].filter(index=>index >= 8 + 16
+        && words[index] !== before[index]);
     /** @type {any} */ (Atomics).load = (/** @type {any} */ array, /** @type {number} */ index)=>{
         const journalWord = array.buffer === memory.buffer;
-        log.push({ op: 'load', journal: journalWord, index: index + array.byteOffset / 4, changed: changed() });
+        log.push({ op: 'load', journal: journalWord, index: index + array.byteOffset / 4,
+            changed: changed() });
         return load(array, index);
     };
     /** @type {any} */ (Atomics).store = (/** @type {any} */ array, /** @type {number} */ index,
-        /** @type {number} */ value)=>{
+        /** @type {number} */ value)=>
+    {
         const journalWord = array.buffer === memory.buffer;
-        log.push({ op: 'store', journal: journalWord, index: index + array.byteOffset / 4, changed: changed() });
+        log.push({ op: 'store', journal: journalWord, index: index + array.byteOffset / 4,
+            changed: changed() });
         if (!journalWord)
         {
             atOwnStore();
@@ -241,35 +248,43 @@ test('the writer moves the count of bytes and loads it again before a word of a 
             }
             const sequence = journal.commit();
             const ops = log.filter(entry=>entry.journal);
-            assert.deepEqual([ops[0].op, ops[0].index], ['store', HEAD_WORD], `commit ${n}: the count of bytes first`);
-            assert.deepEqual([ops[1].op, ops[1].index], ['load', HEAD_WORD], `commit ${n}: loaded again at once`);
-            assert.deepEqual(ops[1].changed, [], `commit ${n}: no word of a record changed before the pair`);
-            const written = ops.findIndex(entry=>entry.op === 'store' && entry.index === WRITTEN_WORD);
+            assert.deepEqual([ops[0].op, ops[0].index], ['store', HEAD_WORD],
+                `commit ${n}: the count of bytes first`);
+            assert.deepEqual([ops[1].op, ops[1].index], ['load', HEAD_WORD],
+                `commit ${n}: loaded again at once`);
+            assert.deepEqual(ops[1].changed, [],
+                `commit ${n}: no word of a record changed before the pair`);
+            const written = ops.findIndex(entry=>entry.op === 'store'
+                && entry.index === WRITTEN_WORD);
             assert.ok(written > 1, `commit ${n}: the count of records stored`);
             assert.deepEqual(ops[written].changed, changed(),
                 `commit ${n}: every word of the record written before the count of records`);
-            assert.ok(changed().length >= 2 + Math.ceil(length / 4), `commit ${n}: the header and the record written`);
+            assert.ok(changed().length >= 2 + Math.ceil(length / 4),
+                `commit ${n}: the header and the record written`);
 
             // The read: its copy whole when its own word is stored, the check after.
             const whole = words.slice();
             before = words.slice();
             atOwnStore = ()=>words.fill(0x11111111, 8 + 16);
             log.length = 0;
-            const got = reader.read(sequence, (record, got)=>{
+            const got = reader.read(sequence, (record, size)=>{
                 assert.notEqual(record.buffer, memory.buffer, 'take reads a copy of its own');
-                return copy(record, got);
+                return copy(record, size);
             });
             atOwnStore = ()=>{};
             words.set(whole);
             assert.equal(got?.length, length, `read ${n}: answered`);
             const expected = Uint8Array.from({ length }, (_, at)=>(n * 7 + at + 1) & 0xff ^ 0x5a);
-            assert.deepEqual(got, expected, `read ${n}: copied whole before its own word was stored`);
+            assert.deepEqual(got, expected,
+                `read ${n}: copied whole before its own word was stored`);
             const own = log.findIndex(entry=>entry.op === 'store' && !entry.journal);
-            const last = log.slice(own, own + 2).map(entry=>[entry.op, entry.journal, entry.journal ? entry.index : -1]);
+            const last = log.slice(own, own + 2)
+                .map(entry=>[entry.op, entry.journal, entry.journal ? entry.index : -1]);
             assert.deepEqual(last, [['store', false, -1], ['load', true, HEAD_WORD]],
                 `read ${n}: its own word stored, then the count of bytes loaded`);
-            assert.ok(log.slice(own + 2).every(entry=>entry.op === 'load' && EPOCH_WORDS.includes(entry.index)),
-                `read ${n}: after them, only the marks of the count's wraps`);
+            assert.ok(log.slice(own + 2).every(entry=>entry.op === 'load'
+                && EPOCH_WORDS.includes(entry.index)),
+            `read ${n}: after them, only the marks of the count's wraps`);
         }
     }
     finally
@@ -281,27 +296,28 @@ test('the writer moves the count of bytes and loads it again before a word of a 
 
 test('one record drafted at a time, no commit without one, none longer than the buffer holds',
     ()=>{
-    const journal = openJournal(createJournalMemory({ records: 4, bytes: 64 }));
-    assert.throws(()=>journal.commit(), /nothing drafted/);
-    journal.draft(4);
-    assert.throws(()=>journal.draft(4), /drafted again/);
-    assert.equal(journal.read(0, copy), undefined, 'not readable before its commit');
-    journal.commit();
-    for (const length of [journal.maxRecord + 1, -1, 1.5, NaN])
-    {
-        assert.throws(()=>journal.draft(length), RangeError);
-    }
-    assert.ok(journal.draft(journal.maxRecord).byteLength >= journal.maxRecord, 'the longest fits');
-    journal.commit();
-    assert.equal(journal.read(1, (_view, length)=>length), journal.maxRecord);
-    assert.throws(()=>createJournalMemory({ records: 0 }), RangeError);
-    assert.throws(()=>createJournalMemory({ bytes: (1 << 30) + 1 }), RangeError);
-    assert.throws(()=>createJournalMemory({ first: -1 }), RangeError);
-    assert.throws(()=>openJournal({ buffer: new ArrayBuffer(64) }), /not a journal/);
-    const memory = createJournalMemory({ records: 4, bytes: 64 });
-    assert.throws(()=>openJournal({ buffer: memory.buffer.slice(0, 100) }), /not a journal/,
-        'a memory cut short is no journal either');
-});
+        const journal = openJournal(createJournalMemory({ records: 4, bytes: 64 }));
+        assert.throws(()=>journal.commit(), /nothing drafted/);
+        journal.draft(4);
+        assert.throws(()=>journal.draft(4), /drafted again/);
+        assert.equal(journal.read(0, copy), undefined, 'not readable before its commit');
+        journal.commit();
+        for (const length of [journal.maxRecord + 1, -1, 1.5, NaN])
+        {
+            assert.throws(()=>journal.draft(length), RangeError);
+        }
+        assert.ok(journal.draft(journal.maxRecord).byteLength >= journal.maxRecord,
+            'the longest fits');
+        journal.commit();
+        assert.equal(journal.read(1, (_view, length)=>length), journal.maxRecord);
+        assert.throws(()=>createJournalMemory({ records: 0 }), RangeError);
+        assert.throws(()=>createJournalMemory({ bytes: (1 << 30) + 1 }), RangeError);
+        assert.throws(()=>createJournalMemory({ first: -1 }), RangeError);
+        assert.throws(()=>openJournal({ buffer: new ArrayBuffer(64) }), /not a journal/);
+        const memory = createJournalMemory({ records: 4, bytes: 64 });
+        assert.throws(()=>openJournal({ buffer: memory.buffer.slice(0, 100) }), /not a journal/,
+            'a memory cut short is no journal either');
+    });
 
 test('a draft or a copy grows for a record longer than any before, and a view of it kept past '
     + 'that fails where it is used', ()=>{
@@ -315,7 +331,7 @@ test('a draft or a copy grows for a record longer than any before, and a view of
         kept = view;
         return view.getFloat64(0, true);
     }), 2.5);
-    const long = record(7, 300);
+    const long = recordOf(7, 300);
     const second = put(journal, long);
     assert.throws(()=>small.setFloat64(0, 1, true), TypeError, 'the writer\'s old draft is gone');
     assert.deepEqual(journal.read(second, copy), long, 'a longer record read whole');
@@ -328,41 +344,41 @@ test('a draft or a copy grows for a record longer than any before, and a view of
 
 test('sequences and the count of bytes wrap at 2^32 and read as a journal that just began',
     ()=>{
-    const memory = createJournalMemory({ records: 16, bytes: 256, first: 0xffffff00 });
-    // Bytes ever written a little short of 2^32: the next records cross it.
-    new Int32Array(memory.buffer)[HEAD_WORD] = -104;
-    const journal = openJournal(memory);
-    /** @type {Uint8Array[]} */
-    const sent = [];
-    for (let n = 0; n < 1000; n++)
-    {
-        const bytes = record(n, 4 + (n % 40));
-        const sequence = put(journal, bytes);
-        assert.equal(sequence, (0xffffff00 + n) >>> 0);
-        sent.push(bytes);
-        const back = journal.read(sequence, copy);
-        assert.deepEqual(back, bytes, `record ${n}`);
-        if (n >= 1)
+        const memory = createJournalMemory({ records: 16, bytes: 256, first: 0xffffff00 });
+        // Bytes ever written a little short of 2^32: the next records cross it.
+        new Int32Array(memory.buffer)[HEAD_WORD] = -104;
+        const journal = openJournal(memory);
+        /** @type {Uint8Array[]} */
+        const sent = [];
+        for (let n = 0; n < 1000; n++)
         {
-            assert.deepEqual(journal.read((sequence - 1) >>> 0, copy), sent[n - 1]);
+            const bytes = recordOf(n, 4 + (n % 40));
+            const sequence = put(journal, bytes);
+            assert.equal(sequence, (0xffffff00 + n) >>> 0);
+            sent.push(bytes);
+            const back = journal.read(sequence, copy);
+            assert.deepEqual(back, bytes, `record ${n}`);
+            if (n >= 1)
+            {
+                assert.deepEqual(journal.read((sequence - 1) >>> 0, copy), sent[n - 1]);
+            }
         }
-    }
-    assert.equal(journal.written(), (0xffffff00 + 1000) >>> 0);
-    assert.equal(journal.oldest(), (0xffffff00 + 1000 - 16) >>> 0);
-});
+        assert.equal(journal.written(), (0xffffff00 + 1000) >>> 0);
+        assert.equal(journal.oldest(), (0xffffff00 + 1000 - 16) >>> 0);
+    });
 
 test('a record the skipped tail of the buffer takes past 2^32 bytes is read, and the one before it',
     ()=>{
-    const memory = createJournalMemory({ records: 16, bytes: 64, shared: false });
-    // 8 bytes short of 2^32, 8 short of the buffer's end: a record of 16
-    // starts the buffer again, and its start is the first past the wrap.
-    new Int32Array(memory.buffer)[HEAD_WORD] = -24;
-    const journal = openJournal(memory);
-    const before = put(journal, Uint8Array.of(1));
-    const after = put(journal, Uint8Array.of(2));
-    assert.deepEqual([journal.read(before, copy), journal.read(after, copy)],
-        [Uint8Array.of(1), Uint8Array.of(2)]);
-});
+        const memory = createJournalMemory({ records: 16, bytes: 64, shared: false });
+        // 8 bytes short of 2^32, 8 short of the buffer's end: a record of 16
+        // starts the buffer again, and its start is the first past the wrap.
+        new Int32Array(memory.buffer)[HEAD_WORD] = -24;
+        const journal = openJournal(memory);
+        const before = put(journal, Uint8Array.of(1));
+        const after = put(journal, Uint8Array.of(2));
+        assert.deepEqual([journal.read(before, copy), journal.read(after, copy)],
+            [Uint8Array.of(1), Uint8Array.of(2)]);
+    });
 
 test('past 2^32 records committed, the records just before the count wrapped are found', ()=>{
     const memory = createJournalMemory({ records: 4096, bytes: 1 << 16, shared: false });
@@ -427,12 +443,13 @@ test('a sequence before the first, or not committed yet, is no record', ()=>{
     assert.equal(empty.oldest(), 1);
 });
 
-test('a record whose bytes the count of bytes wrapped past is gone, though the index still names it',
+test(
+    'a record whose bytes the count of bytes wrapped past is gone, though the index still names it',
     ()=>{
-        // Few records, 4 GiB of bytes: record 1's index entry is never
-        // reused, while the count of bytes comes back round to where record 1
-        // began. The bytes there now are a later record's, made to look like
-        // record 1's header; the read must say record 1 is gone.
+    // Few records, 4 GiB of bytes: record 1's index entry is never
+    // reused, while the count of bytes comes back round to where record 1
+    // began. The bytes there now are a later record's, made to look like
+    // record 1's header; the read must say record 1 is gone.
         const capacity = 1 << 20;
         const journal = openJournal(createJournalMemory({ records: 8192, bytes: capacity,
             shared: false }));
@@ -528,9 +545,9 @@ test('a reader on another thread is never handed a torn record, and finds the la
     { timeout: 120_000 }, async()=>{
     // The writer in a worker writes as fast as it can; this thread reads the
     // newest records over and over. Whatever take is handed must be whole.
-    const memory = createJournalMemory({ records: 64, bytes: 4096 });
-    const COUNT = 200_000;
-    const writer = new Worker(`
+        const memory = createJournalMemory({ records: 64, bytes: 4096 });
+        const COUNT = 200_000;
+        const writer = new Worker(`
         const { parentPort, workerData } = require('node:worker_threads');
         import(workerData.url).then(({ openJournal })=>{
             const journal = openJournal(workerData.memory);
@@ -543,49 +560,49 @@ test('a reader on another thread is never handed a torn record, and finds the la
             }
             parentPort.postMessage('done');
         });`, { eval: true, workerData: { url: new URL('./journal.js', import.meta.url).href,
-        memory, count: COUNT } });
-    const done = new Promise((resolve, reject)=>{
-        writer.once('message', resolve);
-        writer.once('error', reject);
-    });
-    const journal = openJournal(memory);
-    let finished = false;
-    done.then(()=>{
-        finished = true;
-    });
-    let torn = 0;
-    /** Whether every word of a record says its sequence, and its length is its own. */
-    const whole = (/** @type {DataView} */ view, /** @type {number} */ length)=>{
-        const first = view.getUint32(0, true);
-        if (length !== 8 + (first % 7) * 8)
-        {
-            torn++;
-        }
-        for (let i = 4; i < length; i += 4)
-        {
-            if (view.getUint32(i, true) !== first)
+            memory, count: COUNT } });
+        const done = new Promise((resolve, reject)=>{
+            writer.once('message', resolve);
+            writer.once('error', reject);
+        });
+        const journal = openJournal(memory);
+        let finished = false;
+        done.then(()=>{
+            finished = true;
+        });
+        let torn = 0;
+        /** Whether every word of a record says its sequence, and its length is its own. */
+        const whole = (/** @type {DataView} */ view, /** @type {number} */ length)=>{
+            const first = view.getUint32(0, true);
+            if (length !== 8 + (first % 7) * 8)
             {
                 torn++;
             }
-        }
-        return first;
-    };
-    while (!finished)
-    {
-        const next = journal.written();
-        for (let back = 1; back <= 8; back++)
-        {
-            const sequence = (next - back) >>> 0;
-            const got = journal.read(sequence, whole);
-            if (got !== undefined && got !== sequence)
+            for (let i = 4; i < length; i += 4)
             {
-                torn++;
+                if (view.getUint32(i, true) !== first)
+                {
+                    torn++;
+                }
             }
+            return first;
+        };
+        while (!finished)
+        {
+            const next = journal.written();
+            for (let back = 1; back <= 8; back++)
+            {
+                const sequence = (next - back) >>> 0;
+                const got = journal.read(sequence, whole);
+                if (got !== undefined && got !== sequence)
+                {
+                    torn++;
+                }
+            }
+            await new Promise(resolve=>setImmediate(resolve));
         }
-        await new Promise(resolve=>setImmediate(resolve));
-    }
-    await writer.terminate();
-    assert.equal(torn, 0, 'every record handed on whole and the one asked for');
-    assert.equal(journal.written(), COUNT);
-    assert.equal(journal.read(COUNT - 1, whole), COUNT - 1, 'the last record is there');
-});
+        await writer.terminate();
+        assert.equal(torn, 0, 'every record handed on whole and the one asked for');
+        assert.equal(journal.written(), COUNT);
+        assert.equal(journal.read(COUNT - 1, whole), COUNT - 1, 'the last record is there');
+    });

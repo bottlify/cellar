@@ -110,8 +110,7 @@ if (!isMainThread)
                 });
             }
         }
-        catch
-        {
+        catch {
             report();
         }
     }
@@ -131,7 +130,8 @@ else if (process.argv.length >= 4)
     // postMessage's own copy of the samples: the arm sends a plain array, as
     // a page does that has no shared memory.
     const plain = arm === 'post' ? Float64Array.from(inShared) : null;
-    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { arm, channel, shared } });
+    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { arm, channel,
+        shared } });
     const workerCollections = new Promise(resolve=>{
         worker.on('message', message=>{
             if (message.gc)
@@ -219,8 +219,9 @@ else
             // Alternated, so a slow moment of the machine falls on both arms.
             for (const arm of ['post', 'channel'])
             {
-                const out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), arm, scenario],
-                    { encoding: 'utf8' });
+                const out = execFileSync(process.execPath, [fileURLToPath(import.meta.url), arm,
+                    scenario],
+                { encoding: 'utf8' });
                 (results[`${scenario} ${arm}`] ??= []).push(JSON.parse(out));
             }
         }

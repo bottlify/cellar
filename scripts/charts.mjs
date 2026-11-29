@@ -61,9 +61,12 @@ function chartOf({ title, note, unit, pairs, better }){
             .forEach(([name, value, kind], row)=>{
                 const barY = y + heading + row * rowHeight;
                 const length = Math.max(2, Math.round(barMax * Number(value) / scale));
-                parts.push(`<text class="arm" x="${left - 8}" y="${barY + 16}" text-anchor="end">${name}</text>`);
-                parts.push(`<rect class="${kind}" x="${left}" y="${barY}" width="${length}" height="${rowHeight - 10}" rx="3"/>`);
-                parts.push(`<text class="value" x="${left + length + 8}" y="${barY + 16}">${value} ${escape(unit)}</text>`);
+                parts.push(`<text class="arm" x="${left - 8}" y="${barY + 16}"`
+                    + ` text-anchor="end">${name}</text>`);
+                parts.push(`<rect class="${kind}" x="${left}" y="${barY}" width="${length}"`
+                    + ` height="${rowHeight - 10}" rx="3"/>`);
+                parts.push(`<text class="value" x="${left + length + 8}"`
+                    + ` y="${barY + 16}">${value} ${escape(unit)}</text>`);
             });
     });
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}" role="img" aria-label="${escape(title)}">

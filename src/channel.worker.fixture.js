@@ -12,7 +12,7 @@
 
 import { parentPort, workerData } from 'node:worker_threads';
 import { ChannelClosed, openClient, openServer } from './channel.js';
-import { answerTo, requestOf } from './channel-gate.fixture.js';
+import { answerTo, requestOf, GATE_SLOT_BYTES } from './channel-gate.fixture.js';
 
 const { role, memory, seed, count, holdMs = 0 } = workerData;
 
@@ -49,7 +49,7 @@ if (role === 'server')
 }
 else
 {
-    const client = openClient(memory);
+    const client = openClient(memory, { unsentLimit: 100 * GATE_SLOT_BYTES });
     /** @type {string[]} */
     const failures = [];
     /** @type {Promise<void>[]} */
@@ -60,7 +60,8 @@ else
         const expected = answerTo(request);
         /** @param {Uint8Array} answer */
         const check = answer=>{
-            if (answer.length !== expected.length || answer.some((value, at)=>value !== expected[at]))
+            if (answer.length !== expected.length || answer.some((value,
+                at)=>value !== expected[at]))
             {
                 failures.push(`request ${n}: answered another`);
             }

@@ -32,7 +32,8 @@ const SUMS = 200;
 /** The worker's own: a price list, and samples to sum where they lie. */
 const PRICES = Float64Array.from({ length: 1000 }, (_, item)=>1 + (item % 97) * 0.25);
 /** @param {number} item @param {number} quantity */
-const quote = (item, quantity)=>PRICES[item % PRICES.length] * quantity * (quantity >= 10 ? 0.9 : 1);
+const quote = (item, quantity)=>PRICES[item % PRICES.length] * quantity * (quantity >= 10 ? 0.9
+    : 1);
 /** @param {Float64Array} samples */
 const sum = samples=>{
     let total = 0;
@@ -72,8 +73,7 @@ if (!isMainThread && workerData.blocking)
             server.serve(handler);
         }
     }
-    catch
-    {
+    catch {
         // closed
     }
 }
@@ -82,7 +82,8 @@ else if (!isMainThread)
     const { channel, shared } = workerData;
     // postMessage: one message, one answer.
     parentPort?.on('message', ({ id, op, item, quantity, samples })=>{
-        parentPort?.postMessage({ id, result: op === 'quote' ? quote(item, quantity) : sum(samples) });
+        parentPort?.postMessage({ id, result: op === 'quote' ? quote(item, quantity)
+            : sum(samples) });
     });
     // The channel: served between messages, without leaving the loop for long.
     const server = openServer(channel);
@@ -160,7 +161,8 @@ else
     n = 0;
     await timed('quote, channel (blocking ask)', QUOTES, ()=>ask(0, n++, 12));
     n = 0;
-    await timed('quote, channel to a worker that blocks', QUOTES, ()=>ask(0, n++, 12, blockingClient));
+    await timed('quote, channel to a worker that blocks', QUOTES, ()=>ask(0, n++, 12,
+        blockingClient));
     n = 0;
     await timed('quote, channel (call, awaited)', QUOTES, ()=>{
         request[0] = 0;

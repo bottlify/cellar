@@ -1,0 +1,39 @@
+# API - what each entry exports
+
+Two entries. `@bottlify/cellar` is the API a program writes against: the primitives, their options and their errors. `@bottlify/cellar/advanced` is what wiring and tools need past it: a keeper served by hand, the saved index read without a keeper, the codec a link carries values in. A name is in one of them; the list below is checked against both by `src/api.test.js`, so a name added, taken away or moved is a change made here on purpose. The 1.0 names are frozen: a name is added only with a reason, and one that exists is not removed or changed in meaning without a major version; [Changelog](../CHANGELOG.md) records the release.
+
+Every call that takes an amount, a size or a position refuses one outside its domain with a `RangeError` before anything changes; a call that cannot be done now answers false or null and changes nothing, unless its page says otherwise. Blocking calls (`ask`, `waitFor`, a blocking `reserve` over a channel) may run only where `mayWait()` is true. What a thread that ended leaves behind, and what the host does about it, is [Lifecycle](lifecycle.md).
+
+## @bottlify/cellar
+
+| Names | What | Calls | Page |
+| --- | --- | --- | --- |
+| `createAccountMemory`, `openAccount`, `openCharge`, `memoryBytes`, `ACCOUNT_UNIT`, `RUN_HOLDER` | One budget by kind and by holder; a charge of any size counted in units; the exact bytes a primitive's memory holds | sync | [Account](account.md) |
+| `openKeeper`, `createReader`, `reserveFlags`, `grainsOf` | The cache: one keeper, readers on any thread, bodies read in place, cold on a disk | sync; the keeper's `ready` async | [Cache](cache.md) |
+| `answerKeeper`, `serveKeeperChannel`, `keeperWords`, `openKeeperClient`, `linkCarrier` | The keeper from another thread over a channel or a link | sync, blocking or async by call | [Remote keeper](remote.md) |
+| `createChannel`, `openClient`, `openServer`, `ChannelClosed`, `ChannelFailed`, `ChannelNotAnswered`, `ChannelNotSent` | Calls from one thread to another | blocking or async | [Channel](channel.md) |
+| `createLinkMemory`, `openLink`, `LinkClosed`, `LinkNotAnswered`, `LinkNotSent` | Calls both ways with values; word calls in place | blocking or async | [Link](link.md) |
+| `createRingMemory`, `openRing`, `RingClosed` | One writer, one reader, bytes | sync; waits blocking or async | [Ring](ring.md) |
+| `createJournalMemory`, `openJournal` | One writer, any readers; the oldest records written over | sync | [Journal](journal.md) |
+| `createTableMemory`, `openTable` | Numbers one thread stores and any reads; slots any thread claims | sync | [Table](table.md) |
+| `waitFor`, `waitForAsync`, `wake`, `publish`, `ring`, `createDoorbell`, `openDoorbell`, `createSpin`, `deadlineOf`, `mayWait`, `SPIN_MS` | Waiting on a shared word, one wait for several sources | blocking or async | [Bell](bell.md) |
+
+## @bottlify/cellar/advanced
+
+| Names | What | Page |
+| --- | --- | --- |
+| `PLACE_WORDS`, `P_ID`, `P_SEGMENT`, `P_OFFSET`, `P_MARK` | The words a keeper's `reserve` writes its placement into, for one called directly (a keeper served by hand) | [Cache](cache.md) |
+| `readSaved`, `INDEX_FILES`, `packFile` | The saved index read without opening a keeper, and the names of its files | [Cache](cache.md) |
+| `encodeValue`, `decodeValue` | The values a link carries, as bytes | [Link](link.md) |
+| `textOf` | UTF-8 bytes read as text, `textOf(bytes)`: the text the remote keeper and links carry names in | this page |
+
+## Figures
+
+What a primitive counts it answers from one method, `figures()`: the keeper, a reader, an account and a link alike. Its names follow one rule, checked by `src/api.test.js`:
+
+- an event counted is named for the event (`reserved`, `refused`, `hits`, `diskFailures`);
+- an amount of memory ends in `Bytes` (`placedBytes`), a time in `Ms` (`waitedMs`);
+- the most a measure reached is that measure's name and `Peak` (`usedPeak`, `segmentBytesPeak`, `waitingPeak`), never a leading `peak`;
+- a loss is said as one (`lostAtClose`, `lostOnDisk`), never as a count among others' events.
+
+`figures()` is a snapshot made of separate reads: each number is one the primitive held, not all of them at one instant. A keeper's walks its records and makes objects; a hot path does not call it at each step.

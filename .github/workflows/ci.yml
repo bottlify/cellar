@@ -1,11 +1,13 @@
 name: ci
 
-# Every push to main: the checks, the build, and, for a version no release
-# carries yet, a release with the built files; then, for a version npm does
-# not have yet, the package published to npm.
+# Automatic checks on a push to main. A manual run may check any branch,
+# dev included, from the Actions tab; a release with the built files and a
+# publish to npm happen only from a push to main, and only for a version no
+# release or npm has yet.
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -33,6 +35,13 @@ jobs:
       - run: npm run test:ordering
         env:
           CELLAR_EXPECT_REORDERING: '1'
+      # The same gates in Chrome, whose engine may move what node's does not
+      # (scripts/browser-gate.mjs): the image's own Chrome, on the arm Mac.
+      - if: matrix.os == 'macos-latest'
+        run: npm run test:browser
+        env:
+          CELLAR_EXPECT_REORDERING: '1'
+          CHROME: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
 
   check-and-build:
     needs: arm64
@@ -47,16 +56,25 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:integration
+      - run: npm run lint
+      - run: npm run test:text
       - run: npm run build
+      - run: npm run test:package
       - uses: actions/upload-artifact@v4
         with:
           name: cellar-dist
           path: dist/
       - name: Release the version if it is new
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="v$(node -p "require('./package.json').version")"
+          number="$(node -p "require('./package.json').version")"
+          version="v$number"
+          if npm view "@bottlify/cellar@$number" version --registry https://registry.npmjs.org | grep -qx "$number"; then
+            echo "$version is on npm already; no release from a newer tree"
+            exit 0
+          fi
           draft="$(gh release view "$version" --json isDraft -q .isDraft 2>/dev/null || echo none)"
           if [ "$draft" = "false" ]; then
             echo "$version is released already"
@@ -67,9 +85,23 @@ jobs:
             gh release delete "$version" --yes
           fi
           (cd dist && tar czf ../cellar-types.tar.gz types)
+          node scripts/release-notes.mjs "$number" > notes.md
           gh release create "$version" --target "$GITHUB_SHA" --title "Cellar $version" \
-            --notes "Built from $GITHUB_SHA." \
+            --notes-file notes.md \
             dist/cellar.js dist/cellar.min.js dist/checksums.json cellar-types.tar.gz
+      # A release's notes are its changelog section, kept so on every push to
+      # main: an earlier version's page follows a correction of its section.
+      - name: Release notes from the changelog
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for number in $(node scripts/release-notes.mjs --list); do
+            if gh release view "v$number" > /dev/null 2>&1; then
+              node scripts/release-notes.mjs "$number" > notes.md
+              gh release edit "v$number" --notes-file notes.md
+            fi
+          done
 
   # Only once every check above passed on main: npm's trusted publisher for
   # this workflow (OIDC, no token kept here), with provenance. A version npm

@@ -45,8 +45,29 @@ export const H_TICK = 1;
 export const H_NAMES = 2;
 /** What the words mean (`CACHE_LAYOUT`), so that memory of another layout, or none, is refused. */
 export const H_LAYOUT = 3;
+/**
+ * Records whose room a thread let go of, counted by that thread: a
+ * reservation abandoned (or memory held given back), a retired record its last
+ * reader left, a writer a newer write of its name overtook. The keeper takes
+ * their room back before it places anything when the count moved (a reserve,
+ * a raise, a take of the account), so room let go of is room again at once,
+ * not at a sweep. The record of each is a bit in `shared.letGo`, so the keeper
+ * reads the records named, not every record: a bit is set before this count
+ * moves (`viewIndex().letGoOf`).
+ */
+export const H_LET_GO = 4;
+/**
+ * Moved by the keeper around each time it packs the names together (odd
+ * while it does): a name lies where it was written until then, and a place
+ * a reader remembers from before may be another name's after.
+ */
+export const H_NAMES_EPOCH = 5;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430c01;
+export const CACHE_LAYOUT = 0x43430c03;
+
+/** A slot of the table a name left: passed over by a lookup, taken by the next name put there. */
+export const TABLE_LEFT = -1;
+
 
 /** One record, in 32-bit words. */
 export const RECORD_WORDS = 12;
@@ -85,6 +106,148 @@ export const F_NO_DISK = 16;
  * index keeps no more of a body's flags than `F_ONLY_COPY`.
  */
 export const F_FOR_ROOM = 32;
+/**
+ * Memory held (`hold`): a reservation its holder writes and reads in place
+ * for as long as it holds it, never taken back by `abandonAfterMs`. This
+ * run's alone, as every reservation is.
+ */
+export const F_HELD = 64;
+
+/**
+ * What a reservation may ask for, as a word (`reserveFlags`): its record's own
+ * flags, the keeper storing the word as it is asked. `F_HELD` is `hold`'s.
+ */
+const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD;
+
+/**
+ * Whether `flags` is a reservation's word: no bit a reservation does not ask
+ * for, and no body both on the disk for this run only and never on it.
+ *
+ * @param {number} flags
+ */
+export const isFlags = flags=>flags === (flags | 0) && (flags & ~ASKED) === 0
+    && (flags & (F_THIS_RUN | F_NO_DISK)) !== (F_THIS_RUN | F_NO_DISK);
+
+/** Throws where `flags` is no reservation's word (`isFlags`). @param {number} flags */
+export const checkFlags = flags=>{
+    if (!isFlags(flags))
+    {
+        throw new RangeError(`cache: reservation flags ${String(flags)}`);
+    }
+};
+
+/**
+ * Throws where a reservation of `length` bytes with `flags` is no request at
+ * all: one domain for a reader, the keeper and a remote keeper, checked before
+ * anything is changed for it. A length past what any segment holds is a
+ * request still, which the keeper refuses as too large, however it is sent.
+ *
+ * @param {number} length @param {number} flags
+ */
+export const checkReserve = (length, flags)=>{
+    checkFlags(flags);
+    if (!Number.isInteger(length) || length < 0)
+    {
+        throw new RangeError(`cache: a body of ${length} bytes`);
+    }
+};
+
+/**
+ * Where a body may go on the disk: `kept` there and named in the saved index
+ * for the next run (the default), there for this `run` only (a cold body that
+ * means nothing to the next run: texels a GPU was given, say), or `never`
+ * (one the disk must not hold, or not worth a write).
+ *
+ * @typedef {'kept' | 'run' | 'never'} DiskPolicy
+ */
+
+/**
+ * The word a `reserve` or a `put` asks with, made once by whoever writes a
+ * kind of body, not at each write: `onlyCopy`, bodies that cannot be made
+ * again, which go to the disk and never away; `disk`, where a body may go on
+ * the disk (`DiskPolicy`); `idle`, whether an idle body goes by the keeper's
+ * idle rule (`'go'`) or stays until its room is wanted (`'stay'`). No options
+ * are 0.
+ *
+ * @param {{ onlyCopy?: boolean, disk?: DiskPolicy, idle?: 'go' | 'stay' }} [options]
+ */
+export function reserveFlags({ onlyCopy = false, disk = 'kept', idle = 'go' } = {}){
+    if (disk !== 'kept' && disk !== 'run' && disk !== 'never')
+    {
+        throw new RangeError(`cache: a disk policy of ${String(disk)}`);
+    }
+    if (idle !== 'go' && idle !== 'stay')
+    {
+        throw new RangeError(`cache: an idle policy of ${String(idle)}`);
+    }
+    return (onlyCopy ? F_ONLY_COPY : 0) | (disk === 'run' ? F_THIS_RUN : disk === 'never'
+        ? F_NO_DISK : 0)
+        | (idle === 'stay' ? F_FOR_ROOM : 0);
+}
+
+/**
+ * Room the keeper granted, as the words of a record its asker owns and hands
+ * to every reserve (`KeeperCalls.reserve`), so that a reserve makes no object:
+ * the body's record, the segment and offset to write it at, and the
+ * reservation's mark, which `commit` names.
+ */
+export const P_ID = 0;
+export const P_SEGMENT = 1;
+export const P_OFFSET = 2;
+export const P_MARK = 3;
+export const PLACE_WORDS = 4;
+
+/**
+ * The exact bytes a primitive's memory holds, once: every buffer reachable
+ * from a `create*Memory` answer, a channel's `SharedArrayBuffer`, counted by
+ * identity so a link's two sides and a shared doorbell are not counted twice.
+ * Every field the object reaches is walked, not a list of known names, and a
+ * growable or resizable buffer counts the bytes it has now. A maker charges
+ * this once, under the kind it names in the Account.
+ *
+ * @param {any} memory
+ * @param {Set<ArrayBufferLike>} [seen]
+ * @param {Set<object>} [objects]
+ * @returns {number}
+ */
+export function memoryBytes(memory, seen = new Set(), objects = new Set()){
+    if (memory === null || memory === undefined)
+    {
+        return 0;
+    }
+    if (memory instanceof ArrayBuffer
+        || (typeof SharedArrayBuffer === 'function' && memory instanceof SharedArrayBuffer))
+    {
+        if (seen.has(memory))
+        {
+            return 0;
+        }
+        seen.add(memory);
+        return memory.byteLength;
+    }
+    if (typeof memory !== 'object')
+    {
+        return 0;
+    }
+    // A view is its buffer; its indices are not memory of their own.
+    if (ArrayBuffer.isView(memory))
+    {
+        return memoryBytes(memory.buffer, seen, objects);
+    }
+    // A buffer may sit under a field not known by name: walk what the object
+    // reaches, once each, so a new field is counted and a cycle is not.
+    if (objects.has(memory))
+    {
+        return 0;
+    }
+    objects.add(memory);
+    let bytes = 0;
+    for (const key of Object.keys(memory))
+    {
+        bytes += memoryBytes(memory[key], seen, objects);
+    }
+    return bytes;
+}
 
 /** No body: never had one, or dropped; or a record no name leads to any more. */
 export const GONE = 0;
@@ -127,6 +290,8 @@ export const stateOf = word=>word >>> 24;
 export const readersOf = word=>word & READERS;
 /** @param {number} state @param {number} [readers] */
 export const stateWord = (state, readers = 0)=>((state << 24) | readers) | 0;
+/** A retired record's word with its last reader in it. */
+const RETIRED_LAST = stateWord(RETIRED, 1);
 
 /**
  * Two 32-bit lanes of FNV-1a over the name's UTF-16 units, each from its own
@@ -171,7 +336,8 @@ export function hashName(name){
 export const checkName = name=>{
     if (typeof name !== 'string')
     {
-        throw new TypeError(`cache: a name is a string, not ${name === null ? 'null' : typeof name}`);
+        throw new TypeError(`cache: a name is a string, not`
+            + ` ${name === null ? 'null' : typeof name}`);
     }
 };
 
@@ -197,6 +363,23 @@ export const canShare = ()=>typeof SharedArrayBuffer === 'function';
  */
 export const sharedBuffer = bytes=>/** @type {SharedArrayBuffer} */ (canShare()
     ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
+
+/**
+ * A table of `slots` slots (a power of two), its generation in a word after
+ * them: a reader takes a table of a later generation than its own, whatever
+ * order the keeper's messages reach it in.
+ *
+ * @param {number} slots @param {number} generation
+ */
+export const tableBuffer = (slots, generation)=>{
+    const buffer = sharedBuffer((slots + 1) * 4);
+    new Int32Array(buffer)[slots] = generation;
+    return buffer;
+};
+/** @param {SharedArrayBuffer} buffer */
+export const tableSlots = buffer=>new Int32Array(buffer, 0, buffer.byteLength / 4 - 1);
+/** @param {SharedArrayBuffer} buffer */
+const generationOf = buffer=>new Int32Array(buffer)[buffer.byteLength / 4 - 1];
 
 /**
  * @param {number} bytes @param {number} most
@@ -236,6 +419,7 @@ export const growTo = (buffer, bytes)=>{
  * @property {Growable} records
  * @property {Growable} names
  * @property {SharedArrayBuffer} table
+ * @property {ArrayBufferLike} letGo  one bit a record: a reservation let go of, its room still held
  */
 
 /**
@@ -246,17 +430,33 @@ export const growTo = (buffer, bytes)=>{
 export function viewIndex(shared){
     // Shared memory or, where none can be shared, a buffer of one thread's.
     if (!(shared?.records?.byteLength >= HEADER_WORDS * 4)
-        || new Int32Array(shared.records, 0, HEADER_WORDS)[H_LAYOUT] !== CACHE_LAYOUT)
+        || new Int32Array(shared.records, 0, HEADER_WORDS)[H_LAYOUT] !== CACHE_LAYOUT
+        || !(/** @type {any} */ (shared.letGo)?.maxByteLength >= (MAX_RECORDS >> 3)))
     {
         throw new Error('cache: the memory is not a cache of this layout');
     }
+    // The reclaim bits, one a record: set by a reader that lets a reservation
+    // go (before it moves `H_LET_GO`), read and cleared by the keeper.
+    const letGo = new Int32Array(shared.letGo);
+    const header = new Int32Array(shared.records, 0, HEADER_WORDS);
+    /**
+     * Tells the keeper record `id`'s room is let go of: its bit first, then
+     * the count that sends the keeper to the bits, so a keeper that sees the
+     * count sees the bit.
+     *
+     * @param {number} id
+     */
+    const letGoOf = id=>{
+        Atomics.or(letGo, id >> 5, 1 << (id & 31));
+        Atomics.add(header, H_LET_GO, 1);
+    };
     // Views of the length the buffers have now, made again when a record or a
     // name lies past them: a view that follows a growable buffer's length is
     // read several times slower (V8). The buffers only grow.
     let words = new Int32Array(shared.records, 0, shared.records.byteLength >> 2);
     let names = new Uint16Array(shared.names, 0, shared.names.byteLength >> 1);
-    let table = new Int32Array(shared.table);
-    let tableBuffer = shared.table;
+    let table = tableSlots(shared.table);
+    let generation = generationOf(shared.table);
     /** The lanes of the name being looked up. */
     const lanes = new Int32Array(2);
     /** Where the name `find` matched last lies in `names`. */
@@ -294,6 +494,10 @@ export function viewIndex(shared){
             if (entry === 0)
             {
                 return -1;
+            }
+            if (entry === TABLE_LEFT)
+            {
+                continue;
             }
             const view = cover(entry - 1);
             const base = at(entry - 1);
@@ -337,15 +541,16 @@ export function viewIndex(shared){
         },
         at,
         cover,
+        letGo,
         find,
         /** Where the name the last `find` found lies in `names`. */
         matched: ()=>matched,
         /** @param {SharedArrayBuffer} buffer */
         adoptTable(buffer){
-            if (buffer.byteLength > tableBuffer.byteLength)
+            if (generationOf(buffer) > generation)
             {
-                tableBuffer = buffer;
-                table = new Int32Array(buffer);
+                generation = generationOf(buffer);
+                table = tableSlots(buffer);
             }
         },
         table: ()=>table,
@@ -371,24 +576,45 @@ export function viewIndex(shared){
                 }
             }
         },
-        /** @param {number} id */
+        /**
+         * Leaves record `id`; the last reader of a retired one lets its room
+         * go, as an abandon does.
+         *
+         * @param {number} id
+         */
         leave(id){
-            Atomics.sub(cover(id), at(id) + R_STATE, 1);
+            if (Atomics.sub(cover(id), at(id) + R_STATE, 1) === RETIRED_LAST)
+            {
+                letGoOf(id);
+            }
         },
+        letGoOf,
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),
+        /** The names' epoch now (`H_NAMES_EPOCH`): odd while the keeper packs them. */
+        epoch: ()=>Atomics.load(words, H_NAMES_EPOCH),
         /**
          * Whether record `id`, entered or its state read just before, is the
-         * name that lies at `nameAt`, `length` units long: a name is written
-         * once and never moved, so where it lies says which it is. Inside a
-         * record the answer holds until this thread leaves; outside, for the
-         * state read before it.
+         * name that lies at `nameAt`, `length` units long, found at names'
+         * epoch `epoch`: a name stays where it was written until the keeper
+         * packs the names, which moves the epoch first, so within one where it
+         * lies says which it is. Inside a record the answer holds until this
+         * thread leaves; outside, for the state read before it. The epoch is
+         * loaded last: the state the thread saw was stored after any packing
+         * that gave the record to a name of another epoch, so the load sees it
+         * moved; and the entering, a read-modify-write, keeps the lookup's
+         * plain reads of the names before it. A plain read of it is enough:
+         * the entering or the state's load already synchronizes with the
+         * commit stored after the epoch moved, and an atomic load right
+         * after the entering waited for it on arm64 (a hit 132-134 ns, read
+         * plain 127-129, Apple M4 Pro, Node 24.10, 8 rounds).
          *
-         * @param {number} id @param {number} nameAt @param {number} length
+         * @param {number} id @param {number} nameAt @param {number} length @param {number} epoch
          */
-        holds(id, nameAt, length){
+        holds(id, nameAt, length, epoch){
             const base = at(id);
-            return words[base + R_NAME] === nameAt && words[base + R_NAME_LENGTH] === length;
+            return words[base + R_NAME] === nameAt && words[base + R_NAME_LENGTH] === length
+                && words[H_NAMES_EPOCH] === epoch;
         },
         /** @param {number} id */
         stamp(id){

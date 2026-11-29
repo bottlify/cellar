@@ -6,14 +6,16 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createBuddy, UNIT } from './buddy.js';
+import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
 import { createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
-import { bodyOf, cacheOf } from './cache.fixture.js';
+import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
 import { BASE, chunkWriter, readIndexFile } from './index-file.js';
-import { COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, R_FLAGS, R_LENGTH, R_NAME,
-    R_NAME_LENGTH, R_PACK, R_PACK_OFFSET, hashName, viewIndex } from './shared.js';
+import {
+    COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, R_FLAGS, R_LENGTH, R_NAME,
+    R_NAME_LENGTH, R_PACK, R_PACK_OFFSET, R_STATE, hashName, reserveFlags, viewIndex,
+} from './shared.js';
 
 const KIB = 1024;
 
@@ -46,8 +48,8 @@ test('a buddy block given back joins its twin, and a segment emptied is one bloc
     const a = buddy.place(5000);
     const b = buddy.place(UNIT);
     assert.equal(a, 0);
-    assert.equal(buddy.used(), 3 * UNIT);
-    assert.equal(buddy.wasted(), 3 * UNIT - 5000 - UNIT);
+    assert.equal(buddy.used(), grainsOf(5000) + UNIT);
+    assert.equal(buddy.wasted(), grainsOf(5000) - 5000);
     assert.equal(buddy.place(64 * KIB), -1);
     buddy.give(a, 5000);
     buddy.give(b, UNIT);
@@ -86,7 +88,7 @@ test('past the budget the oldest body goes cold to the disk and comes back as it
 
 test('without a disk a body that can be made again goes away, the only copy stays', async()=>{
     const { reader, keeper } = await cacheOf();
-    assert.equal(reader.put('kept', bodyOf(32 * KIB, 9), { onlyCopy: true }), true);
+    assert.equal(reader.put('kept', bodyOf(32 * KIB, 9), F_ONLY_COPY), true);
     for (let i = 0; i < 12; i++)
     {
         reader.put(`n${i}`, bodyOf(32 * KIB, i));
@@ -131,7 +133,7 @@ test('a name written anew while written: the later write wins, the earlier one i
         first.set(bodyOf(100, 1));
         // A second writer of the same name, before the first commits.
         assert.equal(reader.put('b', bodyOf(10, 0)), true);
-        const second = keeper.reserve('a', 200);
+        const second = placeOf(keeper, 'a', 200);
         assert.ok(second);
         reader.commit('a');
         assert.equal(reader.with('a', ()=>1), undefined, 'the second is not written yet');
@@ -139,21 +141,48 @@ test('a name written anew while written: the later write wins, the earlier one i
         assert.equal(keeper.figures().hotBytes, 10 + 200, 'the first write\'s room went');
     });
 
-test('idle bodies go cold, then away; an emptied segment past the spare is let go', async()=>{
-    const { reader, keeper, step, said } = await cacheOf({ disk: memoryDisk() });
-    for (let i = 0; i < 6; i++)
+test('idle bodies go cold, then away; an emptied segment is let go, the spare holding nothing',
+    async()=>{
+        const { reader, keeper, step, said } = await cacheOf({ disk: memoryDisk() });
+        for (let i = 0; i < 6; i++)
+        {
+            reader.put(`n${i}`, bodyOf(32 * KIB, i));
+        }
+        const made = keeper.figures().segments;
+        assert.ok(made >= 3);
+        step(100);
+        assert.equal(reader.look('n0'), 'cold');
+        step(60);
+        assert.equal(keeper.figures().segments, 0);
+        assert.equal(keeper.figures().segmentBytes, 0);
+        assert.ok(said.some(message=>message.buffer === null));
+        step(1000);
+        assert.equal(reader.look('n0'), null);
+    });
+
+test('a shared segment costs the budget as far as its blocks reach: the spare nothing, an emptied'
+    + ' one its reach until releaseAfterMs, and room already counted is placed in first', async()=>{
+    const { reader, keeper, step } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
+    assert.equal(keeper.figures().segmentBytes, 0, 'the spare, announced, holds nothing');
+    assert.ok(keeper.segmentBuffers().some(buffer=>buffer?.byteLength === 64 * KIB));
+    assert.ok(reader.put('a', bodyOf(5000, 1)));
+    assert.equal(keeper.figures().segmentBytes, 8 * KIB, 'its block, to the page past it');
+    for (let i = 0; i < 4; i++)
     {
-        reader.put(`n${i}`, bodyOf(32 * KIB, i));
+        assert.ok(reader.put(`b${i}`, bodyOf(UNIT, i)));
     }
-    const made = keeper.figures().segments;
-    assert.ok(made >= 3);
-    step(100);
-    assert.equal(reader.look('n0'), 'cold');
-    step(60);
-    assert.equal(keeper.figures().segments, 1);
-    assert.ok(said.some(message=>message.buffer === null));
-    step(1000);
-    assert.equal(reader.look('n0'), null);
+    const grown = keeper.figures().segmentBytes;
+    reader.drop('b1');
+    assert.ok(reader.put('c', bodyOf(UNIT, 9)));
+    assert.equal(keeper.figures().segmentBytes, grown, 'the room b1 left, not a page more');
+    for (const name of ['a', 'b0', 'b2', 'b3', 'c'])
+    {
+        reader.drop(name);
+    }
+    step(1);
+    assert.equal(keeper.figures().segmentBytes, grown, 'emptied: kept for a burst to come');
+    step(50);
+    assert.equal(keeper.figures().segmentBytes, 0, 'let go after releaseAfterMs');
 });
 
 test('a table filled is made larger and sent; every name is found through it', async()=>{
@@ -172,7 +201,7 @@ test('a table filled is made larger and sent; every name is found through it', a
 test('a run after a save finds every body cold on the disk and reads it back as it was', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
-    first.reader.put('kept', bodyOf(9000, 4), { onlyCopy: true });
+    first.reader.put('kept', bodyOf(9000, 4), F_ONLY_COPY);
     for (let i = 0; i < 12; i++)
     {
         first.reader.put(`n${i}`, bodyOf(32 * KIB, i));
@@ -205,71 +234,77 @@ test('a save torn mid-write leaves the one before it, which the next run reads',
     assert.equal(second.reader.with('a', body=>body[1], { wait: true }), (31 + 1) & 255);
 });
 
-test('a body larger than a segment is refused and said so', async()=>{
+test('a body larger than the budget is refused and said so', async()=>{
     const { reader, keeper } = await cacheOf();
-    assert.equal(reader.put('big', new Uint8Array(65 * KIB)), false);
+    const made = keeper.figures().segmentsMade;
+    assert.equal(reader.put('big', new Uint8Array(257 * KIB)), false);
     assert.equal(keeper.figures().refusedLarge, 1);
+    assert.equal(keeper.figures().segmentsMade, made, 'nothing moved for it');
 });
 
-test('where memory cannot be shared the cache is one thread\'s, every part of it the same', async()=>{
+test('where memory cannot be shared the cache is one thread\'s, every part of it the same',
+    async()=>{
     // A page not cross-origin isolated has no SharedArrayBuffer: the keeper
     // and its readers are one thread, on buffers of their own.
-    const shared = globalThis.SharedArrayBuffer;
-    // @ts-ignore -- removed for the test, put back below
-    delete globalThis.SharedArrayBuffer;
-    try
-    {
+        const shared = globalThis.SharedArrayBuffer;
+        // @ts-ignore -- removed for the test, put back below
+        delete globalThis.SharedArrayBuffer;
+        try
+        {
         // Room for every body (a body takes a unit of the buddy at least).
-        const { keeper, reader, step } = await cacheOf({ disk: memoryDisk(),
-            budget: 16 * KIB * KIB, segmentBytes: KIB * KIB });
-        assert.equal(keeper.shared.records instanceof ArrayBuffer, true, 'a buffer of its own');
-        // Enough names to grow the records, the names and the table.
-        for (let n = 0; n < 3000; n++)
-        {
-            assert.equal(reader.put(`name with a long tail ${n}`, bodyOf(32, n)), true);
+            const { keeper, reader, step } = await cacheOf({ disk: memoryDisk(),
+                budget: 16 * KIB * KIB, segmentBytes: KIB * KIB });
+            assert.equal(keeper.shared.records instanceof ArrayBuffer, true, 'a buffer of its own');
+            // Enough names to grow the records, the names and the table.
+            for (let n = 0; n < 3000; n++)
+            {
+                assert.equal(reader.put(`name with a long tail ${n}`, bodyOf(32, n)), true);
+            }
+            for (const n of [0, 1499, 2999])
+            {
+                assert.deepEqual(reader.with(`name with a long tail ${n}`, body=>[...body]),
+                    [...bodyOf(32, n)], `body ${n} read back`);
+            }
+            // The only copy of a body cooled to the disk and raised again.
+            assert.equal(reader.put('only', bodyOf(5000, 9), F_ONLY_COPY), true);
+            step(150);
+            assert.ok(keeper.figures().cooled > 0, 'cooled');
+            assert.equal(reader.look('only'), 'cold');
+            assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(5000,
+                9)]);
         }
-        for (const n of [0, 1499, 2999])
+        finally
         {
-            assert.deepEqual(reader.with(`name with a long tail ${n}`, body=>[...body]),
-                [...bodyOf(32, n)], `body ${n} read back`);
+            globalThis.SharedArrayBuffer = shared;
         }
-        // The only copy of a body cooled to the disk and raised again.
-        assert.equal(reader.put('only', bodyOf(5000, 9), { onlyCopy: true }), true);
-        step(150);
-        assert.ok(keeper.figures().cooled > 0, 'cooled');
-        assert.equal(reader.look('only'), 'cold');
-        assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(5000, 9)]);
-    }
-    finally
-    {
-        globalThis.SharedArrayBuffer = shared;
-    }
-});
+    });
 
-test('a name written anew while read keeps leading to its new body after the table grows', async()=>{
-    const { reader, keeper, step, said } = await cacheOf({ budget: 8 * 1024 * KIB,
-        segmentBytes: 1024 * KIB });
-    reader.put('a', bodyOf(100, 1));
-    reader.with('a', ()=>{
-        reader.put('a', bodyOf(100, 2));
+test('a name written anew while read keeps leading to its new body after the table grows',
+    async()=>{
+        const { reader, keeper, step, said } = await cacheOf({ budget: 8 * 1024 * KIB,
+            segmentBytes: 1024 * KIB });
+        reader.put('a', bodyOf(100, 1));
+        reader.with('a', ()=>{
+            reader.put('a', bodyOf(100, 2));
+        });
+        step(1);
+        // Past the first table's half: it is made larger from what it leads to.
+        for (let i = 0; i < 600; i++)
+        {
+            reader.put(`n${i}`, bodyOf(16, i));
+        }
+        // A reader that remembers no record, over the larger table as it was sent.
+        const table = said.filter(message=>message.table !== undefined).at(-1).table;
+        const late = createReader({ shared: { ...keeper.shared, table },
+            segments: keeper.segmentBuffers(),
+            keeper: /** @type {any} */ ({}) });
+        assert.equal(late.with('a', body=>body[1]), (31 + 2) & 255, 'the body committed last');
+        reader.with('a', ()=>{
+            reader.put('a', bodyOf(100, 3));
+        });
+        step(1);
+        assert.equal(keeper.figures().hotBytes, 100 + 600 * 16, 'one body a name');
     });
-    step(1);
-    // Past the first table's half: it is made larger from what it leads to.
-    for (let i = 0; i < 600; i++)
-    {
-        reader.put(`n${i}`, bodyOf(16, i));
-    }
-    // A reader that remembers no record, over the larger table as it was sent.
-    const table = said.filter(message=>message.table !== undefined).at(-1).table;
-    const late = createReader({ shared: { ...keeper.shared, table }, segments: keeper.segmentBuffers(),
-        keeper: /** @type {any} */ ({}) });
-    assert.equal(late.with('a', body=>body[1]), (31 + 2) & 255, 'the body committed last');
-    reader.with('a', ()=>{
-        reader.put('a', bodyOf(100, 3));
-    });
-    step(1);
-    assert.equal(keeper.figures().hotBytes, 100 + 600 * 16, 'one body a name');
-});
 
 test('a thread joining after the table grew is handed the larger table', async()=>{
     const { reader, keeper } = await cacheOf({ budget: 8 * 1024 * KIB, segmentBytes: 1024 * KIB });
@@ -288,29 +323,31 @@ test('a thread joining after the table grew is handed the larger table', async()
 test('a reserve refused leaves the name\'s body as it was, hot or on the disk', async()=>{
     const disk = memoryDisk();
     const { reader, keeper } = await cacheOf({ disk });
-    reader.put('doc', bodyOf(5000, 7), { onlyCopy: true });
+    reader.put('doc', bodyOf(5000, 7), F_ONLY_COPY);
     // Refused: no segment the writer has, and a body no block holds.
-    assert.equal(keeper.reserve('doc', 5000, { onlyCopy: true, known: 0 }), null);
-    assert.equal(reader.put('doc', new Uint8Array(0), { onlyCopy: true }), false);
+    assert.equal(placeOf(keeper, 'doc', 5000, F_ONLY_COPY, 0), null);
+    assert.equal(reader.put('doc', new Uint8Array(0), F_ONLY_COPY), false);
     assert.deepEqual(reader.with('doc', body=>[...body]), [...bodyOf(5000, 7)]);
     keeper.close();
     const next = await cacheOf({ disk });
-    assert.deepEqual(next.reader.with('doc', body=>[...body], { wait: true }), [...bodyOf(5000, 7)]);
+    assert.deepEqual(next.reader.with('doc', body=>[...body], { wait: true }), [...bodyOf(5000,
+        7)]);
 });
 
 test('a body rewritten into a full cache takes its own block, written over in place', async()=>{
     const { reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 64 * KIB });
     for (let i = 0; i < 16; i++)
     {
-        assert.equal(reader.put(`n${i}`, bodyOf(UNIT, i), { onlyCopy: true }), true);
+        assert.equal(reader.put(`n${i}`, bodyOf(UNIT, i), F_ONLY_COPY), true);
     }
-    assert.equal(reader.put('n3', bodyOf(UNIT - 100, 40), { onlyCopy: true }), true);
+    assert.equal(reader.put('n3', bodyOf(UNIT - 100, 40), F_ONLY_COPY), true);
     assert.deepEqual(reader.with('n3', body=>[...body]), [...bodyOf(UNIT - 100, 40)]);
-    assert.equal(reader.put('n4', bodyOf(2 * UNIT, 41), { onlyCopy: true }), false, 'no block holds it');
+    assert.equal(reader.put('n4', bodyOf(2 * UNIT, 41), F_ONLY_COPY), false, 'no block holds it');
     assert.deepEqual(reader.with('n4', body=>[...body]), [...bodyOf(UNIT, 4)], 'kept');
 });
 
-test('a drop asked while read, then the name written anew while still read, gives the old room back',
+test(
+    'a drop asked while read, then the name written anew while still read, gives the old room back',
     async()=>{
         const { reader, keeper, step } = await cacheOf();
         reader.put('a', bodyOf(20000, 1));
@@ -320,9 +357,10 @@ test('a drop asked while read, then the name written anew while still read, give
         });
         step(1);
         const figures = keeper.figures();
-        assert.equal(figures.placedBytes, UNIT);
+        assert.equal(figures.placedBytes, grainsOf(100));
         assert.equal(figures.hotBytes, 100);
-        assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(100, 2)], 'the write after the drop');
+        assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(100, 2)],
+            'the write after the drop');
     });
 
 test('a reservation let go of, or reserved again before its commit, gives its room back', async()=>{
@@ -338,88 +376,95 @@ test('a reservation let go of, or reserved again before its commit, gives its ro
     reader.commit('b');
     step(1);
     const figures = keeper.figures();
-    assert.equal(figures.placedBytes, 2 * UNIT, 'the second b alone');
+    assert.equal(figures.placedBytes, grainsOf(5000), 'the second b alone');
     assert.equal(reader.figures().abandoned, 2);
 });
 
-test('a put lets go of the name\'s reservation not committed yet and holds none of its own', async()=>{
-    const { reader, keeper, step } = await cacheOf();
-    assert.ok(reader.reserve('a', 9000));
-    assert.equal(reader.put('a', bodyOf(100, 1)), true);
-    assert.throws(()=>reader.commit('a'), /not reserved/, 'neither the reserve nor the put is held');
-    reader.abandon('a');
-    assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(100, 1)]);
-    step(1);
-    assert.equal(keeper.figures().placedBytes, UNIT, 'the put\'s body alone');
-    assert.deepEqual([reader.figures().abandoned, reader.figures().reserved], [1, 2]);
-});
+test('a put lets go of the name\'s reservation not committed yet and holds none of its own',
+    async()=>{
+        const { reader, keeper, step } = await cacheOf();
+        assert.ok(reader.reserve('a', 9000));
+        assert.equal(reader.put('a', bodyOf(100, 1)), true);
+        assert.throws(()=>reader.commit('a'), /not reserved/, 'neither the reserve nor the put is held');
+        reader.abandon('a');
+        assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(100, 1)]);
+        step(1);
+        assert.equal(keeper.figures().placedBytes, grainsOf(100), 'the put\'s body alone');
+        assert.deepEqual([reader.figures().abandoned, reader.figures().reserved], [1, 2]);
+    });
 
 test('a cold body is raised only into a segment the asking thread has', async()=>{
     const { keeper, reader, step } = await cacheOf({ disk: memoryDisk() });
-    reader.put('a', bodyOf(60 * KIB, 1));
+    reader.put('a', bodyOf(16 * KIB, 1));
     step(100);
     assert.equal(reader.look('a'), 'cold');
-    // A thread that knows the first segment only, which a body fills now.
-    const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers().slice(0, 1),
-        keeper: {
-            reserve: (name, length, options)=>keeper.reserve(name, length, options),
-            raise: (name, options)=>keeper.raise(name, options),
-            raiseLater: ()=>{}, drop: ()=>{},
-        } });
-    assert.equal(late.put('b', bodyOf(60 * KIB, 2)), true);
+    // A thread that knows the first segment only, which its bodies fill now.
+    const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers().slice(0,
+        1),
+    keeper: {
+        reserve: keeper.reserve,
+        raise: (name, options)=>keeper.raise(name, options),
+        raiseLater: ()=>{}, drop: ()=>{},
+    } });
+    for (let i = 0; i < 4; i++)
+    {
+        assert.equal(late.put(`b${i}`, bodyOf(16 * KIB, 2)), true);
+    }
     assert.equal(late.with('a', body=>body[1], { wait: true }), (31 + 1) & 255);
+    assert.equal(late.look('b0'), 'cold', 'the oldest of the first segment made room');
 });
 
 test('a body the disk holds less of than the index says is gone, or an only copy stays cold, not'
     + ' answered with other bytes',
-    async()=>{
-        // The pack gone before the run: its entries are skipped as the index is read.
-        const disk = memoryDisk();
-        const first = await cacheOf({ disk });
-        first.reader.put('doc', bodyOf(8000, 5), { onlyCopy: true });
-        first.keeper.close();
-        disk.files.delete('pack-0');
-        const second = await cacheOf({ disk });
-        assert.equal(second.reader.look('doc'), null);
-        assert.equal(second.keeper.figures().skippedEntries, 1);
+async()=>{
+    // The pack gone before the run: its entries are skipped as the index is read.
+    const disk = memoryDisk();
+    const first = await cacheOf({ disk });
+    first.reader.put('doc', bodyOf(8000, 5), F_ONLY_COPY);
+    first.keeper.close();
+    disk.files.delete('pack-0');
+    const second = await cacheOf({ disk });
+    assert.equal(second.reader.look('doc'), null);
+    assert.equal(second.keeper.figures().skippedEntries, 1);
 
-        // The pack read short while the run goes on: the body is gone, not another's bytes.
-        let short = false;
-        const cut = {
-            files: disk.files,
-            async open(/** @type {string} */ name){
-                const file = await disk.open(name);
-                return { ...file,
-                    read(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
-                        return short ? file.read(view.subarray(0, view.length >> 1), where)
-                            : file.read(view, where);
-                    } };
-            },
-        };
-        const third = await cacheOf({ disk: cut });
-        third.reader.put('doc', bodyOf(8000, 6), { onlyCopy: true });
-        third.reader.put('block', bodyOf(8000, 7));
-        third.step(150);
-        assert.deepEqual([third.reader.look('doc'), third.reader.look('block')], ['cold', 'cold']);
-        third.reader.put('other', bodyOf(8000, 99));
-        third.keeper.drop('other');
-        short = true;
-        assert.equal(third.reader.with('block', body=>body.slice(), { wait: true }), undefined);
-        assert.equal(third.reader.look('block'), null, 'one that can be made again is gone');
-        assert.equal(third.keeper.figures().lostOnDisk, 1);
-        const failures = third.keeper.figures().diskFailures;
-        assert.equal(third.reader.with('doc', body=>body.slice(), { wait: true }), undefined);
-        assert.equal(third.reader.look('doc'), 'cold', 'an only copy is not let go on a read');
-        assert.equal(third.keeper.figures().lostOnDisk, 1);
-        assert.equal(third.keeper.figures().diskFailures, failures + 1, 'the read a failure, counted');
-        short = false;
-        assert.deepEqual(third.reader.with('doc', body=>[...body], { wait: true }), [...bodyOf(8000, 6)]);
-    });
+    // The pack read short while the run goes on: the body is gone, not another's bytes.
+    let short = false;
+    const cut = {
+        files: disk.files,
+        async open(/** @type {string} */ name){
+            const file = await disk.open(name);
+            return { ...file,
+                read(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
+                    return short ? file.read(view.subarray(0, view.length >> 1), where)
+                        : file.read(view, where);
+                } };
+        },
+    };
+    const third = await cacheOf({ disk: cut });
+    third.reader.put('doc', bodyOf(8000, 6), F_ONLY_COPY);
+    third.reader.put('block', bodyOf(8000, 7));
+    third.step(150);
+    assert.deepEqual([third.reader.look('doc'), third.reader.look('block')], ['cold', 'cold']);
+    third.reader.put('other', bodyOf(8000, 99));
+    third.keeper.drop('other');
+    short = true;
+    assert.equal(third.reader.with('block', body=>body.slice(), { wait: true }), undefined);
+    assert.equal(third.reader.look('block'), null, 'one that can be made again is gone');
+    assert.equal(third.keeper.figures().lostOnDisk, 1);
+    const failures = third.keeper.figures().diskFailures;
+    assert.equal(third.reader.with('doc', body=>body.slice(), { wait: true }), undefined);
+    assert.equal(third.reader.look('doc'), 'cold', 'an only copy is not let go on a read');
+    assert.equal(third.keeper.figures().lostOnDisk, 1);
+    assert.equal(third.keeper.figures().diskFailures, failures + 1, 'the read a failure, counted');
+    short = false;
+    assert.deepEqual(third.reader.with('doc', body=>[...body], { wait: true }), [...bodyOf(8000,
+        6)]);
+});
 
-test('a body saved by a run of larger segments is not raised, and moves nothing', async()=>{
+test('a body saved by a run of a larger budget is not raised, and moves nothing', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk, budget: 512 * KIB, segmentBytes: 128 * KIB });
-    first.reader.put('big', bodyOf(100 * KIB, 1));
+    first.reader.put('big', bodyOf(300 * KIB, 1));
     first.keeper.close();
     const second = await cacheOf({ disk });
     for (let i = 0; i < 4; i++)
@@ -450,7 +495,7 @@ test('a name longer than a call takes as arguments is saved and found by the nex
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
     const long = 'n'.repeat(300_000);
-    first.reader.put(long, bodyOf(100, 1), { onlyCopy: true });
+    first.reader.put(long, bodyOf(100, 1), F_ONLY_COPY);
     first.keeper.close();
     const second = await cacheOf({ disk });
     assert.equal(second.reader.with(long, body=>body[1], { wait: true }), (31 + 1) & 255);
@@ -492,6 +537,8 @@ test('a disk that fails to flush fails the save, and close still lets go of ever
     assert.equal(keeper.save(), true);
     failing = true;
     step(1);
+    assert.equal(keeper.save(), true, 'nothing written since: no pack flushed');
+    reader.put('b', bodyOf(100, 2));
     assert.equal(keeper.save(), false);
     assert.equal(keeper.close(), false);
     await new Promise(resolve=>setTimeout(resolve, 0));
@@ -542,8 +589,8 @@ test('an engine whose shared buffers cannot grow is told so when the keeper open
     }
 });
 
-test('a disk that writes less than asked holds no body, and two failed saves keep the last whole'
-    + ' index', async()=>{
+test('a disk that writes less than asked holds no body, and two failed saves'
+    + ' keep the last whole index', async()=>{
     const base = memoryDisk();
     let short = false;
     let failIndex = false;
@@ -558,15 +605,16 @@ test('a disk that writes less than asked holds no body, and two failed saves kee
                         throw new Error('quota');
                     }
                     return short && name.startsWith('pack')
-                        ? file.write(view.subarray(0, view.length >> 1), where) : file.write(view, where);
+                        ? file.write(view.subarray(0, view.length >> 1), where) : file.write(view,
+                            where);
                 } };
         },
     };
     const first = await cacheOf({ disk });
-    first.reader.put('kept', bodyOf(5000, 1), { onlyCopy: true });
+    first.reader.put('kept', bodyOf(5000, 1), F_ONLY_COPY);
     assert.equal(first.keeper.save(), true);
     short = true;
-    first.reader.put('cut', bodyOf(5000, 2), { onlyCopy: true });
+    first.reader.put('cut', bodyOf(5000, 2), F_ONLY_COPY);
     assert.equal(first.keeper.save(), false, 'the disk did not take it whole');
     first.step(150);
     assert.equal(first.reader.look('cut'), 'hot', 'an only copy stays in memory');
@@ -575,22 +623,24 @@ test('a disk that writes less than asked holds no body, and two failed saves kee
     assert.equal(first.keeper.save(), false);
     assert.equal(first.keeper.save(), false);
     const second = await cacheOf({ disk });
-    assert.deepEqual(second.reader.with('kept', body=>[...body], { wait: true }), [...bodyOf(5000, 1)],
-        'the index saved last whole');
+    assert.deepEqual(second.reader.with('kept', body=>[...body], { wait: true }), [...bodyOf(5000,
+        1)],
+    'the index saved last whole');
 });
 
-test('an index of Cellar 0.9.0: an entry that does not say a body is skipped, the rest read', async()=>{
-    const disk = memoryDisk();
-    const first = await cacheOf({ disk });
-    first.reader.put('a', bodyOf(100, 1));
-    first.keeper.close();
-    const { name, saved } = newerAsVersion1(disk.files);
-    saved.records.push([7, 0, 0, 10, 0], ['b', 0, -1, 10, 0], ['c', 0, 0, 'x', 0], null);
-    disk.files.set(name, json(saved));
-    const second = await cacheOf({ disk });
-    assert.equal(second.keeper.figures().loaded, 1);
-    assert.equal(second.reader.with('a', body=>body[1], { wait: true }), (31 + 1) & 255);
-});
+test('an index of Cellar 0.9.0: an entry that does not say a body is skipped, the rest read',
+    async()=>{
+        const disk = memoryDisk();
+        const first = await cacheOf({ disk });
+        first.reader.put('a', bodyOf(100, 1));
+        first.keeper.close();
+        const { name, saved } = newerAsVersion1(disk.files);
+        saved.records.push([7, 0, 0, 10, 0], ['b', 0, -1, 10, 0], ['c', 0, 0, 'x', 0], null);
+        disk.files.set(name, json(saved));
+        const second = await cacheOf({ disk });
+        assert.equal(second.keeper.figures().loaded, 1);
+        assert.equal(second.reader.with('a', body=>body[1], { wait: true }), (31 + 1) & 255);
+    });
 
 test('an idle span past half the keeper\'s 32-bit clock is refused', async()=>{
     for (const options of [{ coldAfterMs: 2 ** 31 }, { goneAfterMs: 30 * 24 * 3600_000 },
@@ -600,14 +650,15 @@ test('an idle span past half the keeper\'s 32-bit clock is refused', async()=>{
     }
 });
 
-test('a body idle longer than the clock\'s half, with no sweep between, is as old as it is', async()=>{
-    const { reader, step } = await cacheOf({ disk: memoryDisk(), goneAfterMs: 24 * 3600_000 });
-    reader.put('a', bodyOf(100, 1));
-    step(150);
-    assert.equal(reader.look('a'), 'cold');
-    step(2 ** 31 + 10);
-    assert.equal(reader.look('a'), null, 'gone: idle 24.8 days and more');
-});
+test('a body idle longer than the clock\'s half, with no sweep between, is as old as it is',
+    async()=>{
+        const { reader, step } = await cacheOf({ disk: memoryDisk(), goneAfterMs: 24 * 3600_000 });
+        reader.put('a', bodyOf(100, 1));
+        step(150);
+        assert.equal(reader.look('a'), 'cold');
+        step(2 ** 31 + 10);
+        assert.equal(reader.look('a'), null, 'gone: idle 24.8 days and more');
+    });
 
 test('a disk that throws at once when a pack is opened is counted, and no body is left mid-move',
     async()=>{
@@ -622,7 +673,7 @@ test('a disk that throws at once when a pack is opened is counted, and no body i
             },
         };
         const { reader, keeper, step } = await cacheOf({ disk });
-        reader.put('a', bodyOf(100, 1), { onlyCopy: true });
+        reader.put('a', bodyOf(100, 1), F_ONLY_COPY);
         step(150);
         assert.equal(reader.look('a'), 'hot', 'an only copy the disk did not take stays');
         assert.ok(keeper.figures().diskFailures > 0);
@@ -665,45 +716,46 @@ test('a pack still opening at close whose close throws is counted, not left a re
     }
 });
 
-test('an index of Cellar 0.9.0: an entry past its pack\'s file or of other fields, or an index read'
-    + ' short, is not trusted',
-    async()=>{
-        const disk = memoryDisk();
-        const first = await cacheOf({ disk });
-        first.reader.put('a', bodyOf(100, 1));
-        first.keeper.save();
-        first.reader.put('b', bodyOf(100, 2));
-        first.keeper.close();
-        const { name, saved } = newerAsVersion1(disk.files);
-        saved.records.push(['c', 0, 2 ** 40, 10, 0], ['d', 0, 0, 2 ** 31, 0], ['e', 0, 0, 10, 0, 1],
-            ['f', 0, 0, 10]);
-        disk.files.set(name, json(saved));
-        const second = await cacheOf({ disk });
-        assert.equal(second.keeper.figures().loaded, 2);
-        assert.equal(second.keeper.figures().skippedEntries, 4);
+test('an index of Cellar 0.9.0: an entry past its pack\'s file or of other fields, or an index'
+    + ' read short, is not trusted',
+async()=>{
+    const disk = memoryDisk();
+    const first = await cacheOf({ disk });
+    first.reader.put('a', bodyOf(100, 1));
+    first.keeper.save();
+    first.reader.put('b', bodyOf(100, 2));
+    first.keeper.close();
+    const { name, saved } = newerAsVersion1(disk.files);
+    saved.records.push(['c', 0, 2 ** 40, 10, 0], ['d', 0, 0, 2 ** 31, 0], ['e', 0, 0, 10, 0, 1],
+        ['f', 0, 0, 10]);
+    disk.files.set(name, json(saved));
+    const second = await cacheOf({ disk });
+    assert.equal(second.keeper.figures().loaded, 2);
+    assert.equal(second.keeper.figures().skippedEntries, 4);
 
-        // The newer index read short: no run of it is trusted, not even its older file's.
-        const short = {
-            files: disk.files,
-            async open(/** @type {string} */ file){
-                const opened = await disk.open(file);
-                return { ...opened,
-                    read(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
-                        return file === name ? opened.read(view.subarray(1), where) : opened.read(view, where);
-                    } };
-            },
-        };
-        await assert.rejects(cacheOf({ disk: short }), /failed to read/);
-    });
+    // The newer index read short: no run of it is trusted, not even its older file's.
+    const short = {
+        files: disk.files,
+        async open(/** @type {string} */ file){
+            const opened = await disk.open(file);
+            return { ...opened,
+                read(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
+                    return file === name ? opened.read(view.subarray(1), where) : opened.read(view,
+                        where);
+                } };
+        },
+    };
+    await assert.rejects(cacheOf({ disk: short }), /failed to read/);
+});
 
-test('after close the keeper is memory\'s only: an only copy stays hot, a cold body is the next'
-    + ' run\'s', async()=>{
+test('after close the keeper is memory\'s only: an only copy stays hot, a'
+    + ' cold body is the next run\'s', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
     first.reader.put('cold', bodyOf(100, 1));
     first.step(150);
     assert.equal(first.reader.look('cold'), 'cold');
-    first.reader.put('only', bodyOf(100, 2), { onlyCopy: true });
+    first.reader.put('only', bodyOf(100, 2), F_ONLY_COPY);
     first.keeper.close();
     first.step(150);
     first.step(150);
@@ -711,8 +763,10 @@ test('after close the keeper is memory\'s only: an only copy stays hot, a cold b
     assert.equal(first.reader.look('cold'), null, 'no body of this run');
     assert.equal(first.keeper.save(), false);
     const second = await cacheOf({ disk });
-    assert.deepEqual(second.reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(100, 1)]);
-    assert.deepEqual(second.reader.with('only', body=>[...body], { wait: true }), [...bodyOf(100, 2)]);
+    assert.deepEqual(second.reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(100,
+        1)]);
+    assert.deepEqual(second.reader.with('only', body=>[...body], { wait: true }), [...bodyOf(100,
+        2)]);
 });
 
 test('an index file the disk fails to read, or reads short, keeps the keeper from opening: no pack'
@@ -726,7 +780,7 @@ test('an index file the disk fails to read, or reads short, keeps the keeper fro
     first.keeper.save();
     await settle();
     // An only copy named by a delta of the newer file alone, in a pack the other does not list.
-    first.reader.put('only', bodyOf(12 * KIB, 2), { onlyCopy: true });
+    first.reader.put('only', bodyOf(12 * KIB, 2), F_ONLY_COPY);
     first.step(150);
     await settle();
     assert.equal(first.keeper.save(), true);
@@ -751,8 +805,9 @@ test('an index file the disk fails to read, or reads short, keeps the keeper fro
                             opened.read(view.subarray(1), where) };
                 } };
             }
-            await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk: failing }),
-                new RegExp(`failed to read ${name}`), `${name} ${fault}`);
+            await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+                disk: failing }),
+            new RegExp(`failed to read ${name}`), `${name} ${fault}`);
             await settle();
             assert.deepEqual(again.current(), left, `${name} ${fault}: the disk as it was`);
         }
@@ -775,9 +830,9 @@ test('a budget that is not a number of bytes, and a body of a fraction of a byte
             await assert.rejects(openKeeper({ budget }), RangeError);
         }
         const { keeper, reader } = await cacheOf();
-        assert.throws(()=>keeper.reserve('a', 100.5), RangeError);
+        assert.throws(()=>placeOf(keeper, 'a', 100.5), RangeError);
         assert.equal(reader.put('a', bodyOf(100, 1)), true);
-        assert.equal(keeper.figures().placedBytes, UNIT);
+        assert.equal(keeper.figures().placedBytes, grainsOf(100));
     });
 
 test('a disk that fails to open a file as the keeper opens has every file it opened let go',
@@ -802,10 +857,40 @@ test('a disk that fails to open a file as the keeper opens has every file it ope
                     } };
             },
         };
-        await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk: failing }),
-            /no such file/);
+        await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+            disk: failing }),
+        /no such file/);
         assert.deepEqual([...open], []);
     });
+
+test('ready settles once the pack opened ahead is open: true where bodies can go to the disk, false'
+    + ' with no disk or where the pack failed to open', async()=>{
+    const memory = memoryDisk();
+    /** @type {(() => void)[]} */
+    const later = [];
+    const slow = { ...memory, open: (/** @type {string} */ name)=>(name.startsWith('pack-')
+        ? new Promise(resolve=>later.push(()=>resolve(memory.open(name)))) : memory.open(name)) };
+    const keeper = await openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk: slow,
+        coldAfterMs: 0, now: ()=>0 });
+    let settled = false;
+    const ready = keeper.ready().then(answer=>{
+        settled = true;
+        return answer;
+    });
+    await settle();
+    assert.equal(settled, false, 'the pack still opening');
+    later.forEach(open=>open());
+    assert.equal(await ready, true);
+    assert.equal(await (await openKeeper({ budget: 256 * KIB, disk: null })).ready(), false,
+        'no disk');
+    const failing = crashDisk();
+    failing.failing.open.add('pack-0');
+    const refused = await openKeeper({ budget: 256 * KIB, disk: failing });
+    assert.equal(await refused.ready(), false, 'the pack refused');
+    assert.ok(refused.figures().diskFailures > 0);
+    keeper.close();
+    assert.equal(await keeper.ready(), false, 'closed');
+});
 
 test('a keeper closed twice, a pack opening between, lets go of each file once', async()=>{
     const base = memoryDisk();
@@ -832,10 +917,10 @@ test('a keeper closed twice, a pack opening between, lets go of each file once',
     {
         await new Promise(resolve=>setTimeout(resolve, 0));
     }
-    keeper.close();
+    const first = keeper.close();
     later.forEach(go=>go());
     await new Promise(resolve=>setTimeout(resolve, 10));
-    assert.equal(keeper.close(), false);
+    assert.equal(keeper.close(), first, 'a second close says what the first did');
     assert.deepEqual(closes.sort(), ['index-a', 'index-b', 'pack-0']);
 });
 
@@ -844,11 +929,11 @@ test('an announce that throws is counted and the keeper goes on', async()=>{
         throw new Error('no thread to tell');
     } });
     assert.ok(keeper.figures().announceFailures > 0);
-    assert.notEqual(keeper.reserve('a', 100), null);
+    assert.notEqual(placeOf(keeper, 'a', 100), null);
 });
 
-test('an index of Cellar 0.9.0 of more packs than a run opens, or of an unsafe generation, is not'
-    + ' read', async()=>{
+test('an index of Cellar 0.9.0 of more packs than a run opens, or of an'
+    + ' unsafe generation, is not read', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
     first.reader.put('a', bodyOf(100, 1));
@@ -876,8 +961,9 @@ test('an index of Cellar 0.9.0 of more packs than a run opens, or of an unsafe g
 });
 
 test('a body asked away while read and then cooled for room goes, not to the disk', async()=>{
+    // Each in a segment of its own, the budget's room for one of them.
     const { reader, keeper, step } = await cacheOf({ disk: memoryDisk(), budget: 64 * KIB });
-    reader.put('a', bodyOf(32 * KIB, 1), { onlyCopy: true });
+    reader.put('a', bodyOf(32 * KIB, 1), F_ONLY_COPY);
     reader.with('a', ()=>{
         keeper.drop('a');
     });
@@ -894,8 +980,8 @@ test('a body asked away while read and then cooled for room goes, not to the dis
 test('a segment the engine will not make is counted, and room found by cooling as if the budget'
     + ' were spent: no body is left mid-move, no reservation half made', async()=>{
     const { reader, keeper } = await cacheOf({ disk: memoryDisk(), budget: 1024 * KIB });
-    reader.put('cold', bodyOf(60 * KIB, 1), { onlyCopy: true });
-    reader.put('a', bodyOf(60 * KIB, 2));
+    reader.put('cold', bodyOf(16 * KIB, 1), F_ONLY_COPY);
+    reader.put('a', bodyOf(16 * KIB, 2));
     const Shared = globalThis.SharedArrayBuffer;
     globalThis.SharedArrayBuffer = /** @type {any} */ (class extends /** @type {any} */ (Shared) {
         /** @param {number} bytes @param {any} [options] */
@@ -909,20 +995,24 @@ test('a segment the engine will not make is counted, and room found by cooling a
     });
     try
     {
-        // Two segments, the second the spare: each write takes one, its next
-        // spare is refused, and the next write cools what it must.
-        assert.equal(reader.put('b', bodyOf(60 * KIB, 3)), true);
-        assert.equal(reader.put('c', bodyOf(60 * KIB, 4)), true);
+        // Four bodies fill a segment: the first and the two spares made
+        // before are filled, the next spare is refused, and the next write
+        // cools what it must.
+        for (const name of ['b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm'])
+        {
+            assert.equal(reader.put(name, bodyOf(16 * KIB, 3)), true, name);
+        }
         assert.equal(reader.look('cold'), 'cold');
-        assert.deepEqual(reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(60 * KIB, 1)]);
-        assert.equal(reader.put('c', bodyOf(60 * KIB, 5)), true, 'rewritten');
+        assert.deepEqual(reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(16 * KIB,
+            1)]);
+        assert.equal(reader.put('c', bodyOf(16 * KIB, 5)), true, 'rewritten');
     }
     finally
     {
         globalThis.SharedArrayBuffer = Shared;
     }
     assert.ok(keeper.figures().segmentFailures > 0);
-    assert.deepEqual(reader.with('c', body=>[...body]), [...bodyOf(60 * KIB, 5)]);
+    assert.deepEqual(reader.with('c', body=>[...body]), [...bodyOf(16 * KIB, 5)]);
 });
 
 test('names are not spent once the records are full', { timeout: 120_000 }, async()=>{
@@ -958,30 +1048,48 @@ test('an index of Cellar 0.9.0 of a generation past what a save counts to is not
     }
 });
 
-test('a reader that missed a segment\'s message is placed only below it: an only copy rewritten is'
-    + ' not lost', async()=>{
+test('a reader that missed a segment\'s message is placed only below it: an only'
+    + ' copy rewritten is not lost', async()=>{
     const { reader: full, keeper } = await cacheOf({ budget: 192 * KIB });
-    full.put('a', bodyOf(60 * KIB, 1), { onlyCopy: true });
-    full.put('b', bodyOf(60 * KIB, 2));
-    full.put('c', bodyOf(60 * KIB, 3));
-    keeper.drop('b');
-    // A reader told of segments 0 and 2, not of 1, which is the free one.
-    const [s0, , s2] = keeper.segmentBuffers();
+    // The first segment: the only copy and three that never leave; the
+    // second and the third four bodies each.
+    full.put('a', bodyOf(16 * KIB, 1), F_ONLY_COPY);
+    for (let i = 0; i < 3; i++)
+    {
+        full.put(`pin${i}`, bodyOf(16 * KIB, 5), F_ONLY_COPY | F_NO_DISK);
+    }
+    for (let i = 0; i < 8; i++)
+    {
+        full.put(`${i < 4 ? 'b' : 'c'}${i}`, bodyOf(16 * KIB, 2));
+    }
+    for (let i = 0; i < 4; i++)
+    {
+        keeper.drop(`b${i}`);
+    }
+    // A reader told of the first and the third, not of the second, which is
+    // the free one (the own segments between are spares of no bytes).
+    const [s0, free, s3] = keeper.segmentBuffers().filter(buffer=>buffer?.byteLength === 64 * KIB);
     const partial = createReader({ shared: keeper.shared, segments: [s0], keeper: {
-        reserve: (name, length, options)=>keeper.reserve(name, length, options),
+        reserve: keeper.reserve,
         raise: (name, options)=>keeper.raise(name, options),
         raiseLater: ()=>{}, drop: ()=>{},
     } });
-    partial.adopt({ segment: 2, buffer: s2 });
-    assert.equal(partial.put('a', bodyOf(60 * KIB, 4), { onlyCopy: true }), true);
-    assert.deepEqual(partial.with('a', body=>[...body]), [...bodyOf(60 * KIB, 4)]);
+    partial.adopt({ segment: keeper.segmentBuffers().indexOf(s3), buffer: s3 });
+    assert.ok(keeper.segmentBuffers().indexOf(free) < keeper.segmentBuffers().indexOf(s3));
+    assert.equal(partial.put('a', bodyOf(16 * KIB, 4), F_ONLY_COPY), true);
+    assert.deepEqual(partial.with('a', body=>[...body]), [...bodyOf(16 * KIB, 4)]);
     assert.equal(partial.figures().refused, 0);
 });
 
 test('a name\'s own body is not cooled to make room for its rewrite, though its reader left',
     async()=>{
         const { reader, keeper } = await cacheOf({ budget: 64 * KIB, segmentBytes: 64 * KIB });
-        reader.put('a', bodyOf(60 * KIB, 1));
+        reader.put('a', bodyOf(16 * KIB, 1));
+        // The rest of the one segment the budget holds, never to leave.
+        for (let i = 0; i < 3; i++)
+        {
+            reader.put(`pin${i}`, bodyOf(16 * KIB, 2), F_ONLY_COPY | F_NO_DISK);
+        }
         // Read when the rewrite looks at it, out before room is sought: a
         // reader in another thread leaving between the two.
         const words = new Int32Array(keeper.shared.records);
@@ -990,7 +1098,8 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         const compareExchange = Atomics.compareExchange;
         let leave = true;
         Atomics.compareExchange = /** @type {any} */ ((/** @type {any} */ array, /** @type {number} */ at,
-            /** @type {number} */ expected, /** @type {number} */ value)=>{
+            /** @type {number} */ expected, /** @type {number} */ value)=>
+        {
             const was = compareExchange(array, at, expected, value);
             if (leave && array.buffer === words.buffer && at === state)
             {
@@ -1003,7 +1112,7 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         let place;
         try
         {
-            place = keeper.reserve('a', 60 * KIB, { known: 1 });
+            place = placeOf(keeper, 'a', 16 * KIB, 0, 1);
         }
         finally
         {
@@ -1011,7 +1120,7 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         }
         assert.equal(leave, false, 'the reader left between the two');
         assert.equal(place, null, 'no room but its own');
-        assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(60 * KIB, 1)], 'as it was');
+        assert.deepEqual(reader.with('a', body=>[...body]), [...bodyOf(16 * KIB, 1)], 'as it was');
     });
 
 test('bytes that grow while they are put are put as long as they were', async()=>{
@@ -1049,33 +1158,35 @@ test('a put whose bytes cannot be copied lets its reservation go', async()=>{
         Uint8Array.prototype.set = set;
     }
     keeper.sweep();
-    assert.equal(keeper.figures().placedBytes, UNIT, 'only a');
+    assert.equal(keeper.figures().placedBytes, grainsOf(100), 'only a');
     assert.equal(reader.figures().abandoned, 1);
 });
 
 test('a body for this run goes cold to the disk and back, and the next run is not told of it',
     async()=>{
-    const disk = memoryDisk();
-    const first = await cacheOf({ disk });
-    first.reader.put('texels', bodyOf(32 * KIB, 7), { onlyCopy: true, disk: 'run' });
-    first.reader.put('block', bodyOf(32 * KIB, 8));
-    first.step(100);
-    assert.equal(first.reader.look('texels'), 'cold', 'an only copy left memory: the disk holds it');
-    assert.deepEqual(first.reader.with('texels', body=>Array.from(body), { wait: true }),
-        Array.from(bodyOf(32 * KIB, 7)));
-    first.keeper.close();
-    const second = await cacheOf({ disk });
-    assert.equal(second.keeper.figures().loaded, 1, 'the block only');
-    assert.equal(second.reader.look('texels'), null);
-    assert.equal(second.reader.look('block'), 'cold');
-});
+        const disk = memoryDisk();
+        const first = await cacheOf({ disk });
+        first.reader.put('texels', bodyOf(32 * KIB, 7), reserveFlags({ onlyCopy: true,
+            disk: 'run' }));
+        first.reader.put('block', bodyOf(32 * KIB, 8));
+        first.step(100);
+        assert.equal(first.reader.look('texels'), 'cold',
+            'an only copy left memory: the disk holds it');
+        assert.deepEqual(first.reader.with('texels', body=>Array.from(body), { wait: true }),
+            Array.from(bodyOf(32 * KIB, 7)));
+        first.keeper.close();
+        const second = await cacheOf({ disk });
+        assert.equal(second.keeper.figures().loaded, 1, 'the block only');
+        assert.equal(second.reader.look('texels'), null);
+        assert.equal(second.reader.look('block'), 'cold');
+    });
 
-test('a body never on the disk goes away when idle, or stays hot as the only copy; a save writes '
-    + 'neither', async()=>{
+test('a body never on the disk goes away when idle, or stays hot as the only'
+    + ' copy; a save writes neither', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
-    first.reader.put('again', bodyOf(32 * KIB, 1), { disk: 'never' });
-    first.reader.put('only', bodyOf(32 * KIB, 2), { onlyCopy: true, disk: 'never' });
+    first.reader.put('again', bodyOf(32 * KIB, 1), reserveFlags({ disk: 'never' }));
+    first.reader.put('only', bodyOf(32 * KIB, 2), F_ONLY_COPY | F_NO_DISK);
     first.step(100);
     assert.equal(first.reader.look('again'), null, 'made again: away, not to the disk');
     assert.equal(first.reader.look('only'), 'hot', 'the only copy: kept in memory');
@@ -1087,9 +1198,9 @@ test('a body never on the disk goes away when idle, or stays hot as the only cop
 
 test('a disk policy not one of the three is refused', async()=>{
     const { reader } = await cacheOf();
-    assert.throws(()=>reader.put('a', bodyOf(8, 1), { disk: /** @type {any} */ ('always') }),
+    assert.throws(()=>reader.put('a', bodyOf(8, 1), reserveFlags({ disk: /** @type {any} */ ('always') })),
         /disk policy/);
-    assert.throws(()=>reader.put('a', bodyOf(8, 1), { disk: /** @type {any} */ ('toString') }),
+    assert.throws(()=>reader.put('a', bodyOf(8, 1), reserveFlags({ disk: /** @type {any} */ ('toString') })),
         /disk policy/);
 });
 
@@ -1108,7 +1219,8 @@ function indexNow(keeper){
         const at = index.at(id);
         const state = index.state(id);
         const flags = index.words[at + R_FLAGS];
-        if ((state === HOT || state === COLD) && (flags & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) === F_ON_DISK)
+        if ((state === HOT || state === COLD)
+            && (flags & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) === F_ON_DISK)
         {
             const from = index.words[at + R_NAME];
             const name = String.fromCharCode(...index.names.subarray(from,
@@ -1159,7 +1271,8 @@ test('a save of what changed leaves the index a base would: seeded runs of write
             {
                 const body = 1 + Math.floor(next() * 12 * KIB);
                 const policy = next() < 0.75 ? 'kept' : next() < 0.6 ? 'run' : 'never';
-                if (reader.put(name, bodyOf(body, step), { onlyCopy: next() < 0.3, disk: policy }))
+                if (reader.put(name, bodyOf(body, step), reserveFlags({ onlyCopy: next() < 0.3,
+                    disk: policy })))
                 {
                     content.set(name, step);
                 }
@@ -1227,91 +1340,92 @@ test('a save of what changed leaves the index a base would: seeded runs of write
 
 test('a save torn anywhere in its write, base or delta, leaves the index of the save before it',
     { timeout: 120_000 }, async()=>{
-    const base = memoryDisk();
-    /** @type {{ name: string, at: number, length: number } | null} */
-    let last = null;
-    const disk = {
-        files: base.files,
-        remove: base.remove,
-        async open(/** @type {string} */ name){
-            const file = await base.open(name);
-            return { ...file,
-                write(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
-                    if (name.startsWith('index-'))
-                    {
-                        last = { name, at: where.at, length: view.length };
-                    }
-                    return file.write(view, where);
-                } };
-        },
-    };
-    const next = random(7);
-    const cache = await cacheOf({ disk, packBytes: 48 * KIB });
-    let torn = 0;
-    let deltas = 0;
-    for (let step = 0; step < 300; step++)
-    {
-        const name = `n${Math.floor(next() * 20)}`;
-        const roll = next();
-        if (roll < 0.5)
+        const base = memoryDisk();
+        /** @type {{ name: string, at: number, length: number } | null} */
+        let last;
+        const disk = {
+            files: base.files,
+            remove: base.remove,
+            async open(/** @type {string} */ name){
+                const file = await base.open(name);
+                return { ...file,
+                    write(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
+                        if (name.startsWith('index-'))
+                        {
+                            last = { name, at: where.at, length: view.length };
+                        }
+                        return file.write(view, where);
+                    } };
+            },
+        };
+        const next = random(7);
+        const cache = await cacheOf({ disk, packBytes: 48 * KIB });
+        let torn = 0;
+        let deltas = 0;
+        for (let step = 0; step < 300; step++)
         {
-            cache.reader.put(name, bodyOf(1 + Math.floor(next() * 8 * KIB), step),
-                { onlyCopy: next() < 0.3 });
-        }
-        else if (roll < 0.6)
-        {
-            cache.reader.drop(name);
-        }
-        else if (roll < 0.8)
-        {
-            cache.step(Math.floor(next() * 150));
-        }
-        else
-        {
-            const before = savedIndex(base.files);
-            last = null;
-            const saved = cache.keeper.figures().wholeSaves;
-            cache.keeper.save();
-            const wrote = /** @type {{ name: string, at: number, length: number } | null} */ (last);
-            if (wrote !== null && before !== undefined)
+            const name = `n${Math.floor(next() * 20)}`;
+            const roll = next();
+            if (roll < 0.5)
             {
-                deltas += cache.keeper.figures().wholeSaves === saved ? 1 : 0;
-                // The write cut at a point of it, as a tab closing mid-write leaves it.
-                const cut = wrote.at + Math.floor(next() * wrote.length);
-                const files = new Map(base.files);
-                files.set(wrote.name, /** @type {Uint8Array} */ (base.files.get(wrote.name)).slice(0, cut));
-                assert.deepEqual(new Map([...savedIndex(files).entries].sort()),
-                    new Map([...before.entries].sort()), `step ${step}, cut at ${cut}`);
-                if (torn++ % 8 === 0)
+                cache.reader.put(name, bodyOf(1 + Math.floor(next() * 8 * KIB), step),
+                    reserveFlags({ onlyCopy: next() < 0.3 }));
+            }
+            else if (roll < 0.6)
+            {
+                cache.reader.drop(name);
+            }
+            else if (roll < 0.8)
+            {
+                cache.step(Math.floor(next() * 150));
+            }
+            else
+            {
+                const before = savedIndex(base.files);
+                last = null;
+                const saved = cache.keeper.figures().wholeSaves;
+                cache.keeper.save();
+                const wrote = /** @type {{ name: string, at: number, length: number } | null} */ (last);
+                if (wrote !== null && before !== undefined)
                 {
-                    const copy = memoryDisk();
-                    for (const [file, bytes] of files)
+                    deltas += cache.keeper.figures().wholeSaves === saved ? 1 : 0;
+                    // The write cut at a point of it, as a tab closing mid-write leaves it.
+                    const cut = wrote.at + Math.floor(next() * wrote.length);
+                    const files = new Map(base.files);
+                    files.set(wrote.name, /** @type {Uint8Array} */ (base.files.get(wrote.name)).slice(0, cut));
+                    assert.deepEqual(new Map([...savedIndex(files).entries].sort()),
+                        new Map([...before.entries].sort()), `step ${step}, cut at ${cut}`);
+                    if (torn++ % 8 === 0)
                     {
-                        copy.files.set(file, bytes.slice());
-                    }
-                    const run = await cacheOf({ disk: copy });
-                    for (const [body, { length }] of before.entries)
-                    {
-                        assert.equal(run.reader.with(body, read=>read.length, { wait: true }), length,
-                            `step ${step}: ${body} read by the next run`);
+                        const copy = memoryDisk();
+                        for (const [file, bytes] of files)
+                        {
+                            copy.files.set(file, bytes.slice());
+                        }
+                        const run = await cacheOf({ disk: copy });
+                        for (const [body, { length }] of before.entries)
+                        {
+                            assert.equal(run.reader.with(body, read=>read.length, { wait: true }),
+                                length,
+                                `step ${step}: ${body} read by the next run`);
+                        }
                     }
                 }
             }
+            if (step % 25 === 0)
+            {
+                await new Promise(resolve=>setTimeout(resolve, 0));
+            }
         }
-        if (step % 25 === 0)
-        {
-            await new Promise(resolve=>setTimeout(resolve, 0));
-        }
-    }
-    assert.ok(torn > 20 && deltas > 10, `${torn} saves torn, ${deltas} of them deltas`);
-});
+        assert.ok(torn > 20 && deltas > 10, `${torn} saves torn, ${deltas} of them deltas`);
+    });
 
 /** The packs on a memory disk, by name, and their sizes. @param {Map<string, Uint8Array>} files */
 const packFiles = files=>Object.fromEntries([...files].filter(([file])=>file.startsWith('pack-'))
     .map(([file, bytes])=>[file, bytes.length]).sort());
 
-test('a pack its bodies fill less than a quarter of is compacted: what is left moves, and the save'
-    + ' after lets the file go', async()=>{
+test('a pack its bodies fill less than a quarter of is compacted: what is left moves, and the'
+    + ' save after lets the file go', async()=>{
     for (const remove of [true, false])
     {
         const disk = memoryDisk({ remove });
@@ -1331,14 +1445,16 @@ test('a pack its bodies fill less than a quarter of is compacted: what is left m
         }
         assert.equal(keeper.figures().compactedBytes, 0);
         step(1);
-        assert.equal(keeper.figures().compactedBytes, 10 * KIB, 'a0 moved, the rest of pack-0 dead');
+        assert.equal(keeper.figures().compactedBytes, 10 * KIB,
+            'a0 moved, the rest of pack-0 dead');
         keeper.save();
         await settle();
         assert.equal(keeper.figures().packsRemoved, 1);
         assert.equal(keeper.figures().reclaimedBytes, 60 * KIB);
         assert.equal(packFiles(disk.files)['pack-0'], remove ? undefined : 0,
             remove ? 'removed' : 'cut to nothing where the disk cannot remove a file');
-        assert.deepEqual(reader.with('a0', body=>[...body], { wait: true }), [...bodyOf(10 * KIB, 0)]);
+        assert.deepEqual(reader.with('a0', body=>[...body], { wait: true }), [...bodyOf(10 * KIB,
+            0)]);
         keeper.close();
         const again = await cacheOf({ disk, packBytes: 64 * KIB });
         assert.deepEqual(again.reader.with('a0', body=>[...body], { wait: true }),
@@ -1348,13 +1464,110 @@ test('a pack its bodies fill less than a quarter of is compacted: what is left m
     }
 });
 
-test('a keeper opening an index lets go of the packs no body of it is in: what the run before'
-    + ' wrote for itself', async()=>{
+test('a pass compacts a mebibyte at most past its first body; the next sweep moves on, and every'
+    + ' body is read back where it moved', async()=>{
+    const MIB = 1024 * KIB;
+    const { reader, keeper, step } = await cacheOf({ disk: memoryDisk(), packBytes: 8 * MIB,
+        budget: 32 * MIB, segmentBytes: 2 * MIB, goneAfterMs: 1e9 });
+    for (let i = 0; i < 15; i++)
+    {
+        reader.put(`a${i}`, bodyOf(512 * KIB, i));
+    }
+    // A sweep cools 4 MiB past its first body: the rest at the next.
+    for (let sweeps = 0; sweeps < 4 && keeper.figures().cold < 15; sweeps++)
+    {
+        step(100);
+    }
+    assert.equal(keeper.figures().cold, 15);
+    await settle();
+    // Past what pack-0 has left: pack-1 is the one bodies go to.
+    reader.put('b', bodyOf(600 * KIB, 99));
+    step(100);
+    assert.equal(keeper.figures().packs, 2);
+    // Three bodies of 512 KiB left live in pack-0: a fifth of its file.
+    for (let i = 3; i < 15; i++)
+    {
+        reader.put(`a${i}`, bodyOf(512 * KIB, 50 + i));
+    }
+    step(1);
+    assert.equal(keeper.figures().compactedBytes, MIB, 'two bodies, the third past the pass');
+    step(1);
+    assert.equal(keeper.figures().compactedBytes, 1.5 * MIB, 'the rest at the next sweep');
+    step(1);
+    assert.equal(keeper.figures().compactedBytes, 1.5 * MIB);
+    for (let i = 0; i < 3; i++)
+    {
+        const want = bodyOf(512 * KIB, i);
+        assert.equal(reader.with(`a${i}`, body=>body.every((byte, at)=>byte === want[at]),
+            { wait: true }),
+        true, `a${i}`);
+    }
+});
+
+test('a pack let go of is reclaimed once its file is gone: until then, and where the disk fails to'
+    + ' remove it, it is going, in the figures', async()=>{
+    for (const fails of [false, true])
+    {
+        const disk = crashDisk();
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
+        reader.put('a', bodyOf(12 * KIB, 1));
+        step(150);
+        await settle();
+        reader.put('b', bodyOf(12 * KIB, 2));
+        step(150);
+        await settle();
+        // a written anew: pack-0 holds nothing live, and the save lets it go.
+        reader.put('a', bodyOf(12 * KIB, 3));
+        if (fails)
+        {
+            disk.failing.remove.add('pack-0');
+        }
+        keeper.save();
+        assert.deepEqual([keeper.figures().packsRemoved, keeper.figures().going,
+            keeper.figures().reclaimedBytes], [1, 1, 0], 'let go of, its file not gone yet');
+        await settle();
+        assert.deepEqual([keeper.figures().going, keeper.figures().reclaimedBytes],
+            fails ? [1, 0] : [0, 12 * KIB], fails ? 'left to the next run' : 'gone');
+        assert.equal(disk.current().has('pack-0'), fails);
+    }
+});
+
+test('a pack whose only copy cannot be read is set aside: compaction tries it once, not at every'
+    + ' sweep, and a raise still tries its body', async()=>{
+    const disk = crashDisk();
+    const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
+    reader.put('only', bodyOf(2 * KIB, 1), F_ONLY_COPY);
+    reader.put('a', bodyOf(12 * KIB, 2));
+    step(150);
+    await settle();
+    reader.put('b', bodyOf(12 * KIB, 3));
+    step(150);
+    await settle();
+    // a written anew: pack-0 is the only copy alone, a seventh of it live.
+    reader.put('a', bodyOf(12 * KIB, 4));
+    disk.failing.read.add('pack-0');
+    const failures = keeper.figures().diskFailures;
+    for (let i = 0; i < 4; i++)
+    {
+        step(1);
+    }
+    assert.equal(keeper.figures().diskFailures - failures, 1, 'read once');
+    assert.equal(keeper.figures().packsSetAside, 1);
+    assert.equal(reader.look('only'), 'cold', 'the only copy stays where it is');
+    assert.equal(keeper.raise('only'), false);
+    assert.equal(keeper.figures().diskFailures - failures, 2, 'a raise reads it again');
+    disk.failing.read.clear();
+    assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(2 * KIB, 1)]);
+});
+
+test('a keeper opening an index lets go of the packs no body of it is in: what the'
+    + ' run before wrote for itself', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk, packBytes: 64 * KIB });
     for (let i = 0; i < 6; i++)
     {
-        first.reader.put(`texels${i}`, bodyOf(10 * KIB, i), { onlyCopy: true, disk: 'run' });
+        first.reader.put(`texels${i}`, bodyOf(10 * KIB, i), reserveFlags({ onlyCopy: true,
+            disk: 'run' }));
     }
     first.step(100);
     await settle();
@@ -1365,7 +1578,8 @@ test('a keeper opening an index lets go of the packs no body of it is in: what t
     assert.ok('pack-0' in packFiles(disk.files), 'its bodies were this run\'s to the end');
     const second = await cacheOf({ disk, packBytes: 64 * KIB });
     await settle();
-    assert.equal(second.keeper.figures().packsRemoved, 2, 'pack-0, and pack-2 opened ahead at the close');
+    assert.equal(second.keeper.figures().packsRemoved, 2,
+        'pack-0, and pack-2 opened ahead at the close');
     assert.deepEqual(Object.keys(packFiles(disk.files)), ['pack-1', 'pack-3'],
         'the block\'s, and the one this run opened ahead');
     assert.equal(second.reader.look('texels0'), null);
@@ -1404,34 +1618,34 @@ function quotaDisk(quota){
 test('a disk that refuses for room makes it from the bodies used longest ago, not the newest',
     async()=>{
     // Packs of 32 KiB, room for two on the disk.
-    const disk = quotaDisk(64 * KIB);
-    const { reader, keeper, step } = await cacheOf({ disk, packBytes: 32 * KIB,
-        goneAfterMs: 1e6 });
-    for (let i = 0; i < 6; i++)
-    {
-        reader.put(`old${i}`, bodyOf(10 * KIB, i));
+        const disk = quotaDisk(64 * KIB);
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 32 * KIB,
+            goneAfterMs: 1e6 });
+        for (let i = 0; i < 6; i++)
+        {
+            reader.put(`old${i}`, bodyOf(10 * KIB, i));
+            step(100);
+            await settle();
+        }
+        assert.equal(keeper.figures().cold, 6, 'two packs of three');
+        step(5000);
+        reader.put('new0', bodyOf(10 * KIB, 10));
         step(100);
+        assert.ok(keeper.figures().diskFailures > 0, 'the disk refused it');
+        keeper.save();
         await settle();
-    }
-    assert.equal(keeper.figures().cold, 6, 'two packs of three');
-    step(5000);
-    reader.put('new0', bodyOf(10 * KIB, 10));
-    step(100);
-    assert.ok(keeper.figures().diskFailures > 0, 'the disk refused it');
-    keeper.save();
-    await settle();
-    assert.equal(keeper.figures().evicted, 3, 'the pack used longest ago emptied');
-    assert.equal(keeper.figures().packsRemoved, 1);
-    for (let i = 1; i <= 3; i++)
-    {
-        reader.put(`new${i}`, bodyOf(10 * KIB, 10 + i));
-        step(100);
-        await settle();
-        assert.equal(reader.look(`new${i}`), 'cold', `new${i} on the disk`);
-    }
-    assert.deepEqual([0, 1, 2].map(i=>reader.look(`old${i}`)), [null, null, null]);
-    assert.deepEqual([3, 4, 5].map(i=>reader.look(`old${i}`)), ['cold', 'cold', 'cold']);
-});
+        assert.equal(keeper.figures().evicted, 3, 'the pack used longest ago emptied');
+        assert.equal(keeper.figures().packsRemoved, 1);
+        for (let i = 1; i <= 3; i++)
+        {
+            reader.put(`new${i}`, bodyOf(10 * KIB, 10 + i));
+            step(100);
+            await settle();
+            assert.equal(reader.look(`new${i}`), 'cold', `new${i} on the disk`);
+        }
+        assert.deepEqual([0, 1, 2].map(i=>reader.look(`old${i}`)), [null, null, null]);
+        assert.deepEqual([3, 4, 5].map(i=>reader.look(`old${i}`)), ['cold', 'cold', 'cold']);
+    });
 
 test('a pack an only copy moved out of stays while either index file names it there, so a torn'
     + ' save still finds the copy', async()=>{
@@ -1454,7 +1668,7 @@ test('a pack an only copy moved out of stays while either index file names it th
         },
     };
     const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB });
-    reader.put('only', bodyOf(10 * KIB, 1), { onlyCopy: true });
+    reader.put('only', bodyOf(10 * KIB, 1), F_ONLY_COPY);
     for (let i = 0; i < 5; i++)
     {
         reader.put(`a${i}`, bodyOf(10 * KIB, 2 + i));
@@ -1496,40 +1710,40 @@ test('a pack an only copy moved out of stays while either index file names it th
 
 test('a save with nothing changed writes nothing, and one after a change writes the change',
     async()=>{
-    const disk = memoryDisk();
-    const { reader, keeper, step } = await cacheOf({ disk, budget: 4 << 20,
-        segmentBytes: 1 << 20 });
-    for (let i = 0; i < 1000; i++)
-    {
-        reader.put(`bundles/demo/blocks/${i}`, bodyOf(64, i));
-    }
-    step(100);
-    keeper.save();
-    keeper.save();
-    const { saved, savedBytes, wholeSaves } = keeper.figures();
-    assert.equal(wholeSaves, 2, 'a base into each file as the keeper opens');
-    assert.equal(keeper.save(), true);
-    assert.equal(keeper.figures().saved, saved, 'nothing written');
-    assert.equal(keeper.figures().savedBytes, savedBytes);
-    reader.put('bundles/demo/blocks/new', bodyOf(64, 1));
-    step(100);
-    keeper.save();
-    const delta = keeper.figures().savedBytes - savedBytes;
-    assert.equal(keeper.figures().wholeSaves, 2, 'a delta');
-    assert.ok(delta < 200, `${delta} bytes for one body, the base ${savedBytes / 2}`);
-});
+        const disk = memoryDisk();
+        const { reader, keeper, step } = await cacheOf({ disk, budget: 4 << 20,
+            segmentBytes: 1 << 20 });
+        for (let i = 0; i < 1000; i++)
+        {
+            reader.put(`bundles/demo/blocks/${i}`, bodyOf(64, i));
+        }
+        step(100);
+        keeper.save();
+        keeper.save();
+        const { saved, savedBytes, wholeSaves } = keeper.figures();
+        assert.equal(wholeSaves, 2, 'a base into each file as the keeper opens');
+        assert.equal(keeper.save(), true);
+        assert.equal(keeper.figures().saved, saved, 'nothing written');
+        assert.equal(keeper.figures().savedBytes, savedBytes);
+        reader.put('bundles/demo/blocks/new', bodyOf(64, 1));
+        step(100);
+        keeper.save();
+        const delta = keeper.figures().savedBytes - savedBytes;
+        assert.equal(keeper.figures().wholeSaves, 2, 'a delta');
+        assert.ok(delta < 200, `${delta} bytes for one body, the base ${savedBytes / 2}`);
+    });
 
 test('what a saved index names is read without a keeper as a keeper opening it reads it, a torn '
     + 'newest one leaving the one before', async()=>{
-    const { INDEX_FILES, packFile, readSaved } = await import('./keeper.js');
+    const { packFile } = await import('./keeper.js');
     const disk = memoryDisk();
     const { reader, keeper, step } = await cacheOf({ disk });
     for (let i = 0; i < 6; i++)
     {
         reader.put(`n${i}`, bodyOf(20 * KIB, i));
     }
-    reader.put('only', bodyOf(5000, 9), { onlyCopy: true });
-    reader.put('run', bodyOf(5000, 10), { onlyCopy: true, disk: 'run' });
+    reader.put('only', bodyOf(5000, 9), F_ONLY_COPY);
+    reader.put('run', bodyOf(5000, 10), reserveFlags({ onlyCopy: true, disk: 'run' }));
     step(100);
     assert.equal(keeper.save(), true);
     /** @returns {(Uint8Array | null)[]} */
@@ -1541,7 +1755,8 @@ test('what a saved index names is read without a keeper as a keeper opening it r
     for (const [name, body] of saved.bodies)
     {
         const pack = /** @type {Uint8Array} */ (disk.files.get(packFile(body.pack)));
-        const expected = name === 'only' ? bodyOf(5000, 9) : bodyOf(20 * KIB, Number(name.slice(1)));
+        const expected = name === 'only' ? bodyOf(5000, 9) : bodyOf(20 * KIB,
+            Number(name.slice(1)));
         assert.deepEqual(pack.subarray(body.offset, body.offset + body.length), expected, name);
     }
     // The next save: a body more, then its delta cut short.
@@ -1573,19 +1788,19 @@ async function nextRunReads(files, names, options = {}){
     return out;
 }
 
-test('a save whose index the disk took but did not flush spends its generation: the save after it'
-    + ' is the newer one', async()=>{
+test('a save whose index the disk took but did not flush spends its generation: the save'
+    + ' after it is the newer one', async()=>{
     const disk = crashDisk();
     const { reader, keeper } = await cacheOf({ disk });
-    reader.put('a', bodyOf(5000, 1), { onlyCopy: true });
+    reader.put('a', bodyOf(5000, 1), F_ONLY_COPY);
     assert.equal(keeper.save(), true);
     assert.equal(keeper.save(), true, 'a base into each file');
-    reader.put('b', bodyOf(5000, 2), { onlyCopy: true });
+    reader.put('b', bodyOf(5000, 2), F_ONLY_COPY);
     // A delta written whole, its flush refused: the bytes are on the disk all the same.
     disk.failing.flush.add('index-a').add('index-b');
     assert.equal(keeper.save(), false);
     disk.failing.flush.clear();
-    reader.put('c', bodyOf(5000, 3), { onlyCopy: true });
+    reader.put('c', bodyOf(5000, 3), F_ONLY_COPY);
     assert.equal(keeper.close(), true);
     assert.deepEqual(await nextRunReads(disk.current(), ['a', 'b', 'c']),
         [[...bodyOf(5000, 1)], [...bodyOf(5000, 2)], [...bodyOf(5000, 3)]]);
@@ -1595,7 +1810,7 @@ test('a pack compacted moves a hot body as it moves a cold one: an only copy rea
     + ' named where it went, though the disk refuses to write it after', async()=>{
     const disk = crashDisk();
     const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB });
-    reader.put('only', bodyOf(10 * KIB, 1), { onlyCopy: true });
+    reader.put('only', bodyOf(10 * KIB, 1), F_ONLY_COPY);
     for (let i = 0; i < 5; i++)
     {
         reader.put(`a${i}`, bodyOf(10 * KIB, 2 + i));
@@ -1607,7 +1822,8 @@ test('a pack compacted moves a hot body as it moves a cold one: an only copy rea
     reader.put('b', bodyOf(10 * KIB, 9));
     step(150);
     await settle();
-    assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(10 * KIB, 1)]);
+    assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(10 * KIB,
+        1)]);
     assert.equal(reader.look('only'), 'hot', 'read again: its copy in pack-0 still its own');
     for (let i = 0; i < 5; i++)
     {
@@ -1622,57 +1838,60 @@ test('a pack compacted moves a hot body as it moves a cold one: an only copy rea
         [[...bodyOf(10 * KIB, 1)], [...bodyOf(10 * KIB, 9)]]);
 });
 
-test('a close whose save fails brings back into memory the cold only copies no whole save names, and'
+test(
+    'a close whose save fails brings back into memory the cold only copies no whole save names, and'
     + ' a body for this run; one memory has no room for is counted', async()=>{
-    for (const fault of ['none', 'index', 'pack'])
-    {
+        for (const fault of ['none', 'index', 'pack'])
+        {
+            const disk = crashDisk();
+            const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
+            reader.put('first', bodyOf(12 * KIB, 1));
+            step(150);
+            await settle();
+            keeper.save();
+            keeper.save();
+            reader.put('only', bodyOf(12 * KIB, 2), F_ONLY_COPY);
+            reader.put('texels', bodyOf(2 * KIB, 3), reserveFlags({ onlyCopy: true, disk: 'run' }));
+            step(150);
+            await settle();
+            assert.deepEqual([reader.look('only'), reader.look('texels')], ['cold', 'cold'], fault);
+            if (fault === 'index')
+            {
+                disk.failing.write.add('index-a').add('index-b');
+            }
+            else if (fault === 'pack')
+            {
+            // A body the close's save writes there: a pack nothing was
+            // written to since its flush is not flushed again.
+                reader.put('late', bodyOf(KIB, 4));
+                disk.failing.flush.add('pack-0').add('pack-1');
+            }
+            assert.equal(keeper.close(), fault === 'none', fault);
+            assert.deepEqual(reader.with('texels', body=>[...body]), [...bodyOf(2 * KIB, 3)],
+                fault);
+            assert.equal(reader.look('first'), null, `${fault}: named, so the next run's`);
+            assert.equal(keeper.figures().lostAtClose, 0);
+            if (fault === 'none')
+            {
+                assert.equal(reader.look('only'), null, 'named, so the next run\'s');
+                continue;
+            }
+            assert.deepEqual(reader.with('only', body=>[...body]), [...bodyOf(12 * KIB, 2)], fault);
+            step(1000);
+            assert.equal(reader.look('only'), 'hot', `${fault}: memory's for good`);
+        }
+        // Memory full of only copies that stay: the one brought back has no room.
         const disk = crashDisk();
-        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
-        reader.put('first', bodyOf(12 * KIB, 1));
+        const { reader, keeper, step } = await cacheOf({ disk, budget: 64 * KIB });
+        reader.put('only', bodyOf(60 * KIB, 4), F_ONLY_COPY);
         step(150);
-        await settle();
-        keeper.save();
-        keeper.save();
-        reader.put('only', bodyOf(12 * KIB, 2), { onlyCopy: true });
-        reader.put('texels', bodyOf(2 * KIB, 3), { onlyCopy: true, disk: 'run' });
-        step(150);
-        await settle();
-        assert.deepEqual([reader.look('only'), reader.look('texels')], ['cold', 'cold'], fault);
-        if (fault === 'index')
-        {
-            disk.failing.write.add('index-a').add('index-b');
-        }
-        else if (fault === 'pack')
-        {
-            disk.failing.flush.add('pack-0');
-        }
-        assert.equal(keeper.close(), fault === 'none', fault);
-        assert.deepEqual(reader.with('texels', body=>[...body]), [...bodyOf(2 * KIB, 3)], fault);
-        assert.equal(reader.look('first'), null, `${fault}: named, so the next run's`);
-        assert.equal(keeper.figures().lostAtClose, 0);
-        if (fault === 'none')
-        {
-            assert.equal(reader.look('only'), null, 'named, so the next run\'s');
-            continue;
-        }
-        assert.deepEqual(reader.with('only', body=>[...body]), [...bodyOf(12 * KIB, 2)], fault);
-        step(1000);
-        assert.equal(reader.look('only'), 'hot', `${fault}: memory's for good`);
-    }
-    // Memory full of only copies that stay: the one brought back has no room.
-    const disk = crashDisk();
-    const { reader, keeper, step } = await cacheOf({ disk, budget: 128 * KIB });
-    reader.put('only', bodyOf(60 * KIB, 4), { onlyCopy: true });
-    step(150);
-    for (const name of ['h1', 'h2'])
-    {
-        assert.equal(reader.put(name, bodyOf(60 * KIB, 5), { onlyCopy: true, disk: 'never' }), true);
-    }
-    disk.failing.write.add('index-a').add('index-b');
-    assert.equal(keeper.close(), false);
-    assert.equal(reader.look('only'), null);
-    assert.equal(keeper.figures().lostAtClose, 1);
-});
+        // Its own segment: the budget's room for one such.
+        assert.equal(reader.put('h1', bodyOf(60 * KIB, 5), F_ONLY_COPY | F_NO_DISK), true);
+        disk.failing.write.add('index-a').add('index-b');
+        assert.equal(keeper.close(), false);
+        assert.equal(reader.look('only'), null);
+        assert.equal(keeper.figures().lostAtClose, 1);
+    });
 
 test('a full disk makes room from the oldest pack it can empty: not one an only copy holds, whose'
     + ' bodies would go for nothing', async()=>{
@@ -1684,7 +1903,7 @@ test('a full disk makes room from the oldest pack it can empty: not one an only 
         const round = async(names, onlyCopy = false)=>{
             for (const name of names)
             {
-                reader.put(name, bodyOf(4000, name.charCodeAt(1)), { onlyCopy });
+                reader.put(name, bodyOf(4000, name.charCodeAt(1)), reserveFlags({ onlyCopy }));
             }
             step(100);
             keeper.save();
@@ -1708,12 +1927,15 @@ test('a full disk makes room from the oldest pack it can empty: not one an only 
         {
             await round([`o${i}`], true);
         }
-        assert.deepEqual([0, 1, 2, 3].map(i=>reader.look(`o${i}`)), ['cold', 'cold', 'cold', 'cold'],
-            `${order}: the only copies written after made room`);
-        assert.deepEqual(['d0', 'd1', 'd2', 'd3'].map(name=>reader.look(name)), [null, null, null, null],
-            `${order}: the oldest pack that could be emptied`);
-        assert.deepEqual([...first, 'X0'].map(name=>reader.look(name)), ['cold', 'cold', 'cold', 'cold'],
-            `${order}: the pack of the only copy kept whole`);
+        assert.deepEqual([0, 1, 2, 3].map(i=>reader.look(`o${i}`)), ['cold', 'cold', 'cold',
+            'cold'],
+        `${order}: the only copies written after made room`);
+        assert.deepEqual(['d0', 'd1', 'd2', 'd3'].map(name=>reader.look(name)), [null, null, null,
+            null],
+        `${order}: the oldest pack that could be emptied`);
+        assert.deepEqual([...first, 'X0'].map(name=>reader.look(name)), ['cold', 'cold', 'cold',
+            'cold'],
+        `${order}: the pack of the only copy kept whole`);
         assert.deepEqual(reader.with('X0', body=>[...body], { wait: true }),
             [...bodyOf(4000, '0'.charCodeAt(0))]);
         assert.equal(keeper.figures().evicted, 4, order);
@@ -1728,9 +1950,10 @@ test('compaction passes over a pack it has emptied that an index still names an 
     for (const onlyCopy of [true, false])
     {
         const disk = memoryDisk();
-        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 32 * KIB, budget: 512 * KIB,
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 32 * KIB,
+            budget: 512 * KIB,
             goneAfterMs: 1e9 });
-        reader.put('only', bodyOf(30 * KIB, 1), { onlyCopy });
+        reader.put('only', bodyOf(30 * KIB, 1), reserveFlags({ onlyCopy }));
         step(150);
         await settle();
         for (let p = 0; p < 4; p++)
@@ -1815,8 +2038,9 @@ async function packLetGo(disk){
 }
 
 test('a pack is listed until its file is gone: a crash before the removal a save started, a removal'
-    + ' the disk failed, a cut not flushed, a pack opening during a save leave no file no index lists',
-    async()=>{
+    + ' the disk failed, a cut not flushed, a pack opening during a save'
+        + ' leave no file no index lists',
+async()=>{
     /**
      * Every pack file on the disk is listed, and so it is after a run over it.
      *
@@ -1824,7 +2048,8 @@ test('a pack is listed until its file is gone: a crash before the removal a save
      */
     const noneLeft = async(files, what)=>{
         const { files: on, listed } = packsOf(files);
-        assert.deepEqual(on.filter(file=>!listed.includes(file)), [], `${what}: on the disk, not listed`);
+        assert.deepEqual(on.filter(file=>!listed.includes(file)), [],
+            `${what}: on the disk, not listed`);
         const disk = crashDisk(files);
         const run = await cacheOf({ disk, packBytes: 64 * KIB });
         await settle();
@@ -1910,10 +2135,11 @@ function baseOf(generation, nextPack, packs, entries){
 }
 
 test('pack numbers are given from past the highest either index file names, not from the count the'
-    + ' run before reached: a disk whose count reached what a run reads still takes bodies', async()=>{
+    + ' run before reached: a disk whose count reached what a run reads still takes bodies',
+async()=>{
     const full = crashDisk(new Map([['index-a', baseOf(5, 1 << 20, [], [])]]));
     const run = await cacheOf({ disk: full });
-    run.reader.put('only', bodyOf(4000, 1), { onlyCopy: true });
+    run.reader.put('only', bodyOf(4000, 1), F_ONLY_COPY);
     run.reader.put('block', bodyOf(4000, 2));
     run.step(150);
     await settle();
@@ -1929,33 +2155,111 @@ test('pack numbers are given from past the highest either index file names, not 
     ]));
     const later = await cacheOf({ disk });
     assert.deepEqual(later.reader.with('y', body=>[...body], { wait: true }), [...bodyOf(100, 4)]);
-    assert.deepEqual(packsOf(disk.current()).files, ['pack-2', 'pack-7', 'pack-8'], 'pack-8 opened ahead');
+    assert.deepEqual(packsOf(disk.current()).files, ['pack-2', 'pack-7', 'pack-8'],
+        'pack-8 opened ahead');
     later.keeper.close();
 
-    // A file a crash left before any index listed it: its number given again, what it held cut.
+    // A file a crash left before any index listed it, on a disk that cannot
+    // say what it holds: its number given again, what it held cut.
     const left = crashDisk(new Map([['pack-0', bodyOf(50 * KIB, 5)]]));
-    const again = await cacheOf({ disk: left });
+    const again = await cacheOf({ disk: { ...left, names: undefined } });
     again.reader.put('a', bodyOf(4000, 6));
     again.step(150);
     again.keeper.close();
     assert.equal(left.current().get('pack-0')?.length, 4000);
 });
 
-test('readSaved trusts no more than a keeper opening the index: an entry of 0.9.0 at a negative offset'
+test('a pack file no index names is let go of as the keeper opens, where the disk says what it'
+    + ' holds: removed, or cut where it cannot be removed, and its number not given again',
+async()=>{
+    for (const remove of [true, false])
+    {
+        const left = crashDisk(new Map([['index-a', baseOf(3, 2, [1], [['x', 1, 100]])],
+            ['pack-1', bodyOf(100, 3)], ['pack-4', bodyOf(50 * KIB, 5)], ['pack-x', bodyOf(10,
+                1)]]),
+        { remove });
+        const run = await cacheOf({ disk: left });
+        await settle();
+        assert.equal(run.keeper.figures().strayPacks, 1);
+        assert.deepEqual(run.reader.with('x', body=>[...body], { wait: true }), [...bodyOf(100,
+            3)]);
+        assert.equal(left.current().get('pack-4')?.length, remove ? undefined : 0,
+            'its bytes gone');
+        assert.ok(left.current().has('pack-5'), 'the next pack opened past it');
+        assert.ok(left.current().has('pack-x'), 'a file of no pack\'s name is not the keeper\'s');
+        run.keeper.close();
+    }
+});
+
+test('readSaved trusts no more than a keeper opening the index: an entry of'
+    + ' 0.9.0 at a negative offset'
     + ' or of no bytes is not a body, and a chunk listing a pack twice is no index', ()=>{
-    const json = new TextEncoder().encode(JSON.stringify({ version: 1, generation: 3, packs: 1,
+    const index = new TextEncoder().encode(JSON.stringify({ version: 1, generation: 3, packs: 1,
         records: [['a', 0, 0, 10, 0], ['b', 0, -5, 10, 0], ['c', 0, 10, 0, 0]] }));
-    assert.deepEqual([...(readSaved([json, null])?.bodies.keys() ?? [])], ['a']);
+    assert.deepEqual([...(readSaved([index, null])?.bodies.keys() ?? [])], ['a']);
     assert.equal(readSaved([baseOf(1, 4, [2, 2], []), null]), null);
 });
 
-test('a save flushes each pack once, not once a body; where that flush fails, no body it wrote counts'
+test('a sweep or a save flushes the packs written since their last flush, not every pack',
+    async()=>{
+        const disk = crashDisk();
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
+        for (let i = 0; i < 4; i++)
+        {
+            reader.put(`n${i}`, bodyOf(12 * KIB, i));
+            step(150);
+            await settle();
+        }
+        assert.equal(keeper.figures().packs, 4);
+        const packFlushes = ()=>disk.flushes.filter(name=>name.startsWith('pack-')).length;
+        const before = packFlushes();
+        step(1);
+        step(1);
+        assert.ok(keeper.save());
+        assert.equal(packFlushes() - before, 0, 'nothing written: no pack flushed');
+        reader.put('n4', bodyOf(2 * KIB, 4));
+        step(150);
+        assert.equal(packFlushes() - before, 1, 'the one the cooled body went to');
+        step(1);
+        assert.equal(packFlushes() - before, 1);
+    });
+
+test('a sweep that cools many only copies flushes their pack once, and none leaves memory before'
+    + ' it; a flush that fails keeps them all hot', async()=>{
+    for (const failing of [false, true])
+    {
+        const disk = crashDisk();
+        const { reader, keeper, step } = await cacheOf({ disk });
+        await settle();
+        for (let i = 0; i < 5; i++)
+        {
+            reader.put(`only${i}`, bodyOf(2 * KIB, i), F_ONLY_COPY);
+        }
+        if (failing)
+        {
+            disk.failing.flush.add('pack-0');
+        }
+        const before = disk.flushes.length;
+        step(150);
+        // A flush that failed is tried again by the sweep's own, once.
+        assert.deepEqual(disk.flushes.slice(before), failing ? ['pack-0', 'pack-0'] : ['pack-0'],
+            'one flush for five');
+        for (let i = 0; i < 5; i++)
+        {
+            assert.equal(reader.look(`only${i}`), failing ? 'hot' : 'cold', `only${i}`);
+        }
+        assert.equal(keeper.figures().cooled, failing ? 0 : 5);
+    }
+});
+
+test('a save flushes each pack once, not once a body; where that flush'
+    + ' fails, no body it wrote counts'
     + ' as the disk\'s, so an only copy is written again before it leaves memory', async()=>{
     const disk = crashDisk();
     const { reader, keeper, step } = await cacheOf({ disk, budget: 1024 * KIB });
     for (let i = 0; i < 200; i++)
     {
-        reader.put(`only${i}`, bodyOf(64, i), { onlyCopy: true });
+        reader.put(`only${i}`, bodyOf(64, i), F_ONLY_COPY);
     }
     const before = disk.flushes.length;
     assert.equal(keeper.save(), true);
@@ -1963,7 +2267,7 @@ test('a save flushes each pack once, not once a body; where that flush fails, no
     assert.deepEqual(flushed, ['pack-0'], 'one pack, one flush');
 
     // The pack's flush fails and loses what the save wrote: the copy there is not the body's.
-    reader.put('lost', bodyOf(3000, 7), { onlyCopy: true });
+    reader.put('lost', bodyOf(3000, 7), F_ONLY_COPY);
     disk.failing.losing.add('pack-0');
     assert.equal(keeper.save(), false);
     disk.failing.losing.clear();
@@ -1974,41 +2278,43 @@ test('a save flushes each pack once, not once a body; where that flush fails, no
         [[...bodyOf(3000, 7)], [...bodyOf(64, 0)]]);
 });
 
-test('a pack compacted that reads short keeps its only copy cold and counts the failure; a body that'
+test(
+    'a pack compacted that reads short keeps its only copy cold and counts the failure; a body that'
     + ' can be made again there is gone', async()=>{
-    const base = crashDisk();
-    let short = false;
-    const disk = { remove: base.remove, async open(/** @type {string} */ name){
-        const file = await base.open(name);
-        return { ...file, read: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where)=>
-            (short && name === 'pack-0' ? file.read(view.subarray(0, view.length >> 1), where)
-                : file.read(view, where)) };
-    } };
-    const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB });
-    reader.put('block', bodyOf(5 * KIB, 1));
-    reader.put('only', bodyOf(5 * KIB, 2), { onlyCopy: true });
-    for (let i = 0; i < 5; i++)
-    {
-        reader.put(`a${i}`, bodyOf(10 * KIB, 3 + i));
-    }
-    step(150);
-    await settle();
-    reader.put('b', bodyOf(10 * KIB, 9));
-    step(150);
-    for (let i = 0; i < 5; i++)
-    {
-        reader.drop(`a${i}`);
-    }
-    short = true;
-    const failures = keeper.figures().diskFailures;
-    step(1);
-    assert.equal(reader.look('block'), null);
-    assert.equal(keeper.figures().lostOnDisk, 1);
-    assert.equal(reader.look('only'), 'cold');
-    assert.equal(keeper.figures().diskFailures, failures + 1);
-    short = false;
-    assert.deepEqual(reader.with('only', body=>[...body], { wait: true }), [...bodyOf(5 * KIB, 2)]);
-});
+        const base = crashDisk();
+        let short = false;
+        const disk = { remove: base.remove, async open(/** @type {string} */ name){
+            const file = await base.open(name);
+            return { ...file, read: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where)=>
+                (short && name === 'pack-0' ? file.read(view.subarray(0, view.length >> 1), where)
+                    : file.read(view, where)) };
+        } };
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB });
+        reader.put('block', bodyOf(5 * KIB, 1));
+        reader.put('only', bodyOf(5 * KIB, 2), F_ONLY_COPY);
+        for (let i = 0; i < 5; i++)
+        {
+            reader.put(`a${i}`, bodyOf(10 * KIB, 3 + i));
+        }
+        step(150);
+        await settle();
+        reader.put('b', bodyOf(10 * KIB, 9));
+        step(150);
+        for (let i = 0; i < 5; i++)
+        {
+            reader.drop(`a${i}`);
+        }
+        short = true;
+        const failures = keeper.figures().diskFailures;
+        step(1);
+        assert.equal(reader.look('block'), null);
+        assert.equal(keeper.figures().lostOnDisk, 1);
+        assert.equal(reader.look('only'), 'cold');
+        assert.equal(keeper.figures().diskFailures, failures + 1);
+        short = false;
+        assert.deepEqual(reader.with('only', body=>[...body], { wait: true }),
+            [...bodyOf(5 * KIB, 2)]);
+    });
 
 /**
  * A body that says whose it is: the name's hash, its version and length, the
@@ -2046,7 +2352,8 @@ function versionOf(name, body){
 }
 
 test('seeded runs crashed at random points, each change a flush had not reached kept or not, index'
-    + ' and pack flushes refused: the next run reads only bodies given under each name, and every only'
+    + ' and pack flushes refused: the next run reads only bodies given under'
+        + ' each name, and every only'
     + ' copy the last whole save held', { timeout: 600_000 }, async()=>{
     const options = { packBytes: 48 * KIB, budget: 192 * KIB, goneAfterMs: 1e9 };
     let crashes = 0;
@@ -2074,7 +2381,7 @@ test('seeded runs crashed at random points, each change a flush had not reached 
                 const onlyCopy = next() < 0.35;
                 const policy = next() < 0.12 ? 'run' : 'kept';
                 const body = taggedBody(name, ++version, 16 + Math.floor(next() * 9 * KIB));
-                if (cache.reader.put(name, body, { onlyCopy, disk: policy }))
+                if (cache.reader.put(name, body, reserveFlags({ onlyCopy, disk: policy })))
                 {
                     has.set(name, { version, onlyCopy: onlyCopy && policy === 'kept' });
                 }
@@ -2138,14 +2445,16 @@ test('seeded runs crashed at random points, each change a flush had not reached 
                 {
                     if (has.get(body)?.version === saved)
                     {
-                        assert.equal(run.reader.with(body, read=>versionOf(body, read), { wait: true }),
-                            saved, `${where}: the only copy ${body} the last whole save held`);
+                        assert.equal(run.reader.with(body, read=>versionOf(body, read),
+                            { wait: true }),
+                        saved, `${where}: the only copy ${body} the last whole save held`);
                         promisesKept++;
                     }
                 }
                 const { skippedEntries, lostOnDisk } = run.keeper.figures();
-                assert.deepEqual({ skippedEntries, lostOnDisk }, { skippedEntries: 0, lostOnDisk: 0 },
-                    `${where}: the index named bytes the disk did not keep`);
+                assert.deepEqual({ skippedEntries, lostOnDisk }, { skippedEntries: 0,
+                    lostOnDisk: 0 },
+                `${where}: the index named bytes the disk did not keep`);
                 run.keeper.close();
                 // The work goes on from the disk the crash left, as the next run would.
                 cache.keeper.close();
@@ -2154,7 +2463,8 @@ test('seeded runs crashed at random points, each change a flush had not reached 
                 cache = await cacheOf({ disk, ...options });
                 for (const [body] of [...has])
                 {
-                    const read = cache.reader.with(body, bytes=>versionOf(body, bytes), { wait: true });
+                    const read = cache.reader.with(body, bytes=>versionOf(body, bytes),
+                        { wait: true });
                     if (read === undefined || read === null)
                     {
                         has.delete(body);
@@ -2174,7 +2484,8 @@ test('seeded runs crashed at random points, each change a flush had not reached 
         cache.keeper.close();
         await settle();
     }
-    assert.ok(crashes > 30 && promisesKept > 20, `${crashes} crashes, ${promisesKept} only copies checked`);
+    assert.ok(crashes > 30 && promisesKept > 20,
+        `${crashes} crashes, ${promisesKept} only copies checked`);
 });
 
 test('a pack flush that fails may lose what the pack took since the flush before: a body there that'
@@ -2197,15 +2508,17 @@ test('a pack flush that fails may lose what the pack took since the flush before
         [[...bodyOf(3000, 1)], null, [...bodyOf(6000, 3)]]);
 });
 
-test('a body being raised whose copy a failed flush let go of while room was made goes, rather than'
-    + ' stay cold with no copy', async()=>{
+test('a body being raised whose copy a failed flush let go of while room was made goes, rather'
+    + ' than stay cold with no copy', async()=>{
     const disk = crashDisk();
+    // Room for one body of a segment of its own.
     const { reader, keeper } = await cacheOf({ disk, budget: 64 * KIB });
     reader.put('block', bodyOf(40 * KIB, 1));
     // Room for the only copy cools the block: written, not flushed yet.
-    reader.put('only', bodyOf(40 * KIB, 2), { onlyCopy: true });
+    reader.put('only', bodyOf(40 * KIB, 2), F_ONLY_COPY);
     assert.equal(reader.look('block'), 'cold');
-    // The block's raise cools the only copy for room, whose flush fails and loses the block's bytes.
+    // The block's raise cools the only copy for room, whose flush fails and
+    // loses the block's bytes.
     disk.failing.losing.add('pack-0');
     assert.equal(keeper.raise('block'), false);
     disk.failing.losing.clear();
@@ -2215,3 +2528,115 @@ test('a body being raised whose copy a failed flush let go of while room was mad
     assert.equal(reader.with('block', ()=>1, { wait: true }), undefined);
     assert.equal(keeper.figures().diskFailures, failures, 'nothing left to read from no pack');
 });
+
+test('an owner released while its writer commits and a reader enters leaves the body to that '
+    + 'reader, not taken back from under it', async()=>{
+    // release looks at a record's state once; a commit and a reader's entry
+    // between that look and the take-back must not free the body read.
+    const { keeper, reader } = await cacheOf();
+    const view = /** @type {Uint8Array} */ (reader.reserve('p/a', 4096));
+    view.fill(17);
+    const index = viewIndex(keeper.shared);
+    const id = index.find('p/a');
+    const load = Atomics.load;
+    let moved = false;
+    /** @type {any} */ (Atomics).load = (/** @type {any} */ array, /** @type {number} */ at)=>{
+        const value = load(array, at);
+        if (!moved && array.buffer === index.cover(id).buffer && at === index.at(id) + R_STATE)
+        {
+            moved = true;
+            /** @type {any} */ (Atomics).load = load;
+            assert.equal(reader.commit('p/a'), true);
+            assert.equal(index.enter(id), true, 'a reader in');
+        }
+        return value;
+    };
+    let left;
+    try
+    {
+        left = keeper.release('p/');
+    }
+    finally
+    {
+        /** @type {any} */ (Atomics).load = load;
+    }
+    assert.equal(moved, true);
+    assert.deepEqual(left, { bodies: 1, bytes: 4096, waiting: 1 }, 'waiting for its reader');
+    assert.equal(reader.put('q', new Uint8Array(4096).fill(42)), true);
+    assert.equal(view[0], 17, 'the body read is still its own');
+    index.leave(id);
+});
+
+test('a release takes back at once what a reservation let go of left, as a reserve would',
+    async()=>{
+        const { keeper, reader } = await cacheOf();
+        assert.ok(reader.reserve('p/a', 4096));
+        reader.abandon('p/a');
+        assert.equal(keeper.figures().placedBytes, 4096, 'let go of, its room not taken back yet');
+        keeper.release('p/');
+        assert.equal(keeper.figures().placedBytes, 0);
+    });
+
+test('a second close says what the first did, not a save that failed', async()=>{
+    // False at a second close read as "not saved" for a cache saved whole.
+    const whole = await cacheOf({ disk: memoryDisk() });
+    whole.reader.put('a', bodyOf(100, 1), F_ONLY_COPY);
+    assert.equal(whole.keeper.close(), true);
+    assert.equal(whole.keeper.close(), true, 'as the first');
+    const disk = crashDisk();
+    const failed = await cacheOf({ disk });
+    failed.reader.put('a', bodyOf(100, 1), F_ONLY_COPY);
+    disk.failing.write.add('index-a').add('index-b');
+    assert.equal(failed.keeper.close(), false);
+    assert.equal(failed.keeper.close(), false, 'as the first');
+});
+
+test('a sweep looks at a bounded part of the records and resumes after it: the'
+    + ' rest at the sweeps after',
+async()=>{
+    // 20000 bodies of 16 bytes: more records than one sweep looks at, and
+    // far fewer bytes than the 4 MiB a cooling pass cools, so only the
+    // scan's own bound can stop the first sweep.
+    const { reader, keeper, step } = await cacheOf({ disk: memoryDisk(), budget: 16 * KIB * KIB,
+        segmentBytes: KIB * KIB, coldAfterMs: 100, goneAfterMs: 1e9 });
+    const count = 20000;
+    for (let n = 0; n < count; n++)
+    {
+        assert.equal(reader.put(`b/${n}`, bodyOf(16, n)), true);
+    }
+    step(200);
+    const once = keeper.figures();
+    assert.ok(once.cold > 0, 'the sweep cooled some');
+    assert.ok(once.cold < count, `${once.cold} of ${count}: the scan is a bounded part`);
+    assert.ok(once.sweepRecords < count, `${once.sweepRecords} records looked at`);
+    for (let sweeps = 0; sweeps < 4 && keeper.figures().cold < count; sweeps++)
+    {
+        step(200);
+    }
+    assert.equal(keeper.figures().cold, count, 'the rest at the sweeps after');
+});
+
+test('the let-go bits grow with the records, a byte for eight, not the most records from the start',
+    async()=>{
+        const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 1 << 20,
+            announce: ()=>{} });
+        const reader = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
+            keeper: { reserve: keeper.reserve, raise: (name, options)=>keeper.raise(name, options),
+                raiseLater: ()=>{}, drop: ()=>{} } });
+        try
+        {
+            assert.equal(keeper.shared.letGo.byteLength, 128,
+                'a fresh keeper: 1024 records\' bits');
+            for (let n = 0; n < 5000; n++)
+            {
+                assert.equal(reader.put(`n/${n}`, Uint8Array.of(n & 255)), true);
+            }
+            const bits = keeper.shared.letGo.byteLength;
+            assert.ok(bits * 8 >= keeper.figures().records && bits < 128 * 1024,
+                `${bits} bytes of bits for ${keeper.figures().records} records`);
+        }
+        finally
+        {
+            keeper.close();
+        }
+    });

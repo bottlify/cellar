@@ -172,7 +172,8 @@ function grown(view, length){
  * @returns {JournalMemory}
  */
 export function createJournalMemory({ records = 4096, bytes = 1 << 20, first = 0,
-    shared = typeof SharedArrayBuffer === 'function' } = {}){
+    shared = typeof SharedArrayBuffer === 'function' } = {})
+{
     if (!Number.isInteger(records) || records < 1 || records > 1 << 24)
     {
         throw new RangeError(`journal: ${records} records`);
@@ -256,7 +257,8 @@ class Journal {
             throw new Error('journal: the memory is not a journal of this layout');
         }
         this.#words = words;
-        this.#ownWord = typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer
+        this.#ownWord = typeof SharedArrayBuffer === 'function'
+            && buffer instanceof SharedArrayBuffer
             ? new Int32Array(new SharedArrayBuffer(4)) : null;
         /** Records a reader can still find by sequence. */
         this.records = words[RECORDS];
