@@ -2,8 +2,8 @@ name: ci
 
 # Automatic checks on a push to main. A manual run may check any branch,
 # dev included, from the Actions tab; a release with the built files and a
-# publish to npm happen only from a push to main, and only for a version no
-# release or npm has yet.
+# version staged on npm happen only from a push to main, and only for a version
+# no release or npm has yet.
 on:
   push:
     branches: [main]
@@ -103,10 +103,11 @@ jobs:
             fi
           done
 
-  # Only once every check above passed on main: npm's trusted publisher for
-  # this workflow (OIDC, no token kept here), with provenance. A version npm
-  # has already is left as it is: a version is published once, and a rerun
-  # publishes nothing.
+  # Only once every check above passed on main, the version is staged on npm
+  # by its trusted publisher for this workflow (OIDC, no token kept here),
+  # with provenance: the publisher may stage, not publish, so a maintainer
+  # makes it public with 2FA (npm stage list, npm stage approve <id>). A
+  # version npm has already, or one staged already, is left as it is.
   publish:
     needs: check-and-build
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -120,14 +121,24 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      # Trusted publishing takes npm 11.5.1 or later.
-      - run: npm install -g npm@^11.5.1
+      # Staged publishing takes npm 11.21.0 or later.
+      - run: npm install -g npm@^11.21.0
       - run: npm ci
-      - name: Publish the version if npm does not have it
+      - name: Stage the version if npm does not have it
         run: |
           version="$(node -p "require('./package.json').version")"
           if npm view "@bottlify/cellar@$version" version --registry https://registry.npmjs.org | grep -qx "$version"; then
             echo "$version is on npm already"
             exit 0
           fi
-          npm publish
+          # A short-lived OIDC token may not list what is staged; a version
+          # staged already is refused as a conflict, and that is no failure.
+          # The default shell has no pipefail: without it tee's status decides.
+          set -o pipefail
+          if npm stage publish 2>&1 | tee stage.log; then
+            echo "$version staged: approve it with npm stage approve, 2FA"
+          elif grep -qE 'E409|409 Conflict|already exists' stage.log; then
+            echo "$version is staged already, waiting for approval"
+          else
+            exit 1
+          fi
