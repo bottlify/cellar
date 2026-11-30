@@ -12,6 +12,7 @@
 import { openKeeper } from './keeper.js';
 import { createReader } from './reader.js';
 import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT } from './shared.js';
+import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
 
 const KIB = 1024;
 
@@ -47,10 +48,19 @@ export async function controlOf(options = {}, work = ()=>{}){
     return cache.keeper.figures().account.kinds.control.bytes;
 }
 
+/**
+ * A keeper as a test opens it: over a host's memory where the run is
+ * (`OVER_HOST_MEMORY`) and the test gives none.
+ *
+ * @param {import('./keeper.js').KeeperOptions} options
+ */
+export const openTestKeeper = options=>openKeeper(OVER_HOST_MEMORY && options.memory === undefined
+    ? { ...options, memory: hostMemory() } : options);
+
 /** @param {Partial<import('./keeper.js').KeeperOptions>} [options] */
 export async function cacheOf(options = {}){
     let clock = 0;
-    const keeper = await openKeeper({
+    const keeper = await openTestKeeper({
         budget: 256 * KIB, segmentBytes: 64 * KIB, coldAfterMs: 100, goneAfterMs: 1000,
         releaseAfterMs: 50, now: ()=>clock,
         ...options,

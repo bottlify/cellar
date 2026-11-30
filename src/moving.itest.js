@@ -18,7 +18,7 @@ import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';
 import { answerKeeper, serveKeeperChannel } from './remote.js';
 import { memoryDisk } from './disk.fixture.js';
-import { openKeeper } from './keeper.js';
+import { openTestKeeper } from './cache.fixture.js';
 import { createReader } from './reader.js';
 import { F_ONLY_COPY } from './shared.js';
 
@@ -52,7 +52,7 @@ test('a thread waiting on a body the keeper is moving to the disk reads it once 
             },
         };
         let clock = 0;
-        const keeper = await openKeeper({ budget: 1024 * 1024, segmentBytes: 64 * 1024, disk,
+        const keeper = await openTestKeeper({ budget: 1024 * 1024, segmentBytes: 64 * 1024, disk,
             coldAfterMs: 10, goneAfterMs: 1e9, releaseAfterMs: 1e9, now: ()=>clock });
         // The first pack opens behind a promise.
         await new Promise(resolve=>setTimeout(resolve, 0));

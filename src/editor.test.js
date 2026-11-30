@@ -20,8 +20,9 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import {
     createAccountMemory, createJournalMemory, createReader, createRingMemory, createTableMemory,
-    memoryBytes, openAccount, openJournal, openKeeper, openRing, openTable, reserveFlags,
+    memoryBytes, openAccount, openJournal, openRing, openTable, reserveFlags,
 } from './index.js';
+import { openTestKeeper } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 
 const MIB = 1 << 20;
@@ -107,7 +108,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
         kinds: { frames: CACHE, queues: 2 * MIB, control: Infinity } });
         /** @type {any[]} */
     const readers = [];
-    const keeper = await openKeeper({ account, kind: 'frames', segmentBytes: MIB,
+    const keeper = await openTestKeeper({ account, kind: 'frames', segmentBytes: MIB,
         disk: memoryDisk(), coldAfterMs: 100, goneAfterMs: 1e9, releaseAfterMs: 1e9,
         now: ()=>clock });
     const calls = {

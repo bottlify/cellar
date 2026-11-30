@@ -56,6 +56,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run test:integration
+      - run: npm run test:memory
       - run: npm run lint
       - run: npm run test:text
       - run: npm run build

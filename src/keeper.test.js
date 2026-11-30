@@ -8,10 +8,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
-import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
+import { INDEX_FILES, readSaved } from './keeper.js';
 import { createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
-import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
+import { bodyOf, cacheOf, openTestKeeper, placeOf } from './cache.fixture.js';
+import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
 import { BASE, chunkWriter, readIndexFile } from './index-file.js';
 import {
     COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, H_TABLE_GENERATION,
@@ -547,7 +548,7 @@ test('close lets go of the pack still opening', async()=>{
                 } };
         },
     };
-    const keeper = await openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
     keeper.close();
     later.forEach(go=>go());
     await new Promise(resolve=>setTimeout(resolve, 0));
@@ -611,7 +612,7 @@ test('an idle span past half the keeper\'s 32-bit clock is refused', async()=>{
     for (const options of [{ coldAfterMs: 2 ** 31 }, { goneAfterMs: 30 * 24 * 3600_000 },
         { releaseAfterMs: NaN }, { coldAfterMs: -1 }, { packBytes: 2 ** 31 }])
     {
-        await assert.rejects(openKeeper({ budget: 256 * KIB, ...options }), RangeError);
+        await assert.rejects(openTestKeeper({ budget: 256 * KIB, ...options }), RangeError);
     }
 });
 
@@ -668,7 +669,7 @@ test('a pack still opening at close whose close throws is counted, not left a re
                     } };
             },
         };
-        const keeper = await openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
+        const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
         keeper.close();
         later.forEach(go=>go());
         await new Promise(resolve=>setTimeout(resolve, 10));
@@ -770,7 +771,7 @@ test('an index file the disk fails to read, or reads short, keeps the keeper fro
                             opened.read(view.subarray(1), where) };
                 } };
             }
-            await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+            await assert.rejects(openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
                 disk: failing }),
             new RegExp(`failed to read ${name}`), `${name} ${fault}`);
             await settle();
@@ -784,7 +785,7 @@ test('an index file the disk fails to read, or reads short, keeps the keeper fro
 test('a segment past 1 GiB, or not a power of two, is refused when the keeper opens', async()=>{
     for (const segmentBytes of [2 ** 31, 3 * UNIT, UNIT + 0.5, UNIT / 2])
     {
-        await assert.rejects(openKeeper({ budget: 1, segmentBytes }), RangeError);
+        await assert.rejects(openTestKeeper({ budget: 1, segmentBytes }), RangeError);
     }
 });
 
@@ -792,7 +793,7 @@ test('a budget that is not a number of bytes, and a body of a fraction of a byte
     async()=>{
         for (const budget of [NaN, -1, Infinity, /** @type {any} */ ('1')])
         {
-            await assert.rejects(openKeeper({ budget }), RangeError);
+            await assert.rejects(openTestKeeper({ budget }), RangeError);
         }
         const { keeper, reader } = await cacheOf();
         assert.throws(()=>placeOf(keeper, 'a', 100.5), RangeError);
@@ -822,7 +823,7 @@ test('a disk that fails to open a file as the keeper opens has every file it ope
                     } };
             },
         };
-        await assert.rejects(openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+        await assert.rejects(openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
             disk: failing }),
         /no such file/);
         assert.deepEqual([...open], []);
@@ -835,7 +836,7 @@ test('ready settles once the pack opened ahead is open: true where bodies can go
     const later = [];
     const slow = { ...memory, open: (/** @type {string} */ name)=>(name.startsWith('pack-')
         ? new Promise(resolve=>later.push(()=>resolve(memory.open(name)))) : memory.open(name)) };
-    const keeper = await openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk: slow,
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk: slow,
         coldAfterMs: 0, now: ()=>0 });
     let settled = false;
     const ready = keeper.ready().then(answer=>{
@@ -846,11 +847,11 @@ test('ready settles once the pack opened ahead is open: true where bodies can go
     assert.equal(settled, false, 'the pack still opening');
     later.forEach(open=>open());
     assert.equal(await ready, true);
-    assert.equal(await (await openKeeper({ budget: 256 * KIB, disk: null })).ready(), false,
+    assert.equal(await (await openTestKeeper({ budget: 256 * KIB, disk: null })).ready(), false,
         'no disk');
     const failing = crashDisk();
     failing.failing.open.add('pack-0');
-    const refused = await openKeeper({ budget: 256 * KIB, disk: failing });
+    const refused = await openTestKeeper({ budget: 256 * KIB, disk: failing });
     assert.equal(await refused.ready(), false, 'the pack refused');
     assert.ok(refused.figures().diskFailures > 0);
     keeper.close();
@@ -876,7 +877,7 @@ test('a keeper closed twice, a pack opening between, lets go of each file once',
                 } };
         },
     };
-    const keeper = await openKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
     // The pack's opening under way, held.
     while (later.length === 0)
     {
@@ -2530,7 +2531,7 @@ async()=>{
 
 test('records and their let-go bits are taken a chunk at a time, never the most from the start',
     async()=>{
-        const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 1 << 20 });
+        const keeper = await openTestKeeper({ budget: 16 << 20, segmentBytes: 1 << 20 });
         const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
             raise: name=>keeper.raise(name),
             raiseLater: ()=>{}, drop: ()=>{} } });
@@ -2646,4 +2647,18 @@ test('a keeper and its reader over a given memory make no buffer of their own: e
     {
         globalThis.SharedArrayBuffer = Real;
     }
+});
+
+test('a run over a host\'s memory opens every keeper of a test over one: nothing of the keeper in'
+    + ' the host\'s first range, and a range given back twice refused', async()=>{
+    const { keeper, reader } = await cacheOf();
+    reader.put('a', bodyOf(5000, 1));
+    // The arena places the keeper's account first; a host keeps its range.
+    const first = new Int32Array(keeper.shared.memory.buffer, 0, 3 * 1024);
+    assert.equal(first.every(word=>word === 0), OVER_HOST_MEMORY);
+    const host = hostMemory();
+    const at = host.take(8192);
+    assert.ok(at >= 3 * 4096);
+    host.give(at, 8192);
+    assert.throws(()=>host.give(at, 8192), RangeError);
 });

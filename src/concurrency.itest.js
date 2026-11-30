@@ -23,7 +23,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';
 import { answerKeeper, serveKeeperChannel } from './remote.js';
-import { openKeeper } from './keeper.js';
+import { openTestKeeper } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { H_TABLE_GENERATION, viewIndex } from './shared.js';
 
@@ -49,7 +49,7 @@ const UNIQUE = 800;
 async function gate(options){
     /** @type {Worker[]} */
     const workers = [];
-    const keeper = await openKeeper({
+    const keeper = await openTestKeeper({
         budget: 512 * KIB, disk: memoryDisk(), ...options,
     });
     await new Promise(resolve=>setTimeout(resolve, 0));
