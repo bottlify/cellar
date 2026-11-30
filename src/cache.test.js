@@ -971,7 +971,7 @@ test('a body put to stay when idle stays hot past coldAfterMs, and leaves for ro
         }
         assert.equal(reader.look('stays'), null, 'the least recently used, it left for room');
         assert.throws(()=>reserveFlags({ idle: /** @type {any} */ ('maybe') }), RangeError);
-        for (const flags of [1 << 7, F_THIS_RUN | F_NO_DISK, 0.5])
+        for (const flags of [1 << 8, F_THIS_RUN | F_NO_DISK, 0.5])
         {
             assert.throws(()=>placeOf(keeper, 'x', UNIT, flags), RangeError, `flags ${flags}`);
             assert.throws(()=>reader.put('x', bodyOf(8, 1), flags), RangeError, `flags ${flags}`);

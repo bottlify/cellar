@@ -2640,3 +2640,37 @@ test('the let-go bits grow with the records, a byte for eight, not the most reco
             keeper.close();
         }
     });
+
+test('a fixed body lies in fixed memory however large, up to a segment; one larger is refused',
+    async()=>{
+        // A host API declared without resizable buffers (VideoFrame.copyTo,
+        // GPUQueue.writeTexture, an OPFS handle) refuses a view of a growable
+        // one: a body past a quarter of a segment went to a growable own
+        // segment, and a fixed one may not.
+        const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+        const fixed = reserveFlags({ fixed: true });
+        const growable = (/** @type {ArrayBufferLike} */ buffer)=>/** @type {any} */ (buffer)
+            .growable === true;
+        assert.equal(reader.put('plain', bodyOf(40 * KIB, 1)), true);
+        assert.equal(reader.with('plain', body=>growable(body.buffer)), true,
+            'past a quarter, an own segment, growable');
+        assert.equal(reader.put('frame', bodyOf(40 * KIB, 2), fixed), true);
+        assert.equal(reader.with('frame', body=>growable(body.buffer)), false,
+            'fixed: a shared segment');
+        assert.deepEqual(reader.with('frame', body=>Array.from(body)),
+            Array.from(bodyOf(40 * KIB, 2)));
+        assert.equal(reader.put('whole', bodyOf(64 * KIB, 3), fixed), true, 'a whole segment');
+        assert.equal(reader.with('whole', body=>growable(body.buffer)), false);
+        const before = keeper.figures().refusedLarge;
+        assert.equal(reader.put('past', bodyOf(64 * KIB + 1, 4), fixed), false);
+        assert.equal(keeper.figures().refusedLarge, before + 1,
+            'refused as too large for fixed memory');
+        // Cooled and raised again in the same run, it comes back fixed.
+        for (let i = 0; i < 12; i++)
+        {
+            reader.put(`n${i}`, bodyOf(32 * KIB, i));
+        }
+        assert.equal(reader.look('frame'), 'cold');
+        assert.deepEqual(reader.with('frame', body=>[growable(body.buffer), body.length],
+            { wait: true }), [false, 40 * KIB]);
+    });

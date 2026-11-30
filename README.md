@@ -84,16 +84,16 @@ A worker may also use `client.ask()` to block for an answer, or `server.serveAsy
 
 ## Performance
 
-Selected round-trip and memory measurements (Node.js 22, 4-core x86 VM, median of three runs; measured on Cellar 0.5.9):
+Selected round-trip and memory measurements (Cellar 1.1.1, Node.js 22, 4-core x86 VM, median of three runs):
 
 | Work | postMessage | Cellar |
 | --- | ---: | ---: |
-| Small RPC | 38 µs | 2.2 µs |
-| Idle event round trip | 38 µs | 1.5 µs |
-| Sum 8 MiB of samples | 5.8 ms | 1.3 ms |
-| Peak RSS, 8 MiB samples | 133 MiB | 77 MiB |
+| Small RPC | 37.6 µs | 2.0 µs |
+| Idle event round trip | 44 µs | 2.0 µs |
+| Sum 8 MiB of samples | 6.3 ms | 1.1 ms |
+| Peak RSS, 8 MiB samples | 137 MiB | 74 MiB |
 
-On 1.1.0 the same examples on the same kind of machine give a small RPC of 2.3 µs against 37.6 µs (three runs) and an idle round trip of 2-5.5 µs against 42-44 µs (three runs, the doorbell's wake varies run to run); 1.0.0 gives the same. These measurements compare the example workloads, not every use of `postMessage`. The batch benchmarks also compare transferred buffers with copied and in-place ring writes. See [Benchmarks](docs/benchmarks.md) for the full numbers, methods and limitations.
+These measurements compare the example workloads, not every use of `postMessage`. The batch benchmarks also compare transferred buffers with copied and in-place ring writes. See [Benchmarks](docs/benchmarks.md) for the full numbers, methods and limitations.
 
 ## Requirements and important contracts
 

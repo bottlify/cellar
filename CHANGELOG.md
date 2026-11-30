@@ -2,6 +2,13 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced`. A name is added only with a reason, and a name that exists is not removed or changed in meaning without a major version - with one exception, 1.1.0, which by the owner's decision of 2026-11-29 changes the 1.0.0 API where its design was wrong rather than keep it beside a second form.
 
+## 1.1.1 - 2026-11-30
+
+Two fixes found while building a video editor on Cellar:
+
+- **Cellar loads in an AudioWorklet.** Importing the library made a text decoder at once, and an AudioWorklet has none, so a worklet that imported Cellar never registered. Nothing is taken from the host until it is used; a worklet reads a ring from its `process()` with `drain` or `peek`, never a wait.
+- **Large frames handed to the browser.** `VideoFrame.copyTo`, `GPUQueue.writeTexture` and OPFS refuse memory that can grow, and a body larger than a quarter of `segmentBytes` was placed in memory that can. A body reserved with `reserveFlags({ fixed: true })` now always lies in fixed memory, up to a whole segment; one larger is refused at once. A 4K frame needs segments of 32 MiB, not 128 MiB.
+
 ## 1.1.0 - 2026-11-29
 
 What is new, in short:

@@ -69,6 +69,7 @@ The batch must fit the ring's maximum record size. `reserve(length)` returns an 
 - `drain(take, most)` reads up to `most` records. Do not invoke `drain`, `peek` or `release` on this ring inside `take`. An illegal release can consume the current record and cause the outer drain to throw rather than free the next one.
 - If a bounded drain leaves records (`held()` is nonzero), continue draining before waiting on the doorbell. A previously published record may not ring again.
 - Inputs must be byte views or arrays of integers 0-255; invalid inputs and invalid ring memory layouts are refused.
+- An AudioWorklet reads a ring from its `process()` with `drain` or `peek` and `release`, which never wait: its thread renders in real time and must not block, and its scope has no timers for an asynchronous wait. Cellar loads there; it takes nothing from its host as it loads.
 
 ## Close and wake protocol
 

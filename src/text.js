@@ -16,7 +16,14 @@
  * in place, and decoded from a copy when it lies in shared memory.
  */
 
-const decoder = new TextDecoder();
+/**
+ * The decoder, made at the first text that is not ASCII: a module of Cellar
+ * takes nothing from its host as it loads, so it loads where there is no
+ * decoder at all (an AudioWorkletGlobalScope), and only such text needs one.
+ *
+ * @type {TextDecoder | undefined}
+ */
+let decoder;
 /** Whether shared memory exists here. */
 const SHARED = typeof SharedArrayBuffer === 'function';
 
@@ -95,6 +102,7 @@ export const readText = (bytes, at, length)=>{
         if (bytes[n] >= 0x80)
         {
             const part = bytes.subarray(at, end);
+            decoder ??= new TextDecoder();
             return decoder.decode(SHARED && bytes.buffer instanceof SharedArrayBuffer
                 ? part.slice() : part);
         }

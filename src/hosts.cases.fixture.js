@@ -20,7 +20,7 @@
 
 import { createDoorbell, mayWait, openDoorbell } from './bell.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
-import { F_ONLY_COPY } from './shared.js';
+import { F_ONLY_COPY, reserveFlags } from './shared.js';
 import { readText, writeText } from './text.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
@@ -227,21 +227,22 @@ export const hostCases = {
             return { frame, own };
         };
         // The contract (docs/editor.md): a host that writes frames with
-        // copyTo sets segmentBytes to four times its largest frame at least,
-        // so that a frame lies in a shared segment, fixed memory.
+        // copyTo reserves them fixed, with segments as large as its largest
+        // frame at least, so that a frame lies in fixed memory however large.
+        const fixed = reserveFlags({ fixed: true });
         for (const [width, height] of [[64, 64], [1920, 1080], [3840, 2160]])
         {
             const { frame, own } = await frameOf(width, height);
             const name = `frame/${width}x${height}`;
             let segmentBytes = 16 << 20;
-            while (segmentBytes < 4 * own.length)
+            while (segmentBytes < own.length)
             {
                 segmentBytes *= 2;
             }
             try
             {
                 const { reader } = await cacheOf({ budget: 2 * segmentBytes, segmentBytes });
-                const view = reader.reserve(name, own.length);
+                const view = reader.reserve(name, own.length, fixed);
                 if (view === null)
                 {
                     return { said, fail: `no room for ${name}` };
@@ -278,8 +279,8 @@ export const hostCases = {
                 frame.close();
             }
         }
-        // The limit the contract stands for: a frame past a quarter of a
-        // segment takes one of its own, growable memory, said as the host answers.
+        // What the flag stands for: a frame past a quarter of a segment, not
+        // fixed, takes one of its own, growable memory, said as the host answers.
         const { frame, own } = await frameOf(1920, 1080);
         try
         {

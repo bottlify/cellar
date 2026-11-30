@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Runnable examples](../examples/README.md)
 
-These are measurements of specific workloads on the project's x86 test environment. They are not universal performance guarantees or independent verification. The original round-trip and memory charts were measured on Cellar 0.5.9; batch measurements were revised in 0.6.1. Keep the environment, library version and metric with each future result.
+These are measurements of specific workloads on the project's x86 test environment. They are not universal performance guarantees or independent verification. The round-trip, memory, event, batch and remote keeper measurements below were taken again on Cellar 1.1.1 (2026-11-30), with Cellar 1.0.0 run beside them where it says so; every other section names its own version. Keep the environment, library version and metric with each future result.
 
 ## RPC and memory
 
@@ -10,52 +10,45 @@ These are measurements of specific workloads on the project's x86 test environme
 
 ![Memory](memory.svg)
 
-`node examples/memory.mjs` - each arm in a separate process, Node.js 22, four-core x86 VM, three runs, medians (Cellar 0.5.9).
+`node examples/memory.mjs` - each arm in a separate process, three runs, medians; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30. Cellar 0.5.9 gave the same within a few percent (38 and 2.2 µs a small call; 5.8 and 1.3 ms a sum, 133 and 77 MiB).
 
 | Work | postMessage | Channel |
 | --- | ---: | ---: |
-| Small call (100,000) | 38 µs | 2.2 µs |
-| GC, caller / worker | 80 / 34 | 8 / 0 |
-| Peak RSS | 88 MiB | 80 MiB |
-| Sum 8 MiB of samples (200 calls) | 5.8 ms | 1.3 ms |
-| Worker GC | 50 | 0 |
-| Worker buffer bytes, sampled peak | 32 MiB | 0 MiB |
-| Peak RSS | 133 MiB | 77 MiB |
+| Small call (100,000) | 37.6 µs | 2.0 µs |
+| GC, caller / worker | 75 / 18 | 4 / 0 |
+| Peak RSS | 86 MiB | 80 MiB |
+| Sum 8 MiB of samples (200 calls) | 6.3 ms | 1.1 ms |
+| Worker GC | 51 | 0 |
+| Worker buffer bytes, sampled peak | 24 MiB | 0 MiB |
+| Peak RSS | 137 MiB | 74 MiB |
 
 The small-call caller's eight collections include process startup. The large-data postMessage arm clones a regular typed array; the Channel arm shares the samples and sends their range. This compares two data-sharing strategies, not the intrinsic transport costs of two identical shared-memory protocols. `examples/call-a-worker.mjs` also demonstrates blocking and asynchronous calls.
 
 ## Events
 
-`node examples/ring.mjs` - 20,000 events sent to a worker doing 2,000 computation steps, then 2,000 idle round trips. Node.js 22, four-core x86 VM, three runs, medians (Cellar 0.5.9).
+`node examples/ring.mjs` - 20,000 events sent to a worker doing 2,000 computation steps, then 2,000 idle round trips. Three runs, medians; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30.
 
 | Work | postMessage | Ring |
 | --- | ---: | ---: |
-| Busy worker step | 190 µs | 164 µs |
-| Idle event round trip | 38 µs | 1.5 µs |
+| Busy worker step | 129 µs | 152 µs |
+| Idle event round trip | 44 µs | 2.0 µs |
+
+The busy step is the worker's own computation with the events heard between: the two arms lie within each other's spread (three more runs each of 1.1.1 and 1.0.0 alternated: postMessage 134-158 µs, the ring 143-153 µs, the two versions alike). Cellar 0.5.9's ring step of 164 µs against 190 was not seen again. The idle round trips of the ring were 2.0, 4.1 and 2.0 µs: the doorbell's wake varies from run to run; 0.5.9 gave 1.5.
 
 ## Batches, including transferable buffers
 
-`node examples/batches.mjs` - same work to build and read each batch. The post arm transfers a buffer and receives it back; Ring write copies from a local buffer; Ring reserve builds directly in shared memory. A GiB per run, at most a million batches, five alternating runs per arm, medians, four-core x86 VM (load about 3.5).
-
-Wall time per batch (µs). Each cell is **Node 26 / Node 22**:
+`node examples/batches.mjs` - same work to build and read each batch. The post arm transfers a buffer and receives it back; Ring write copies from a local buffer; Ring reserve builds directly in shared memory. A GiB per run, at most a million batches, five alternating runs per arm, medians; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30. Each cell is **wall / combined sender and receiver CPU**, µs a batch, CPU spent spinning included:
 
 | Size | postMessage transfer | Ring write | Ring reserve |
 | --- | ---: | ---: | ---: |
-| 64 B | 3.6 / 3.8 | 0.35 / 0.33 | 0.35 / 0.34 |
-| 8 KiB | 10.5 / 8.2 | 4.5 / 4.4 | 4.0 / 3.1 |
-| 64 KiB | 86 / 40 | 26 / 30 | 20 / 19 |
-| 256 KiB | 312 / 128 | 95 / 147 | 69 / 70 |
+| 64 B | 5.6 / 9.3 | 0.48 / 0.94 | 0.48 / 0.91 |
+| 8 KiB | 9.4 / 16.0 | 4.0 / 7.8 | 3.5 / 6.8 |
+| 64 KiB | 44 / 68 | 30 / 56 | 26 / 49 |
+| 256 KiB | 166 / 259 | 115 / 214 | 105 / 193 |
 
-Combined sender and receiver CPU time per batch (µs), including CPU spent spinning:
+Cellar 1.0.0 alternated with 1.1.1, two runs each, gave the same within the runs' spread (256 KiB wall: transfer 159-164 and 152-165, write 104-113 and 101-104, reserve 99-104 and 99-102 µs). The 0.6.1 tables, on Node 26 and 22 under a load of about 3.5, gave the smallest batches about a third less in both arms (Node 22: 3.8 and 0.33 µs) and a 256 KiB transfer of 128 µs; not seen again on this machine.
 
-| Size | postMessage transfer | Ring write | Ring reserve |
-| --- | ---: | ---: | ---: |
-| 64 B | 6.1 / 6.7 | 0.57 / 0.59 | 0.62 / 0.59 |
-| 8 KiB | 16.4 / 14.4 | 8.6 / 8.2 | 7.3 / 5.4 |
-| 64 KiB | 111 / 62 | 44 / 56 | 36 / 34 |
-| 256 KiB | 387 / 203 | 168 / 201 | 124 / 128 |
-
-Transferring a buffer avoids a payload copy. Ring write does copy, and on Node 22 its 256 KiB wall time is slower than transfer in this measurement. Ring reserve avoids the intermediate copy. Under four additional busy threads on the same four cores, adaptive spin reduced combined CPU time for a 64 KiB in-place batch from 43 to 34 µs.
+Transferring a buffer avoids a payload copy. Ring write does copy, and is still faster than a transfer at every size here (0.6.1 on Node 22 measured it slower at 256 KiB). Ring reserve avoids the intermediate copy. Under four additional busy threads on the same four cores, adaptive spin reduced combined CPU time for a 64 KiB in-place batch from 43 to 34 µs.
 
 ## Keeper
 
@@ -114,18 +107,16 @@ What went: the options object a reserve was asked with (now the word `reserveFla
 
 ## Remote keeper
 
-`node --expose-gc --max-semi-space-size=128 scripts/bench-remote.mjs 9 3000` - a reserve of 256 bytes, 3,000 a round, nine rounds after a warm-up, the keeper on the main thread serving on its event loop and the reader's calls from a worker. Node.js 22.23.5, four-core x86 VM (Xeon 2.1 GHz), other jobs running (load 3.7). Three processes; each cell lists their medians, µs a reserve. Bytes are the heap's growth over a round, a reserve, on each thread. The JSON arm is the protocol it replaced (each request `JSON.stringify`, the answer `JSON.parse`d, over the same channel), run beside it in the same minutes from a script outside the repository.
+`node --expose-gc --max-semi-space-size=128 scripts/bench-remote.mjs` - a reserve of 256 bytes, 3,000 a round, nine rounds after a warm-up, the keeper on the main thread serving on its event loop and the reader's calls from a worker. One process; the median round and the range of the nine; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30. Bytes are the heap's growth over a round, a reserve, on each thread.
 
-| Work | µs a reserve, per process | Bytes, worker / keeper's thread |
+| Work | µs a reserve | Bytes, worker / keeper's thread |
 | --- | ---: | ---: |
-| `keeper.reserve` on its own thread | 0.32, 0.70, 0.51 | - / 201-273 |
-| Over a channel, blocking | 2.56, 1.83, 1.77 | 73 / 478-482 |
-| Over a link's calls in place, blocking | 2.02, 1.82, 2.00 | 89-257 / 504-505 |
-| Over a channel, each `reserveLater` awaited | 22.0, 20.5, 20.6 | 188-206 / 435-506 |
-| JSON over a channel, blocking | 26.3, 27.1, 27.2 | 50 / 557-699 |
-| JSON over a channel, each call awaited | 52.0, 52.6, 53.8 | - / 565-764 |
+| `keeper.reserve` on its own thread | 0.49 (0.45-1.73) | - / 57 |
+| Over a channel, blocking | 2.11 (1.89-4.57) | 41 / 320 |
+| Over a link's calls in place, blocking | 2.31 (1.90-5.44) | 185 / 343 |
+| Over a channel, each `reserveLater` awaited | 19.0 (13.9-22.8) | 411 / 338 |
 
-Under a load of 8-9 on the same machine the blocking medians spread to 6-17 µs, their best rounds staying near 2. What a reserve allocates on the keeper's thread is its `Place` and options (as on its own thread), the name read into a string and the event loop's own; the worker's is the `Place` the reader is handed. An awaited call costs two turns of the event loops. Heap growth is not a sampling profile: the JSON arm's 50 bytes on the worker is lower than its strings should make, and not explained. Measured before a reservation became words (`reserveFlags`, the asker's place); not measured again since.
+The protocol it replaced, JSON over the same channel, measured 26-27 µs a blocking reserve and 52-54 µs an awaited one before reservations became words (three processes, a load of 3.7; its script was not kept in the repository, so it is not measured again). Since then a reserve allocates less on the keeper's thread (320 bytes over a channel, from 478-482; 57 on its own thread, from 201-273): the reservation is a word of flags and the asker's own place. An awaited call costs two turns of the event loops. Heap growth is not a sampling profile.
 
 ## Keeper maintenance and pressure
 

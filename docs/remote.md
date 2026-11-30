@@ -43,7 +43,7 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | release | 5 | bodies held | | | the owner's prefix |
 | room | 6 | units of 4 KiB wanted ([account](account.md)) | | | none |
 
-Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`). Any other bit, or 8 and 16 together, is malformed.
+Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`), 128 fixed memory (`fixed`). Any other bit, or 8 and 16 together, is malformed.
 
 An answer is five words, the first its status:
 

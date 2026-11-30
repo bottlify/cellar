@@ -8,10 +8,11 @@
  * The gates whose answer depends on the engine, in a headless Chrome: the
  * ordering gate and its mutants (`src/ordering.cases.fixture.js`), and the
  * host cases (`src/hosts.cases.fixture.js`) on a page's own thread and in a
- * worker. The bodies are the ones node runs; this serves `src/` cross-origin
- * isolated (shared memory takes it), opens it in Chrome and drives the page
- * over the DevTools protocol, so the gate needs a Chrome and nothing else:
- * no package, no driver.
+ * worker, and a ring read in an AudioWorklet, whose scope has no text codec
+ * or timers: the public entry must load there. The bodies are the ones node
+ * runs; this serves `src/` cross-origin isolated (shared memory takes it),
+ * opens it in Chrome and drives the page over the DevTools protocol, so the
+ * gate needs a Chrome and nothing else: no package, no driver.
  *
  *   node scripts/browser-gate.mjs
  *
@@ -69,6 +70,44 @@ window.gate = (task, inWorker)=>!inWorker ? run(task) : new Promise((resolve, re
     worker.postMessage(task);
 });
 </script>`;
+/**
+ * An AudioWorklet's processor that opens a ring from the public entry and
+ * answers the sum and count of the records it drains, once three are in.
+ */
+const WORKLET = `import { openRing } from '/src/index.js';
+registerProcessor('cellar-ring', class extends AudioWorkletProcessor {
+    constructor(options){
+        super();
+        this.ring = openRing(options.processorOptions.memory);
+        this.sum = 0;
+        this.count = 0;
+    }
+    process(){
+        this.ring.drain(record=>{ this.sum += record[0]; this.count++; });
+        if (this.count === 3 && !this.said)
+        {
+            this.said = true;
+            this.port.postMessage({ sum: this.sum, count: this.count });
+        }
+        return true;
+    }
+});`;
+/** The page's side: the ring written, the worklet loaded and run offline. */
+const WORKLET_RUN = `(async()=>{
+    const { createDoorbell, createRingMemory, openRing } = await import('/src/index.js');
+    const memory = createRingMemory(1024, createDoorbell());
+    const ring = openRing(memory);
+    for (const n of [1, 2, 3]) ring.write(Uint8Array.of(n));
+    const context = new OfflineAudioContext(1, 128 * 64, 48000);
+    await context.audioWorklet.addModule('/ring.worklet.js');
+    const node = new AudioWorkletNode(context, 'cellar-ring', { processorOptions: { memory } });
+    node.connect(context.destination);
+    const heard = new Promise(resolve=>{ node.port.onmessage = ({ data })=>resolve(data); });
+    await context.startRendering();
+    return await Promise.race([heard,
+        new Promise(resolve=>setTimeout(()=>resolve({ none: 'no answer from the worklet' }),
+            2000))]);
+})()`;
 const WORKER = `${RUN}
 self.onmessage = async ({ data })=>{
     try { postMessage({ verdict: await run(data) }); }
@@ -90,6 +129,10 @@ const server = createServer((request, response)=>{
     else if (path === '/gate.worker.js')
     {
         body = WORKER;
+    }
+    else if (path === '/ring.worklet.js')
+    {
+        body = WORKLET;
     }
     else if ((mutant || path.startsWith('/src/')) && !file.startsWith('..') && existsSync(join(root, 'src', file)))
     {
@@ -216,6 +259,16 @@ try
         // A worker has every part a case asks for: a skip there is the case not run.
         report(name, 'worker', await gate({ ...hosts, name }, true), false);
     }
+
+    console.log('a ring in an AudioWorklet:');
+    const heard = await cdp('Runtime.evaluate',
+        { expression: WORKLET_RUN, awaitPromise: true, returnByValue: true });
+    const answer = heard.exceptionDetails ? { none: heard.exceptionDetails.exception?.description
+        ?? heard.exceptionDetails.text } : heard.result.value;
+    const right = answer.sum === 6 && answer.count === 3;
+    failures += right ? 0 : 1;
+    console.log(`  worklet: public entry, three records: ${right ? 'pass'
+        : `FAIL: ${answer.none ?? JSON.stringify(answer)}`}`);
 }
 catch (e){
     console.error(`browser gate: ${/** @type {Error} */ (e).stack ?? e}`);

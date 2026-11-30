@@ -55,7 +55,7 @@ import { createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import {
-    COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
+    COLD, F_DROP, F_FIXED, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
     HEADER_WORDS, HOT,
     CACHE_LAYOUT, H_COUNT, H_LAYOUT, H_LET_GO, H_NAMES, H_NAMES_EPOCH, H_TICK, MAX_RECORDS,
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B, R_LENGTH, R_NAME,
@@ -818,16 +818,30 @@ export async function openKeeper(options){
     const ownMost = Math.min(Math.floor(budget / UNIT) * UNIT, 2 ** 31 - UNIT);
     /** @param {number} length */
     const pageOf = length=>Math.ceil(length / UNIT) * UNIT;
-    /** The bytes a body of `length` takes in memory: its grains, or its own segment. @param {number} length */
-    const placedOf = length=>(length > large ? pageOf(length) : grainsOf(length));
+    /**
+     * Whether a body of `length` with `flags` has a segment of its own: past
+     * a quarter of a segment, unless it must lie in fixed memory (`F_FIXED`),
+     * which a shared segment is and an own one, growable, is not.
+     *
+     * @param {number} length @param {number} flags
+     */
+    const ownsSegment = (length, flags)=>length > large && (flags & F_FIXED) === 0;
+    /**
+     * The bytes a body of `length` takes in memory: its grains, or its own segment.
+     *
+     * @param {number} length @param {number} flags
+     */
+    const placedOf = (length, flags)=>(ownsSegment(length, flags) ? pageOf(length)
+        : grainsOf(length));
     /**
      * Whether a segment can hold a body of `length` within the budget: a
-     * shared one the page its grains reach, an own one its pages.
+     * shared one, at most a whole one, the page its grains reach; an own one
+     * its pages.
      *
-     * @param {number} length
+     * @param {number} length @param {number} flags
      */
-    const fits = length=>length > 0
-        && (length <= large ? pageOf(grainsOf(length)) <= budget : pageOf(length) <= ownMost);
+    const fits = (length, flags)=>length > 0 && (ownsSegment(length, flags)
+        ? pageOf(length) <= ownMost : length <= segmentBytes && pageOf(grainsOf(length)) <= budget);
 
     /** @param {number} at */
     const segmentAt = at=>/** @type {NonNullable<typeof segments[0]>} */ (segments[at]);
@@ -958,10 +972,10 @@ export async function openKeeper(options){
      * Whether a segment that could hold a body of `length` is made that a
      * thread knowing the first `known` does not have.
      *
-     * @param {number} known @param {number} length @param {boolean} held
+     * @param {number} known @param {number} length @param {number} flags
      */
-    const beyond = (known, length, held)=>(length > large ? spares : held ? heldSegments
-        : liveSegments)
+    const beyond = (known, length, flags)=>(ownsSegment(length, flags) ? spares
+        : (flags & F_HELD) !== 0 ? heldSegments : liveSegments)
         .some(at=>at >= known);
 
     /**
@@ -1176,14 +1190,15 @@ export async function openKeeper(options){
      * segments let go of where the budget has none for it: where it is (a
      * place), or -1.
      *
-     * @param {number} length @param {number} limit @param {boolean} held  of held memory
+     * @param {number} length @param {number} limit
+     * @param {number} flags  the body's (`F_HELD`, `F_FIXED`)
      */
-    const placeNow = (length, limit, held)=>{
-        if (length > large)
+    const placeNow = (length, limit, flags)=>{
+        if (ownsSegment(length, flags))
         {
             return placeOwn(length, limit);
         }
-        const list = held ? heldSegments : liveSegments;
+        const list = (flags & F_HELD) !== 0 ? heldSegments : liveSegments;
         const found = placeIn(list, length, limit);
         if (found >= 0)
         {
@@ -1535,16 +1550,17 @@ export async function openKeeper(options){
      *
      * @param {number} length @param {number} limit  segments a writer has
      * @param {number} [spare]  the record the room is for, never cooled for it
-     * @param {boolean} [memory]  held memory (`F_HELD`)
+     * @param {number} [flags]  the body's: held memory (`F_HELD`), fixed (`F_FIXED`)
      */
-    const room = (length, limit, spare = -1, memory = false)=>{
-        let found = placeNow(length, limit, memory);
+    const room = (length, limit, spare = -1, flags = 0)=>{
+        let found = placeNow(length, limit, flags);
         if (found >= 0)
         {
             return found;
         }
+        const memory = (flags & F_HELD) !== 0;
         // Held memory past a quarter of a segment is a segment of its own too.
-        const ownSegment = length > large;
+        const ownSegment = ownsSegment(length, flags);
         // An own segment the writer has not heard of: no body's going makes it one.
         if (ownSegment && !(spares.length > 0 && spares[0] < limit))
         {
@@ -1582,7 +1598,7 @@ export async function openKeeper(options){
                     fruitless.clear();
                     fruitlessTick = roomNow;
                 }
-                const asked = `${placedOf(length)}:${limit}:${spare}:${memory}`;
+                const asked = `${placedOf(length, flags)}:${limit}:${spare}:${memory}`;
                 if (listed)
                 {
                     // A list made while the record spared was held for its
@@ -1651,7 +1667,7 @@ export async function openKeeper(options){
                     continue;
                 }
             }
-            found = placeNow(length, limit, memory);
+            found = placeNow(length, limit, flags);
             if (found >= 0)
             {
                 return found;
@@ -1673,8 +1689,9 @@ export async function openKeeper(options){
      * or -1 with nothing moved.
      *
      * @param {number} id @param {number} length @param {number} limit @param {boolean} evict
+     * @param {number} flags  the new body's
      */
-    const reuse = (id, length, limit, evict)=>{
+    const reuse = (id, length, limit, evict, flags)=>{
         const segment = get(id, R_SEGMENT);
         if (segment < 0 || segment >= limit)
         {
@@ -1684,8 +1701,8 @@ export async function openKeeper(options){
         if (one.buddy === null)
         {
             const bytes = pageOf(length);
-            if (length <= large || bytes < one.reach || (bytes > one.reach && !grow(segment,
-                bytes)))
+            if (!ownsSegment(length, flags) || bytes < one.reach
+                || (bytes > one.reach && !grow(segment, bytes)))
             {
                 return -1;
             }
@@ -1694,7 +1711,7 @@ export async function openKeeper(options){
             one.length = length;
             return segment * segmentBytes;
         }
-        if (length > large)
+        if (ownsSegment(length, flags))
         {
             return -1;
         }
@@ -2590,14 +2607,16 @@ export async function openKeeper(options){
      */
     const raiseRecord = (id, known)=>{
         const length = get(id, R_LENGTH);
+        // A fixed body comes back to fixed memory; a past run's keeps no such flag.
+        const fixed = get(id, R_FLAGS) & F_FIXED;
         // Saved by a run of a larger budget: no segment of this one holds it.
-        if (!fits(length))
+        if (!fits(length, fixed))
         {
             counts.raiseFailed++;
             return false;
         }
         store(id, MOVING);
-        const found = room(length, known);
+        const found = room(length, known, -1, fixed);
         const segment = segmentOf(found);
         const offset = offsetOf(found);
         if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
@@ -2616,7 +2635,7 @@ export async function openKeeper(options){
         if (found < 0)
         {
             store(id, COLD);
-            counts[beyond(known, length, false) ? 'refusedUnseen' : 'raiseFailed']++;
+            counts[beyond(known, length, fixed) ? 'refusedUnseen' : 'raiseFailed']++;
             return false;
         }
         const one = segmentAt(segment);
@@ -3095,7 +3114,7 @@ export async function openKeeper(options){
             checkName(name);
             checkReserve(length, flags);
             // Refused before anything is moved for it.
-            if (!fits(length))
+            if (!fits(length, flags))
             {
                 counts.refusedLarge++;
                 return false;
@@ -3130,19 +3149,19 @@ export async function openKeeper(options){
             let found = -1;
             if (writtenOver)
             {
-                found = placeNow(length, known, memory);
+                found = placeNow(length, known, flags);
                 if (found < 0)
                 {
-                    found = reuse(id, length, known, false);
+                    found = reuse(id, length, known, false, flags);
                 }
             }
             if (found < 0)
             {
-                found = room(length, known, id, memory);
+                found = room(length, known, id, flags);
             }
             if (found < 0 && writtenOver)
             {
-                found = reuse(id, length, known, true);
+                found = reuse(id, length, known, true, flags);
             }
             if (found < 0)
             {
@@ -3150,7 +3169,7 @@ export async function openKeeper(options){
                 {
                     store(id, HOT);
                 }
-                counts[beyond(known, length, memory) ? 'refusedUnseen' : 'refusedRoom']++;
+                counts[beyond(known, length, flags) ? 'refusedUnseen' : 'refusedRoom']++;
                 return false;
             }
             if (held)
@@ -3267,7 +3286,7 @@ export async function openKeeper(options){
                         || state === RETIRED_WRITING)
                     {
                         hotBytes += length;
-                        placedBytes += placedOf(length);
+                        placedBytes += placedOf(length, get(id, R_FLAGS));
                     }
                 }
             }
