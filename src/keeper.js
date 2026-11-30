@@ -21,12 +21,9 @@
  * block of half a segment or more is a half no other body can share, and a
  * body past a segment has no block at all. Held memory, which never leaves,
  * is placed apart from bodies, in shared segments of its own. A shared
- * segment costs the budget only as far as its blocks reach. A thread
- * learns of a segment by a message (`announce`), and a message reaches a
- * thread only between its turns, so the keeper keeps segments announced
- * before they are needed - two shared ones of each kind with nothing in it, own
- * ones with no bytes yet, each grown to the body it is given - and places a
- * writer's body only in a segment the writer says it has (`known`).
+ * segment costs the budget only as far as its blocks reach. Every segment
+ * is a range of the one memory every thread maps (`arena.js`), so a thread
+ * reads a body placed after it joined with nothing more handed over.
  *
  * The cold part is packs on the disk, `packBytes` each, bodies appended; a
  * body written once stays valid there until its name is written anew, so a
@@ -175,10 +172,10 @@ const REFUSED = -2;
 const SOURCE_SHORT = -3;
 const SOURCE_FAILED = -4;
 /**
- * The most a disk read or write of memory that may grow takes at once: such
- * memory (an own segment's) goes through a fixed buffer of the keeper's in
- * pieces of this, as a host's disk refuses a view of it, and so does a body
- * moved from pack to pack - one bound, however large the body.
+ * The most a disk read or write through the keeper's own piece takes at
+ * once: a view of memory that may grow (a page a caller puts out from such
+ * memory), as a host's disk refuses one, and a body moved from pack to pack -
+ * one bound, however large the body.
  */
 const IO_PIECE = 1 << 20;
 
@@ -976,8 +973,8 @@ export async function openKeeper(options){
      */
     let roomListBytes = 0;
     /**
-     * The segments of their own held now, spares included: as many as the
-     * budget and the spares hold, not as many as were ever made.
+     * The segments of their own held now: as many as the budget holds, not
+     * as many as were ever made.
      *
      * @type {Set<number>}
      */
@@ -1292,10 +1289,10 @@ export async function openKeeper(options){
      * told (a reader commits it or lets go of it in the shared words), so
      * nothing is remembered past the tick it was learnt in.
      * `fruitlessAt`: the tick a fresh list held no candidate at all - no body
-     * hot and unread - which no request of any size, segments known or record
+     * hot and unread - which no request of any size or record
      * spared can be placed by; a list made while a reserve held its own name's
      * body proves that only for its own request. `fruitless`: the requests of `fruitlessTick` a
-     * list with candidates gave no room for, by block, segments known and
+     * list with candidates gave no room for, by block and
      * record spared: the refusal of a large block says nothing of a small one.
      */
     let fruitlessAt = -1;
@@ -4040,9 +4037,8 @@ export async function openKeeper(options){
 
         /**
          * Hot bytes, segments, cold bytes and what was done, for the report:
-         * `segments` and `segmentBytes` those holding memory (a spare holds
-         * none), `segmentsMade` and `segmentsLetGo` every one
-         * announced.
+         * `segments` and `segmentBytes` those holding memory, `segmentsMade`
+         * and `segmentsLetGo` every one taken and given back.
          */
         figures(){
             let hotBytes = 0;

@@ -8,7 +8,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 
 | Primitive | What it does |
 | --- | --- |
-| [Cache](docs/cache.md) | Shared bodies by name, read in place, one memory budget, optional disk storage. |
+| [Cache](docs/cache.md) | Shared bodies by name in one `WebAssembly.Memory`, read in place, one memory budget, optional disk storage. |
 | [Account](docs/account.md) | One budget for every byte: the cache's segments and the memory it does not place (a WebAssembly memory, compiled code), by kind and by holder; a take that does not fit has cold bodies go first. |
 | [Remote keeper](docs/remote.md) | The cache's keeper from another thread: one binary protocol over a channel or a link. |
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
@@ -22,6 +22,10 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 ![Round trip between two threads: postMessage against Cellar](docs/latency.svg)
 
 ![Memory of a worker summing shared samples: postMessage against a channel](docs/memory.svg)
+
+## A machine's memory and page file
+
+The cache's keeper can hold a machine's memory itself. Give it the memory (`openKeeper({ memory })`, an arena or the host's own `{ memory, take, give }`) and everything it holds lies there: its index, every body, its own account. Each thread is handed that memory and the index's root once (`keeper.shared`) and reads every body where it lies, so a guest's pages and the cache's bodies are one store under one budget, with no buffer outside it. The keeper is that machine's page file as well: `evict` writes pages out to the disk from where they lie and frees their memory, `restore` reads them back into place, and `drop` forgets a page freed, its copy on the disk with it ([Cache](docs/cache.md#one-memory)). `segmentAlign` makes every segment start on a frame the host names, so a body can be mapped straight into a program's pages.
 
 ## Install
 
@@ -98,7 +102,7 @@ These measurements compare the example workloads, not every use of `postMessage`
 ## Requirements and important contracts
 
 - Cross-origin isolation and `SharedArrayBuffer` for sharing memory between browser threads. Without shared memory, the cache can run within one thread.
-- Growable buffers for the cache index and its segments of one body. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 22 or later at runtime; the development tooling (ESLint 10) needs Node 22.13 or later, and CI uses the latest 22.
+- `WebAssembly.Memory` (shared where memory is shared) for the cache. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 22 or later at runtime; the development tooling (ESLint 10) needs Node 22.13 or later, and CI uses the latest 22.
 - Never block the browser's main thread. Use the asynchronous APIs there. Views handed out for reading or writing have limited lifetimes; follow each primitive's contract.
 - Journal copies records into private scratch memory. Its cross-thread integrity check relies on how current engines implement sequentially consistent Atomics, not solely on the ECMAScript memory model. See [Journal](docs/journal.md#memory-ordering).
 - Optional disk storage uses a single Keeper per directory. OPFS synchronous handles belong in a worker.

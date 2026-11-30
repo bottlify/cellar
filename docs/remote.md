@@ -11,7 +11,7 @@ serveKeeperChannel(channel, answer);                 // or: openLink(end, mine, 
 
 // the Reader's thread
 const client = openKeeperClient(openClient(channel)); // or: openKeeperClient(linkCarrier(link))
-const reader = createReader({ shared, segments, keeper: client.keeper });
+const reader = createReader({ shared, keeper: client.keeper }); // shared: keeper.shared, handed once
 const place = await client.reserveLater('texels/1/a', 4096, reserveFlags({ onlyCopy: true, disk: 'run' }));
 ```
 
@@ -36,8 +36,8 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 
 | Op | Code | a | b | c | name |
 | --- | ---: | --- | --- | --- | --- |
-| reserve | 1 | length | known, -1 for every segment | flags | the body's |
-| raise | 2 | known, -1 for every segment (`raiseLater`) | | | the body's |
+| reserve | 1 | length | 0 | flags | the body's |
+| raise | 2 | 0 | | | the body's |
 | drop | 3 | | | | the body's |
 | own | 4 | | | | the kind of names |
 | release | 5 | bodies held | | | the owner's prefix |
@@ -45,13 +45,13 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | evict | 7 | the page's offset in the pages shared | its length | flags: 0, or 8 for this run only | the page's |
 | restore | 8 | the offset it is read to | its length | | the body's |
 
-Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`), 128 fixed memory (`fixed`). Any other bit, or 8 and 16 together, is malformed.
+Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`). Any other bit, or 8 and 16 together, is malformed.
 
 An answer is five words, the first its status:
 
 | Status | | Words after |
 | ---: | --- | --- |
-| 0 | ok | reserve: id, segment, offset, mark; own: the prefix's byte count, then its bytes; release: bodies, bytes (low, high), waiting |
+| 0 | ok | reserve: id, segment, offset (in the memory, as an unsigned word), mark; own: the prefix's byte count, then its bytes; release: bodies, bytes (low, high), waiting |
 | 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body |
 | -1 | unknown op | the byte count of what is said, then its text |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |

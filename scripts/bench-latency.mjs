@@ -90,6 +90,9 @@ const timed = (body, into)=>{
     return answer;
 };
 
+// A reference from before 1.2 hands its segments over apart from the memory
+// (`segmentBuffers`, `announce`); the tree now has neither.
+
 /** @param {any} keeper */
 const directCalls = keeper=>({
     reserve: keeper.reserve,
@@ -139,7 +142,8 @@ const mixed = async tree=>{
     const keeper = await lib.openKeeper({ account, segmentBytes: 1 << 20, packBytes: 4 << 20,
         disk: tree.memoryDisk(), coldAfterMs: 50, goneAfterMs: 1e9, abandonAfterMs: 1e9,
         now: ()=>clock, announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, keeper: directCalls(keeper) });
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
+        keeper: directCalls(keeper) });
     const guest = lib.openAccount(account, { room: (/** @type {number} */ bytes)=>keeper.makeRoom(bytes) });
     const body = new Uint8Array(BODY).fill(7);
     /** The names held, a hit read from them. @type {string[]} */
@@ -252,7 +256,8 @@ const pressure = async(tree, count)=>{
     const keeper = await lib.openKeeper({ account, segmentBytes: 1 << 20, disk: null,
         coldAfterMs: 1e9, goneAfterMs: 1e9, now: ()=>0,
         announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, keeper: directCalls(keeper) });
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
+        keeper: directCalls(keeper) });
     /** @type {number[]} */
     const rooms = [];
     const guest = lib.openAccount(account, { room: (/** @type {number} */ bytes)=>{
@@ -366,7 +371,8 @@ const maintenance = async tree=>{
         disk: tree.memoryDisk(), coldAfterMs: 50, goneAfterMs: 1e9, abandonAfterMs: 1e9,
         releaseAfterMs: 1e9, now: ()=>clock,
         announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, keeper: directCalls(keeper) });
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
+        keeper: directCalls(keeper) });
     await keeper.ready();
     const small = new Uint8Array(SMALL).fill(1);
     /** A name long enough that the dead ones reach the pack's threshold. @param {number} n */
@@ -533,7 +539,8 @@ const diskPressure = async tree=>{
         disk, coldAfterMs: 50, goneAfterMs: 1e9, abandonAfterMs: 1e9,
         releaseAfterMs: 1e9, now: ()=>clock,
         announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, keeper: directCalls(keeper) });
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
+        keeper: directCalls(keeper) });
     await keeper.ready();
     const body = new Uint8Array(BODY).fill(4);
     for (let n = 0; n < BODIES; n++)
@@ -593,7 +600,8 @@ const scan = async(tree, count)=>{
     const keeper = await lib.openKeeper({ budget: count * 512 + (64 << 20), segmentBytes: 16 << 20,
         disk: null, coldAfterMs: 1e9, goneAfterMs: 1e9, now: ()=>clock,
         announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, keeper: directCalls(keeper) });
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
+        keeper: directCalls(keeper) });
     const body = new Uint8Array(16);
     for (let n = 0; n < count; n++)
     {

@@ -192,11 +192,20 @@ export const checkReserve = (length, flags)=>{
  * again, which go to the disk and never away; `disk`, where a body may go on
  * the disk (`DiskPolicy`); `idle`, whether an idle body goes by the keeper's
  * idle rule (`'go'`) or stays until its room is wanted (`'stay'`). No options
- * are 0.
+ * are 0; an option it does not name is refused.
  *
  * @param {{ onlyCopy?: boolean, disk?: DiskPolicy, idle?: 'go' | 'stay' }} [options]
  */
-export function reserveFlags({ onlyCopy = false, disk = 'kept', idle = 'go' } = {}){
+export function reserveFlags(options = {}){
+    // A name it does not know (a flag an earlier version had) is no flag set quietly.
+    for (const name of Object.keys(options))
+    {
+        if (name !== 'onlyCopy' && name !== 'disk' && name !== 'idle')
+        {
+            throw new RangeError(`cache: no reserve flag ${name}`);
+        }
+    }
+    const { onlyCopy = false, disk = 'kept', idle = 'go' } = options;
     if (disk !== 'kept' && disk !== 'run' && disk !== 'never')
     {
         throw new RangeError(`cache: a disk policy of ${String(disk)}`);
