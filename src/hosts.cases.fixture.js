@@ -111,7 +111,10 @@ export const hostCases = {
         let blocked;
         try
         {
-            blocked = bell.wait(bell.seen(), 1, 0);
+            // A time long enough that the wait reaches its sleep: one of 1 ms
+            // could pass before the sleep on a slow machine, and the wait
+            // ends timed out without ever asking to block.
+            blocked = bell.wait(bell.seen(), 100, 0);
         }
         catch (e){
             blocked = `throws ${/** @type {Error} */ (e).name}`;
