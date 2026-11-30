@@ -467,16 +467,11 @@ export function createReader({ shared, segments = [], keeper }){
 
     const self = {
         /**
-         * A message from the keeper: a segment made or let go, a larger table.
+         * A message from the keeper: a segment made or let go.
          *
-         * @param {{ segment?: number, buffer?: SharedArrayBuffer | null,
-         *     table?: SharedArrayBuffer }} message
+         * @param {{ segment?: number, buffer?: SharedArrayBuffer | null }} message
          */
         adopt(message){
-            if (message.table !== undefined)
-            {
-                index.adoptTable(message.table);
-            }
             if (message.segment !== undefined)
             {
                 // A segment not heard of stays undefined, one let go null.

@@ -13,7 +13,9 @@ import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
 import { BASE, chunkWriter, readIndexFile } from './index-file.js';
 import {
-    COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, R_FLAGS, R_LENGTH, R_NAME,
+    COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, H_TABLE_GENERATION,
+    RECORD_CHUNK, RECORD_CHUNK_WORDS,
+    R_FLAGS, R_LENGTH, R_NAME,
     R_NAME_LENGTH, R_PACK, R_PACK_OFFSET, R_STATE, hashName, reserveFlags, viewIndex,
 } from './shared.js';
 
@@ -185,18 +187,20 @@ test('a shared segment costs the budget as far as its blocks reach: the spare no
     assert.equal(keeper.figures().segmentBytes, 0, 'let go after releaseAfterMs');
 });
 
-test('a table filled is made larger and sent; every name is found through it', async()=>{
-    const { reader, said } = await cacheOf({ budget: 8 * 1024 * KIB, segmentBytes: 1024 * KIB });
-    for (let i = 0; i < 1500; i++)
-    {
-        reader.put(`name-${i}`, bodyOf(64, i));
-    }
-    assert.ok(said.some(message=>message.table !== undefined));
-    for (let i = 0; i < 1500; i += 97)
-    {
-        assert.equal(reader.with(`name-${i}`, body=>body[1]), (31 + i) & 255);
-    }
-});
+test('a table filled is made larger where every thread finds it; every name is found through it',
+    async()=>{
+        const { reader, keeper } = await cacheOf({ budget: 8 * 1024 * KIB,
+            segmentBytes: 1024 * KIB });
+        for (let i = 0; i < 1500; i++)
+        {
+            reader.put(`name-${i}`, bodyOf(64, i));
+        }
+        assert.ok(viewIndex(keeper.shared).header[H_TABLE_GENERATION] > 0);
+        for (let i = 0; i < 1500; i += 97)
+        {
+            assert.equal(reader.with(`name-${i}`, body=>body[1]), (31 + i) & 255);
+        }
+    });
 
 test('a run after a save finds every body cold on the disk and reads it back as it was', async()=>{
     const disk = memoryDisk();
@@ -254,7 +258,8 @@ test('where memory cannot be shared the cache is one thread\'s, every part of it
         // Room for every body (a body takes a unit of the buddy at least).
             const { keeper, reader, step } = await cacheOf({ disk: memoryDisk(),
                 budget: 16 * KIB * KIB, segmentBytes: KIB * KIB });
-            assert.equal(keeper.shared.records instanceof ArrayBuffer, true, 'a buffer of its own');
+            assert.equal(keeper.shared.memory.buffer instanceof ArrayBuffer, true,
+                'a memory of its own');
             // Enough names to grow the records, the names and the table.
             for (let n = 0; n < 3000; n++)
             {
@@ -281,7 +286,7 @@ test('where memory cannot be shared the cache is one thread\'s, every part of it
 
 test('a name written anew while read keeps leading to its new body after the table grows',
     async()=>{
-        const { reader, keeper, step, said } = await cacheOf({ budget: 8 * 1024 * KIB,
+        const { reader, keeper, step } = await cacheOf({ budget: 8 * 1024 * KIB,
             segmentBytes: 1024 * KIB });
         reader.put('a', bodyOf(100, 1));
         reader.with('a', ()=>{
@@ -293,10 +298,8 @@ test('a name written anew while read keeps leading to its new body after the tab
         {
             reader.put(`n${i}`, bodyOf(16, i));
         }
-        // A reader that remembers no record, over the larger table as it was sent.
-        const table = said.filter(message=>message.table !== undefined).at(-1).table;
-        const late = createReader({ shared: { ...keeper.shared, table },
-            segments: keeper.segmentBuffers(),
+        // A reader that remembers no record, over the larger table.
+        const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
             keeper: /** @type {any} */ ({}) });
         assert.equal(late.with('a', body=>body[1]), (31 + 2) & 255, 'the body committed last');
         reader.with('a', ()=>{
@@ -571,22 +574,6 @@ test('close lets go of the pack still opening', async()=>{
     later.forEach(go=>go());
     await new Promise(resolve=>setTimeout(resolve, 0));
     assert.deepEqual([...open], []);
-});
-
-test('an engine whose shared buffers cannot grow is told so when the keeper opens', async()=>{
-    const prototype = SharedArrayBuffer.prototype;
-    const descriptor = /** @type {PropertyDescriptor} */ (Object.getOwnPropertyDescriptor(prototype,
-        'maxByteLength'));
-    // @ts-ignore -- removed for the test, put back below
-    delete prototype.maxByteLength;
-    try
-    {
-        await assert.rejects(openKeeper({ budget: 256 * KIB }), /cannot grow/);
-    }
-    finally
-    {
-        Object.defineProperty(prototype, 'maxByteLength', descriptor);
-    }
 });
 
 test('a disk that writes less than asked holds no body, and two failed saves'
@@ -1017,7 +1004,7 @@ test('a segment the engine will not make is counted, and room found by cooling a
 
 test('names are not spent once the records are full', { timeout: 120_000 }, async()=>{
     const { reader, keeper } = await cacheOf({ budget: 4096 * KIB, segmentBytes: 1024 * KIB });
-    const words = new Int32Array(keeper.shared.records);
+    const words = viewIndex(keeper.shared).header;
     const body = bodyOf(8, 1);
     // Each name written and dropped: its record stays for the run.
     for (let n = 0; reader.put(`${n}`, body); n++)
@@ -1092,8 +1079,9 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         }
         // Read when the rewrite looks at it, out before room is sought: a
         // reader in another thread leaving between the two.
-        const words = new Int32Array(keeper.shared.records);
-        const state = 16 + 2;
+        const index = viewIndex(keeper.shared);
+        const words = index.words;
+        const state = index.at(0) + R_STATE;
         Atomics.add(words, state, 1);
         const compareExchange = Atomics.compareExchange;
         let leave = true;
@@ -2616,7 +2604,7 @@ async()=>{
     assert.equal(keeper.figures().cold, count, 'the rest at the sweeps after');
 });
 
-test('the let-go bits grow with the records, a byte for eight, not the most records from the start',
+test('records and their let-go bits are taken a chunk at a time, never the most from the start',
     async()=>{
         const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 1 << 20,
             announce: ()=>{} });
@@ -2625,15 +2613,21 @@ test('the let-go bits grow with the records, a byte for eight, not the most reco
                 raiseLater: ()=>{}, drop: ()=>{} } });
         try
         {
-            assert.equal(keeper.shared.letGo.byteLength, 128,
-                'a fresh keeper: 1024 records\' bits');
-            for (let n = 0; n < 5000; n++)
+            reader.put('n/0', Uint8Array.of(0));
+            const one = keeper.figures().indexBytes;
+            for (let n = 1; n < RECORD_CHUNK; n++)
             {
                 assert.equal(reader.put(`n/${n}`, Uint8Array.of(n & 255)), true);
             }
-            const bits = keeper.shared.letGo.byteLength;
-            assert.ok(bits * 8 >= keeper.figures().records && bits < 128 * 1024,
-                `${bits} bytes of bits for ${keeper.figures().records} records`);
+            const chunkBytes = RECORD_CHUNK_WORDS * 4;
+            assert.ok(keeper.figures().indexBytes - one < chunkBytes,
+                'a chunk holds its records: names and table grow, no chunk is taken');
+            const full = keeper.figures().indexBytes;
+            assert.equal(reader.put('n/past', Uint8Array.of(1)), true);
+            // The table or the names may grow with the same record.
+            assert.ok(keeper.figures().indexBytes - full >= Math.ceil(chunkBytes / 4096) * 4096,
+                'the next record takes the next chunk, its let-go bits with it');
+            assert.ok(one < 1 << 20, `${one} bytes for one record, not the most records`);
         }
         finally
         {

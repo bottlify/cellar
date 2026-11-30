@@ -17,18 +17,19 @@ import { bytesPerCall } from './allocation.fixture.js';
 import { crashDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
-    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, HEADER_WORDS, HOT, H_NAMES, H_TICK,
-    MOVING,
-    RECORD_WORDS, R_SEGMENT, R_STATE, reserveFlags, stateWord, viewIndex,
+    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, HOT, H_NAMES, H_TABLE_GENERATION,
+    H_TICK, MOVING, R_SEGMENT, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
 
 const KIB = 1024;
 
 /** The state word of record `id` in `keeper`'s records. @param {any} keeper @param {number} id */
 const stateIndex = (keeper, id)=>{
-    const words = new Int32Array(keeper.shared.records);
-    return { words, at: HEADER_WORDS + id * RECORD_WORDS + R_STATE };
+    const index = viewIndex(keeper.shared);
+    return { words: index.words, at: index.at(id) + R_STATE };
 };
+/** The table's generation: moved each time it is made larger. @param {any} keeper */
+const tablesOf = keeper=>viewIndex(keeper.shared).header[H_TABLE_GENERATION];
 
 /** The record `name` leads to now. @param {any} keeper @param {string} name */
 const recordOf = (keeper, name)=>viewIndex(keeper.shared).find(name);
@@ -60,7 +61,7 @@ test('a name that is not a string is refused by every call, and the names are le
     async()=>{
         const { keeper, reader } = await cacheOf();
         assert.equal(reader.put('blocks/1', bodyOf(100, 1)), true);
-        const words = new Int32Array(keeper.shared.records);
+        const words = viewIndex(keeper.shared).header;
         const names = words[H_NAMES];
         for (const name of [42, null, undefined, { length: 3 }, ['a']])
         {
@@ -147,10 +148,10 @@ test(
 test(
     'a name written anew while read gives its record back once read: the records and the table'
     + ' stay the size of the names', async()=>{
-        const { keeper, reader, step, said } = await cacheOf({ budget: 4096 * KIB,
+        const { keeper, reader, step } = await cacheOf({ budget: 4096 * KIB,
             segmentBytes: 1024 * KIB });
         reader.put('x', bodyOf(64, 0));
-        const tables = said.filter(message=>message.table !== undefined).length;
+        const tables = tablesOf(keeper);
         for (let i = 1; i <= 3000; i++)
         {
         // A reader inside x, as in another thread, while x is written anew.
@@ -172,8 +173,7 @@ test(
         reader.put('y', bodyOf(64, 1));
         assert.equal(keeper.figures().records, figures.records,
             'a new name takes a record given back');
-        assert.equal(said.filter(message=>message.table !== undefined).length, tables,
-            'no larger table for two names');
+        assert.equal(tablesOf(keeper), tables, 'no larger table for two names');
         assert.deepEqual(reader.with('x', body=>[...body]), [...bodyOf(64, 3000)]);
         assert.deepEqual(reader.with('y', body=>[...body]), [...bodyOf(64, 1)]);
         assert.equal(keeper.figures().hotBytes, 128, 'one body a name');
@@ -258,7 +258,7 @@ test('a record given to another name between a reader\'s lookup and its entering
     Atomics.compareExchange = /** @type {any} */ ((/** @type {any} */ array, /** @type {number} */ index,
         /** @type {number} */ expected, /** @type {number} */ value)=>
     {
-        if (armed && array.buffer === keeper.shared.records && index === at
+        if (armed && array.buffer === keeper.shared.memory.buffer && index === at
             && expected === stateWord(HOT))
         {
             armed = false;
@@ -1041,15 +1041,13 @@ test('a reader made before the index grew finds, reads and writes names past its
                 reserve: keeper.reserve,
                 raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{},
             } });
-        const records = keeper.shared.records.byteLength;
-        const names = keeper.shared.names.byteLength;
+        const indexBytes = keeper.figures().indexBytes;
         // Past the first records, names and table.
         for (let i = 0; i < 3000; i++)
         {
             reader.put(`a name of some length, ${i}`, bodyOf(16, i));
         }
-        assert.ok(keeper.shared.records.byteLength > records
-            && keeper.shared.names.byteLength > names);
+        assert.ok(keeper.figures().indexBytes > indexBytes, 'chunks taken past the first');
         // The segments and tables made since, as they reach a thread.
         for (const message of said)
         {
@@ -1072,8 +1070,8 @@ test('a reader is refused over memory that is not a cache of this layout', async
     const { keeper } = await cacheOf();
     const keeperCalls = { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} };
     // Zeroed words would read as an empty cache whose every lookup misses.
-    const zeroed = /** @type {any} */ ({ records: new SharedArrayBuffer(keeper.shared.records.byteLength),
-        names: keeper.shared.names, table: keeper.shared.table });
+    const zeroed = /** @type {any} */ ({ memory: new WebAssembly.Memory({ initial: 1, maximum: 1,
+        shared: true }), root: 0 });
     assert.throws(()=>createReader({ shared: zeroed, keeper: keeperCalls }), /not a cache of this layout/);
     assert.throws(()=>createReader({ shared: /** @type {any} */ ({}), keeper: keeperCalls }),
         /not a cache of this layout/);
@@ -1276,9 +1274,9 @@ test('a record whose view moves between two live segments and back is listed ove
 async()=>{
     const { keeper, reader } = await cacheOf();
     const pin = F_ONLY_COPY | F_NO_DISK;
-    const words = new Int32Array(keeper.shared.records);
-    const segmentOf = (/** @type {string} */ name)=>words[HEADER_WORDS
-            + recordOf(keeper, name) * RECORD_WORDS + R_SEGMENT];
+    const index = viewIndex(keeper.shared);
+    const segmentOf = (/** @type {string} */ name)=>index.cover(recordOf(keeper, name))[
+        index.at(recordOf(keeper, name)) + R_SEGMENT];
         // Segment 0 full but for a block of 16 KiB, segment 1 kept by a body of its own.
     for (const name of ['s0', 's1', 's2', 'room'])
     {

@@ -5,22 +5,31 @@
  */
 
 /**
- * The cache's index as every thread sees it: three pieces of shared memory
- * the keeper writes and every thread reads without asking anyone.
+ * The cache's index as every thread sees it: ranges of the one memory every
+ * thread maps (`arena.js`), which the keeper writes and every thread reads
+ * without asking anyone, found from one range of words, the root, whose
+ * place in the memory is all a thread is told.
  *
- * - `records`: one record a name, at a fixed place (its id), in a growable
- *   buffer. A record says where the name's body is -- a segment and an offset
- *   while hot, a pack and an offset on the disk -- and, in one word, its state
- *   and how many threads read the body now. One word so that a reader coming
- *   in and the keeper taking the body away are decided by one
- *   compare-and-swap: the keeper takes only a body no one reads, a reader
- *   enters only a body still hot.
- * - `names`: each name, in UTF-16 units, appended once and never moved or
- *   written over: where a name lies says which name it is.
- * - `table`: name -> record, open addressing over the record's ids. The keeper
- *   builds a larger one when this one fills and sends it out; a thread still
- *   on the old one finds every name the old one held and misses the newer
- *   ones, which a cache may.
+ * - `records`: one record a name, at a fixed place (its id), in chunks of
+ *   `RECORD_CHUNK` records the root lists: a chunk added is a record's room
+ *   to grow, and a record never moves, as readers and the keeper meet on its
+ *   state word in place. A record says where the name's body is -- an offset
+ *   in the memory while hot, a pack and an offset on the disk -- and, in one
+ *   word, its state and how many threads read the body now. One word so that
+ *   a reader coming in and the keeper taking the body away are decided by
+ *   one compare-and-swap: the keeper takes only a body no one reads, a reader
+ *   enters only a body still hot. After each chunk's records, a bit a record
+ *   for the reservations let go of (`letGoOf`).
+ * - `names`: each name, in UTF-16 units, in one range: appended once and
+ *   moved only when the keeper packs them, into the same range or a larger
+ *   one as they grow, the epoch moved around it (`H_NAMES_EPOCH`), so within
+ *   an epoch where a name lies says which name it is. A record says where in
+ *   the memory its name lies.
+ * - `table`: name -> record, open addressing over the record's ids, its place
+ *   and generation in the root. The keeper builds a larger one when this one
+ *   fills and gives the old one's range back: a thread that read the old
+ *   place takes only candidates from it, each checked against its record, so
+ *   a range written over since is a miss, never another name's record.
  *
  * A record's fields other than the state word change only while its state
  * says no reader can be inside (writing, moving, cold, gone), and the state is
@@ -34,6 +43,10 @@
 
 /** Records a run holds at most: an id fits in 20 bits. */
 export const MAX_RECORDS = 1 << 20;
+/** Records a chunk holds. */
+export const RECORD_CHUNK = 1 << 12;
+/** Names' units the index holds at most. */
+export const MAX_NAME_UNITS = 1 << 25;
 
 /** The records' header, in 32-bit words. */
 export const HEADER_WORDS = 16;
@@ -62,8 +75,18 @@ export const H_LET_GO = 4;
  * a reader remembers from before may be another name's after.
  */
 export const H_NAMES_EPOCH = 5;
+/** Where the table lies: the memory's word it begins at, its slots, its generation. */
+export const H_TABLE = 6;
+export const H_TABLE_SLOTS = 7;
+export const H_TABLE_GENERATION = 8;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430c03;
+export const CACHE_LAYOUT = 0x43430d01;
+/** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
+export const ROOT_RECORDS = HEADER_WORDS;
+/** The root's words, and its bytes. */
+export const ROOT_WORDS = ROOT_RECORDS + MAX_RECORDS / RECORD_CHUNK;
+export const ROOT_BYTES = ROOT_WORDS * 4;
+
 
 /** A slot of the table a name left: passed over by a lookup, taken by the next name put there. */
 export const TABLE_LEFT = -1;
@@ -89,6 +112,8 @@ export const R_NAME_LENGTH = 8;
 export const R_PACK = 9;
 export const R_PACK_OFFSET = 10;
 export const R_FLAGS = 11;
+/** A chunk of records: their words, then their let-go bits, a bit a record. */
+export const RECORD_CHUNK_WORDS = RECORD_CHUNK * RECORD_WORDS + RECORD_CHUNK / 32;
 
 /** The body has no other source: it may go to the disk, never away. */
 export const F_ONLY_COPY = 1;
@@ -375,23 +400,6 @@ export const sharedBuffer = bytes=>/** @type {SharedArrayBuffer} */ (canShare()
     ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
 
 /**
- * A table of `slots` slots (a power of two), its generation in a word after
- * them: a reader takes a table of a later generation than its own, whatever
- * order the keeper's messages reach it in.
- *
- * @param {number} slots @param {number} generation
- */
-export const tableBuffer = (slots, generation)=>{
-    const buffer = sharedBuffer((slots + 1) * 4);
-    new Int32Array(buffer)[slots] = generation;
-    return buffer;
-};
-/** @param {SharedArrayBuffer} buffer */
-export const tableSlots = buffer=>new Int32Array(buffer, 0, buffer.byteLength / 4 - 1);
-/** @param {SharedArrayBuffer} buffer */
-const generationOf = buffer=>new Int32Array(buffer)[buffer.byteLength / 4 - 1];
-
-/**
  * @param {number} bytes @param {number} most
  * @returns {Growable}
  */
@@ -425,55 +433,79 @@ export const growTo = (buffer, bytes)=>{
 };
 
 /**
- * @typedef {Object} SharedIndex
- * @property {Growable} records
- * @property {Growable} names
- * @property {SharedArrayBuffer} table
- * @property {ArrayBufferLike} letGo  one bit a record: a reservation let go of, its room still held
+ * Where the index lies: the memory every thread maps and its root's byte
+ * offset in it. What a thread is handed to open the cache, once.
+ *
+ * @typedef {{ memory: WebAssembly.Memory, root: number }} SharedIndex
  */
 
 /**
- * A thread's views over the index.
+ * The index as this thread reads it, over the memory `place` names: views of
+ * the whole memory made again once it grew past them (a chunk the keeper
+ * added after this thread looked), a record's words found through the root.
  *
- * @param {SharedIndex} shared
+ * @param {SharedIndex} place
  */
-export function viewIndex(shared){
-    // Shared memory or, where none can be shared, a buffer of one thread's.
-    if (!(shared?.records?.byteLength >= HEADER_WORDS * 4)
-        || new Int32Array(shared.records, 0, HEADER_WORDS)[H_LAYOUT] !== CACHE_LAYOUT
-        || !(/** @type {any} */ (shared.letGo)?.maxByteLength >= (MAX_RECORDS >> 3)))
+export function viewIndex(place){
+    const memory = place?.memory;
+    const root = place?.root;
+    if (!(memory instanceof WebAssembly.Memory) || !Number.isInteger(root) || root < 0
+        || root % 4 !== 0 || root + ROOT_BYTES > memory.buffer.byteLength)
     {
         throw new Error('cache: the memory is not a cache of this layout');
     }
-    // The reclaim bits, one a record: set by a reader that lets a reservation
-    // go (before it moves `H_LET_GO`), read and cleared by the keeper.
-    const letGo = new Int32Array(shared.letGo);
-    const header = new Int32Array(shared.records, 0, HEADER_WORDS);
+    /** The words of the whole memory, as long as it was when last made. */
+    let words = new Int32Array(memory.buffer);
+    /** The names' units of the whole memory, likewise. */
+    let names = new Uint16Array(memory.buffer);
     /**
-     * Tells the keeper record `id`'s room is let go of: its bit first, then
-     * the count that sends the keeper to the bits, so a keeper that sees the
-     * count sees the bit.
+     * The root's words. A shared memory's views stay whole as it grows; a
+     * memory of one thread's (a page that cannot share) detaches them, so
+     * this too is made again.
+     */
+    let header = new Int32Array(memory.buffer, root, ROOT_WORDS);
+    if (header[H_LAYOUT] !== CACHE_LAYOUT)
+    {
+        throw new Error('cache: the memory is not a cache of this layout');
+    }
+    /** The table as this thread last read where it lies, and its generation. */
+    let table = new Int32Array(0);
+    let generation = -1;
+    /** Both views made again over the memory as it is now. */
+    const grown = ()=>{
+        words = new Int32Array(memory.buffer);
+        names = new Uint16Array(memory.buffer);
+        header = new Int32Array(memory.buffer, root, ROOT_WORDS);
+        // The table read again where the root says it lies.
+        generation = -1;
+    };
+    /**
+     * The word chunk `chunk` of records begins at: a chunk never moves once
+     * listed. An id past the records has no chunk listed: its words read as
+     * nothing (`NaN` places).
+     *
+     * @param {number} chunk
+     */
+    const baseOf = chunk=>header[ROOT_RECORDS + chunk];
+    /**
+     * The word record `id` begins at, in `words`. A memory of one thread's
+     * detaches the views as it grows (no length then): they are made again
+     * first. A shared one never does, and is not asked.
      *
      * @param {number} id
      */
-    const letGoOf = id=>{
-        Atomics.or(letGo, id >> 5, 1 << (id & 31));
-        Atomics.add(header, H_LET_GO, 1);
-    };
-    // Views of the length the buffers have now, made again when a record or a
-    // name lies past them: a view that follows a growable buffer's length is
-    // read several times slower (V8). The buffers only grow.
-    let words = new Int32Array(shared.records, 0, shared.records.byteLength >> 2);
-    let names = new Uint16Array(shared.names, 0, shared.names.byteLength >> 1);
-    let table = tableSlots(shared.table);
-    let generation = generationOf(shared.table);
-    /** The lanes of the name being looked up. */
-    const lanes = new Int32Array(2);
-    /** Where the name `find` matched last lies in `names`. */
-    let matched = -1;
-
-    /** @param {number} id */
-    const at = id=>HEADER_WORDS + id * RECORD_WORDS;
+    let lastId = -1;
+    let lastAt = 0;
+    const at = typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer
+        ? (/** @type {number} */ id)=>(id === lastId ? lastAt
+            : (lastAt = baseOf((lastId = id) >>> 12) + (id & (RECORD_CHUNK - 1)) * RECORD_WORDS))
+        : (/** @type {number} */ id)=>{
+            if (header.length === 0)
+            {
+                grown();
+            }
+            return baseOf(id >>> 12) + (id & (RECORD_CHUNK - 1)) * RECORD_WORDS;
+        };
     /**
      * The words, as far as record `id` at least.
      *
@@ -482,30 +514,78 @@ export function viewIndex(shared){
     const cover = id=>{
         if (at(id) + RECORD_WORDS > words.length)
         {
-            words = new Int32Array(shared.records, 0, shared.records.byteLength >> 2);
+            grown();
         }
         return words;
     };
+    /** The word holding record `id`'s let-go bit. @param {number} id */
+    const letGoWordOf = id=>header[ROOT_RECORDS + (id >>> 12)] + RECORD_CHUNK * RECORD_WORDS
+        + ((id & (RECORD_CHUNK - 1)) >>> 5);
+    /**
+     * Tells the keeper record `id`'s room is let go of: its bit first, then
+     * the count that sends the keeper to the bits, so a keeper that sees the
+     * count sees the bit.
+     *
+     * @param {number} id
+     */
+    const letGoOf = id=>{
+        const word = letGoWordOf(id);
+        if (word >= words.length)
+        {
+            grown();
+        }
+        Atomics.or(words, word, 1 << (id & 31));
+        Atomics.add(header, H_LET_GO, 1);
+    };
+    /** The table where the root says it lies now. */
+    const tableNow = ()=>{
+        const now = Atomics.load(header, H_TABLE_GENERATION);
+        if (now !== generation)
+        {
+            const from = Atomics.load(header, H_TABLE);
+            const slots = Atomics.load(header, H_TABLE_SLOTS);
+            if (from + slots > words.length)
+            {
+                grown();
+            }
+            table = words.subarray(from, from + slots);
+            generation = now;
+        }
+        return table;
+    };
+    /** The lanes of the name being looked up. */
+    const lanes = new Int32Array(2);
+    /** Where the name `find` matched last lies in `names`. */
+    let matched = -1;
 
     /**
      * The record holding `name`, or -1; where the name lies in `matched`.
+     * An entry is a candidate only, checked against its record: a table
+     * whose range was given back and written over since is a miss (an id
+     * past the records has no chunk: its words read as nothing).
      *
      * @param {string} name
      */
     const find = name=>{
         hashInto(name, lanes);
-        const a = lanes[0];
-        const b = lanes[1];
-        const mask = table.length - 1;
+        return findIn(tableNow(), lanes[0], lanes[1], name);
+    };
+    /**
+     * The record holding `name` through `slots`, or -1.
+     *
+     * @param {Int32Array} slots @param {number} a @param {number} b @param {string} name
+     */
+    const findIn = (slots, a, b, name)=>{
+        const mask = slots.length - 1;
         for (let slot = a & mask, probes = 0; probes <= mask;
             slot = (slot + 1) & mask, probes++)
         {
-            const entry = Atomics.load(table, slot);
+            const entry = Atomics.load(slots, slot);
             if (entry === 0)
             {
                 return -1;
             }
-            if (entry === TABLE_LEFT)
+            if (entry < 0)
             {
                 continue;
             }
@@ -526,9 +606,17 @@ export function viewIndex(shared){
     };
     /** @param {number} from @param {string} name */
     const sameName = (from, name)=>{
+        if (from < 0)
+        {
+            return false;
+        }
         if (from + name.length > names.length)
         {
-            names = new Uint16Array(shared.names, 0, shared.names.byteLength >> 1);
+            grown();
+            if (from + name.length > names.length)
+            {
+                return false;
+            }
         }
         for (let i = 0; i < name.length; i++)
         {
@@ -541,29 +629,28 @@ export function viewIndex(shared){
     };
 
     return {
-        /** The records' words as far as this thread has looked: `cover` reaches further. */
+        place,
+        /** The root's words: the header, then the chunks' places. */
+        get header(){
+            return header;
+        },
+        /** The words of the memory as far as this thread has looked: `cover` reaches further. */
         get words(){
             return words;
         },
-        /** The names as far as this thread has looked. */
+        /** The names' units of the memory as far as this thread has looked. */
         get names(){
             return names;
         },
+        /** Both views made again over the memory as it is now: after a range past them. */
+        grown,
         at,
         cover,
-        letGo,
+        letGoWordOf,
         find,
         /** Where the name the last `find` found lies in `names`. */
         matched: ()=>matched,
-        /** @param {SharedArrayBuffer} buffer */
-        adoptTable(buffer){
-            if (generationOf(buffer) > generation)
-            {
-                generation = generationOf(buffer);
-                table = tableSlots(buffer);
-            }
-        },
-        table: ()=>table,
+        table: tableNow,
         /**
          * Enters a hot record to read its body: true where it is hot and now
          * counts this reader, false where it is not hot.
@@ -602,7 +689,7 @@ export function viewIndex(shared){
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),
         /** The names' epoch now (`H_NAMES_EPOCH`): odd while the keeper packs them. */
-        epoch: ()=>Atomics.load(words, H_NAMES_EPOCH),
+        epoch: ()=>Atomics.load(header, H_NAMES_EPOCH),
         /**
          * Whether record `id`, entered or its state read just before, is the
          * name that lies at `nameAt`, `length` units long, found at names'
@@ -624,12 +711,12 @@ export function viewIndex(shared){
         holds(id, nameAt, length, epoch){
             const base = at(id);
             return words[base + R_NAME] === nameAt && words[base + R_NAME_LENGTH] === length
-                && words[H_NAMES_EPOCH] === epoch;
+                && header[H_NAMES_EPOCH] === epoch;
         },
         /** @param {number} id */
         stamp(id){
             const view = cover(id);
-            view[at(id) + R_TICK] = Atomics.load(view, H_TICK);
+            view[at(id) + R_TICK] = Atomics.load(header, H_TICK);
         },
     };
 }
