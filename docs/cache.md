@@ -92,6 +92,12 @@ A recreatable body may go away when there is no room. An `onlyCopy` body is not 
 | `run` | May go cold on disk, but is not named in the persistent index. |
 | `never` | Never written to disk; a recreatable idle body can be discarded, an only copy stays in memory. |
 
+## Pages put out and read back
+
+The keeper is a page file too: `keeper.evict(name, view, flags)` writes the bytes of `view` to the disk as `name`'s cold body from where they lie, in memory it does not place (a page of a machine's RAM, any shared or plain memory), and once it answers true the caller may use that memory for something else. `keeper.restore(name, view)` reads `name`'s body back into `view`, which is as long as the body: from the disk where it is cold, from its segment where it is hot. `keeper.drop(name)` forgets it when its place no longer needs it (a page freed). `evictAll(names, views, flags)` puts out pages that go together: as many as the keeper's piece of 1 MiB holds go in one write.
+
+A page put out is its name's only copy and is on the disk: never let go of for room or age, never moved into a segment unless a reader asks for the name (`with`, `raise`), and dropped only by `drop` or put out anew under its name, which makes any body the name had before no longer its. `flags` is 0, a page the saved index names for the next run, or `reserveFlags({ disk: 'run' })`, a page of this run only; any other flag is refused. Both are synchronous on the keeper's thread, as `save` is: the page is in its pack once `evict` answers, and the pack is flushed by the next save. False from `evict` is the index with no room for the name or a disk that would not take the page now (a pack not open yet, a failure, counted): the page is not out and its memory still holds it. False from `restore` is a name with no body, or a disk that could not give it back (counted as a raise is). `figures()` counts `pagesOut`, `pagesOutBytes` and `pagesIn`. A page dropped leaves dead bytes in its pack, reclaimed as any pack's are ([Pack reclamation](#pack-reclamation)): the pack bodies go to is let go of once it is full and dead. Through the remote keeper a page is a range of memory both sides share ([Remote keeper](remote.md)).
+
 ## Owners and prefixes
 
 Choose a prefix with a delimiter for an owner's resources, for example `texels/root-42/`.

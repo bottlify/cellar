@@ -2,6 +2,10 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced`. A name is added only with a reason, and a name that exists is not removed or changed in meaning without a major version - with one exception, 1.1.0, which by the owner's decision of 2026-11-29 changes the 1.0.0 API where its design was wrong rather than keep it beside a second form.
 
+## Unreleased
+
+- **The keeper as a page file.** `keeper.evict(name, view, flags)` writes a page to the disk from where it lies, in memory the keeper does not place, and `keeper.restore(name, view)` reads it back to its own place; `drop` forgets it, `evictAll` puts out many in one write. The remote keeper carries both, a page named as a range of memory the two sides share.
+
 ## 1.1.1 - 2026-11-30
 
 Two fixes found while building a video editor on Cellar:

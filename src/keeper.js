@@ -60,7 +60,7 @@ import {
     CACHE_LAYOUT, H_COUNT, H_LAYOUT, H_LET_GO, H_NAMES, H_NAMES_EPOCH, H_TICK, MAX_RECORDS,
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B, R_LENGTH, R_NAME,
     R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK, WRITING,
-    P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkName, checkReserve, growableShared, growTo,
+    P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkFlags, checkName, checkReserve, growableShared, growTo,
     sharedBuffer,
     TABLE_LEFT, hashName, readersOf, stateOf, stateWord, tableBuffer, tableSlots, viewIndex,
 } from './shared.js';
@@ -404,6 +404,7 @@ export async function openKeeper(options){
         diskFailures: 0, lostOnDisk: 0, abandoned: 0, skippedEntries: 0, announceFailures: 0,
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
+        pagesOut: 0, pagesOutBytes: 0, pagesIn: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0,
@@ -2676,6 +2677,210 @@ export async function openKeeper(options){
         return true;
     };
 
+    // --- pages put out from where they lie ------------------------------------
+
+    /** The flags a page put out may ask for: the disk for this run only. */
+    const PAGE_FLAGS = F_THIS_RUN;
+
+    /**
+     * Record `id`'s body, whatever it was, made no body's: given back where
+     * it lies in a segment no one reads, or the name led to a new record
+     * where it is read or written (the old one theirs until they leave), its
+     * disk copy forgotten. The record to write the name's next body in, or -1
+     * where the index has no room for a new one.
+     *
+     * @param {number} id
+     */
+    const emptyRecord = id=>{
+        giveUpOutgoing(id);
+        const state = stateOf(stateWordOf(id));
+        if (state === GONE && get(id, R_SEGMENT) >= 0)
+        {
+            giveBack(id);
+            counts.abandoned++;
+        }
+        else if (state === HOT && Atomics.compareExchange(words, index.at(id) + R_STATE,
+            stateWord(HOT), stateWord(MOVING)) === stateWord(HOT))
+        {
+            giveBack(id);
+        }
+        else if (state !== GONE && state !== COLD)
+        {
+            const fresh = replaceRecord(id);
+            if (fresh < 0)
+            {
+                return -1;
+            }
+            id = fresh;
+        }
+        forgetDisk(id);
+        return id;
+    };
+
+    /**
+     * Pages put out from where they lie (`evict`): the bytes of each of
+     * `views` written to the disk as the cold body of the name beside it,
+     * in memory the keeper does not place (a machine's RAM), so that the
+     * caller may use that memory for something else once this answers true.
+     * Pages that arrive together are written together: as many as the
+     * keeper's piece holds go in one write. False where the index has no
+     * room for a name or the disk would not take them now (a pack not open
+     * yet, a disk that failed, counted): the pages are not out, the caller's
+     * memory still holds them, and a name's earlier body is no longer its.
+     *
+     * @param {string[]} pageNames @param {Uint8Array[]} views @param {number} flags
+     */
+    const putOut = (pageNames, views, flags)=>{
+        checkFlags(flags);
+        if ((flags & ~PAGE_FLAGS) !== 0)
+        {
+            throw new RangeError(`cache: a page put out asks for ${flags}: only disk 'run'`);
+        }
+        if (pageNames.length !== views.length)
+        {
+            throw new RangeError('cache: pages put out need a name each');
+        }
+        for (let i = 0; i < views.length; i++)
+        {
+            checkName(pageNames[i]);
+            if (!(views[i] instanceof Uint8Array) || views[i].length === 0)
+            {
+                throw new RangeError(`cache: the page ${pageNames[i]} is no bytes`);
+            }
+        }
+        if (disk === null)
+        {
+            return false;
+        }
+        // Each name's record first, its earlier body no longer its: a name
+        // the index has no room for refuses the pages before anything is
+        // written.
+        const ids = new Array(views.length);
+        for (let i = 0; i < views.length; i++)
+        {
+            const id = recordOf(pageNames[i]);
+            ids[i] = id < 0 ? -1 : emptyRecord(id);
+            if (ids[i] < 0)
+            {
+                counts.refusedRoom++;
+                return false;
+            }
+        }
+        /** Where each page went: its pack and its place there. */
+        const packOf = new Array(views.length);
+        const atOf = new Array(views.length);
+        for (let first = 0; first < views.length;)
+        {
+            // As many as one piece holds, gathered into it; a page past a piece alone.
+            let last = first + 1;
+            let bytes = views[first].length;
+            while (last < views.length && bytes + views[last].length <= IO_PIECE)
+            {
+                bytes += views[last++].length;
+            }
+            let from = views[first];
+            if (last - first > 1)
+            {
+                from = pieceOf(bytes);
+                for (let i = first, at = 0; i < last; at += views[i++].length)
+                {
+                    from.set(views[i], at);
+                }
+            }
+            const at = append(bytes, false, from);
+            if (at < 0)
+            {
+                // What was written before holds no body: no record leads there.
+                for (let i = 0; i < first; i++)
+                {
+                    counts.deadDiskBytes += views[i].length;
+                }
+                return false;
+            }
+            for (let i = first, offset = at; i < last; offset += views[i++].length)
+            {
+                packOf[i] = pack;
+                atOf[i] = offset;
+            }
+            first = last;
+        }
+        for (let i = 0; i < views.length; i++)
+        {
+            const id = ids[i];
+            set(id, R_SEGMENT, -1);
+            set(id, R_LENGTH, views[i].length);
+            set(id, R_PACK, packOf[i]);
+            set(id, R_PACK_OFFSET, atOf[i]);
+            // The only copy, and on the disk: never let go of for room or age.
+            set(id, R_FLAGS, flags | F_ONLY_COPY | F_ON_DISK);
+            set(id, R_TICK, tick());
+            addLive(packOf[i], views[i].length);
+            owe(id);
+            store(id, COLD);
+            counts.pagesOut++;
+            counts.pagesOutBytes += views[i].length;
+        }
+        return true;
+    };
+
+    /**
+     * `name`'s body read into `view`, wherever the body lies: from the disk
+     * where it is cold, from its segment where it is hot. True where `view`
+     * holds it now; false where the name has no body, or the disk could not
+     * give it back (counted, as a raise is). The body stays where it is.
+     *
+     * @param {string} name @param {Uint8Array} view
+     */
+    const readInto = (name, view)=>{
+        checkName(name);
+        const id = index.find(name);
+        if (id < 0)
+        {
+            return false;
+        }
+        const state = stateOf(stateWordOf(id));
+        if (state !== COLD && state !== HOT)
+        {
+            return false;
+        }
+        const length = get(id, R_LENGTH);
+        if (!(view instanceof Uint8Array) || view.length !== length)
+        {
+            throw new RangeError(`cache: ${name} is ${length} bytes, not ${view?.length}`);
+        }
+        if (state === HOT)
+        {
+            // Committed and read in place by anyone: the keeper's thread reads it too.
+            const one = segmentAt(get(id, R_SEGMENT));
+            const offset = get(id, R_OFFSET);
+            view.set(one.bytes.subarray(offset, offset + length));
+            counts.pagesIn++;
+            return true;
+        }
+        if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
+        {
+            return false;
+        }
+        let read = -1;
+        try
+        {
+            read = readFrom(/** @type {DiskFile} */ (packs.get(get(id, R_PACK))),
+                get(id, R_PACK_OFFSET), view);
+        }
+        catch {
+            // A disk that threw: counted below.
+        }
+        if (read !== length)
+        {
+            counts.raiseFailed++;
+            counts.diskFailures++;
+            setAside.add(get(id, R_PACK));
+            return false;
+        }
+        counts.pagesIn++;
+        return true;
+    };
+
     // --- room on the disk ---------------------------------------------------
 
     /**
@@ -3242,6 +3447,51 @@ export async function openKeeper(options){
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
             return raiseRecord(id, known);
+        },
+
+        /**
+         * Writes `view`'s bytes to the disk as `name`'s cold body, from where
+         * they lie in memory the keeper does not place: a page of a machine's
+         * RAM put out, whose memory the caller may use for something else
+         * once this answers true. Any body the name had before is no longer
+         * its. `flags`: 0, or `reserveFlags({ disk: 'run' })` for a page of
+         * this run only, which the saved index leaves out; a page is the
+         * only copy, never let go of for room or age, until dropped
+         * (`drop`) or put out anew. False where the index has no room for
+         * the name or the disk would not take it now: the page is not out,
+         * and the memory it lies in still holds it.
+         * Synchronous, on the keeper's thread, as `save` is; the pack is
+         * flushed by the next save.
+         *
+         * @param {string} name @param {Uint8Array} view @param {number} [flags]
+         */
+        evict(name, view, flags = 0){
+            return putOut([name], [view], flags);
+        },
+
+        /**
+         * `evict` for pages that go out together (a page-out of many): as
+         * many as the keeper's piece of 1 MiB holds are written in one write.
+         * True where all are out; false where they could not all be.
+         *
+         * @param {string[]} pageNames @param {Uint8Array[]} views @param {number} [flags]
+         */
+        evictAll(pageNames, views, flags = 0){
+            return putOut(pageNames, views, flags);
+        },
+
+        /**
+         * Reads `name`'s body into `view`, as long as the body, wherever it
+         * lies: from the disk where it is cold (a page put out, read back to
+         * its own place), from its segment where it is hot. True where `view`
+         * holds it now; false for a name with no body, or a disk that could
+         * not give it back. The body stays the name's until dropped or put
+         * out anew. Synchronous, on the keeper's thread.
+         *
+         * @param {string} name @param {Uint8Array} view
+         */
+        restore(name, view){
+            return readInto(name, view);
         },
 
         /**

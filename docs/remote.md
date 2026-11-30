@@ -42,6 +42,8 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | own | 4 | | | | the kind of names |
 | release | 5 | bodies held | | | the owner's prefix |
 | room | 6 | units of 4 KiB wanted ([account](account.md)) | | | none |
+| evict | 7 | the page's offset in the pages shared | its length | flags: 0, or 8 for this run only | the page's |
+| restore | 8 | the offset it is read to | its length | | the body's |
 
 Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`), 128 fixed memory (`fixed`). Any other bit, or 8 and 16 together, is malformed.
 
@@ -50,10 +52,12 @@ An answer is five words, the first its status:
 | Status | | Words after |
 | ---: | --- | --- |
 | 0 | ok | reserve: id, segment, offset, mark; own: the prefix's byte count, then its bytes; release: bodies, bytes (low, high), waiting |
-| 1 | none | reserve refused, raise false, own or release with nothing to give, room none made |
+| 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body |
 | -1 | unknown op | the byte count of what is said, then its text |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |
-| -3 | failed | the same: the Keeper threw, or an owner's request where no owners are served |
+| -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, or a page where no pages are shared |
+
+A page is a range of memory both sides share, not bytes carried: `answerKeeper({ keeper, pages })` names that memory on the keeper's side (a `Uint8Array` over it), and the client's `evict(name, offset, length, flags)`, `restore(name, offset, length)` and their `evictLater` and `restoreLater` name a range of it by offset, in a word each (the memory up to 4 GiB). A range past the memory shared is malformed. The keeper's thread writes the page to the disk from where it lies and reads it back there ([Pages](cache.md#pages-put-out-and-read-back)).
 
 An unknown op or a malformed request is refused and nothing is done for it; the client throws the failure where it asked. A drop is waited on, so whoever drops a name and asks for it next finds it gone, as on the keeper's own thread. A raise not waited on (`raiseLater`) is sent once for a name while one is in flight for it: a reader missing the same cold body again asks nothing more until it is in. One that fails goes to `onFailure`, by default thrown where nothing catches it; one that fails because the carrier closed is not a failure, since nothing is left to answer.
 

@@ -1,0 +1,258 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The keeper as a machine's page file: pages put out from where they lie in
+ * memory the keeper does not place (`evict`), read back to their own place
+ * (`restore`), forgotten when freed (`drop`).
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { bodyOf, cacheOf } from './cache.fixture.js';
+import { createChannel, openClient } from './channel.js';
+import { memoryDisk } from './disk.fixture.js';
+import { answerKeeper, openKeeperClient, serveKeeperChannel } from './remote.js';
+import { reserveFlags } from './shared.js';
+
+const KIB = 1024;
+
+/** A machine's RAM: shared memory the keeper does not place. @param {number} bytes */
+const ramOf = bytes=>new Uint8Array(new SharedArrayBuffer(bytes));
+
+/** The same order on every run, shuffled. @param {number} count */
+const shuffled = count=>{
+    const order = Array.from({ length: count }, (_, i)=>i);
+    let seed = 12345;
+    for (let i = count - 1; i > 0; i--)
+    {
+        seed = (seed * 1103515245 + 12345) >>> 0;
+        const j = seed % (i + 1);
+        [order[i], order[j]] = [order[j], order[i]];
+    }
+    return order;
+};
+
+/** The pack files on `disk` and the bytes they hold. @param {ReturnType<typeof memoryDisk>} disk */
+const packsOn = disk=>[...disk.files].filter(([name])=>name.startsWith('pack-'))
+    .map(([name, bytes])=>[name, bytes.length]);
+
+test('a page put out comes back to its place byte for byte, 4 KiB and 64 KiB', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    for (const size of [4 * KIB, 64 * KIB])
+    {
+        const ram = ramOf(size);
+        ram.set(bodyOf(size, size));
+        assert.equal(keeper.evict(`page/${size}`, ram), true);
+        ram.fill(0xee);
+        assert.equal(keeper.restore(`page/${size}`, ram), true);
+        assert.deepEqual(ram, Uint8Array.from(bodyOf(size, size)));
+    }
+    assert.equal(keeper.figures().pagesOut, 2);
+    assert.equal(keeper.figures().pagesIn, 2);
+});
+
+test('a thousand pages put out, their memory used again, come back in any order', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    const count = 1000;
+    const ram = ramOf(count * 4 * KIB);
+    const pageAt = (/** @type {number} */ n)=>ram.subarray(n * 4 * KIB, (n + 1) * 4 * KIB);
+    for (let n = 0; n < count; n++)
+    {
+        pageAt(n).set(bodyOf(4 * KIB, n));
+    }
+    // A page-out of fifty at a time, and the rest one by one.
+    for (let n = 0; n < 500; n += 50)
+    {
+        const names = Array.from({ length: 50 }, (_, i)=>`page/${n + i}`);
+        assert.equal(keeper.evictAll(names, names.map((_, i)=>pageAt(n + i))), true);
+    }
+    for (let n = 500; n < count; n++)
+    {
+        assert.equal(keeper.evict(`page/${n}`, pageAt(n)), true);
+    }
+    ram.fill(0x5a);
+    for (const n of shuffled(count))
+    {
+        assert.equal(keeper.restore(`page/${n}`, pageAt(n)), true, `page ${n}`);
+    }
+    for (let n = 0; n < count; n++)
+    {
+        assert.deepEqual(pageAt(n), Uint8Array.from(bodyOf(4 * KIB, n)), `page ${n}`);
+    }
+});
+
+test('pages that go out together go in one write, as many as a piece of 1 MiB holds', async()=>{
+    const disk = memoryDisk();
+    let writes = 0;
+    const open = disk.open.bind(disk);
+    disk.open = async(/** @type {string} */ name)=>{
+        const file = await open(name);
+        const write = file.write.bind(file);
+        file.write = (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ at)=>{
+            writes += name.startsWith('pack-') ? 1 : 0;
+            return write(view, at);
+        };
+        return file;
+    };
+    const { keeper } = await cacheOf({ disk });
+    const ram = ramOf(512 * KIB);
+    const names = Array.from({ length: 8 }, (_, i)=>`page/${i}`);
+    const views = names.map((_, i)=>ram.subarray(i * 64 * KIB, (i + 1) * 64 * KIB));
+    writes = 0;
+    assert.equal(keeper.evictAll(names, views), true);
+    assert.equal(writes, 1, 'eight pages of 64 KiB, one write');
+});
+
+test('restore of a name with no body is false, and asks a view as long as the body', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    assert.equal(keeper.restore('page/none', ramOf(4 * KIB)), false);
+    keeper.evict('page/1', ramOf(4 * KIB));
+    assert.throws(()=>keeper.restore('page/1', ramOf(8 * KIB)), RangeError);
+    assert.throws(()=>keeper.evict('page/2', ramOf(4 * KIB), reserveFlags({ idle: 'stay' })),
+        RangeError, 'only the disk for this run');
+    assert.throws(()=>keeper.evictAll(['a', 'b'], [ramOf(4 * KIB)]), RangeError);
+});
+
+test('without a disk a page cannot go out, and nothing is changed', async()=>{
+    const { keeper } = await cacheOf();
+    assert.equal(keeper.evict('page/1', ramOf(4 * KIB)), false);
+    assert.equal(keeper.restore('page/1', ramOf(4 * KIB)), false);
+});
+
+test('a page put out anew is the name\'s, and a hot body of the name is no longer its',
+    async()=>{
+        const { keeper, reader } = await cacheOf({ disk: memoryDisk() });
+        const ram = ramOf(4 * KIB);
+        ram.set(bodyOf(4 * KIB, 1));
+        keeper.evict('page/1', ram);
+        ram.set(bodyOf(4 * KIB, 2));
+        keeper.evict('page/1', ram);
+        ram.fill(0);
+        keeper.restore('page/1', ram);
+        assert.deepEqual(ram, Uint8Array.from(bodyOf(4 * KIB, 2)), 'the later page');
+        reader.put('page/2', bodyOf(4 * KIB, 3));
+        const placed = keeper.figures().placedBytes;
+        ram.set(bodyOf(4 * KIB, 4));
+        keeper.evict('page/2', ram);
+        assert.equal(keeper.figures().placedBytes, placed - 4 * KIB, 'its room given back');
+        assert.equal(reader.look('page/2'), 'cold');
+        ram.fill(0);
+        keeper.restore('page/2', ram);
+        assert.deepEqual(ram, Uint8Array.from(bodyOf(4 * KIB, 4)));
+    });
+
+test('a hot body is read into a given place as a cold one is', async()=>{
+    const { keeper, reader } = await cacheOf({ disk: memoryDisk() });
+    reader.put('body', bodyOf(5000, 9));
+    const view = ramOf(5000);
+    assert.equal(keeper.restore('body', view), true);
+    assert.deepEqual(view, Uint8Array.from(bodyOf(5000, 9)));
+});
+
+test('pages put out stay however long idle and however full the cache', async()=>{
+    const { keeper, reader, step } = await cacheOf({ disk: memoryDisk(), goneAfterMs: 1000 });
+    const ram = ramOf(4 * KIB);
+    ram.set(bodyOf(4 * KIB, 6));
+    keeper.evict('page/1', ram);
+    for (let i = 0; i < 12; i++)
+    {
+        reader.put(`n${i}`, bodyOf(32 * KIB, i));
+    }
+    step(5000);
+    ram.fill(0);
+    assert.equal(keeper.restore('page/1', ram), true);
+    assert.deepEqual(ram, Uint8Array.from(bodyOf(4 * KIB, 6)));
+});
+
+test('pages put out and dropped are on no index after a save, and their pack goes once full',
+    async()=>{
+        // Packs of 64 KiB: sixteen pages fill one, the next page opens the next.
+        const disk = memoryDisk();
+        const { keeper } = await cacheOf({ disk, packBytes: 64 * KIB });
+        const ram = ramOf(64 * KIB);
+        const names = Array.from({ length: 16 }, (_, i)=>`page/${i}`);
+        const views = names.map((_, i)=>ram.subarray(i * 4 * KIB, (i + 1) * 4 * KIB));
+        assert.equal(keeper.evictAll(names, views), true);
+        assert.equal(keeper.save(), true);
+        for (const name of names)
+        {
+            assert.equal(keeper.drop(name), true);
+        }
+        assert.equal(keeper.restore('page/0', views[0]), false, 'forgotten');
+        assert.equal(keeper.save(), true);
+        // The pack bodies go to holds dead bytes until it is full; then the next.
+        await new Promise(resolve=>setTimeout(resolve, 0));
+        assert.equal(keeper.evict('page/next', views[0]), true, 'into the next pack');
+        keeper.drop('page/next');
+        assert.equal(keeper.save(), true);
+        assert.equal(keeper.save(), true);
+        await new Promise(resolve=>setTimeout(resolve, 0));
+        assert.deepEqual(packsOn(disk).filter(([name])=>name === 'pack-0'), [],
+            'the first pack, all dead, is gone');
+        assert.equal(keeper.figures().packsRemoved, 1);
+        keeper.close();
+        assert.equal((await cacheOf({ disk })).keeper.figures().loaded, 0, 'no index names a page');
+    });
+
+test('a page kept on the disk comes back in the next run; one of this run does not', async()=>{
+    const disk = memoryDisk();
+    const first = await cacheOf({ disk });
+    const ram = ramOf(8 * KIB);
+    ram.set(bodyOf(8 * KIB, 4));
+    assert.equal(first.keeper.evict('page/kept', ram.subarray(0, 4 * KIB)), true);
+    assert.equal(first.keeper.evict('page/run', ram.subarray(4 * KIB),
+        reserveFlags({ disk: 'run' })), true);
+    assert.equal(first.keeper.save(), true);
+    first.keeper.close();
+    const second = await cacheOf({ disk });
+    const back = ramOf(4 * KIB);
+    assert.equal(second.keeper.restore('page/kept', back), true);
+    assert.deepEqual(back, Uint8Array.from(bodyOf(8 * KIB, 4).subarray(0, 4 * KIB)));
+    assert.equal(second.keeper.restore('page/run', back), false);
+});
+
+test('through the remote keeper a page is a range of the memory both sides share', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    const pages = ramOf(16 * KIB);
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const served = serveKeeperChannel(memory, answerKeeper({ keeper, pages }));
+    const client = openKeeperClient(openClient(memory));
+    try
+    {
+        pages.set(bodyOf(4 * KIB, 3), 4 * KIB);
+        assert.equal(await client.evictLater('page/1', 4 * KIB, 4 * KIB), true);
+        pages.fill(0);
+        assert.equal(await client.restoreLater('page/1', 8 * KIB, 4 * KIB), true,
+            'read back to another place');
+        assert.deepEqual(pages.subarray(8 * KIB, 12 * KIB), Uint8Array.from(bodyOf(4 * KIB, 3)));
+        assert.equal(await client.restoreLater('page/none', 0, 4 * KIB), false);
+        await assert.rejects(client.evictLater('page/2', 15 * KIB, 4 * KIB), /not in the pages/);
+        await assert.rejects(client.restoreLater('page/1', 0, 8 * KIB), /4096 bytes, not 8192/);
+        assert.throws(()=>client.evictLater('page/3', -1, 4 * KIB), RangeError);
+    }
+    finally
+    {
+        served.close();
+        await served.ended;
+    }
+});
+
+test('a remote keeper given no pages refuses a page as a failure', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const served = serveKeeperChannel(memory, answerKeeper({ keeper }));
+    const client = openKeeperClient(openClient(memory));
+    try
+    {
+        await assert.rejects(client.evictLater('page/1', 0, 4 * KIB), /no pages are shared/);
+    }
+    finally
+    {
+        served.close();
+        await served.ended;
+    }
+});

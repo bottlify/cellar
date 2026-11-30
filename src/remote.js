@@ -35,14 +35,18 @@
  *     OWN      name: the kind of names an owner is given
  *     RELEASE  name: the owner's prefix, a: the bodies it says it held
  *     ROOM     a: the units of 4 KiB the account wants room for (`makeRoom`), no name
+ *     EVICT    a: the page's offset in the pages both sides share, b: its length, c: flags
+ *              (`reserveFlags`: 0, or the disk for this run)
+ *     RESTORE  a: the offset where the body is read to, b: its length
  *
  * An answer: five words, the first its status, or a failure.
  *
  *     OK    RESERVE: id, segment, offset, mark; RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
- *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -
+ *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -;
+ *           EVICT, RESTORE: -
  *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
- *           ROOM none made
+ *           ROOM none made, EVICT not out, RESTORE no body
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -65,6 +69,8 @@ export const DROP = 3;
 export const OWN = 4;
 export const RELEASE = 5;
 export const ROOM = 6;
+export const EVICT = 7;
+export const RESTORE = 8;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -106,13 +112,18 @@ const lyingOf = view=>{
  * (none: an owner's request is a failure).
  *
  * @typedef {Object} KeeperServed
- * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>} keeper
+ * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore'>>} keeper  `evict` and
+ *     `restore` where `pages` are shared
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
  *     release: (prefix: string, held: number) => { bodies: number, bytes: number,
  *     waiting: number } | null }}
  *     [owners]
+ * @property {Uint8Array} [pages]  the memory both sides share whose pages are put out
+ *     and read back (`evict`, `restore`), a request naming a range of it; none: such a
+ *     request is a failure
  */
 
 /**
@@ -124,7 +135,7 @@ const lyingOf = view=>{
  * @param {KeeperServed} served
  * @returns {(request: Lying, length: number, answer: Lying, room: number) => number}
  */
-export function answerKeeper({ keeper, owners, writer = 0 }){
+export function answerKeeper({ keeper, owners, writer = 0, pages }){
     /** @type {Lying} */
     let out;
     /** @param {number} status @param {number} [a] @param {number} [b] @param {number} [c] @param {number} [d] */
@@ -161,11 +172,11 @@ export function answerKeeper({ keeper, owners, writer = 0 }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > ROOM)
+        if (op < RESERVE || op > RESTORE)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
-        if (op === RESERVE && !isFlags(c))
+        if ((op === RESERVE || op === EVICT) && !isFlags(c))
         {
             return sayText(MALFORMED, `remote keeper: reservation flags ${c}`);
         }
@@ -190,6 +201,23 @@ export function answerKeeper({ keeper, owners, writer = 0 }){
             if (op === ROOM)
             {
                 return say(keeper.makeRoom((a >>> 0) * ACCOUNT_UNIT) ? OK : NONE);
+            }
+            if (op === EVICT || op === RESTORE)
+            {
+                const at = a >>> 0;
+                const bytes = b >>> 0;
+                if (!pages || !keeper.evict || !keeper.restore)
+                {
+                    return sayText(FAILED, 'remote keeper: no pages are shared here');
+                }
+                if (bytes === 0 || at + bytes > pages.length)
+                {
+                    return sayText(MALFORMED,
+                        `remote keeper: ${bytes} bytes at ${at} are not in the pages shared`);
+                }
+                const view = pages.subarray(at, at + bytes);
+                return say((op === EVICT ? keeper.evict(name, view, c) : keeper.restore(name, view))
+                    ? OK : NONE);
             }
             if (!owners)
             {
@@ -408,6 +436,20 @@ export function openKeeperClient(carrier, { onFailure = e=>{
     /** @param {number | undefined} known */
     const knownOf = known=>(known === undefined || known === Infinity ? -1 : known);
     /**
+     * A page's request: its range of the pages shared, in words of 32 bits.
+     *
+     * @param {number} op @param {string} name @param {number} offset @param {number} length
+     * @param {number} flags
+     */
+    const pageOf = (op, name, offset, length, flags)=>{
+        if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length <= 0
+            || offset + length > 0x1_0000_0000)
+        {
+            throw new RangeError(`remote keeper: ${length} bytes at ${offset} are no page`);
+        }
+        return write(op, name, offset | 0, length | 0, flags);
+    };
+    /**
      * @param {string} name @param {number} length @param {number} flags
      * @param {number | undefined} known
      */
@@ -473,6 +515,44 @@ export function openKeeperClient(carrier, { onFailure = e=>{
                 carrier.ask(write(DROP, name, 0, 0, 0), { read: answered });
             },
         },
+
+        /**
+         * Puts out the page of `length` bytes at `offset` in the pages both
+         * sides share as `name`'s cold body (`Keeper.evict`): true where it is
+         * on the disk, and its memory free for something else.
+         *
+         * @param {string} name @param {number} offset @param {number} length
+         * @param {number} [flags]
+         */
+        evict: (name, offset, length, flags = 0)=>carrier.ask(pageOf(EVICT, name, offset, length,
+            flags), { read: readYes }),
+
+        /**
+         * Reads `name`'s body into the `length` bytes at `offset` in the pages
+         * both sides share (`Keeper.restore`): true where they hold it now.
+         *
+         * @param {string} name @param {number} offset @param {number} length
+         */
+        restore: (name, offset, length)=>carrier.ask(pageOf(RESTORE, name, offset, length, 0),
+            { read: readYes }),
+
+        /**
+         * `evict` not waited on, after every call sent before it.
+         *
+         * @param {string} name @param {number} offset @param {number} length
+         * @param {number} [flags] @returns {Promise<boolean>}
+         */
+        evictLater: (name, offset, length, flags = 0)=>carrier.call(pageOf(EVICT, name, offset,
+            length, flags), { read: readYes }),
+
+        /**
+         * `restore` not waited on, after every call sent before it.
+         *
+         * @param {string} name @param {number} offset @param {number} length
+         * @returns {Promise<boolean>}
+         */
+        restoreLater: (name, offset, length)=>carrier.call(pageOf(RESTORE, name, offset, length,
+            0), { read: readYes }),
 
         /**
          * Room asked for without waiting: the place once granted (`P_ID`...),
