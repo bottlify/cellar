@@ -20,7 +20,7 @@ const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
     'LinkClosed', 'LinkNotAnswered', 'LinkNotSent',
     'RUN_HOLDER',
-    'RingClosed', 'SPIN_MS', 'answerKeeper', 'createAccountMemory', 'createChannel',
+    'RingClosed', 'SPIN_MS', 'answerKeeper', 'createAccountMemory', 'createArena', 'createChannel',
     'createDoorbell',
     'createJournalMemory', 'createLinkMemory', 'createReader', 'createRingMemory', 'createSpin',
     'createTableMemory', 'deadlineOf', 'grainsOf', 'keeperWords', 'linkCarrier', 'mayWait',

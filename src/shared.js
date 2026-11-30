@@ -367,13 +367,6 @@ export const checkName = name=>{
 };
 
 /**
- * A shared buffer that grows in place, every thread's views following it
- * (ES2024; the project's type library is older).
- *
- * @typedef {SharedArrayBuffer & { grow: (bytes: number) => void, maxByteLength: number }} Growable
- */
-
-/**
  * Whether this page can share memory between threads. Without it (a page not
  * cross-origin isolated) every buffer is an ArrayBuffer of this thread's own,
  * and the cache is one thread's: the keeper's and its readers', all of them
@@ -388,39 +381,6 @@ export const canShare = ()=>typeof SharedArrayBuffer === 'function';
  */
 export const sharedBuffer = bytes=>/** @type {SharedArrayBuffer} */ (canShare()
     ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
-
-/**
- * @param {number} bytes @param {number} most
- * @returns {Growable}
- */
-export const growableShared = (bytes, most)=>{
-    const Buffer = canShare() ? SharedArrayBuffer : ArrayBuffer;
-    // An engine of shared memory but not of growable buffers takes the
-    // maximum and makes a buffer that never grows: the index would stop at
-    // its first size.
-    if (!('maxByteLength' in Buffer.prototype))
-    {
-        throw new Error(`cache: this engine's ${Buffer.name} cannot grow, which the index needs`);
-    }
-    return /** @type {Growable} */ (new /** @type {any} */ (Buffer)(bytes, { maxByteLength: most }));
-};
-
-/**
- * Grows a buffer of `growableShared` in place: a shared one grows, a thread's
- * own resizes.
- *
- * @param {Growable} buffer @param {number} bytes
- */
-export const growTo = (buffer, bytes)=>{
-    if (typeof buffer.grow === 'function')
-    {
-        buffer.grow(bytes);
-    }
-    else
-    {
-        /** @type {any} */ (buffer).resize(bytes);
-    }
-};
 
 /**
  * Where the index lies: the memory every thread maps and its root's byte

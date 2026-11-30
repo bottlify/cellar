@@ -1127,7 +1127,7 @@ test('a disk policy not one of the three is refused', async()=>{
 function indexNow(keeper){
     const index = viewIndex(keeper.shared);
     const out = new Map();
-    for (let id = 0; id < index.words[H_COUNT]; id++)
+    for (let id = 0; id < index.header[H_COUNT]; id++)
     {
         const at = index.at(id);
         const state = index.state(id);
@@ -2580,4 +2580,70 @@ test('every body lies in memory of a fixed length, one of a segment of its own a
     assert.equal(reader.look('own'), 'cold');
     assert.deepEqual(reader.with('own', body=>[growable(body.buffer), body.length],
         { wait: true }), [false, 40 * KIB]);
+});
+
+test('every segment starts where the host aligns it, and every body of a frame or more on a frame;'
+    + ' an alignment that is no power of two of 4 KiB or more is refused', async()=>{
+    const FRAME = 64 * KIB;
+    const memory = createArena({ bytes: 0, most: 64 * MIB });
+    // A range the host took first leaves the free memory off any frame.
+    memory.take(4 * KIB);
+    /** @type {number[]} */
+    const asked = [];
+    const take = memory.take;
+    memory.take = (/** @type {number} */ bytes, /** @type {number | undefined} */ align)=>{
+        asked.push(align ?? 0);
+        return take(bytes, align);
+    };
+    const { reader } = await cacheOf({ memory, budget: 16 * MIB, segmentBytes: MIB,
+        segmentAlign: FRAME });
+    const lengths = [FRAME, 100 * KIB, 300 * KIB, 2 * MIB + 5, 5000, FRAME + 1];
+    lengths.forEach((length, n)=>assert.equal(reader.put(`b/${n}`, bodyOf(length, n)), true));
+    lengths.forEach((length, n)=>{
+        const at = /** @type {number} */ (reader.with(`b/${n}`, body=>body.byteOffset));
+        if (length >= FRAME)
+        {
+            assert.equal(at % FRAME, 0, `${length} bytes at ${at}`);
+        }
+    });
+    assert.ok(asked.includes(FRAME), 'segments asked for on a frame');
+    for (const segmentAlign of [0, 2048, 3 * 4096, 4096.5, 2 ** 31])
+    {
+        await assert.rejects(cacheOf({ segmentAlign }), RangeError, `${segmentAlign}`);
+    }
+});
+
+test('a keeper and its reader over a given memory make no buffer of their own: every byte they'
+    + ' hold is in it', async()=>{
+    const memory = createArena({ bytes: 0, most: 64 * MIB });
+    const Real = globalThis.SharedArrayBuffer;
+    let made = 0;
+    globalThis.SharedArrayBuffer = /** @type {any} */ (new Proxy(Real, {
+        construct(target, args){
+            made++;
+            return new target(...args);
+        },
+    }));
+    try
+    {
+        const { keeper, reader, step } = await cacheOf({ memory, budget: 8 * MIB,
+            segmentBytes: MIB, disk: memoryDisk() });
+        reader.put('small', bodyOf(5000, 1));
+        reader.put('large', bodyOf(3 * MIB, 2));
+        reader.with('small', body=>body[0]);
+        assert.ok(reader.hold('held', 9000));
+        for (let n = 0; n < 300; n++)
+        {
+            reader.put(`n${n}`, bodyOf(100 + n, n));
+        }
+        step(200);
+        step(200);
+        assert.equal(keeper.raise('large'), true);
+        keeper.save();
+        assert.equal(made, 0);
+    }
+    finally
+    {
+        globalThis.SharedArrayBuffer = Real;
+    }
 });

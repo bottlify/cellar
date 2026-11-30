@@ -9,7 +9,7 @@ Every call that takes an amount, a size or a position refuses one outside its do
 | Names | What | Calls | Page |
 | --- | --- | --- | --- |
 | `createAccountMemory`, `openAccount`, `openCharge`, `memoryBytes`, `ACCOUNT_UNIT`, `RUN_HOLDER` | One budget by kind and by holder; a charge of any size counted in units; the exact bytes a primitive's memory holds | sync | [Account](account.md) |
-| `openKeeper`, `createReader`, `reserveFlags`, `grainsOf` | The cache: one keeper, readers on any thread, bodies read in place, cold on a disk | sync; the keeper's `ready` async | [Cache](cache.md) |
+| `openKeeper`, `createReader`, `createArena`, `reserveFlags`, `grainsOf` | The cache: one keeper, readers on any thread, bodies read in place, cold on a disk | sync; the keeper's `ready` async | [Cache](cache.md) |
 | `answerKeeper`, `serveKeeperChannel`, `keeperWords`, `openKeeperClient`, `linkCarrier` | The keeper from another thread over a channel or a link | sync, blocking or async by call | [Remote keeper](remote.md) |
 | `createChannel`, `openClient`, `openServer`, `ChannelClosed`, `ChannelFailed`, `ChannelNotAnswered`, `ChannelNotSent` | Calls from one thread to another | blocking or async | [Channel](channel.md) |
 | `createLinkMemory`, `openLink`, `LinkClosed`, `LinkNotAnswered`, `LinkNotSent` | Calls both ways with values; word calls in place | blocking or async | [Link](link.md) |

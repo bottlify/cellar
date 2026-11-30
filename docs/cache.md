@@ -145,6 +145,8 @@ Only one Keeper may manage a directory. OPFS sync handles lock files; custom Dis
 | --- | --- |
 | `budget` | Finite nonnegative byte budget for hot bodies, in an account of the Keeper's own; with `account` ([Account](account.md)), the segments are its kind (`kind`, `cache` by default), bounded by its ceiling or the account's limit, and `makeRoom` lets bodies go for the account's other kinds. |
 | `segmentBytes` | Power of two, 4 KiB to 1 GiB. |
+| `segmentAlign` | Power of two, 4 KiB (the default) to 1 GiB: every segment starts on a multiple of it in the memory, so every body of that length or more starts on one too (a host mapping cached bodies into a program's pages names its frame). |
+| `memory` | An arena (`createArena`, or a host's own `{ memory, take, give }`): the one `WebAssembly.Memory` the index, the segments and the Keeper's own account lie in; without it the Keeper makes one of its own. |
 | `packBytes` | Positive, below 2 GiB. |
 | Body length | Positive integer, within the budget and below 2 GiB (`refusedLarge`). A body larger than `packBytes` takes a pack of its own on the disk. |
 | Idle and reservation spans | Below half the 32-bit millisecond clock range (about 24.8 days). |

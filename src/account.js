@@ -27,7 +27,7 @@
  * Counted in units of 4 KiB, the keeper's page: 32-bit words reach 8 TiB.
  */
 
-import { sharedBuffer } from './shared.js';
+import { canShare, sharedBuffer } from './shared.js';
 
 /** The bytes of a unit. */
 export const ACCOUNT_UNIT = 4096;
@@ -71,9 +71,12 @@ const WORDS = HOLDERS_AT + HOLDERS * HOLDER_WORDS;
 export const RUN_HOLDER = 0;
 
 /**
- * What a thread opening the account is handed: post it as it is.
+ * What a thread opening the account is handed: post it as it is. Its words
+ * lie at byte `at` of `buffer`: a buffer of their own, or a range of a memory
+ * they were placed in.
  *
- * @typedef {{ buffer: SharedArrayBuffer | ArrayBuffer, kinds: string[] }} AccountMemory
+ * @typedef {{ buffer: SharedArrayBuffer | ArrayBuffer, at: number, kinds: string[] }}
+ *     AccountMemory
  */
 
 /** The most units a word counts, `NONE` aside. */
@@ -110,12 +113,16 @@ const boundOf = (bytes, what)=>{
  * A fresh account of `limit` bytes (none: `Infinity`), rounded down to whole
  * units, its kinds named once with each one's ceiling (`Infinity`: the limit).
  *
- * Where memory cannot be shared, it is one thread's.
+ * Where memory cannot be shared, it is one thread's. Given an arena
+ * (`memory`), its words are a range of that memory, no buffer made for them;
+ * a memory of one thread's is no place for them, as its buffer is a new one
+ * when it grows.
  *
- * @param {{ limit: number, kinds: Record<string, number> }} shape
+ * @param {{ limit: number, kinds: Record<string, number>,
+ *     memory?: import('./arena.js').Arena }} shape
  * @returns {AccountMemory}
  */
-export function createAccountMemory({ limit, kinds }){
+export function createAccountMemory({ limit, kinds, memory }){
     const names = Object.keys(kinds);
     if (names.length === 0 || names.length > MAX_KINDS)
     {
@@ -128,8 +135,17 @@ export function createAccountMemory({ limit, kinds }){
             throw new RangeError(`account: a kind named "${name}", 1 to ${NAME_UNITS} units`);
         }
     }
-    const buffer = sharedBuffer(WORDS * 4);
-    const words = new Int32Array(buffer);
+    const inMemory = memory !== undefined && canShare()
+        && memory.memory.buffer instanceof SharedArrayBuffer;
+    const base = inMemory ? memory.take(WORDS * 4) : 0;
+    if (base < 0)
+    {
+        throw new RangeError('account: the memory has no room for its words');
+    }
+    const buffer = inMemory ? memory.memory.buffer : sharedBuffer(WORDS * 4);
+    const words = new Int32Array(buffer, base, WORDS);
+    // A range given back may hold anything.
+    words.fill(0);
     words[LAYOUT] = ACCOUNT_LAYOUT;
     words[LIMIT] = boundOf(limit, 'a limit');
     words[KINDS] = names.length;
@@ -138,7 +154,7 @@ export function createAccountMemory({ limit, kinds }){
     });
     // The run's holder is always out.
     words[HOLDERS_AT] = 1;
-    return { buffer, kinds: names };
+    return { buffer, at: base, kinds: names };
 }
 
 /**
@@ -202,12 +218,14 @@ export function createAccountMemory({ limit, kinds }){
 export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefused = ()=>{},
     onOverdrawn = ()=>{} } = {})
 {
-    if (memory.buffer.byteLength !== WORDS * 4
-        || new Int32Array(memory.buffer)[LAYOUT] !== ACCOUNT_LAYOUT)
+    const base = memory.at;
+    if (!(Number.isInteger(base) && base % 4 === 0 && base >= 0
+        && base + WORDS * 4 <= memory.buffer.byteLength)
+        || new Int32Array(memory.buffer, base, WORDS)[LAYOUT] !== ACCOUNT_LAYOUT)
     {
         throw new RangeError('account: memory not of an account\'s layout');
     }
-    const words = new Int32Array(memory.buffer, 0, WORDS);
+    const words = new Int32Array(memory.buffer, base, WORDS);
     const count = words[KINDS];
     if (memory.kinds.length !== count)
     {

@@ -18,6 +18,7 @@
 
 export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
     openCharge } from './account.js';
+export { createArena } from './arena.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';

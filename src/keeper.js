@@ -222,6 +222,10 @@ const IO_PIECE = 1 << 20;
  *     piece): `control` unless said, a kind of no ceiling in an account of the
  *     keeper's own; a host's account names one it has
  * @property {number} [segmentBytes]
+ * @property {number} [segmentAlign]  what every segment's start in the memory
+ *     is a multiple of (a power of two, 4 KiB at the least, the default): a
+ *     host mapping bodies into a program's pages names its frame, and every
+ *     body of a frame or more then starts on one
  * @property {Disk | null} [disk]
  * @property {number} [packBytes]
  * @property {number} [coldAfterMs]  idle so long, a hot body goes to the disk
@@ -243,7 +247,8 @@ const IO_PIECE = 1 << 20;
  */
 export async function openKeeper(options){
     const {
-        segmentBytes = 16 * MIB, packBytes = 64 * MIB, kind = 'cache', controlKind = 'control',
+        segmentBytes = 16 * MIB, segmentAlign = RANGE_UNIT, packBytes = 64 * MIB, kind = 'cache',
+        controlKind = 'control',
         coldAfterMs = 30_000, goneAfterMs = 7 * 24 * 3600_000, releaseAfterMs = 10_000,
         abandonAfterMs = Infinity, now = ()=>performance.now(),
     } = options;
@@ -260,6 +265,12 @@ export async function openKeeper(options){
         }
     }
     checkSegmentBytes(segmentBytes);
+    if (!(Number.isInteger(segmentAlign) && segmentAlign >= RANGE_UNIT && segmentAlign <= 2 ** 30
+        && (segmentAlign & (segmentAlign - 1)) === 0))
+    {
+        throw new RangeError(`cache: segments aligned to ${segmentAlign} bytes,`
+            + ' not a power of two from 4 KiB to 1 GiB');
+    }
     // NaN compares false to every sum: no limit at all.
     const own = options.account === undefined;
     if (own && (typeof options.budget !== 'number' || !(options.budget >= 0)
@@ -267,12 +278,10 @@ export async function openKeeper(options){
     {
         throw new RangeError(`cache: a budget of ${options.budget} bytes`);
     }
-    /** What the segments are taken from: the keeper takes no room of its own, it cools for it. */
-    const account = openAccount(options.account
-        ?? createAccountMemory({ limit: Infinity, kinds: {
-            [kind]: /** @type {number} */ (options.budget), [controlKind]: Infinity } }));
     /** The most the segments may hold: their kind's ceiling, or the account's limit. */
-    const budget = account.bound(kind);
+    const budget = own ? /** @type {number} */ (options.budget)
+        : openAccount(/** @type {import('./account.js').AccountMemory} */ (options.account))
+            .bound(kind);
     if (!Number.isFinite(budget))
     {
         throw new RangeError(
@@ -286,6 +295,12 @@ export async function openKeeper(options){
     /** The memory everything the keeper holds lies in. */
     const arena = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
+    /**
+     * What the segments are taken from: the keeper takes no room of its own,
+     * it cools for it. One of its own lies in its memory.
+     */
+    const account = openAccount(options.account ?? createAccountMemory({ limit: Infinity,
+        kinds: { [kind]: budget, [controlKind]: Infinity }, memory: arena }));
     /** Bytes of the memory the keeper's own ranges take: charged as its control kind. */
     let controlTaken = 0;
     /**
@@ -1051,7 +1066,7 @@ export async function openKeeper(options){
      * @param {number} size
      */
     const takeSegment = size=>{
-        const base = arena.take(size);
+        const base = arena.take(size, segmentAlign);
         if (base < 0)
         {
             counts.segmentFailures++;
