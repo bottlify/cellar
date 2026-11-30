@@ -19,7 +19,9 @@
 import { RANGE_UNIT, WASM_PAGE } from './arena.js';
 
 /** Whether the tests run over a host's memory. */
-export const OVER_HOST_MEMORY = process.env.CELLAR_MEMORY === 'host';
+// A browser running the same cases has no process to ask.
+export const OVER_HOST_MEMORY = typeof process === 'object'
+    && process.env?.CELLAR_MEMORY === 'host';
 
 /** @param {number} bytes @param {number} unit */
 const roundUp = (bytes, unit)=>Math.ceil(bytes / unit) * unit;
