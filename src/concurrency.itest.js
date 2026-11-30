@@ -51,12 +51,6 @@ async function gate(options){
     const workers = [];
     const keeper = await openKeeper({
         budget: 512 * KIB, disk: memoryDisk(), ...options,
-        announce: message=>{
-            for (const worker of workers)
-            {
-                worker.postMessage(message);
-            }
-        },
     });
     await new Promise(resolve=>setTimeout(resolve, 0));
     const sweeping = setInterval(()=>keeper.sweep(), 1);
@@ -70,8 +64,8 @@ async function gate(options){
         const memory = createChannel();
         links.push(serveKeeperChannel(memory, answerKeeper({ keeper })));
         const worker = new Worker(new URL('./concurrency.worker.fixture.js', import.meta.url), {
-            workerData: { channel: memory, shared: keeper.shared, segments: keeper.segmentBuffers(),
-                seed: 0x9e3779b9 + t * 7919, operations: 6000, least: LEAST, unique: UNIQUE,
+            workerData: { channel: memory, shared: keeper.shared, seed: 0x9e3779b9 + t * 7919,
+                operations: 6000, least: LEAST, unique: UNIQUE,
                 pool: POOL, thread: t,
                 threads: THREADS, owned: OWNED },
         });

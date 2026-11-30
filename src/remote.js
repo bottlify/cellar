@@ -28,9 +28,8 @@
  *
  *     op | a | b | c | name bytes | name...
  *
- *     RESERVE  a: length, b: known (-1: every segment), c: flags (`reserveFlags`, the
- *              record's own; `F_HELD` for `hold`)
- *     RAISE    a: known (-1: every segment; the raise not waited on)
+ *     RESERVE  a: length, c: flags (`reserveFlags`, the record's own; `F_HELD` for `hold`)
+ *     RAISE
  *     DROP
  *     OWN      name: the kind of names an owner is given
  *     RELEASE  name: the owner's prefix, a: the bodies it says it held
@@ -41,7 +40,7 @@
  *
  * An answer: five words, the first its status, or a failure.
  *
- *     OK    RESERVE: id, segment, offset, mark; RAISE: -; DROP: -
+ *     OK    RESERVE: id, segment, offset (the memory's), mark; RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE: -
@@ -155,8 +154,6 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         say(status, length);
         return HEAD + length;
     };
-    /** @param {number} known */
-    const knownOf = known=>(known < 0 ? Infinity : known);
     /** Where the keeper answers a reserve. */
     const place = new Int32Array(PLACE_WORDS);
     return (request, length, answer, answerRoom)=>{
@@ -185,13 +182,13 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             const name = readText(request.bytes, HEAD, length - HEAD);
             if (op === RESERVE)
             {
-                return keeper.reserve(name, a >>> 0, c, knownOf(b), place, writer)
+                return keeper.reserve(name, a >>> 0, c, place, writer)
                     ? say(OK, place[P_ID], place[P_SEGMENT], place[P_OFFSET], place[P_MARK])
                     : say(NONE);
             }
             if (op === RAISE)
             {
-                return say(keeper.raise(name, { known: knownOf(a) }) ? OK : NONE);
+                return say(keeper.raise(name) ? OK : NONE);
             }
             if (op === DROP)
             {
@@ -433,8 +430,6 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         words[4] = length;
         return views[HEAD + length] ??= request.bytes.subarray(0, HEAD + length);
     };
-    /** @param {number | undefined} known */
-    const knownOf = known=>(known === undefined || known === Infinity ? -1 : known);
     /**
      * A page's request: its range of the pages shared, in words of 32 bits.
      *
@@ -449,16 +444,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         }
         return write(op, name, offset | 0, length | 0, flags);
     };
-    /**
-     * @param {string} name @param {number} length @param {number} flags
-     * @param {number | undefined} known
-     */
-    const reserveOf = (name, length, flags, known)=>{
+    /** @param {string} name @param {number} length @param {number} flags */
+    const reserveOf = (name, length, flags)=>{
         checkReserve(length, flags);
         // The wire carries a length in a word, and no segment holds even half
         // of one: a longer one goes as the longest, refused as too large there
         // as it would be here.
-        return write(RESERVE, name, Math.min(length, 0xffff_ffff), knownOf(known), flags);
+        return write(RESERVE, name, Math.min(length, 0xffff_ffff), 0, flags);
     };
     /**
      * The place a blocking reserve's answer goes to: its asker's, set at each
@@ -486,8 +478,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
     return {
         /** @type {import('./reader.js').KeeperCalls} */
         keeper: {
-            reserve: (name, length, flags, known, place)=>{
-                const placement = reserveOf(name, length, flags, known);
+            reserve: (name, length, flags, place)=>{
+                const placement = reserveOf(name, length, flags);
                 const waiting = into;
                 into = place;
                 try
@@ -499,15 +491,14 @@ export function openKeeperClient(carrier, { onFailure = e=>{
                     into = waiting;
                 }
             },
-            raise: (name, { known })=>carrier.ask(write(RAISE, name, knownOf(known), 0, 0),
-                { read: readYes }),
+            raise: name=>carrier.ask(write(RAISE, name, 0, 0, 0), { read: readYes }),
             raiseLater: name=>{
                 if (raising.has(name))
                 {
                     return;
                 }
                 raising.add(name);
-                unwaited(write(RAISE, name, -1, 0, 0)).finally(()=>raising.delete(name));
+                unwaited(write(RAISE, name, 0, 0, 0)).finally(()=>raising.delete(name));
             },
             // Waited on: whoever drops a name and asks for it next must find it
             // gone, as it would on the keeper's own thread.
@@ -559,12 +550,9 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          * a record of its own, null where the keeper had none.
          *
          * @param {string} name @param {number} length @param {number} flags
-         * @param {number} [known]  the segments the asker has, every one by default
          * @returns {Promise<Int32Array | null>}
          */
-        reserveLater: (name, length, flags, known)=>carrier.call(reserveOf(name, length, flags,
-            known),
-        later),
+        reserveLater: (name, length, flags)=>carrier.call(reserveOf(name, length, flags), later),
 
         /**
          * Room in the keeper's account for `bytes` more (`Keeper.makeRoom`):

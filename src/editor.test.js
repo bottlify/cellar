@@ -109,12 +109,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
     const readers = [];
     const keeper = await openKeeper({ account, kind: 'frames', segmentBytes: MIB,
         disk: memoryDisk(), coldAfterMs: 100, goneAfterMs: 1e9, releaseAfterMs: 1e9,
-        now: ()=>clock, announce: message=>{
-            for (const each of readers)
-            {
-                each.adopt(message);
-            }
-        } });
+        now: ()=>clock });
     const calls = {
         reserve: keeper.reserve,
         raise: (/** @type {string} */ name)=>keeper.raise(name),
@@ -125,8 +120,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
             keeper.drop(name);
         },
     };
-    const reader = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: calls });
+    const reader = createReader({ shared: keeper.shared, keeper: calls });
     readers.push(reader);
     await keeper.ready();
     const queues = openAccount(account);
@@ -142,14 +136,13 @@ test('a video editor on the declared API: frames in place, a window on disk,'
     const table = openTable(tableMemory);
     const journal = openJournal(journalMemory);
     const ring = openRing(ringMemory);
-    const segments = new Set(keeper.segmentBuffers().filter(buffer=>buffer !== null));
 
     try
     {
         // Decoders put frames straight into the segments: a reservation's
         // view is the shared memory, and a commit publishes it by name.
         const second = createReader({ shared: keeper.shared,
-            segments: keeper.segmentBuffers(), keeper: calls });
+            keeper: calls });
         readers.push(second);
         const decoders = [reader, second];
         for (let n = 0; n < 8; n++)
@@ -317,7 +310,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
         assert.deepEqual([...new Uint32Array(descriptor.buffer, descriptor.byteOffset, 3)],
             [7, 0, FRAME]);
         ring.release();
-        assert.ok(segments.size > 0, 'the frames lie in the keeper\'s segments');
+        assert.ok(keeper.figures().segments > 0, 'the frames lie in the keeper\'s segments');
     }
     finally
     {

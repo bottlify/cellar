@@ -18,7 +18,7 @@ import { crashDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
     F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, HOT, H_NAMES, H_TABLE_GENERATION,
-    H_TICK, MOVING, R_SEGMENT, R_STATE, reserveFlags, stateWord, viewIndex,
+    H_TICK, MOVING, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
 
 const KIB = 1024;
@@ -105,19 +105,18 @@ test(
         const asked = [];
         // A reader in another thread: what it asks of the keeper is answered
         // once the keeper is done with the move it is in.
-        const other = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: {
-                reserve: keeper.reserve,
-                raise: (name, options)=>{
-                    asked.push(`raise ${name}`);
-                    Atomics.store(words, at, stateWord(HOT));
-                    return keeper.raise(name, options);
-                },
-                raiseLater: name=>{
-                    asked.push(`later ${name}`);
-                },
-                drop: ()=>{},
-            } });
+        const other = createReader({ shared: keeper.shared, keeper: {
+            reserve: keeper.reserve,
+            raise: name=>{
+                asked.push(`raise ${name}`);
+                Atomics.store(words, at, stateWord(HOT));
+                return keeper.raise(name);
+            },
+            raiseLater: name=>{
+                asked.push(`later ${name}`);
+            },
+            drop: ()=>{},
+        } });
         assert.equal(other.with('doc', body=>body.length), 5000, 'known before the move');
         // The keeper takes the body out of its segment (a write to a slow disk).
         Atomics.store(words, at, stateWord(MOVING));
@@ -131,16 +130,15 @@ test(
         // A reader that never found it before reads it the same.
         Atomics.store(words, at, stateWord(MOVING));
         asked.length = 0;
-        const fresh = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: {
-                reserve: ()=>false,
-                raise: (name, options)=>{
-                    asked.push(`raise ${name}`);
-                    Atomics.store(words, at, stateWord(HOT));
-                    return keeper.raise(name, options);
-                },
-                raiseLater: ()=>{}, drop: ()=>{},
-            } });
+        const fresh = createReader({ shared: keeper.shared, keeper: {
+            reserve: ()=>false,
+            raise: name=>{
+                asked.push(`raise ${name}`);
+                Atomics.store(words, at, stateWord(HOT));
+                return keeper.raise(name);
+            },
+            raiseLater: ()=>{}, drop: ()=>{},
+        } });
         assert.equal(fresh.with('doc', body=>body[1], { wait: true }), (31 + 1) & 255);
         assert.deepEqual(asked, ['raise doc']);
     });
@@ -209,7 +207,6 @@ test('a reader that remembers a record given since to another name reads its nam
     reader.put('x', bodyOf(100, 1));
     // Readers of other threads, which found x before.
     const others = Array.from({ length: 4 }, ()=>createReader({ shared: keeper.shared,
-        segments: keeper.segmentBuffers(),
         keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } }));
     for (const other of others)
     {
@@ -247,7 +244,7 @@ test('a record given to another name between a reader\'s lookup and its entering
     const { keeper, reader, step } = await cacheOf();
     reader.put('x', bodyOf(100, 1));
     const first = recordOf(keeper, 'x');
-    const fresh = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
+    const fresh = createReader({ shared: keeper.shared,
         keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     const { at } = stateIndex(keeper, first);
     const compareExchange = Atomics.compareExchange;
@@ -316,17 +313,9 @@ test('names put once and dropped leave no record, table entry or name behind: th
 
 test('a reader that remembers a name gone, its record and the place of its name taken since by'
     + ' another name of its length, misses: it never reads the other name\'s body', async()=>{
-    const { keeper, reader, step, said } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
-    const other = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
+    const { keeper, reader, step } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
+    const other = createReader({ shared: keeper.shared,
         keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
-    // The keeper's messages reach the other reader, as in its own thread.
-    let heard = 0;
-    const hear = ()=>{
-        for (; heard < said.length; heard++)
-        {
-            other.adopt(said[heard]);
-        }
-    };
     /** Names put and dropped, as many as make the names worth packing. @param {string} wave */
     const junk = wave=>{
         for (let i = 0; i < 4000; i++)
@@ -342,7 +331,6 @@ test('a reader that remembers a name gone, its record and the place of its name 
     step(1);
     const first = recordOf(keeper, 'a');
     const nameAt = placeOfName(keeper, 'a');
-    hear();
     assert.equal(other.with('a', body=>body[1]), (31 + 1) & 255, 'remembered by the other reader');
     assert.equal(other.look('a'), 'hot');
     // Junk in the records given back, below a's, so a's is the one given out next.
@@ -353,7 +341,6 @@ test('a reader that remembers a name gone, its record and the place of its name 
     reader.put('b', bodyOf(100, 2));
     assert.equal(recordOf(keeper, 'b'), first, 'b took the record a had');
     assert.equal(placeOfName(keeper, 'b'), nameAt, 'b\'s name lies where a\'s lay');
-    hear();
     assert.equal(other.with('a', body=>[...body]), undefined, 'a miss, not b\'s body');
     assert.equal(other.look('a'), null);
     assert.deepEqual(other.with('b', body=>[...body]), [...bodyOf(100, 2)]);
@@ -563,8 +550,8 @@ test('a place granted ahead and handed to the writer after it was taken back is'
     assert.equal(keeper.figures().takenBack, 1);
     // The room goes to another body meanwhile.
     assert.equal(reader.put('other', bodyOf(9000, 5)), true);
-    const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(), keeper: {
-        reserve: (name, length, flags, known, place)=>{
+    const late = createReader({ shared: keeper.shared, keeper: {
+        reserve: (name, length, flags, place)=>{
             place.set([granted?.id ?? 0, granted?.segment ?? 0, granted?.offset ?? 0,
                 granted?.mark ?? 0]);
             return granted !== null;
@@ -607,9 +594,8 @@ test('a drop that reaches a name being written takes the body written, once comm
     // The write the drop reached, then a newer one of the name: the newer stays.
     assert.ok(reader.reserve('v', 100));
     assert.equal(keeper.drop('v'), false);
-    const later = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: { reserve: keeper.reserve,
-            raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
+    const later = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     assert.equal(later.put('v', bodyOf(300, 3)), true);
     assert.equal(reader.commit('v'), true, 'written, and written anew since');
     step(1);
@@ -762,9 +748,8 @@ test('a commit\'s stamp lands on its own body, not on the reservation its record
             const { keeper, reader, step, wait } = await cacheOf({ abandonAfterMs: 10,
                 coldAfterMs: 1e6 });
             // Another thread's reader of the same cache: the other writer.
-            const other = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-                keeper: { reserve: keeper.reserve,
-                    raise: name=>keeper.raise(name), raiseLater(){}, drop(){} } });
+            const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+                raise: name=>keeper.raise(name), raiseLater(){}, drop(){} } });
             const into = reader.reserve('a', 16);
             assert.ok(into, label);
             into.set(bodyOf(16, 1));
@@ -803,40 +788,32 @@ test('a commit\'s stamp lands on its own body, not on the reservation its record
         }
     });
 
-test('a reserve refused in a tick does not refuse one of more segments known, or one its own'
-    + ' body could make room for', async()=>{
-    // Segments known: an only copy fills the one a writer has; a body that
-    // can leave lies in the one it has not heard of yet.
-    const known = await cacheOf({ budget: 2 * UNIT, segmentBytes: UNIT });
-    assert.equal(known.reader.put('pin', bodyOf(UNIT, 1), F_ONLY_COPY | F_NO_DISK), true);
-    assert.equal(known.reader.put('free', bodyOf(UNIT, 2), F_NO_DISK | F_FOR_ROOM), true);
-    assert.equal(placeOf(known.keeper, 'x', UNIT, 0, 1),
-        null, 'no room in the first segment');
-    assert.ok(known.reader.reserve('y', UNIT), 'a writer of both makes it from the second');
-
+test('a reserve refused in a tick does not refuse one its own body could make room for',
+    async()=>{
     // The record spared: a name's own body is not cooled for its own
     // reserve, and is held while room is looked for; for another name's it
     // is the body that can leave. Its block grows over the body beside it
     // where that one can leave.
     /** @param {number} besideFlags */
-    const spared = async besideFlags=>{
-        const cache = await cacheOf({ budget: 8 * UNIT, segmentBytes: 8 * UNIT });
-        assert.equal(cache.reader.put('a', bodyOf(UNIT, 3), F_NO_DISK | F_FOR_ROOM), true);
-        assert.equal(cache.reader.put('c', bodyOf(UNIT, 4), besideFlags), true);
-        pinRest(cache.reader);
-        return cache;
-    };
-    const pinned = await spared(F_ONLY_COPY | F_NO_DISK);
-    assert.equal(pinned.reader.reserve('a', 2 * UNIT), null, 'its own body is not cooled for it');
-    assert.equal(pinned.reader.look('a'), 'hot', 'and stays as it was');
-    const beside = await spared(reserveFlags({ disk: 'never' }));
-    assert.ok(beside.reader.reserve('a', 2 * UNIT),
-        'written over in its block, the body beside it gone');
-    assert.equal(beside.reader.look('c'), null);
-    const other = await spared(reserveFlags({ disk: 'never' }));
-    assert.ok(other.reader.reserve('b', 2 * UNIT), 'another name\'s takes its room');
-    assert.equal(other.reader.look('a'), null);
-});
+        const spared = async besideFlags=>{
+            const cache = await cacheOf({ budget: 8 * UNIT, segmentBytes: 8 * UNIT });
+            assert.equal(cache.reader.put('a', bodyOf(UNIT, 3), F_NO_DISK | F_FOR_ROOM), true);
+            assert.equal(cache.reader.put('c', bodyOf(UNIT, 4), besideFlags), true);
+            pinRest(cache.reader);
+            return cache;
+        };
+        const pinned = await spared(F_ONLY_COPY | F_NO_DISK);
+        assert.equal(pinned.reader.reserve('a', 2 * UNIT), null,
+            'its own body is not cooled for it');
+        assert.equal(pinned.reader.look('a'), 'hot', 'and stays as it was');
+        const beside = await spared(reserveFlags({ disk: 'never' }));
+        assert.ok(beside.reader.reserve('a', 2 * UNIT),
+            'written over in its block, the body beside it gone');
+        assert.equal(beside.reader.look('c'), null);
+        const other = await spared(reserveFlags({ disk: 'never' }));
+        assert.ok(other.reader.reserve('b', 2 * UNIT), 'another name\'s takes its room');
+        assert.equal(other.reader.look('a'), null);
+    });
 
 test('a large reserve refused in a tick does not refuse a small one the same tick could place',
     async()=>{
@@ -1004,8 +981,8 @@ async()=>{
 
 test('segments let go and made again keep their numbers apart, the budget and every body',
     async()=>{
-    // Each body in a segment of its own, beside the shared spare.
-        const { keeper, reader, step, said } = await cacheOf({ budget: 256 * KIB,
+    // Each body in a segment of its own.
+        const { keeper, reader, step } = await cacheOf({ budget: 256 * KIB,
             segmentBytes: 64 * KIB,
             coldAfterMs: 1e6, goneAfterMs: 1e6 });
         for (let round = 0; round < 30; round++)
@@ -1025,22 +1002,21 @@ test('segments let go and made again keep their numbers apart, the budget and ev
             step(1);
             step(60);
         }
-        const made = said.filter(message=>message.buffer).map(message=>message.segment);
-        assert.deepEqual(made, [...made].sort((a, b)=>a - b), 'numbers only grow');
-        assert.equal(new Set(made).size, made.length, 'none given twice');
-        assert.ok(keeper.figures().segmentsLetGo > 30);
-        assert.equal(keeper.segmentBuffers().length, made.length);
+        // Each let go of gives its range of the memory back: the memory holds
+        // no more than the budget and the index, however many were made.
+        assert.ok(keeper.figures().segmentsMade > 30 && keeper.figures().segmentsLetGo > 30);
+        assert.ok(keeper.shared.memory.buffer.byteLength <= 256 * KIB + 2 * 1024 * KIB,
+            `${keeper.shared.memory.buffer.byteLength} bytes of memory`);
     });
 
 test('a reader made before the index grew finds, reads and writes names past its first views',
     async()=>{
-        const { keeper, reader, said } = await cacheOf({ budget: 16 * 1024 * KIB,
+        const { keeper, reader } = await cacheOf({ budget: 16 * 1024 * KIB,
             segmentBytes: 1024 * KIB });
-        const early = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: {
-                reserve: keeper.reserve,
-                raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{},
-            } });
+        const early = createReader({ shared: keeper.shared, keeper: {
+            reserve: keeper.reserve,
+            raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{},
+        } });
         const indexBytes = keeper.figures().indexBytes;
         // Past the first records, names and table.
         for (let i = 0; i < 3000; i++)
@@ -1048,11 +1024,6 @@ test('a reader made before the index grew finds, reads and writes names past its
             reader.put(`a name of some length, ${i}`, bodyOf(16, i));
         }
         assert.ok(keeper.figures().indexBytes > indexBytes, 'chunks taken past the first');
-        // The segments and tables made since, as they reach a thread.
-        for (const message of said)
-        {
-            early.adopt(message);
-        }
         // A reservation past every record this reader has looked at, let go of.
         assert.ok(early.reserve('given back', 16));
         early.abandon('given back');
@@ -1076,33 +1047,6 @@ test('a reader is refused over memory that is not a cache of this layout', async
     assert.throws(()=>createReader({ shared: /** @type {any} */ ({}), keeper: keeperCalls }),
         /not a cache of this layout/);
     assert.doesNotThrow(()=>createReader({ shared: keeper.shared, keeper: keeperCalls }));
-});
-
-test('an announce whose promise rejects is counted, not left an unhandled rejection', async()=>{
-    /** @type {unknown[]} */
-    const unhandled = [];
-    /** @param {unknown} reason */
-    const onUnhandled = reason=>unhandled.push(reason);
-    process.on('unhandledRejection', onUnhandled);
-    try
-    {
-        const { keeper, reader } = await cacheOf({
-            budget: 256 * KIB, segmentBytes: 64 * KIB,
-            announce: ()=>Promise.reject(new Error('the thread is gone')),
-        });
-        // More than a segment's bodies: the keeper makes segments and tells of them.
-        for (let i = 0; i < 6; i++)
-        {
-            reader.put(`blocks/${i}`, bodyOf(32 * KIB, i));
-        }
-        await new Promise(resolve=>setTimeout(resolve, 0));
-        assert.ok(keeper.figures().announceFailures > 0);
-        assert.deepEqual(unhandled, []);
-    }
-    finally
-    {
-        process.off('unhandledRejection', onUnhandled);
-    }
 });
 
 test('a reservation let go of without a body is counted as its room goes back', async()=>{
@@ -1181,13 +1125,12 @@ test('a reserve made while another waits for the keeper, growing the places held
     const { keeper } = await cacheOf();
     let nested = /** @type {(() => void) | null} */ (null);
     const reader = createReader({
-        shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: {
-            reserve: (name, length, flags, known, place)=>{
+        shared: keeper.shared, keeper: {
+            reserve: (name, length, flags, place)=>{
                 const inner = nested;
                 nested = null;
                 inner?.();
-                return keeper.reserve(name, length, flags, known, place);
+                return keeper.reserve(name, length, flags, place);
             },
             raise: name=>keeper.raise(name),
             raiseLater: name=>{
@@ -1228,9 +1171,8 @@ async()=>{
     // next body's room; only the writer's end says it stopped.
     const { keeper, step } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writerOf = (/** @type {number} */ writer)=>createReader({
-        shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: { reserve: (name, length, flags, known, place)=>
-            keeper.reserve(name, length, flags, known, place, writer),
+        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
+            keeper.reserve(name, length, flags, place, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     const first = keeper.newWriter();
     const second = keeper.newWriter();
@@ -1257,9 +1199,9 @@ test('a commit a newer write of its name overtook is in time and counted superse
     + ' name is the newer one\'s',
 async()=>{
     const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
-    const other = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: { reserve: keeper.reserve, raise: name=>keeper.raise(name), raiseLater: ()=>{},
-            drop: ()=>{} } });
+    const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        raise: name=>keeper.raise(name), raiseLater: ()=>{},
+        drop: ()=>{} } });
     reader.reserve('x', 4)?.set([1, 1, 1, 1]);
     other.reserve('x', 4)?.set([2, 2, 2, 2]);
     assert.equal(reader.commit('x'), true, 'in time: not to be written again over the newer');
@@ -1269,37 +1211,3 @@ async()=>{
     assert.deepEqual(reader.with('x', body=>[...body]), [2, 2, 2, 2]);
 });
 
-test('a record whose view moves between two live segments and back is listed over the one'
-    + ' it lies in',
-async()=>{
-    const { keeper, reader } = await cacheOf();
-    const pin = F_ONLY_COPY | F_NO_DISK;
-    const index = viewIndex(keeper.shared);
-    const segmentOf = (/** @type {string} */ name)=>index.cover(recordOf(keeper, name))[
-        index.at(recordOf(keeper, name)) + R_SEGMENT];
-        // Segment 0 full but for a block of 16 KiB, segment 1 kept by a body of its own.
-    for (const name of ['s0', 's1', 's2', 'room'])
-    {
-        assert.equal(reader.put(name, bodyOf(15 * KIB, 1), pin), true);
-    }
-    assert.equal(reader.put('kept', bodyOf(15 * KIB, 2), pin), true);
-    reader.drop('room');
-    /** @type {number[]} */
-    const segments = [];
-    for (let i = 0; i < 40; i++)
-    {
-        // A filler in segment 0's block sends the body to segment 1.
-        if (i % 2 === 0)
-        {
-            reader.put('fill', bodyOf(15 * KIB, 3), pin);
-        }
-        reader.put('x', bodyOf(4 * KIB, i));
-        assert.equal(reader.with('x', body=>body[0]), bodyOf(4 * KIB, i)[0]);
-        segments.push(segmentOf('x'));
-        reader.drop('x');
-        reader.drop('fill');
-    }
-    assert.deepEqual(new Set(segments), new Set([0, 1]), 'the body went back and forth');
-    assert.equal(reader.figures().viewsListed, 1,
-        'one record read, one view kept: listed over the segment it lies in now');
-});

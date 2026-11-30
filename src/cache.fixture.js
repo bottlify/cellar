@@ -21,13 +21,12 @@ const KIB = 1024;
  *
  * @param {Pick<import('./reader.js').KeeperCalls, 'reserve'>} calls
  * @param {string} name @param {number} length @param {number} [flags]
- * @param {number} [known]
  * @returns {{ id: number, segment: number, offset: number, mark: number } | null}
  */
-export function placeOf(calls, name, length, flags = 0, known = Infinity){
+export function placeOf(calls, name, length, flags = 0){
     const place = new Int32Array(PLACE_WORDS);
-    return calls.reserve(name, length, flags, known, place) ? { id: place[P_ID],
-        segment: place[P_SEGMENT], offset: place[P_OFFSET], mark: place[P_MARK] } : null;
+    return calls.reserve(name, length, flags, place) ? { id: place[P_ID],
+        segment: place[P_SEGMENT], offset: place[P_OFFSET] >>> 0, mark: place[P_MARK] } : null;
 }
 
 /**
@@ -51,21 +50,13 @@ export async function controlOf(options = {}, work = ()=>{}){
 /** @param {Partial<import('./keeper.js').KeeperOptions>} [options] */
 export async function cacheOf(options = {}){
     let clock = 0;
-    /** @type {any[]} */
-    const said = [];
-    /** @type {import('./reader.js').Reader | null} */
-    let reader = null;
     const keeper = await openKeeper({
         budget: 256 * KIB, segmentBytes: 64 * KIB, coldAfterMs: 100, goneAfterMs: 1000,
         releaseAfterMs: 50, now: ()=>clock,
-        announce: message=>{
-            said.push(message);
-            reader?.adopt(message);
-        },
         ...options,
     });
-    reader = createReader({
-        shared: keeper.shared, segments: keeper.segmentBuffers(),
+    const reader = createReader({
+        shared: keeper.shared,
         keeper: {
             reserve: keeper.reserve,
             raise: name=>keeper.raise(name),
@@ -80,7 +71,7 @@ export async function cacheOf(options = {}){
     // The first pack opens behind a promise, as on OPFS.
     await new Promise(resolve=>setTimeout(resolve, 0));
     return {
-        keeper, reader, said,
+        keeper, reader,
         /** @param {number} ms */
         step(ms){
             clock += ms;

@@ -66,7 +66,7 @@ if (isMainThread)
                 const start = performance.now();
                 for (const name of names)
                 {
-                    keeper.reserve(name, BODY, 0, 1, place);
+                    keeper.reserve(name, BODY, 0, place);
                 }
                 const took = performance.now() - start;
                 const grew = process.memoryUsage().heapUsed - before;
@@ -171,14 +171,14 @@ else
         {
             for (const name of names)
             {
-                await client.reserveLater(name, BODY, 0, 1);
+                await client.reserveLater(name, BODY, 0);
             }
         }
         else
         {
             for (const name of names)
             {
-                client.keeper.reserve(name, BODY, 0, 1, place);
+                client.keeper.reserve(name, BODY, 0, place);
             }
         }
         const took = performance.now() - start;

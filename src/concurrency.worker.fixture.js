@@ -32,11 +32,9 @@ import { openKeeperClient } from './remote.js';
 import { createReader } from './reader.js';
 import { hashName } from './shared.js';
 
-const { channel, shared, segments, seed, operations, least, unique, pool, thread, threads,
+const { channel, shared, seed, operations, least, unique, pool, thread, threads,
     owned } = workerData;
-const reader = createReader({ shared, segments,
-    keeper: openKeeperClient(openClient(channel)).keeper });
-parentPort?.on('message', message=>reader.adopt(message));
+const reader = createReader({ shared, keeper: openKeeperClient(openClient(channel)).keeper });
 
 let state = seed >>> 0 || 1;
 const next = ()=>{

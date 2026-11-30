@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
+import { createArena } from './arena.js';
 import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
 import { createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
@@ -20,6 +21,7 @@ import {
 } from './shared.js';
 
 const KIB = 1024;
+const MIB = 1024 * KIB;
 
 /**
  * The newer index file of a disk and what it says, as Cellar 0.9.0 wrote an
@@ -143,9 +145,9 @@ test('a name written anew while written: the later write wins, the earlier one i
         assert.equal(keeper.figures().hotBytes, 10 + 200, 'the first write\'s room went');
     });
 
-test('idle bodies go cold, then away; an emptied segment is let go, the spare holding nothing',
+test('idle bodies go cold, then away; an emptied segment is let go, its range the memory\'s again',
     async()=>{
-        const { reader, keeper, step, said } = await cacheOf({ disk: memoryDisk() });
+        const { reader, keeper, step } = await cacheOf({ disk: memoryDisk() });
         for (let i = 0; i < 6; i++)
         {
             reader.put(`n${i}`, bodyOf(32 * KIB, i));
@@ -157,16 +159,16 @@ test('idle bodies go cold, then away; an emptied segment is let go, the spare ho
         step(60);
         assert.equal(keeper.figures().segments, 0);
         assert.equal(keeper.figures().segmentBytes, 0);
-        assert.ok(said.some(message=>message.buffer === null));
+        assert.ok(keeper.figures().segmentsLetGo > 0);
         step(1000);
         assert.equal(reader.look('n0'), null);
     });
 
-test('a shared segment costs the budget as far as its blocks reach: the spare nothing, an emptied'
+test('a shared segment costs the budget as far as its blocks reach: none taken ahead, an emptied'
     + ' one its reach until releaseAfterMs, and room already counted is placed in first', async()=>{
     const { reader, keeper, step } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
-    assert.equal(keeper.figures().segmentBytes, 0, 'the spare, announced, holds nothing');
-    assert.ok(keeper.segmentBuffers().some(buffer=>buffer?.byteLength === 64 * KIB));
+    assert.equal(keeper.figures().segmentBytes, 0, 'nothing taken before a body');
+    assert.equal(keeper.figures().segments, 0);
     assert.ok(reader.put('a', bodyOf(5000, 1)));
     assert.equal(keeper.figures().segmentBytes, 8 * KIB, 'its block, to the page past it');
     for (let i = 0; i < 4; i++)
@@ -299,8 +301,7 @@ test('a name written anew while read keeps leading to its new body after the tab
             reader.put(`n${i}`, bodyOf(16, i));
         }
         // A reader that remembers no record, over the larger table.
-        const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: /** @type {any} */ ({}) });
+        const late = createReader({ shared: keeper.shared, keeper: /** @type {any} */ ({}) });
         assert.equal(late.with('a', body=>body[1]), (31 + 2) & 255, 'the body committed last');
         reader.with('a', ()=>{
             reader.put('a', bodyOf(100, 3));
@@ -315,8 +316,7 @@ test('a thread joining after the table grew is handed the larger table', async()
     {
         reader.put(`n${i}`, bodyOf(16, i));
     }
-    const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-        keeper: /** @type {any} */ ({}) });
+    const late = createReader({ shared: keeper.shared, keeper: /** @type {any} */ ({}) });
     for (let i = 0; i < 2000; i++)
     {
         assert.equal(late.look(`n${i}`), 'hot', `n${i}`);
@@ -327,8 +327,7 @@ test('a reserve refused leaves the name\'s body as it was, hot or on the disk', 
     const disk = memoryDisk();
     const { reader, keeper } = await cacheOf({ disk });
     reader.put('doc', bodyOf(5000, 7), F_ONLY_COPY);
-    // Refused: no segment the writer has, and a body no block holds.
-    assert.equal(placeOf(keeper, 'doc', 5000, F_ONLY_COPY, 0), null);
+    // Refused: a body no block holds.
     assert.equal(reader.put('doc', new Uint8Array(0), F_ONLY_COPY), false);
     assert.deepEqual(reader.with('doc', body=>[...body]), [...bodyOf(5000, 7)]);
     keeper.close();
@@ -395,27 +394,6 @@ test('a put lets go of the name\'s reservation not committed yet and holds none 
         assert.equal(keeper.figures().placedBytes, grainsOf(100), 'the put\'s body alone');
         assert.deepEqual([reader.figures().abandoned, reader.figures().reserved], [1, 2]);
     });
-
-test('a cold body is raised only into a segment the asking thread has', async()=>{
-    const { keeper, reader, step } = await cacheOf({ disk: memoryDisk() });
-    reader.put('a', bodyOf(16 * KIB, 1));
-    step(100);
-    assert.equal(reader.look('a'), 'cold');
-    // A thread that knows the first segment only, which its bodies fill now.
-    const late = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers().slice(0,
-        1),
-    keeper: {
-        reserve: keeper.reserve,
-        raise: (name, options)=>keeper.raise(name, options),
-        raiseLater: ()=>{}, drop: ()=>{},
-    } });
-    for (let i = 0; i < 4; i++)
-    {
-        assert.equal(late.put(`b${i}`, bodyOf(16 * KIB, 2)), true);
-    }
-    assert.equal(late.with('a', body=>body[1], { wait: true }), (31 + 1) & 255);
-    assert.equal(late.look('b0'), 'cold', 'the oldest of the first segment made room');
-});
 
 test('a body the disk holds less of than the index says is gone, or an only copy stays cold, not'
     + ' answered with other bytes',
@@ -911,14 +889,6 @@ test('a keeper closed twice, a pack opening between, lets go of each file once',
     assert.deepEqual(closes.sort(), ['index-a', 'index-b', 'pack-0']);
 });
 
-test('an announce that throws is counted and the keeper goes on', async()=>{
-    const { keeper } = await cacheOf({ announce: ()=>{
-        throw new Error('no thread to tell');
-    } });
-    assert.ok(keeper.figures().announceFailures > 0);
-    assert.notEqual(placeOf(keeper, 'a', 100), null);
-});
-
 test('an index of Cellar 0.9.0 of more packs than a run opens, or of an'
     + ' unsafe generation, is not read', async()=>{
     const disk = memoryDisk();
@@ -964,40 +934,28 @@ test('a body asked away while read and then cooled for room goes, not to the dis
     assert.equal(next.reader.look('a'), null);
 });
 
-test('a segment the engine will not make is counted, and room found by cooling as if the budget'
-    + ' were spent: no body is left mid-move, no reservation half made', async()=>{
-    const { reader, keeper } = await cacheOf({ disk: memoryDisk(), budget: 1024 * KIB });
+test('a segment the memory has no room for is counted, and room found by cooling as if the'
+    + ' budget were spent: no body is left mid-move, no reservation half made', async()=>{
+    // The memory gives the first segment and no other (segments of 128 KiB,
+    // apart from the index's ranges).
+    const memory = createArena({ bytes: 0, most: 64 * MIB });
+    const take = memory.take;
+    let segments = 0;
+    memory.take = (/** @type {number} */ wanted, /** @type {number | undefined} */ align)=>(
+        wanted === 128 * KIB && segments++ >= 1 ? -1 : take(wanted, align));
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk(), budget: 1024 * KIB,
+        segmentBytes: 128 * KIB, memory });
     reader.put('cold', bodyOf(16 * KIB, 1), F_ONLY_COPY);
     reader.put('a', bodyOf(16 * KIB, 2));
-    const Shared = globalThis.SharedArrayBuffer;
-    globalThis.SharedArrayBuffer = /** @type {any} */ (class extends /** @type {any} */ (Shared) {
-        /** @param {number} bytes @param {any} [options] */
-        constructor(bytes, options){
-            if (bytes === 64 * KIB)
-            {
-                throw new RangeError('out of memory');
-            }
-            super(bytes, options);
-        }
-    });
-    try
+    // Eight bodies fill the segment, and the next write cools what it must.
+    for (const name of ['b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm'])
     {
-        // Four bodies fill a segment: the first and the two spares made
-        // before are filled, the next spare is refused, and the next write
-        // cools what it must.
-        for (const name of ['b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm'])
-        {
-            assert.equal(reader.put(name, bodyOf(16 * KIB, 3)), true, name);
-        }
-        assert.equal(reader.look('cold'), 'cold');
-        assert.deepEqual(reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(16 * KIB,
-            1)]);
-        assert.equal(reader.put('c', bodyOf(16 * KIB, 5)), true, 'rewritten');
+        assert.equal(reader.put(name, bodyOf(16 * KIB, 3)), true, name);
     }
-    finally
-    {
-        globalThis.SharedArrayBuffer = Shared;
-    }
+    assert.equal(reader.look('cold'), 'cold');
+    assert.deepEqual(reader.with('cold', body=>[...body], { wait: true }), [...bodyOf(16 * KIB,
+        1)]);
+    assert.equal(reader.put('c', bodyOf(16 * KIB, 5)), true, 'rewritten');
     assert.ok(keeper.figures().segmentFailures > 0);
     assert.deepEqual(reader.with('c', body=>[...body]), [...bodyOf(16 * KIB, 5)]);
 });
@@ -1035,39 +993,6 @@ test('an index of Cellar 0.9.0 of a generation past what a save counts to is not
     }
 });
 
-test('a reader that missed a segment\'s message is placed only below it: an only'
-    + ' copy rewritten is not lost', async()=>{
-    const { reader: full, keeper } = await cacheOf({ budget: 192 * KIB });
-    // The first segment: the only copy and three that never leave; the
-    // second and the third four bodies each.
-    full.put('a', bodyOf(16 * KIB, 1), F_ONLY_COPY);
-    for (let i = 0; i < 3; i++)
-    {
-        full.put(`pin${i}`, bodyOf(16 * KIB, 5), F_ONLY_COPY | F_NO_DISK);
-    }
-    for (let i = 0; i < 8; i++)
-    {
-        full.put(`${i < 4 ? 'b' : 'c'}${i}`, bodyOf(16 * KIB, 2));
-    }
-    for (let i = 0; i < 4; i++)
-    {
-        keeper.drop(`b${i}`);
-    }
-    // A reader told of the first and the third, not of the second, which is
-    // the free one (the own segments between are spares of no bytes).
-    const [s0, free, s3] = keeper.segmentBuffers().filter(buffer=>buffer?.byteLength === 64 * KIB);
-    const partial = createReader({ shared: keeper.shared, segments: [s0], keeper: {
-        reserve: keeper.reserve,
-        raise: (name, options)=>keeper.raise(name, options),
-        raiseLater: ()=>{}, drop: ()=>{},
-    } });
-    partial.adopt({ segment: keeper.segmentBuffers().indexOf(s3), buffer: s3 });
-    assert.ok(keeper.segmentBuffers().indexOf(free) < keeper.segmentBuffers().indexOf(s3));
-    assert.equal(partial.put('a', bodyOf(16 * KIB, 4), F_ONLY_COPY), true);
-    assert.deepEqual(partial.with('a', body=>[...body]), [...bodyOf(16 * KIB, 4)]);
-    assert.equal(partial.figures().refused, 0);
-});
-
 test('a name\'s own body is not cooled to make room for its rewrite, though its reader left',
     async()=>{
         const { reader, keeper } = await cacheOf({ budget: 64 * KIB, segmentBytes: 64 * KIB });
@@ -1100,7 +1025,7 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         let place;
         try
         {
-            place = placeOf(keeper, 'a', 16 * KIB, 0, 1);
+            place = placeOf(keeper, 'a', 16 * KIB, 0);
         }
         finally
         {
@@ -1454,7 +1379,6 @@ test('a pack its bodies fill less than a quarter of is compacted: what is left m
 
 test('a pass compacts a mebibyte at most past its first body; the next sweep moves on, and every'
     + ' body is read back where it moved', async()=>{
-    const MIB = 1024 * KIB;
     const { reader, keeper, step } = await cacheOf({ disk: memoryDisk(), packBytes: 8 * MIB,
         budget: 32 * MIB, segmentBytes: 2 * MIB, goneAfterMs: 1e9 });
     for (let i = 0; i < 15; i++)
@@ -2606,11 +2530,10 @@ async()=>{
 
 test('records and their let-go bits are taken a chunk at a time, never the most from the start',
     async()=>{
-        const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 1 << 20,
-            announce: ()=>{} });
-        const reader = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: { reserve: keeper.reserve, raise: (name, options)=>keeper.raise(name, options),
-                raiseLater: ()=>{}, drop: ()=>{} } });
+        const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 1 << 20 });
+        const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+            raise: name=>keeper.raise(name),
+            raiseLater: ()=>{}, drop: ()=>{} } });
         try
         {
             reader.put('n/0', Uint8Array.of(0));
@@ -2635,36 +2558,26 @@ test('records and their let-go bits are taken a chunk at a time, never the most 
         }
     });
 
-test('a fixed body lies in fixed memory however large, up to a segment; one larger is refused',
-    async()=>{
-        // A host API declared without resizable buffers (VideoFrame.copyTo,
-        // GPUQueue.writeTexture, an OPFS handle) refuses a view of a growable
-        // one: a body past a quarter of a segment went to a growable own
-        // segment, and a fixed one may not.
-        const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
-        const fixed = reserveFlags({ fixed: true });
-        const growable = (/** @type {ArrayBufferLike} */ buffer)=>/** @type {any} */ (buffer)
-            .growable === true;
-        assert.equal(reader.put('plain', bodyOf(40 * KIB, 1)), true);
-        assert.equal(reader.with('plain', body=>growable(body.buffer)), true,
-            'past a quarter, an own segment, growable');
-        assert.equal(reader.put('frame', bodyOf(40 * KIB, 2), fixed), true);
-        assert.equal(reader.with('frame', body=>growable(body.buffer)), false,
-            'fixed: a shared segment');
-        assert.deepEqual(reader.with('frame', body=>Array.from(body)),
-            Array.from(bodyOf(40 * KIB, 2)));
-        assert.equal(reader.put('whole', bodyOf(64 * KIB, 3), fixed), true, 'a whole segment');
-        assert.equal(reader.with('whole', body=>growable(body.buffer)), false);
-        const before = keeper.figures().refusedLarge;
-        assert.equal(reader.put('past', bodyOf(64 * KIB + 1, 4), fixed), false);
-        assert.equal(keeper.figures().refusedLarge, before + 1,
-            'refused as too large for fixed memory');
-        // Cooled and raised again in the same run, it comes back fixed.
-        for (let i = 0; i < 12; i++)
-        {
-            reader.put(`n${i}`, bodyOf(32 * KIB, i));
-        }
-        assert.equal(reader.look('frame'), 'cold');
-        assert.deepEqual(reader.with('frame', body=>[growable(body.buffer), body.length],
-            { wait: true }), [false, 40 * KIB]);
-    });
+test('every body lies in memory of a fixed length, one of a segment of its own and one past a'
+    + ' segment too, cooled and raised again the same', async()=>{
+    // A host API declared without resizable buffers (VideoFrame.copyTo,
+    // GPUQueue.writeTexture, an OPFS handle) refuses a view of a growable
+    // one: no body is in one.
+    const { reader } = await cacheOf({ disk: memoryDisk() });
+    const growable = (/** @type {ArrayBufferLike} */ buffer)=>/** @type {any} */ (buffer)
+        .growable === true || /** @type {any} */ (buffer).resizable === true;
+    for (const [name, length] of /** @type {[string, number][]} */ ([['small', 5000],
+        ['own', 40 * KIB], ['past', 100 * KIB]]))
+    {
+        assert.equal(reader.put(name, bodyOf(length, length)), true, name);
+        assert.deepEqual(reader.with(name, body=>[growable(body.buffer), body.length]),
+            [false, length], name);
+    }
+    for (let i = 0; i < 12; i++)
+    {
+        reader.put(`n${i}`, bodyOf(32 * KIB, i));
+    }
+    assert.equal(reader.look('own'), 'cold');
+    assert.deepEqual(reader.with('own', body=>[growable(body.buffer), body.length],
+        { wait: true }), [false, 40 * KIB]);
+});

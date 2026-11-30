@@ -32,23 +32,19 @@ import { F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, P_SEGMENT,
  * @param {'channel' | 'link'} carrier
  */
 async function served(carrier){
-    /** @type {((message: any) => void)[]} */
-    const told = [];
-    const cache = await cacheOf({ disk: memoryDisk(),
-        announce: message=>told.forEach(tell=>tell(message)) });
-    told.push(message=>cache.reader.adopt(message));
+    const cache = await cacheOf({ disk: memoryDisk() });
     /** @type {any[]} */
     const calls = [];
     let owners = 0;
     const answer = answerKeeper({
         keeper: {
-            reserve: (name, length, flags, known, place)=>{
-                calls.push(['reserve', name, length, flags, known]);
-                return cache.keeper.reserve(name, length, flags, known, place);
+            reserve: (name, length, flags, place)=>{
+                calls.push(['reserve', name, length, flags]);
+                return cache.keeper.reserve(name, length, flags, place);
             },
-            raise: (name, options)=>{
-                calls.push(['raise', name, options]);
-                return cache.keeper.raise(name, options);
+            raise: name=>{
+                calls.push(['raise', name]);
+                return cache.keeper.raise(name);
             },
             drop: name=>{
                 calls.push(['drop', name]);
@@ -88,9 +84,7 @@ async function served(carrier){
         client = openKeeperClient(linkCarrier(asking));
     }
     const reader = createReader({ shared: cache.keeper.shared,
-        segments: cache.keeper.segmentBuffers(),
         keeper: client.keeper });
-    told.push(message=>reader.adopt(message));
     return { cache, calls, client, reader, close };
 }
 
@@ -102,14 +96,13 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
             try
             {
                 const place = placeOf(client.keeper, 'a/1', 1000,
-                    reserveFlags({ onlyCopy: true, disk: 'run', idle: 'stay' }), 1);
+                    reserveFlags({ onlyCopy: true, disk: 'run', idle: 'stay' }));
                 assert.ok(place && Number.isInteger(place.id) && place.segment === 0);
                 assert.deepEqual(calls.at(-1), ['reserve', 'a/1', 1000,
-                    F_ONLY_COPY | F_THIS_RUN | F_FOR_ROOM, 1]);
+                    F_ONLY_COPY | F_THIS_RUN | F_FOR_ROOM]);
                 const held = placeOf(client.keeper, 'a/2', 10, F_NO_DISK | F_HELD);
                 assert.notEqual(held?.segment ?? 0, 0, 'held memory apart from the bodies');
-                assert.deepEqual(calls.at(-1).slice(3), [F_NO_DISK | F_HELD, Infinity],
-                    'no segments said: every one');
+                assert.deepEqual(calls.at(-1).slice(3), [F_NO_DISK | F_HELD]);
                 assert.equal(placeOf(client.keeper, 'a/3', 1 << 30), null,
                     'refused: past the budget');
 
@@ -119,13 +112,13 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
                 + ' put it');
                 cache.step(150);
                 assert.equal(cache.reader.look('b/é'), 'cold');
-                assert.equal(client.keeper.raise('b/é', { known: 4 }), true, 'raised');
-                assert.deepEqual(calls.at(-1), ['raise', 'b/é', { known: 4 }]);
-                assert.equal(client.keeper.raise('nothing', { known: 4 }), false);
+                assert.equal(client.keeper.raise('b/é'), true, 'raised');
+                assert.deepEqual(calls.at(-1), ['raise', 'b/é']);
+                assert.equal(client.keeper.raise('nothing'), false);
                 client.keeper.raiseLater('b/é');
                 client.keeper.drop('b/é');
                 await new Promise(resolve=>setTimeout(resolve, 20));
-                assert.deepEqual(calls.slice(-2), [['raise', 'b/é', { known: Infinity }], ['drop', 'b/é']]);
+                assert.deepEqual(calls.slice(-2), [['raise', 'b/é'], ['drop', 'b/é']]);
                 assert.equal(cache.reader.look('b/é'), null, 'dropped');
 
                 // A drop is seen by the one who made it at once, as on the keeper's own thread.
@@ -136,7 +129,7 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
                 assert.equal(reader.with('d/1', body=>body[0]), undefined);
 
                 const later = await client.reserveLater('c/1', 64, reserveFlags({ onlyCopy: true,
-                    disk: 'run' }), 1);
+                    disk: 'run' }));
                 assert.equal(later?.[P_SEGMENT], 0);
                 assert.equal(client.own('texels'), 'texels/1/');
                 assert.equal(client.own('none'), null);
@@ -258,7 +251,7 @@ test('a client refuses what is no request before anything is sent, and sends wha
         assert.throws(()=>placeOf(client.keeper, 'a', -1), RangeError);
         assert.throws(()=>placeOf(client.keeper, 'a', 1, 1 << 9), RangeError,
             'a flag no reservation asks');
-        assert.throws(()=>client.keeper.raise(/** @type {any} */ (null), { known: 1 }), TypeError);
+        assert.throws(()=>client.keeper.raise(/** @type {any} */ (null)), TypeError);
         assert.throws(()=>placeOf(client.keeper, 'a'.repeat(100), 1), /a slot holds 64/,
             'a name past what its carrier holds, said by the carrier');
         assert.equal(placeOf(client.keeper, 'a', 1), null, 'the next one goes');
@@ -275,7 +268,7 @@ test('a reserve made while a blocking one waits, by a call its carrier serves me
     // them may reserve too. Each answer goes to its own asker's place.
     let next = 0;
     const answer = answerKeeper({ keeper: {
-        reserve: (_name, _length, _flags, _known, place)=>{
+        reserve: (_name, _length, _flags, place)=>{
             place.fill(0);
             place[0] = ++next;
             return true;
@@ -305,8 +298,8 @@ test('a reserve made while a blocking one waits, by a call its carrier serves me
     const client = openKeeperClient(carrier);
     const outer = new Int32Array(8);
     const inner = new Int32Array(8);
-    meanwhile = ()=>client.keeper.reserve('inner', 16, reserveFlags(), Infinity, inner);
-    assert.equal(client.keeper.reserve('outer', 16, reserveFlags(), Infinity, outer), true);
+    meanwhile = ()=>client.keeper.reserve('inner', 16, reserveFlags(), inner);
+    assert.equal(client.keeper.reserve('outer', 16, reserveFlags(), outer), true);
     assert.equal(inner[0], 1, 'the call served meanwhile was answered first, into its place');
     assert.equal(outer[0], 2, 'the waiting reserve\'s answer is in its own place');
 });
@@ -369,7 +362,7 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
         }
         try
         {
-            assert.ok(placeOf(client.keeper, 'w/1', 1000, 0, Infinity));
+            assert.ok(placeOf(client.keeper, 'w/1', 1000, 0));
             cache.step(3_600_000);
             assert.equal(cache.keeper.figures().takenBack, 0, 'not by time');
             cache.keeper.writerGone(writer + 1);

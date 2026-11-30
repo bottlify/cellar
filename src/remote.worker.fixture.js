@@ -19,7 +19,7 @@ import { createReader } from './reader.js';
 import { linkCarrier, openKeeperClient } from './remote.js';
 import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, reserveFlags } from './shared.js';
 
-const { carrier, memory, shared, segments, account, unsentLimit } = workerData;
+const { carrier, memory, shared, account, unsentLimit } = workerData;
 const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPort);
 /** @type {import('./link.js').Link} */
 let link;
@@ -37,7 +37,7 @@ else
 {
     client = openKeeperClient(openClient(memory, { unsentLimit }));
 }
-const reader = createReader({ shared, segments, keeper: client.keeper });
+const reader = createReader({ shared, keeper: client.keeper });
 
 /** @param {number} length @param {number} seed */
 const bodyOf = (length, seed)=>{
@@ -98,7 +98,7 @@ const parts = {
     after: ()=>{
         try
         {
-            client.keeper.reserve('after', 10, 0, 1, new Int32Array(PLACE_WORDS));
+            client.keeper.reserve('after', 10, 0, new Int32Array(PLACE_WORDS));
             return { thrown: null };
         }
         catch (e){
@@ -112,17 +112,12 @@ const parts = {
 handlers.worker = {
     reserveNow: (/** @type {string} */ name)=>{
         const place = new Int32Array(PLACE_WORDS);
-        return client.keeper.reserve(name, 64, 0, 1, place)
+        return client.keeper.reserve(name, 64, 0, place)
             ? { segment: place[P_SEGMENT], offset: place[P_OFFSET] } : null;
     },
 };
 
 port.on('message', async message=>{
-    if (message.adopt !== undefined)
-    {
-        reader.adopt(message.adopt);
-        return;
-    }
     try
     {
         port.postMessage({ said: await parts[message.run](message) });

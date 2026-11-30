@@ -52,26 +52,21 @@ test('a thread waiting on a body the keeper is moving to the disk reads it once 
             },
         };
         let clock = 0;
-        /** @type {Worker | null} */
-        let worker = null;
         const keeper = await openKeeper({ budget: 1024 * 1024, segmentBytes: 64 * 1024, disk,
-            coldAfterMs: 10, goneAfterMs: 1e9, releaseAfterMs: 1e9, now: ()=>clock,
-            announce: message=>worker?.postMessage(message) });
+            coldAfterMs: 10, goneAfterMs: 1e9, releaseAfterMs: 1e9, now: ()=>clock });
         // The first pack opens behind a promise.
         await new Promise(resolve=>setTimeout(resolve, 0));
-        const reader = createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
-            keeper: {
-                reserve: keeper.reserve,
-                raise: (name, options)=>keeper.raise(name, options),
-                raiseLater: ()=>{}, drop: ()=>{},
-            } });
+        const reader = createReader({ shared: keeper.shared, keeper: {
+            reserve: keeper.reserve,
+            raise: name=>keeper.raise(name),
+            raiseLater: ()=>{}, drop: ()=>{},
+        } });
         const body = Uint8Array.from({ length: 30_000 }, (_, i)=>(i * 7 + 3) & 255);
         assert.equal(reader.put('doc', body, F_ONLY_COPY), true);
         const channel = createChannel();
         const link = serveKeeperChannel(channel, answerKeeper({ keeper }));
-        worker = new Worker(new URL('./moving.worker.fixture.js', import.meta.url), {
-            workerData: { channel, shared: keeper.shared, segments: keeper.segmentBuffers(),
-                phase: phase.buffer, waits: WAITS },
+        const worker = new Worker(new URL('./moving.worker.fixture.js', import.meta.url), {
+            workerData: { channel, shared: keeper.shared, phase: phase.buffer, waits: WAITS },
         });
         const messages = /** @type {Worker} */ (worker);
         /** @param {string} key @returns {Promise<any>} */

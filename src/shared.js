@@ -137,20 +137,12 @@ export const F_FOR_ROOM = 32;
  * run's alone, as every reservation is.
  */
 export const F_HELD = 64;
-/**
- * In fixed memory (`fixed: true`): for a body handed to a host API declared
- * without resizable buffers (`VideoFrame.copyTo`, `GPUQueue.writeTexture`, an
- * OPFS handle), which refuses a view of a growable one. It lies in a shared
- * segment however large, up to `segmentBytes`, never in a growable segment of
- * its own; one larger is refused as too large. This run's alone.
- */
-export const F_FIXED = 128;
 
 /**
  * What a reservation may ask for, as a word (`reserveFlags`): its record's own
  * flags, the keeper storing the word as it is asked. `F_HELD` is `hold`'s.
  */
-const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD | F_FIXED;
+const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD;
 
 /**
  * Whether `flags` is a reservation's word: no bit a reservation does not ask
@@ -199,14 +191,12 @@ export const checkReserve = (length, flags)=>{
  * kind of body, not at each write: `onlyCopy`, bodies that cannot be made
  * again, which go to the disk and never away; `disk`, where a body may go on
  * the disk (`DiskPolicy`); `idle`, whether an idle body goes by the keeper's
- * idle rule (`'go'`) or stays until its room is wanted (`'stay'`); `fixed`, a
- * body handed to a host API that refuses a view of growable memory
- * (`F_FIXED`). No options are 0.
+ * idle rule (`'go'`) or stays until its room is wanted (`'stay'`). No options
+ * are 0.
  *
- * @param {{ onlyCopy?: boolean, disk?: DiskPolicy, idle?: 'go' | 'stay',
- *     fixed?: boolean }} [options]
+ * @param {{ onlyCopy?: boolean, disk?: DiskPolicy, idle?: 'go' | 'stay' }} [options]
  */
-export function reserveFlags({ onlyCopy = false, disk = 'kept', idle = 'go', fixed = false } = {}){
+export function reserveFlags({ onlyCopy = false, disk = 'kept', idle = 'go' } = {}){
     if (disk !== 'kept' && disk !== 'run' && disk !== 'never')
     {
         throw new RangeError(`cache: a disk policy of ${String(disk)}`);
@@ -217,7 +207,7 @@ export function reserveFlags({ onlyCopy = false, disk = 'kept', idle = 'go', fix
     }
     return (onlyCopy ? F_ONLY_COPY : 0) | (disk === 'run' ? F_THIS_RUN : disk === 'never'
         ? F_NO_DISK : 0)
-        | (idle === 'stay' ? F_FOR_ROOM : 0) | (fixed ? F_FIXED : 0);
+        | (idle === 'stay' ? F_FOR_ROOM : 0);
 }
 
 /**

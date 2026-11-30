@@ -64,9 +64,11 @@ const directCalls = keeper=>({
 const cacheOf = async(budget, segmentBytes)=>{
     /** @type {any} */
     let reader = null;
+    // A reference from before 1.2 hands its segments over apart from the
+    // memory (`segmentBuffers`, `announce`); the tree now has neither.
     const keeper = await lib.openKeeper({ budget, segmentBytes, disk: null,
         announce: (/** @type {any} */ message)=>reader?.adopt(message) });
-    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers(),
+    reader = lib.createReader({ shared: keeper.shared, segments: keeper.segmentBuffers?.(),
         keeper: directCalls(keeper) });
     return { keeper, reader };
 };

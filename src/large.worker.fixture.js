@@ -16,19 +16,14 @@ import { openClient } from './channel.js';
 import { openKeeperClient } from './remote.js';
 import { createReader } from './reader.js';
 
-const { channel, shared, segments } = workerData;
+const { channel, shared } = workerData;
 // A reader that asks the keeper only what it waits for: a read that misses
 // raises nothing behind it, so each raise the tests count is one they asked.
 const { reserve, raise } = openKeeperClient(openClient(channel)).keeper;
-const reader = createReader({ shared, segments, keeper: { reserve, raise, raiseLater: ()=>{},
+const reader = createReader({ shared, keeper: { reserve, raise, raiseLater: ()=>{},
     drop: ()=>{} } });
 
 parentPort?.on('message', message=>{
-    if (message.read === undefined)
-    {
-        reader.adopt(message);
-        return;
-    }
     const found = reader.with(message.read, body=>{
         let sum = 0;
         for (let i = 0; i < body.length; i += 4093)
