@@ -380,12 +380,13 @@ export async function openKeeper(options){
      * twice: each a range of the memory, `size` bytes at `base`, a body's
      * place in it its offset from `base` (a record says the memory's).
      *
-     * A segment of one body (`own`) has no `buddy`; `length`, its body's.
-     * `reach`: the bytes of it the budget counts (`grow`).
+     * A segment of one body (`own`) has no `buddy`; `length` and `owner`,
+     * its body's and its record. `reach`: the bytes of it the budget counts
+     * (`grow`).
      *
      * @type {({ base: number, size: number,
      *     buddy: import('./buddy.js').Buddy | null,
-     *     emptySince: number, length: number, reach: number } | null)[]}
+     *     emptySince: number, length: number, reach: number, owner: number } | null)[]}
      */
     const segments = [];
     /**
@@ -1013,7 +1014,7 @@ export async function openKeeper(options){
      */
     const addSegment = (base, size, buddy)=>{
         const at = segments.length;
-        segments.push({ base, size, buddy, emptySince: tick(), length: 0, reach: 0 });
+        segments.push({ base, size, buddy, emptySince: tick(), length: 0, reach: 0, owner: -1 });
         roomListBytes += buddy?.metadataBytes() ?? 0;
         if (buddy === null)
         {
@@ -1572,13 +1573,14 @@ export async function openKeeper(options){
     const freeable = spare=>{
         let bytes = 0;
         const owners = freeableOwners;
-        for (let id = 0; id < header[H_COUNT]; id++)
+        // The segments of their own held, through their owners: not every record.
+        for (const at of ownHeld)
         {
-            const segment = get(id, R_SEGMENT);
-            if (segment >= 0 && segmentAt(segment).buddy === null
-                && stateOf(stateWordOf(id)) !== GONE && canLeave(id, spare))
+            const id = segmentAt(at).owner;
+            if (id >= 0 && get(id, R_SEGMENT) === at && stateOf(stateWordOf(id)) !== GONE
+                && canLeave(id, spare))
             {
-                bytes += segmentAt(segment).reach;
+                bytes += segmentAt(at).reach;
             }
         }
         for (let i = 0; i < liveSegments.length; i++)
@@ -1749,9 +1751,9 @@ export async function openKeeper(options){
      * gone first (`evict`, where each can leave), none where it is false.
      * Within the segment's reach, a shared body for a shared body. A body
      * in a segment of its own is that segment's for a new one of as many
-     * pages: its range is of the old body's pages, and a segment holds no
-     * page more than its body. Where it is (a place), or -1 with nothing
-     * moved.
+     * pages or fewer, of any length (the room left after placing afresh
+     * found none): the pages past it given back, as a segment holds no page
+     * more than its body. Where it is (a place), or -1 with nothing moved.
      *
      * @param {number} id @param {number} length @param {boolean} evict
      */
@@ -1764,9 +1766,29 @@ export async function openKeeper(options){
         const one = segmentAt(segment);
         if (one.buddy === null)
         {
-            if (!ownsSegment(length) || pageOf(length) !== one.size)
+            const pages = pageOf(length);
+            if (pages > one.size)
             {
                 return -1;
+            }
+            // Fewer pages: a range of them for it and the old one given back
+            // whole (a memory gives back the ranges it gave, no part of one),
+            // the pages between the budget's again. No one reads the old
+            // body: nothing of it is kept.
+            if (pages < one.size)
+            {
+                const base = takeSegment(pages);
+                if (base < 0)
+                {
+                    return -1;
+                }
+                arena.give(one.base, one.size);
+                heldBytes -= one.size - pages;
+                account.give(one.size - pages, kind);
+                counts.letGoBytes += one.size - pages;
+                one.base = base;
+                one.size = pages;
+                one.reach = pages;
             }
             // The segment the new body's from now on: not let go of with the old one.
             set(id, R_SEGMENT, -1);
@@ -1883,9 +1905,18 @@ export async function openKeeper(options){
      * @param {number} id @param {number} segment @param {number} offset
      */
     const placeBody = (id, segment, offset)=>{
+        const one = segmentAt(segment);
         set(id, R_SEGMENT, segment);
-        set(id, R_OFFSET, segmentAt(segment).base + offset);
-        segmentAt(segment).buddy?.own(offset, id);
+        set(id, R_OFFSET, one.base + offset);
+        // A segment knows whose its bodies are: its blocks' owners, or its one.
+        if (one.buddy === null)
+        {
+            one.owner = id;
+        }
+        else
+        {
+            one.buddy.own(offset, id);
+        }
     };
 
     /** @param {number} segment @param {number} offset @param {number} length */
@@ -3649,7 +3680,11 @@ export async function openKeeper(options){
                         || state === RETIRED_WRITING)
                     {
                         hotBytes += length;
-                        placedBytes += placedOf(length);
+                        // As it lies: a segment of its own is its pages
+                        // whatever its length (written anew smaller in it).
+                        const segment = get(id, R_SEGMENT);
+                        placedBytes += segment >= 0 && segmentAt(segment).buddy === null
+                            ? segmentAt(segment).size : grainsOf(length);
                     }
                 }
             }

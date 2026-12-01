@@ -49,9 +49,10 @@ const roundUp = (bytes, unit)=>Math.ceil(bytes / unit) * unit;
  * @returns {Arena}
  */
 export function createArena({ bytes = WASM_PAGE, most }){
-    if (!(Number.isInteger(most) && most > 0 && most <= 2 ** 32))
+    // A memory that cannot hold one range is no memory to place ranges in.
+    if (!(Number.isInteger(most) && most >= RANGE_UNIT && most <= 2 ** 32))
     {
-        throw new RangeError(`arena: a memory of at most ${most} bytes`);
+        throw new RangeError(`arena: a memory of at most ${most} bytes, ${RANGE_UNIT} at least`);
     }
     if (!(Number.isInteger(bytes) && bytes >= 0 && bytes <= most))
     {

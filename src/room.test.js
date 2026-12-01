@@ -134,14 +134,15 @@ test('a body of its own segment written anew takes that segment where it needs i
         assert.equal(figures.placedBytes, 16384, 'its pages held, the rest of them rounding');
         assert.equal(figures.roundingBytes, 8192 - length);
     }
-    // Fewer pages are placed afresh: the segment would hold pages past its
-    // body. Beside an only copy with nowhere to go, the old body stays.
-    const { reader } = await cacheOf({ budget: 16 * KIB, segmentBytes: 4 * KIB });
+    // Fewer pages, beside an only copy with nowhere to go and no room
+    // elsewhere: in a range of its pages, the rest given back.
+    const { reader, keeper } = await cacheOf({ budget: 16 * KIB, segmentBytes: 4 * KIB });
     reader.put('a', bytes(8192, 1));
     reader.put('b', bytes(8192, 2), ONLY);
-    assert.equal(reader.put('a', bytes(4096, 9)), false);
-    assert.deepEqual(reader.with('a', body=>[body.length, body[0]]), [8192, 1], 'a as it was');
+    assert.equal(reader.put('a', bytes(4096, 9)), true);
+    assert.deepEqual(reader.with('a', body=>[body.length, body[0]]), [4096, 9]);
     assert.equal(reader.look('b'), 'hot');
+    assert.equal(keeper.figures().segmentBytes, 12 * KIB, 'a page given back');
 });
 
 test('a body of its own segment written anew larger takes a new range where the budget has the'
@@ -771,4 +772,18 @@ test('seeded runs on a budget too tight for them: every segment taken and not le
         }
         assert.ok(most <= 4 * 1024 * KIB, `seed ${seed}: the memory reached ${most} bytes`);
     }
+});
+
+test('a body of its own segment written anew smaller, the budget full, is written in that segment,'
+    + ' its pages past the new body given back', async()=>{
+    const { keeper, reader } = await cacheOf({ budget: 512 * KIB, segmentBytes: 256 * KIB });
+    assert.equal(reader.put('x', bytes(512 * KIB, 1), ONLY), true);
+    assert.equal(reader.put('x', bytes(400 * KIB, 2), ONLY), true, 'a segment of its own, smaller');
+    assert.deepEqual(reader.with('x', body=>[body.length, body[0], body[body.length - 1]]),
+        [400 * KIB, 2, 2]);
+    assert.equal(keeper.figures().segmentBytes, 400 * KIB, 'the pages past it given back');
+    assert.equal(reader.put('x', bytes(100 * KIB, 3), ONLY), true, 'a body for a shared one');
+    assert.equal(keeper.figures().segmentBytes, 100 * KIB);
+    assert.equal(reader.put('y', bytes(300 * KIB, 4), ONLY), true, 'the room given back is had');
+    assert.equal(keeper.figures().refusedRoom, 0);
 });

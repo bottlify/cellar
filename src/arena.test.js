@@ -65,6 +65,7 @@ test('nonsense is refused', ()=>{
     assert.throws(()=>arena.take(10, 3), RangeError);
     assert.throws(()=>arena.give(5, 10), RangeError);
     assert.throws(()=>createArena({ most: 0 }), RangeError);
+    assert.throws(()=>createArena({ most: RANGE_UNIT - 1, bytes: 0 }), RangeError, 'not one range');
     assert.throws(()=>createArena({ most: WASM_PAGE, bytes: 2 * WASM_PAGE }), RangeError);
 });
 

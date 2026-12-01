@@ -99,6 +99,19 @@ test('an empty answer, an empty request, a request too large', async()=>{
     assert.deepEqual([...await next], [6], 'the next request gets its own answer');
 });
 
+test('a request too large is refused at once, with the slots full, before it is copied or waits',
+    async()=>{
+        const memory = createChannel({ slots: 1, slotBytes: 3 });
+        const client = openClient(memory);
+        const server = openServer(memory);
+        const first = client.call([1]);
+        const started = performance.now();
+        assert.throws(()=>client.ask([1, 2, 3, 4], { timeoutMs: 2000 }), RangeError);
+        assert.ok(performance.now() - started < 1000, 'not after waiting for a slot');
+        server.serve(request=>[request[0]], { timeoutMs: 0 });
+        assert.deepEqual([...await first], [1]);
+    });
+
 test('serve with nothing waiting answers nothing within its timeout', ()=>{
     const memory = createChannel();
     assert.equal(openServer(memory).serve(reversed, { timeoutMs: 5 }), 0);

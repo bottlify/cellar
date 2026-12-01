@@ -11,6 +11,16 @@ What is new, in short:
 - **Bodies on a frame boundary.** `segmentAlign` makes every segment start on a boundary you choose (4 KiB by default), so a large body can be mapped straight into a program's pages without a copy.
 - **Frames go to the browser at any size.** All memory now has a fixed length, so `VideoFrame.copyTo`, `GPUQueue.writeTexture` and OPFS take any body. There is no flag for it any more.
 
+Fixed, found in review:
+
+- A body refused for lack of budget no longer takes memory it never uses: one refusal could take segments until the memory ran out.
+- A lookup on another thread while the keeper grows its name table no longer misses a name that is there.
+- A large body being written to disk in parts is written once: a `save` meanwhile finishes the same write, a `drop` stops it, and `close` ends it, where before it could be written twice and its pack never freed.
+- The keeper forgets which worker reserved what once the reservation is committed or let go, instead of keeping it until the worker ends.
+- A body of its own segment written again smaller fits a full budget: the pages it no longer needs are given back.
+- `evictAll` puts out what the pack open holds instead of nothing when the next pack is still opening; a page that does not go out leaves its name as it was.
+- An arena refuses a range given back twice or overlapping a free one, and applies its limit the same whether it starts at it or grows to it; a channel refuses a request too large before it waits for a slot.
+
 **If you used 1.1:** all threads of one program must use the same version again, because the shared layout changed (saved data on disk still opens). Changed from 1.1:
 
 - A thread is handed `keeper.shared`, now `{ memory, root }`, and nothing else: `createReader({ shared, keeper })`.
