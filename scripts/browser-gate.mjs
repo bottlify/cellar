@@ -276,10 +276,14 @@ catch (e){
 }
 finally
 {
+    // The profile is removed once Chrome has exited, and again for a while
+    // where Windows still holds a file of it open (EPERM, EBUSY).
+    const exited = browser.exitCode !== null || browser.signalCode !== null ? Promise.resolve()
+        : new Promise(resolve=>browser.once('exit', resolve));
     browser.kill();
     server.close();
-    await new Promise(resolve=>setTimeout(resolve, 200));
-    rmSync(profile, { recursive: true, force: true });
+    await Promise.race([exited, new Promise(resolve=>setTimeout(resolve, 10_000))]);
+    rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
 }
 console.log(`browser gate: ${failures === 0 ? 'passed' : `${failures} failed`} in `
     + `${((performance.now() - started) / 1000).toFixed(1)} s`);
