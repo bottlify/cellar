@@ -15,25 +15,24 @@ import { openClient } from './channel.js';
 import { openKeeperClient } from './remote.js';
 import { createReader } from './reader.js';
 
-const { channel, shared, segments, phase: phaseBuffer, waits } = workerData;
+const { channel, shared, phase: phaseBuffer, waits } = workerData;
 const phase = new Int32Array(phaseBuffer);
 const keeper = openKeeperClient(openClient(channel)).keeper;
 let asked = false;
 const reader = createReader({
-    shared, segments,
+    shared,
     keeper: {
         reserve: ()=>false,
-        raise: (name, options)=>{
+        raise: name=>{
             asked = Atomics.load(phase, 0) === 1;
             Atomics.store(phase, 0, 2);
             Atomics.notify(phase, 0);
-            return keeper.raise(name, options);
+            return keeper.raise(name);
         },
         raiseLater: ()=>{},
         drop: ()=>{},
     },
 });
-parentPort?.on('message', message=>reader.adopt(message));
 
 parentPort?.postMessage({ ready: reader.look('doc') });
 for (let i = 0; i < waits && Atomics.load(phase, 0) !== 1; i++)

@@ -20,7 +20,7 @@
 
 import { createDoorbell, mayWait, openDoorbell } from './bell.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
-import { F_ONLY_COPY, reserveFlags } from './shared.js';
+import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
@@ -111,7 +111,10 @@ export const hostCases = {
         let blocked;
         try
         {
-            blocked = bell.wait(bell.seen(), 1, 0);
+            // A time long enough that the wait reaches its sleep: one of 1 ms
+            // could pass before the sleep on a slow machine, and the wait
+            // ends timed out without ever asking to block.
+            blocked = bell.wait(bell.seen(), 100, 0);
         }
         catch (e){
             blocked = `throws ${/** @type {Error} */ (e).name}`;
@@ -226,31 +229,20 @@ export const hostCases = {
             await frame.copyTo(own, { format: 'RGBA' });
             return { frame, own };
         };
-        // The contract (docs/editor.md): a host that writes frames with
-        // copyTo reserves them fixed, with segments as large as its largest
-        // frame at least, so that a frame lies in fixed memory however large.
-        const fixed = reserveFlags({ fixed: true });
+        // The contract (docs/editor.md): every body lies in memory of a fixed
+        // length, so a frame is copied with copyTo into its reservation
+        // however large: one past a quarter of a segment has a range of its own.
         for (const [width, height] of [[64, 64], [1920, 1080], [3840, 2160]])
         {
             const { frame, own } = await frameOf(width, height);
             const name = `frame/${width}x${height}`;
-            let segmentBytes = 16 << 20;
-            while (segmentBytes < own.length)
-            {
-                segmentBytes *= 2;
-            }
             try
             {
-                const { reader } = await cacheOf({ budget: 2 * segmentBytes, segmentBytes });
-                const view = reader.reserve(name, own.length, fixed);
+                const { reader } = await cacheOf({ budget: 64 << 20, segmentBytes: 16 << 20 });
+                const view = reader.reserve(name, own.length);
                 if (view === null)
                 {
                     return { said, fail: `no room for ${name}` };
-                }
-                if (/** @type {any} */ (view.buffer).growable === true)
-                {
-                    reader.abandon(name);
-                    return { said, fail: `${name} is not in a shared segment of ${segmentBytes}` };
                 }
                 try
                 {
@@ -271,32 +263,12 @@ export const hostCases = {
                 {
                     return { said, fail: `${name} is not the frame the host copied` };
                 }
-                said.push(`${name}, ${own.length} bytes, segments of ${segmentBytes >> 20} MiB:`
-                    + ' copied whole');
+                said.push(`${name}, ${own.length} bytes: copied whole`);
             }
             finally
             {
                 frame.close();
             }
-        }
-        // What the flag stands for: a frame past a quarter of a segment, not
-        // fixed, takes one of its own, growable memory, said as the host answers.
-        const { frame, own } = await frameOf(1920, 1080);
-        try
-        {
-            const { reader } = await cacheOf({ budget: 64 << 20, segmentBytes: 16 << 20 });
-            const view = /** @type {Uint8Array} */ (reader.reserve('frame/own', own.length));
-            await frame.copyTo(view, { format: 'RGBA' }).then(()=>{
-                said.push('a segment of its own: copyTo takes its view');
-            }, (/** @type {any} */ e)=>{
-                said.push(`a segment of its own: copyTo refuses its view (${e?.message ?? e})`);
-            });
-            // Said, not kept: the reservation goes back.
-            reader.abandon('frame/own');
-        }
-        finally
-        {
-            frame.close();
         }
         return { said };
     },

@@ -23,8 +23,9 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';
 import { answerKeeper, serveKeeperChannel } from './remote.js';
-import { openKeeper } from './keeper.js';
+import { openTestKeeper } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
+import { H_TABLE_GENERATION, viewIndex } from './shared.js';
 
 const KIB = 1024;
 const THREADS = 4;
@@ -48,17 +49,8 @@ const UNIQUE = 800;
 async function gate(options){
     /** @type {Worker[]} */
     const workers = [];
-    /** Tables the keeper made anew, larger or of names left, the threads took meanwhile. */
-    let tables = 0;
-    const keeper = await openKeeper({
+    const keeper = await openTestKeeper({
         budget: 512 * KIB, disk: memoryDisk(), ...options,
-        announce: message=>{
-            tables += message.table === undefined ? 0 : 1;
-            for (const worker of workers)
-            {
-                worker.postMessage(message);
-            }
-        },
     });
     await new Promise(resolve=>setTimeout(resolve, 0));
     const sweeping = setInterval(()=>keeper.sweep(), 1);
@@ -72,8 +64,8 @@ async function gate(options){
         const memory = createChannel();
         links.push(serveKeeperChannel(memory, answerKeeper({ keeper })));
         const worker = new Worker(new URL('./concurrency.worker.fixture.js', import.meta.url), {
-            workerData: { channel: memory, shared: keeper.shared, segments: keeper.segmentBuffers(),
-                seed: 0x9e3779b9 + t * 7919, operations: 6000, least: LEAST, unique: UNIQUE,
+            workerData: { channel: memory, shared: keeper.shared, seed: 0x9e3779b9 + t * 7919,
+                operations: 6000, least: LEAST, unique: UNIQUE,
                 pool: POOL, thread: t,
                 threads: THREADS, owned: OWNED },
         });
@@ -115,6 +107,8 @@ async function gate(options){
     // How often a write meets a read is the scheduler's: the path ran, and
     // cache.test.js drives it by hand. So do the records taken again.
     assert.ok(figures.replaced > 0, `written anew while read ${figures.replaced}`);
+    // Tables the keeper made anew, larger or of names left, while the threads read.
+    const tables = viewIndex(keeper.shared).header[H_TABLE_GENERATION];
     assert.ok(tables > 0, 'the first table was never made anew');
     // The names put once left the index and were packed while read.
     assert.ok(figures.namesPacked > 0, `names packed ${figures.namesPacked}`);

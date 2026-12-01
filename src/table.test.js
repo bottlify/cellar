@@ -338,7 +338,7 @@ test('a table of slots is claimed, not published or advanced, and only it is cla
 });
 
 test('a counting column only grows, and an add to it makes nothing', async()=>{
-    const { bytesPerCall } = await import('./allocation.fixture.js');
+    const { allocatedWhere, bytesPerCall } = await import('./allocation.fixture.js');
     const table = openTable(createTableMemory({ rows: 2, columns: ['id', 'bytes', 'writes'],
         counting: ['bytes', 'writes'] }));
     table.set(0, 0, -7);
@@ -356,7 +356,7 @@ test('a counting column only grows, and an add to it makes nothing', async()=>{
         table.add(1, 2, 1);
         return settled;
     });
-    assert.ok(made < 4, `${made} bytes a writer's two adds`);
+    assert.ok(made < 4, `${made} bytes a writer's two adds: ${allocatedWhere()}`);
     assert.throws(()=>createTableMemory({ rows: 1, columns: ['a'], counting: ['b'] }), RangeError);
 });
 

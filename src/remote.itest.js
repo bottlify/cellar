@@ -38,15 +38,7 @@ const MIB = 1024 * KIB;
 async function across(carrier, { cache: options = {}, slots = 16, closeAfter = Infinity,
     client: clientOptions = {} } = {})
 {
-    /** @type {Worker | null} */
-    let worker = null;
-    /** @type {import('./reader.js').Reader | null} */
-    let reader = null;
-    const cache = await cacheOf({ disk: memoryDisk(), ...options, announce: message=>{
-        reader?.adopt(message);
-        worker?.postMessage({ adopt: message });
-    } });
-    reader = cache.reader;
+    const cache = await cacheOf({ disk: memoryDisk(), ...options });
     let owners = 0;
     const plain = answerKeeper({ keeper: cache.keeper, owners: {
         own: kind=>`${kind}/${++owners}/`,
@@ -80,9 +72,9 @@ async function across(carrier, { cache: options = {}, slots = 16, closeAfter = I
         link.serve();
         serving = link;
     }
-    worker = new Worker(new URL('./remote.worker.fixture.js', import.meta.url), { workerData: {
-        carrier, memory, shared: cache.keeper.shared, segments: cache.keeper.segmentBuffers(),
-        account: options.account, unsentLimit: clientOptions.unsentLimit } });
+    const worker = new Worker(new URL('./remote.worker.fixture.js', import.meta.url), {
+        workerData: { carrier, memory, shared: cache.keeper.shared, account: options.account,
+            unsentLimit: clientOptions.unsentLimit } });
     const messages = /** @type {any[]} */ ([]);
     /** @type {(() => void) | null} */
     let heard = null;

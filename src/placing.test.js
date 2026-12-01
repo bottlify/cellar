@@ -84,9 +84,14 @@ async function work(seed, budget, steps){
         coldAfterMs: 100, goneAfterMs: 1000, abandonAfterMs: 1e9 });
     const owners = ['a/', 'b/', 'c/'];
     const names = owners.flatMap(owner=>Array.from({ length: 24 }, (_, i)=>`${owner}${i}`));
-    /** Bodies committed: what they hold, whether the only copy. @type {Map<string, { bytes: Uint8Array, only: boolean }>} */
+    /**
+     * Bodies committed: what they hold, whether the only copy, and whether
+     * it may lie in a segment of its own though short (`mayOwn`: written over
+     * a body of one where no room was had elsewhere, rounded to a page).
+     * @type {Map<string, { bytes: Uint8Array, only: boolean, mayOwn?: boolean }>}
+     */
     const bodies = new Map();
-    /** Reservations being written, and memory held: the view and what was written into it. @type {Map<string, { view: Uint8Array, bytes: Uint8Array, only: boolean }>} */
+    /** Reservations being written, and memory held: the view and what was written into it. @type {Map<string, { view: Uint8Array, bytes: Uint8Array, only: boolean, mayOwn?: boolean }>} */
     const writing = new Map();
     /** @type {Map<string, { view: Uint8Array, bytes: Uint8Array }>} */
     const held = new Map();
@@ -97,6 +102,20 @@ async function work(seed, budget, steps){
     let letGo = [];
     const seen = { refused: 0, lost: 0, cold: 0, unraised: 0, placed: 0 };
     let serial = 0;
+
+    /**
+     * Whether `length` written over `name`'s body may lie in that body's
+     * segment of its own.
+     *
+     * @param {string} name @param {number} length
+     */
+    const overOwn = (name, length)=>{
+        const before = bodies.get(name);
+        return length <= SEGMENT / 4 && before !== undefined
+            && (before.bytes.length > SEGMENT / 4 || before.mayOwn === true);
+    };
+    /** What lying in a segment of its own costs a short body more. @param {number} length */
+    const ownMore = length=>Math.ceil(length / UNIT) * UNIT - placedOf(length);
 
     const check = (/** @type {string} */ where)=>{
         for (const [name, one] of [...writing, ...held])
@@ -126,14 +145,28 @@ async function work(seed, budget, steps){
             assert.deepEqual(read, bytes, `${where}: ${name} reads as written`);
         }
         // Each raised for its read may have cooled another: weighed once all are read.
-        for (const [name, { bytes }] of bodies)
+        /** What a short body in a segment of its own may add, each. @type {number[]} */
+        const maybe = [];
+        for (const [name, { bytes, mayOwn }] of bodies)
         {
             if (reader.look(name) === 'hot')
             {
                 rounding += placedOf(bytes.length) - bytes.length;
+                if (mayOwn)
+                {
+                    maybe.push(ownMore(bytes.length));
+                }
             }
         }
-        for (const { bytes } of [...writing.values(), ...held.values()])
+        for (const { bytes, mayOwn } of writing.values())
+        {
+            rounding += placedOf(bytes.length) - bytes.length;
+            if (mayOwn)
+            {
+                maybe.push(ownMore(bytes.length));
+            }
+        }
+        for (const { bytes } of held.values())
         {
             rounding += placedOf(bytes.length) - bytes.length;
         }
@@ -142,8 +175,9 @@ async function work(seed, budget, steps){
         // for a body raised may do: those still placed are some of them.
         const extra = [figures.roundingBytes - rounding,
             figures.placedBytes - figures.roundingBytes - figures.hotBytes];
-        const sums = letGo.reduce((all, length)=>all.flatMap(([r, l])=>[[r, l],
-            [r + placedOf(length) - length, l + length]]), [[0, 0]]);
+        const sums = maybe.reduce((all, more)=>all.flatMap(([r, l])=>[[r, l], [r + more, l]]),
+            letGo.reduce((all, length)=>all.flatMap(([r, l])=>[[r, l],
+                [r + placedOf(length) - length, l + length]]), [[0, 0]]));
         assert.ok(sums.some(([r, l])=>r === extra[0] && l === extra[1]),
             `${where}: every block placed is a body's in memory or a room let go of, of its length`
             + ` and its rounding (${extra} over ${letGo})`);
@@ -162,9 +196,10 @@ async function work(seed, budget, steps){
             const bytes = patternOf(sizeOf(random), ++serial);
             const only = random() < 0.3;
             letGo = [];
+            const mayOwn = overOwn(name, bytes.length);
             if (reader.put(name, bytes, reserveFlags({ onlyCopy: only })))
             {
-                bodies.set(name, { bytes, only });
+                bodies.set(name, { bytes, only, mayOwn });
             }
             else
             {
@@ -176,13 +211,14 @@ async function work(seed, budget, steps){
             const bytes = patternOf(sizeOf(random), ++serial);
             const only = random() < 0.3;
             letGo = [];
+            const mayOwn = overOwn(name, bytes.length);
             const view = reader.reserve(name, bytes.length, reserveFlags({ onlyCopy: only }));
             if (view !== null)
             {
                 // The name's body before is not its body any more.
                 bodies.delete(name);
                 view.set(bytes);
-                writing.set(name, { view, bytes, only });
+                writing.set(name, { view, bytes, only, mayOwn });
             }
             else
             {
@@ -191,12 +227,12 @@ async function work(seed, budget, steps){
         }
         else if (op < 0.55 && writing.size > 0)
         {
-            const [one, { bytes, only }] = pick([...writing]);
+            const [one, { bytes, only, mayOwn }] = pick([...writing]);
             writing.delete(one);
             if (random() < 0.75)
             {
                 assert.equal(reader.commit(one), true, `${where}: ${one} committed`);
-                bodies.set(one, { bytes, only });
+                bodies.set(one, { bytes, only, mayOwn });
             }
             else
             {

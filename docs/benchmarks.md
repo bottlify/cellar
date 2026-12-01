@@ -75,6 +75,33 @@ The Journal copy implementation changed in 0.12.2. Use the matching revision whe
 
 Do not mix these measurements with earlier record-size microbenchmarks: the workloads differ.
 
+## One memory (1.2) against 1.1.1
+
+The cache in one `WebAssembly.Memory` (1.2.0, `3aed82e` and the commits before it on `dev`) against Cellar 1.1.1 (`0ea0424`), each tree measured by its own script, the arms alternated. Node.js 22.23.5, four-core x86 VM (Xeon 2.1 GHz), load 0.5-1.8, 2026-12-01. Raw values kept with the run, not in the repository.
+
+`node scripts/bench-cache.mjs 9 256,4096,65536` - three processes an arm, nine runs each after a warm-up; the median of the three processes' medians, ns an operation:
+
+| Work | 1.1.1 | 1.2 |
+| --- | ---: | ---: |
+| `with`, a hit, 256 B / 4 KiB / 64 KiB | 190 / 183 / 202 | 154 / 172 / 171 |
+| `put` evicting, 256 B / 4 KiB | 915 / 1,882 | 766 / 1,578 |
+| `reserve`, commit, read, 256 B / 4 KiB / 64 KiB | 1,233 / 1,235 / 1,579 | 1,011 / 1,178 / 1,506 |
+| `put` over, 256 B / 4 KiB / 64 KiB | 886 / 1,058 / 5,603 | 886 / 1,091 / 4,989 |
+| `put` a new name, 4 KiB, six processes an arm | 4,285-4,542 | 3,318-4,465 |
+
+`node scripts/bench-latency.mjs <1.2> --against <1.1.1> --runs 5` - the median of five rounds' p50, µs:
+
+| Work | 1.1.1 | 1.2 |
+| --- | ---: | ---: |
+| Raise a body from the disk (maintenance) | 9,403 | 1,448 |
+| `save` / `close` (maintenance) | 7,288 / 2,623 | 4,335 / 1,537 |
+| A sweep (maintenance) / packing the names | 862 / 511 | 447 / 250 |
+| Urgent room, a guest's 16 MiB from a full cache | 214 | 173 |
+| A sweep over 120,000 records | 1,244 | 958 |
+| A write / a raise in the mixed load | 8.8 / 10.2 | 9.2 / 10.5 |
+
+A body raised, saved or closed goes to and from the disk in one write now: every body lies in memory of a fixed length, where 1.1.1 passed a body of a growable segment through the keeper's piece of 1 MiB. The remote keeper (`bench-remote.mjs`, three processes an arm) measured alike in both: 1.8-2.3 µs a blocking reserve over a channel or a link, 18-20 µs an awaited one, the same bytes a reserve.
+
 ## Cache put and hit
 
 `node scripts/bench-cache.mjs` - the keeper and the reader in one thread, no transport between them, 256-byte bodies; nine runs per process after a warm-up, three processes per arm, arms alternated. Node.js 22.23.5, four-core x86 VM (Xeon 2.1 GHz), other jobs running (load 2.7-5.6). Each cell is the range of the three processes' medians, ns per operation; within one process the runs spread 10-30%. Allocation per put was sampled separately (V8 sampling heap profiler, objects collected included).

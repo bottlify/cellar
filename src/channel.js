@@ -350,6 +350,20 @@ export function openClient(memory, options = {}){
     const end = endOver(memory, options);
     const { words, slots, slotBytes } = end;
     const unsentLimit = options.unsentLimit ?? UNSENT_SLOTS * slots * slotStride(slotBytes);
+    /**
+     * A request's bytes, once it is one a slot holds: refused before it is
+     * copied, queued or waits for room, by every way of asking.
+     *
+     * @param {Uint8Array | ArrayLike<number>} message
+     */
+    const sendable = message=>{
+        const bytes = bytesOf(message, 'channel');
+        if (bytes.length > slotBytes)
+        {
+            throw new RangeError(`channel: ${bytes.length} bytes, a slot holds ${slotBytes}`);
+        }
+        return bytes;
+    };
     checkBound('channel', 'unsentLimit', unsentLimit);
     /** Requests this side wrote, and answers it read. */
     let asked = Atomics.load(words, ASKED);
@@ -658,10 +672,10 @@ export function openClient(memory, options = {}){
             // Making room runs readers and a server of this thread, which may
             // write the caller's bytes again (a client reusing one scratch):
             // the request is the channel's own before it waits.
-            let request = message;
+            let request = sendable(message);
             if (queued.length > 0 || (asked - read) >>> 0 >= slots)
             {
-                request = Uint8Array.from(bytesOf(message, 'channel'));
+                request = Uint8Array.from(request);
             }
             for (sendQueued(); queued.length > 0 || (asked - read) >>> 0 >= slots; sendQueued())
             {
@@ -754,13 +768,7 @@ export function openClient(memory, options = {}){
                     throw new ChannelNotSent('call', `${queuedHeld} bytes wait for a slot already,`
                         + ` the ${unsentLimit} this client admits`);
                 }
-                const bytes = bytesOf(message, 'channel');
-                if (bytes.length > end.slotBytes)
-                {
-                    throw new RangeError(
-                        `channel: ${bytes.length} bytes, a slot holds ${end.slotBytes}`);
-                }
-                const copied = Uint8Array.from(bytes);
+                const copied = Uint8Array.from(sendable(message));
                 /** @type {typeof queued[0]} */
                 const waiting = { message: copied, reader: readAnswer, resolve: IGNORED,
                     reject: IGNORED,

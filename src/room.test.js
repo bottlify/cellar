@@ -18,6 +18,7 @@ import { cacheOf, controlOf } from './cache.fixture.js';
 import { fixedViewsDisk, memoryDisk } from './disk.fixture.js';
 import { ACCOUNT_UNIT, createAccountMemory, openAccount } from './account.js';
 import { reserveFlags } from './shared.js';
+import { createArena } from './arena.js';
 import { createReader } from './reader.js';
 
 const ONLY = reserveFlags({ onlyCopy: true });
@@ -133,22 +134,24 @@ test('a body of its own segment written anew takes that segment where it needs i
         assert.equal(figures.placedBytes, 16384, 'its pages held, the rest of them rounding');
         assert.equal(figures.roundingBytes, 8192 - length);
     }
-    // Fewer pages are placed afresh: the segment would hold pages past its
-    // body. Beside an only copy with nowhere to go, the old body stays.
-    const { reader } = await cacheOf({ budget: 16 * KIB, segmentBytes: 4 * KIB });
+    // Fewer pages, beside an only copy with nowhere to go and no room
+    // elsewhere: in a range of its pages, the rest given back.
+    const { reader, keeper } = await cacheOf({ budget: 16 * KIB, segmentBytes: 4 * KIB });
     reader.put('a', bytes(8192, 1));
     reader.put('b', bytes(8192, 2), ONLY);
-    assert.equal(reader.put('a', bytes(4096, 9)), false);
-    assert.deepEqual(reader.with('a', body=>[body.length, body[0]]), [8192, 1], 'a as it was');
+    assert.equal(reader.put('a', bytes(4096, 9)), true);
+    assert.deepEqual(reader.with('a', body=>[body.length, body[0]]), [4096, 9]);
     assert.equal(reader.look('b'), 'hot');
+    assert.equal(keeper.figures().segmentBytes, 12 * KIB, 'a page given back');
 });
 
-test('a body of its own segment written anew larger grows its segment where the budget has the'
-    + ' pages, and moves nothing where it has not', async()=>{
-    const { reader, keeper } = await cacheOf({ budget: 24 * KIB, segmentBytes: 4 * KIB });
+test('a body of its own segment written anew larger takes a new range where the budget has the'
+    + ' pages for both, and moves nothing where it has not', async()=>{
+    // The new range is taken before the old one is given back: 8 + 8 + 12 KiB.
+    const { reader, keeper } = await cacheOf({ budget: 28 * KIB, segmentBytes: 4 * KIB });
     reader.put('a', bytes(8192, 1), ONLY);
     reader.put('b', bytes(8192, 2));
-    assert.equal(reader.put('a', bytes(12288, 9), ONLY), true, 'the budget grows it by 4 KiB');
+    assert.equal(reader.put('a', bytes(12288, 9), ONLY), true, 'the budget has 12 KiB more');
     assert.equal(reader.look('b'), 'hot');
     assert.equal(keeper.figures().placedBytes, 20480);
     // a an only copy with no disk to go to: nothing can leave for b.
@@ -157,68 +160,44 @@ test('a body of its own segment written anew larger grows its segment where the 
     assert.deepEqual(reader.with('a', body=>[body.length, body[0]]), [12288, 9]);
 });
 
-test('a body for a segment the writer has not heard of yet moves nothing: it is refused unseen',
+/**
+ * A memory of the keeper's own whose `take` refuses every range of `size`
+ * bytes while `left.refuse` is set, as a host's memory with no room would.
+ *
+ * @param {number} size @param {{ refuse: boolean }} left
+ */
+const refusingMemory = (size, left)=>{
+    const arena = createArena({ bytes: 0, most: 64 * MIB });
+    const take = arena.take;
+    arena.take = (/** @type {number} */ wanted, /** @type {number | undefined} */ align)=>(
+        wanted === size && left.refuse ? -1 : take(wanted, align));
+    return arena;
+};
+
+test('a segment of its own the memory has no room for refuses the body, made once it has',
     async()=>{
-        const { keeper, reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 16 * KIB });
+        const left = { refuse: true };
+        const { keeper, reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 16 * KIB,
+            memory: refusingMemory(8192, left) });
         assert.equal(reader.put('small', bytes(512)), true);
-        const place = new Int32Array(8);
-        // A writer that knows only the first two segments: own segments past them.
-        assert.equal(keeper.reserve('big', 8192, 0, 2, place), false);
-        assert.equal(reader.look('small'), 'hot');
-        assert.equal(keeper.figures().refusedUnseen, 1);
+        assert.equal(reader.put('first', bytes(8192)), false, 'no range for it');
+        assert.ok(keeper.figures().segmentFailures > 0, 'the refusal counted');
+        assert.equal(reader.look('small'), 'hot', 'nothing went for it');
+        left.refuse = false;
+        assert.equal(reader.put('second', bytes(8192)), true, 'the memory has room again');
     });
 
-test('an own segment the engine would not make once is made again when a large body asks for one',
+test('large memory held with no range to be had moves nothing, and is had once there is one',
     async()=>{
-        const Real = SharedArrayBuffer;
-        let refuse = 0;
-        /** @type {any} */ (globalThis).SharedArrayBuffer = new Proxy(Real, { construct(target, args){
-            if (args[1]?.maxByteLength !== undefined && args[0] === 0 && refuse-- > 0)
-            {
-                throw new RangeError('no address space');
-            }
-            return Reflect.construct(target, args);
-        } });
-        try
-        {
-            refuse = 1;
-            const { keeper, reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 16 * KIB });
-            assert.ok(keeper.figures().segmentFailures >= 1);
-            assert.ok(reader.put('first', bytes(8192)) || reader.put('second', bytes(8192)),
-                'a large body is placed once its segment is made again and heard of');
-        }
-        finally
-        {
-        /** @type {any} */ (globalThis).SharedArrayBuffer = Real;
-        }
-    });
-
-test('large memory held with no own segment to be had moves nothing, and is had once one is',
-    async()=>{
-        const Real = SharedArrayBuffer;
-        let refuse = 1;
-        /** @type {any} */ (globalThis).SharedArrayBuffer = new Proxy(Real, { construct(target, args){
-            if (args[1]?.maxByteLength !== undefined && args[0] === 0 && refuse-- > 0)
-            {
-                throw new RangeError('no address space');
-            }
-            return Reflect.construct(target, args);
-        } });
-        try
-        {
-            const { keeper, reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 16 * KIB });
-            assert.ok(keeper.figures().segmentFailures >= 1);
-            assert.equal(reader.put('small', bytes(4096)), true);
-            assert.equal(reader.hold('held', 8192), null, 'no segment of its own yet');
-            assert.equal(reader.look('small'), 'hot', 'and nothing went for it');
-            assert.ok(reader.hold('held', 8192) ?? reader.hold('held', 8192),
-                'held once its segment is made again and heard of');
-            assert.equal(reader.look('small'), 'hot');
-        }
-        finally
-        {
-        /** @type {any} */ (globalThis).SharedArrayBuffer = Real;
-        }
+        const left = { refuse: true };
+        const { keeper, reader } = await cacheOf({ budget: 64 * KIB, segmentBytes: 16 * KIB,
+            memory: refusingMemory(8192, left) });
+        assert.equal(reader.put('small', bytes(4096)), true);
+        assert.equal(reader.hold('held', 8192), null, 'no range of its own yet');
+        assert.ok(keeper.figures().segmentFailures > 0, 'the refusal counted');
+        assert.equal(reader.look('small'), 'hot', 'and nothing went for it');
+        left.refuse = false;
+        assert.ok(reader.hold('held', 8192), 'held once the memory has room');
     });
 
 test('a body of its own segment goes to a disk that takes only views of'
@@ -268,7 +247,7 @@ async()=>{
 
 test('a body of its own segment cut short on the disk is no body there: it stays, and once saved '
     + 'whole a keeper opened again reads it back', async()=>{
-    // 2.5 MiB, written in pieces of at most 1 MiB; the second piece cut in half.
+    // 2.5 MiB, written to the pack in one write, cut in half.
     const inner = fixedViewsDisk();
     let cut = false;
     let pieces = 0;
@@ -278,7 +257,7 @@ test('a body of its own segment cut short on the disk is no body there: it stays
         async open(name){
             const file = await inner.open(name);
             return { ...file, write(view, where){
-                if (cut && name.startsWith('pack') && ++pieces === 2)
+                if (cut && name.startsWith('pack') && ++pieces === 1)
                 {
                     return file.write(view.subarray(0, view.length >> 1), where);
                 }
@@ -311,18 +290,19 @@ test('a body of its own segment cut short on the disk is no body there: it stays
 
 test('the room lists of the shared segments are counted beside their memory, nine bytes a grain',
     async()=>{
-    // The four spare shared segments a keeper announces ahead (two of bodies,
-    // two of held memory) hold no memory and still have their lists.
+    // A shared segment is taken with its first body, and its lists with it.
         const { keeper, reader } = await cacheOf({ budget: 256 * KIB, segmentBytes: 64 * KIB });
         const grains = 64 * KIB / 512;
         const each = grains * 9 + 2 * 4 * (Math.log2(grains) + 1);
-        assert.equal(keeper.figures().metadataBytes, 4 * each);
-        for (let n = 0; n < 20; n++)
+        assert.equal(keeper.figures().metadataBytes, 0, 'no segment yet');
+        reader.put('b/0', bytes(8192, 0));
+        assert.equal(keeper.figures().metadataBytes, each);
+        for (let n = 1; n < 20; n++)
         {
             reader.put(`b/${n}`, bytes(8192, n));
         }
         assert.equal(keeper.figures().metadataBytes % each, 0);
-        assert.ok(keeper.figures().metadataBytes > 4 * each, 'a segment grown is one more');
+        assert.ok(keeper.figures().metadataBytes > each, 'a segment more is one more');
     });
 
 test('a sweep cools a bounded part of the idle bodies, the rest at the'
@@ -348,24 +328,6 @@ async()=>{
     }
     assert.equal(keeper.figures().cold, 4096, 'the rest at the sweeps after');
 });
-
-test('the own segments announced ahead reserve a bounded address space, whatever the budget',
-    async()=>{
-    // Each spare can grow to the budget: a spare for every large body the
-    // budget holds was 511 of 2 GiB for a budget of 2 GiB - a TiB of address
-    // space, which a browser's V8 sandbox has in all (Chromium made 502).
-        const { openKeeper } = await import('./keeper.js');
-        for (const budget of [256 * MIB, 2048 * MIB])
-        {
-            const keeper = await openKeeper({ budget, segmentBytes: 16 * MIB, announce: ()=>{} });
-            const figures = keeper.figures();
-            assert.ok(figures.spareAddressBytes <= 16 * 1024 * MIB + budget,
-                `${figures.spareAddressBytes / MIB} MiB of address space for a budget of ${budget / MIB}`);
-            assert.ok(figures.spareAddressBytes >= 2 * Math.min(budget, 2 ** 31 - 4096),
-                'two spares at least');
-            keeper.close();
-        }
-    });
 
 /**
  * A memory disk that counts the bytes written to it.
@@ -640,8 +602,8 @@ test('a body written anew while read, or a writer overtaken, lets its room go on
         {
             // Another thread's reader writes the name anew while this one writes it.
             const other = createReader({ shared: keeper.shared,
-                segments: keeper.segmentBuffers(), keeper: { reserve: keeper.reserve,
-                    raise: (name, options)=>keeper.raise(name, options), raiseLater: ()=>{},
+                keeper: { reserve: keeper.reserve,
+                    raise: name=>keeper.raise(name), raiseLater: ()=>{},
                     drop: ()=>{} } });
             const first = /** @type {Uint8Array} */ (other.reserve('x', 2 * MIB));
             first.fill(9);
@@ -734,3 +696,94 @@ test('a reserve whose room\'s own preparation the account cannot hold as well mo
         assert.deepEqual([0, 1, 2, 3].map(n=>reader.look(`b/${n}`)),
             ['hot', 'hot', 'hot', 'hot'], 'no body left for a reserve refused');
     });
+
+test('a body the budget has no room for takes no segment: refusals leave the memory and the'
+    + ' segments as they were', async()=>{
+    const { keeper, reader } = await cacheOf({ budget: 1024 * KIB, segmentBytes: 256 * KIB });
+    // Only copies with no disk: none can leave.
+    for (let i = 0; reader.put(`f${i}`, bytes(24 * KIB, i), ONLY); i++)
+    {
+        assert.ok(i < 64, 'the budget fills');
+    }
+    const before = keeper.figures();
+    const memory = keeper.shared.memory.buffer.byteLength;
+    assert.ok(before.segmentsMade <= 5, `${before.segmentsMade} segments for a budget of four`);
+    for (let i = 0; i < 20; i++)
+    {
+        assert.equal(reader.reserve(`r${i}`, 32 * KIB), null);
+        assert.equal(reader.hold(`h${i}`, 32 * KIB), null);
+    }
+    const after = keeper.figures();
+    assert.equal(after.segmentsMade, before.segmentsMade);
+    assert.equal(after.segmentsMade - after.segmentsLetGo, after.segments, 'each holds memory');
+    assert.equal(keeper.shared.memory.buffer.byteLength, memory);
+});
+
+test('seeded runs on a budget too tight for them: every segment taken and not let go of holds'
+    + ' memory of the budget, and the memory grows no further than the budget', async()=>{
+    for (let seed = 1; seed <= 8; seed++)
+    {
+        let state = seed * 2654435761 >>> 0;
+        const next = ()=>{
+            state ^= state << 13;
+            state ^= state >>> 17;
+            state ^= state << 5;
+            return (state >>> 0) / 2 ** 32;
+        };
+        const { keeper, reader, step } = await cacheOf({ budget: 512 * KIB,
+            segmentBytes: 128 * KIB });
+        let most = 0;
+        for (let n = 0; n < 600; n++)
+        {
+            const name = `n${Math.floor(next() * 40)}`;
+            const length = 1 + Math.floor(next() ** 2 * 96 * KIB);
+            const roll = next();
+            if (roll < 0.35)
+            {
+                reader.put(name, bytes(length, n), next() < 0.5 ? ONLY : 0);
+            }
+            else if (roll < 0.5)
+            {
+                if (reader.reserve(name, length) !== null && next() < 0.5)
+                {
+                    reader.commit(name);
+                }
+            }
+            else if (roll < 0.6)
+            {
+                reader.hold(name, length);
+            }
+            else if (roll < 0.75)
+            {
+                reader.abandon(name);
+            }
+            else if (roll < 0.9)
+            {
+                reader.drop(name);
+            }
+            else
+            {
+                step(Math.floor(next() * 120));
+            }
+            const held = keeper.figures();
+            assert.equal(held.segmentsMade - held.segmentsLetGo, held.segments,
+                `seed ${seed}, step ${n}: a segment that holds nothing`);
+            most = Math.max(most, keeper.shared.memory.buffer.byteLength);
+        }
+        assert.ok(most <= 4 * 1024 * KIB, `seed ${seed}: the memory reached ${most} bytes`);
+    }
+});
+
+test('a body of its own segment written anew smaller, the budget full, is written in that segment,'
+    + ' its pages past the new body given back', async()=>{
+    const { keeper, reader } = await cacheOf({ budget: 512 * KIB, segmentBytes: 256 * KIB });
+    assert.equal(reader.put('x', bytes(512 * KIB, 1), ONLY), true);
+    assert.equal(reader.put('x', bytes(400 * KIB, 2), ONLY), true, 'a segment of its own, smaller');
+    assert.deepEqual(reader.with('x', body=>[body.length, body[0], body[body.length - 1]]),
+        [400 * KIB, 2, 2]);
+    assert.equal(keeper.figures().segmentBytes, 400 * KIB, 'the pages past it given back');
+    assert.equal(reader.put('x', bytes(100 * KIB, 3), ONLY), true, 'a body for a shared one');
+    assert.equal(keeper.figures().segmentBytes, 100 * KIB);
+    assert.equal(reader.put('y', bytes(300 * KIB, 4), ONLY), true, 'the room given back is had');
+    assert.equal(keeper.figures().refusedRoom, 0);
+});

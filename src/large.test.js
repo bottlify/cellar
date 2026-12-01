@@ -54,10 +54,8 @@ const thread = cache=>{
     const memory = createChannel();
     const link = serveKeeperChannel(memory, answerKeeper({ keeper: cache.keeper }));
     const worker = new Worker(new URL('./large.worker.fixture.js', import.meta.url), {
-        workerData: { channel: memory, shared: cache.keeper.shared,
-            segments: cache.keeper.segmentBuffers() },
+        workerData: { channel: memory, shared: cache.keeper.shared },
     });
-    cache.heard.add(message=>worker.postMessage(message));
     return {
         /** @param {string} name @param {boolean} [wait] @returns {Promise<{ found: any, hits: number }>} */
         read: (name, wait = false)=>new Promise((resolve, reject)=>{
@@ -73,21 +71,7 @@ const thread = cache=>{
 };
 
 /** @param {Partial<import('./keeper.js').KeeperOptions>} options */
-const runCache = async options=>{
-    /** @type {Set<(message: any) => void>} */
-    const heard = new Set();
-    /** @type {import('./reader.js').Reader | null} */
-    let reader = null;
-    const cache = await cacheOf({ ...RUN, ...options, announce: message=>{
-        reader?.adopt(message);
-        for (const tell of heard)
-        {
-            tell(message);
-        }
-    } });
-    reader = cache.reader;
-    return Object.assign(cache, { heard });
-};
+const runCache = options=>cacheOf({ ...RUN, ...options });
 
 test('a body of 40 MiB is read in place on another thread, cooled to the disk and read back',
     async()=>{

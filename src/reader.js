@@ -18,14 +18,14 @@
  * Only the host knows a thread died, and a count taken back by time would
  * take a body from a reader that was only slow.
  *
- * A segment reaches this thread by a message (`adopt`); a body in a segment
- * not adopted yet reads as a miss, which a cache may answer.
+ * Every body lies in the one memory this thread was handed with the index
+ * (`shared.memory`), a record saying where: nothing else reaches it.
  */
 
 import {
     COLD, F_HELD, F_NO_DISK, GONE, HOT, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT,
-    RETIRED, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_SEGMENT, R_STATE, WRITING, checkName,
+    RETIRED, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, WRITING, checkName,
     checkReserve, stateWord, viewIndex,
 } from './shared.js';
 import { bytesOf } from './bytes.js';
@@ -33,15 +33,13 @@ import { bytesOf } from './bytes.js';
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
  * once, across a link by a blocking call; `raiseLater` is not waited on.
- * A reserve asks with its flags (`reserveFlags`) and the segments this reader
- * has, and is answered in the words of the reader's own place (`P_ID`...):
- * true where room was granted.
+ * A reserve asks with its flags (`reserveFlags`), and is answered in the
+ * words of the reader's own place (`P_ID`...), its offset the memory's: true
+ * where room was granted.
  *
  * @typedef {Object} KeeperCalls
- * @property {(name: string, length: number, flags: number, known: number, place: Int32Array)
- *     => boolean} reserve
- * @property {(name: string, options: { known: number }) => boolean} raise
- *     `known`: the segments this reader has; a body placed past them could not be read here
+ * @property {(name: string, length: number, flags: number, place: Int32Array) => boolean} reserve
+ * @property {(name: string) => boolean} raise
  * @property {(name: string) => void} raiseLater
  * @property {(name: string) => void} drop
  */
@@ -52,12 +50,10 @@ const DONE = 0;
 const NOT_HERE_COLD = 1;
 /** The body is in no state to be read (written, retired, gone). */
 const NOT_HOT = 2;
-/** The body is in a segment this reader has not been told of yet. */
-const UNSEEN = 3;
 /** The keeper is moving the body: it is there, hot or cold once the move is over. */
-const MOVED_NOW = 4;
+const MOVED_NOW = 3;
 /** The record is not the name's any more: it went back for another name. */
-const STALE = 5;
+const STALE = 4;
 
 /** Names a reader remembers the records of, at most: past it it forgets them all. */
 const KNOWN_MOST = 1 << 16;
@@ -81,19 +77,29 @@ const LEFT = 2;
 /**
  * @param {Object} options
  * @param {import('./shared.js').SharedIndex} options.shared
- * @param {(SharedArrayBuffer | null)[]} [options.segments]  those known when the reader is made
  * @param {KeeperCalls} options.keeper
  */
-export function createReader({ shared, segments = [], keeper }){
+export function createReader({ shared, keeper }){
     const index = viewIndex(shared);
-    /** By segment: a view, null for one let go, undefined for one not heard of. @type {(Uint8Array | null | undefined)[]} */
-    const views = segments.map(buffer=>(buffer === null ? null : new Uint8Array(buffer)));
+    const memory = shared.memory;
+    /** The memory's bytes, as long as it was when last made (`bytesAt`). */
+    let memoryBytes = new Uint8Array(memory.buffer);
     /**
-     * The segments this reader has heard of, each one below: what the keeper
-     * may place a body in for it. A message missed (an announce that threw)
-     * leaves a gap, and nothing past the gap is counted.
+     * `length` bytes of the memory at `offset`, the view of the memory made
+     * again where they lie past it: the keeper placed them after it grew (or
+     * a memory of one thread's detached it).
+     *
+     * @param {number} offset @param {number} length
      */
-    let heard = views.length;
+    const bytesAt = (offset, length)=>reach(offset + length).subarray(offset, offset + length);
+    /** The view of the memory as far as `end` at least. @param {number} end */
+    const reach = end=>{
+        if (end > memoryBytes.length)
+        {
+            memoryBytes = new Uint8Array(memory.buffer);
+        }
+        return memoryBytes;
+    };
     /**
      * The places of reservations made here and not committed yet, `PLACE_WORDS`
      * a slot: a slot taken for each, its index by name (`writing`), and given
@@ -128,7 +134,7 @@ export function createReader({ shared, segments = [], keeper }){
      */
     const granted = new Int32Array(PLACE_WORDS);
     const counts = {
-        hits: 0, misses: 0, cold: 0, moving: 0, unseen: 0, raisedWaiting: 0, reserved: 0,
+        hits: 0, misses: 0, cold: 0, moving: 0, raisedWaiting: 0, reserved: 0,
         refused: 0, abandoned: 0, late: 0, superseded: 0,
     };
 
@@ -176,63 +182,26 @@ export function createReader({ shared, segments = [], keeper }){
 
     /**
      * The view each record's hot body was last read through, by record id:
-     * handed again while the record's segment, offset and length are what
-     * they were, so a read of a hot body makes no view of its own - a body
-     * read item by item (a glyph, a table entry) makes no garbage a read.
-     * Dropped with the segment it is over (`adopt`), so it keeps no segment
-     * let go of alive.
+     * handed again while the record's offset and length are what they were,
+     * so a read of a hot body makes no view of its own - a body read item by
+     * item (a glyph, a table entry) makes no garbage a read.
      *
      * @type {(Uint8Array | undefined)[]}
      */
     const bodyViews = [];
-    /**
-     * The records a view in `bodyViews` was made over each segment's memory
-     * for, by its buffer: the ones a segment let go of drops (`adopt`), where
-     * walking every record's view made each of the segments a large body has
-     * of its own cost the whole cache (58 us a large body put, read and
-     * dropped, 416 us beside 10000 bodies read). A record is listed over the
-     * buffer its view lies over now and no other, so the lists are as long as
-     * the views kept, not as the moves made.
-     *
-     * @type {Map<ArrayBufferLike, Set<number>>}
-     */
-    const viewsOver = new Map();
 
     /**
-     * The view of record `id`'s room, `length` bytes at `offset` of `view`:
-     * the one made last for the record while it is over the same bytes.
+     * The view of record `id`'s room, `length` bytes at `offset` of the
+     * memory: the one made last for the record while it is over the same
+     * bytes (a view a memory of one thread's detached has no length).
      *
-     * @param {number} id @param {Uint8Array} view @param {number} offset @param {number} length
+     * @param {number} id @param {number} offset @param {number} length
      */
-    const viewOf = (id, view, offset, length)=>{
+    const viewOf = (id, offset, length)=>{
         let body = bodyViews[id];
-        if (body === undefined || body.buffer !== view.buffer
-            || body.byteOffset !== view.byteOffset + offset || body.length !== length)
+        if (body === undefined || body.byteOffset !== offset || body.length !== length)
         {
-            if (body?.buffer !== view.buffer)
-            {
-                // Listed over the buffer its view lies over now, and no other:
-                // the lists are the views there are, not the moves made.
-                if (body !== undefined)
-                {
-                    const before = viewsOver.get(body.buffer);
-                    before?.delete(id);
-                    if (before?.size === 0)
-                    {
-                        viewsOver.delete(body.buffer);
-                    }
-                }
-                const over = viewsOver.get(view.buffer);
-                if (over === undefined)
-                {
-                    viewsOver.set(view.buffer, new Set([id]));
-                }
-                else
-                {
-                    over.add(id);
-                }
-            }
-            body = view.subarray(offset, offset + length);
+            body = bytesAt(offset, length);
             bodyViews[id] = body;
         }
         return body;
@@ -244,7 +213,7 @@ export function createReader({ shared, segments = [], keeper }){
      * hit makes no object of its own.
      *
      * @param {Found} found @param {number} length @param {(body: Uint8Array) => any} read
-     * @returns {number} DONE, NOT_HERE_COLD, MOVED_NOW, NOT_HOT, UNSEEN or STALE
+     * @returns {number} DONE, NOT_HERE_COLD, MOVED_NOW, NOT_HOT or STALE
      */
     const readHot = (found, length, read)=>{
         const id = found.id;
@@ -267,12 +236,7 @@ export function createReader({ shared, segments = [], keeper }){
             }
             const words = index.words;
             const base = index.at(id);
-            const view = views[words[base + R_SEGMENT]];
-            if (view === undefined || view === null)
-            {
-                return UNSEEN;
-            }
-            readValue = read(viewOf(id, view, words[base + R_OFFSET], words[base + R_LENGTH]));
+            readValue = read(viewOf(id, words[base + R_OFFSET] >>> 0, words[base + R_LENGTH]));
             index.stamp(id);
             return DONE;
         }
@@ -381,8 +345,8 @@ export function createReader({ shared, segments = [], keeper }){
 
     /**
      * Room for `name`'s body from the keeper, an earlier reservation of the
-     * name here let go of first: true with the place in `GRANTED`, in a
-     * segment this reader can write, or false with why counted.
+     * name here let go of first: true with the place in `GRANTED`, or false
+     * with why counted.
      *
      * @param {string} name @param {number} length @param {number} flags
      * @returns {boolean}
@@ -392,20 +356,12 @@ export function createReader({ shared, segments = [], keeper }){
         checkReserve(length, flags);
         // A second reserve of a name not committed yet replaces the first.
         self.abandon(name);
-        if (!keeper.reserve(name, length, flags, heard, granted))
+        if (!keeper.reserve(name, length, flags, granted))
         {
             counts.refused++;
             return false;
         }
         places.set(granted, GRANTED);
-        const view = views[places[GRANTED + P_SEGMENT]];
-        if (view === null || view === undefined)
-        {
-            // Placed where this reader cannot write: given back.
-            letGo(GRANTED);
-            counts.refused++;
-            return false;
-        }
         if (!stillReserved(GRANTED))
         {
             // Taken back before a byte was written: nothing to give back.
@@ -440,8 +396,7 @@ export function createReader({ shared, segments = [], keeper }){
         places[slot + P_OFFSET] = places[GRANTED + P_OFFSET];
         places[slot + P_MARK] = places[GRANTED + P_MARK];
         writing.set(name, slot);
-        return viewOf(places[slot + P_ID], /** @type {Uint8Array} */ (views[places[slot + P_SEGMENT]]),
-            places[slot + P_OFFSET], length);
+        return viewOf(places[slot + P_ID], places[slot + P_OFFSET] >>> 0, length);
     };
 
     /**
@@ -466,44 +421,6 @@ export function createReader({ shared, segments = [], keeper }){
     };
 
     const self = {
-        /**
-         * A message from the keeper: a segment made or let go, a larger table.
-         *
-         * @param {{ segment?: number, buffer?: SharedArrayBuffer | null,
-         *     table?: SharedArrayBuffer }} message
-         */
-        adopt(message){
-            if (message.table !== undefined)
-            {
-                index.adoptTable(message.table);
-            }
-            if (message.segment !== undefined)
-            {
-                // A segment not heard of stays undefined, one let go null.
-                while (views.length <= message.segment)
-                {
-                    views.push(undefined);
-                }
-                const before = views[message.segment];
-                views[message.segment] = message.buffer ? new Uint8Array(message.buffer) : null;
-                if (before)
-                {
-                    for (const id of viewsOver.get(before.buffer) ?? [])
-                    {
-                        if (bodyViews[id]?.buffer === before.buffer)
-                        {
-                            bodyViews[id] = undefined;
-                        }
-                    }
-                    viewsOver.delete(before.buffer);
-                }
-                while (heard < views.length && views[heard] !== undefined)
-                {
-                    heard++;
-                }
-            }
-        },
-
         /**
          * Where `name`'s body is, without reading it. A body the keeper is
          * moving is cold here: there, but not to be read in place now.
@@ -566,7 +483,7 @@ export function createReader({ shared, segments = [], keeper }){
             // The keeper answers once whatever it was doing is done: a body it
             // was moving is hot or cold by then, and a cold one brought back.
             if ((got === NOT_HERE_COLD || got === MOVED_NOW) && wait
-                && keeper.raise(name, { known: heard }))
+                && keeper.raise(name))
             {
                 counts.raisedWaiting++;
                 known.delete(name);
@@ -588,10 +505,6 @@ export function createReader({ shared, segments = [], keeper }){
                 {
                     keeper.raiseLater(name);
                 }
-            }
-            else if (got === UNSEEN)
-            {
-                counts.unseen++;
             }
             else if (got === STALE)
             {
@@ -690,8 +603,8 @@ export function createReader({ shared, segments = [], keeper }){
             }
             try
             {
-                /** @type {Uint8Array} */ (views[places[GRANTED + P_SEGMENT]]).set(taken,
-                    places[GRANTED + P_OFFSET]);
+                const at = places[GRANTED + P_OFFSET] >>> 0;
+                reach(at + taken.length).set(taken, at);
             }
             catch (e){
                 letGo(GRANTED);
@@ -706,8 +619,7 @@ export function createReader({ shared, segments = [], keeper }){
             keeper.drop(name);
         },
 
-        figures: ()=>({ ...counts,
-            viewsListed: [...viewsOver.values()].reduce((sum, ids)=>sum + ids.size, 0) }),
+        figures: ()=>({ ...counts }),
     };
     return self;
 }
