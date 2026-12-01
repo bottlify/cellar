@@ -1197,6 +1197,30 @@ async()=>{
     assert.equal(keeper.figures().takenBack, 2, 'once');
 });
 
+test('a numbered writer\'s reservation is tracked while it is written, and not past it: a'
+    + ' sweep forgets those committed, abandoned or let go', async()=>{
+    const { keeper, step } = await cacheOf({ budget: 64 * 1024 * 1024, segmentBytes: 1 << 20,
+        coldAfterMs: 1e9, goneAfterMs: 1e9 });
+    const writer = keeper.newWriter();
+    const remote = createReader({
+        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
+            keeper.reserve(name, length, flags, place, writer),
+        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
+    for (let i = 0; i < 2000; i++)
+    {
+        assert.equal(remote.put(`done/${i}`, bodyOf(64, i)), true);
+    }
+    assert.ok(remote.reserve('writing', 64));
+    assert.ok(remote.hold('held', 4096));
+    assert.ok(remote.reserve('left', 64));
+    remote.abandon('left');
+    // A sweep walks 16 Ki records at most: one pass covers these.
+    step(200);
+    assert.equal(keeper.figures().writerReservations, 2, 'the one being written and the held');
+    keeper.writerGone(writer);
+    assert.equal(keeper.figures().writerReservations, 0);
+});
+
 test('a commit a newer write of its name overtook is in time and counted superseded; the'
     + ' name is the newer one\'s',
 async()=>{

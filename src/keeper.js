@@ -568,7 +568,10 @@ export async function openKeeper(options){
     let nextMark = 1;
     /** The last writer numbered (`newWriter`). */
     let lastWriter = 0;
-    /** By record, the writer of its reservation, for the writers numbered. */
+    /**
+     * By record, the writer of its reservation, for the writers numbered:
+     * while it is written, and until a sweep passes it after.
+     */
     const writers = new Map();
 
     /**
@@ -2301,6 +2304,15 @@ export async function openKeeper(options){
      */
     const outgoing = new Map();
 
+    /**
+     * Whether record `id`'s body is one the disk should have: a disk to go
+     * to, a body with no copy there yet, not kept off it and not dropped.
+     *
+     * @param {number} id
+     */
+    const wantsDisk = id=>disk !== null
+        && (get(id, R_FLAGS) & (F_NO_DISK | F_ON_DISK | F_DROP)) === 0;
+
     /** Record `id`'s way to the disk, where it had one, given up: its room dead. @param {number} id */
     const giveUpOutgoing = id=>{
         const outgoingNow = outgoing.get(id);
@@ -2326,18 +2338,18 @@ export async function openKeeper(options){
         const offset = bodyAt(id);
         const length = get(id, R_LENGTH);
         let outgoingNow = outgoing.get(id);
-        if (outgoingNow !== undefined && (stateOf(stateWordOf(id)) !== state
+        // One rule to begin a way and to go on with it: the body still wants
+        // the disk, and is the one the way began with.
+        if (outgoingNow !== undefined && (!wantsDisk(id) || stateOf(stateWordOf(id)) !== state
             || outgoingNow.segment !== segment
-            || outgoingNow.offset !== offset || outgoingNow.length !== length
-            || (get(id, R_FLAGS) & F_DROP) !== 0))
+            || outgoingNow.offset !== offset || outgoingNow.length !== length))
         {
             giveUpOutgoing(id);
             outgoingNow = undefined;
         }
         if (outgoingNow === undefined)
         {
-            if (disk === null || (get(id, R_FLAGS) & (F_NO_DISK | F_ON_DISK)) !== 0
-                || !packFor(length))
+            if (!wantsDisk(id) || !packFor(length))
             {
                 return 0;
             }
@@ -2436,9 +2448,16 @@ export async function openKeeper(options){
      * @param {number} id @param {boolean} [flush]
      */
     const writeOut = (id, flush = (get(id, R_FLAGS) & F_ONLY_COPY) !== 0)=>{
-        if (disk === null || (get(id, R_FLAGS) & F_NO_DISK) !== 0)
+        if (!wantsDisk(id))
         {
-            return false;
+            return (get(id, R_FLAGS) & F_ON_DISK) !== 0;
+        }
+        if (outgoing.has(id))
+        {
+            // On its way a part at a time: that way finished, not another begun.
+            writeOutPart(id, Infinity, stateOf(stateWordOf(id)));
+            return (get(id, R_FLAGS) & F_ON_DISK) !== 0
+                && (!flush || flushPack(get(id, R_PACK)));
         }
         const length = get(id, R_LENGTH);
         const at = append(length, flush, memoryAt(bodyAt(id), length));
@@ -3504,7 +3523,7 @@ export async function openKeeper(options){
             {
                 writers.set(id, writer);
             }
-            else
+            else if (writers.size > 0)
             {
                 writers.delete(id);
             }
@@ -3747,6 +3766,13 @@ export async function openKeeper(options){
                 counts.sweepRecords++;
                 const word = stateWordOf(id);
                 const state = stateOf(word);
+                // A reservation committed or let go of in the shared words
+                // tells the keeper nothing: its writer is forgotten as the
+                // sweep passes it, not kept until the writer ends.
+                if (writers.size > 0 && state !== WRITING && state !== RETIRED_WRITING)
+                {
+                    writers.delete(id);
+                }
                 if (state === RETIRED)
                 {
                     takeRetired(id);
@@ -4057,6 +4083,8 @@ export async function openKeeper(options){
             packs.clear();
             live.clear();
             filled.clear();
+            // A way to the disk begun leads to a pack closed: no way now.
+            outgoing.clear();
             durable.clear();
             setAside.clear();
             changed.clear();
@@ -4117,6 +4145,7 @@ export async function openKeeper(options){
                 indexBytes: controlTaken,
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,
+                writerReservations: writers.size,
                 // The shared segments' room lists, beside their memory: 9 bytes a grain.
                 metadataBytes: shares.reduce((sum, one)=>sum + one.metadataBytes(), 0),
                 // The list of the oldest bodies: 12 bytes a record it has room for.

@@ -2666,3 +2666,63 @@ test('a run over a host\'s memory opens every keeper of a test over one: nothing
     host.give(at, 8192);
     assert.throws(()=>host.give(at, 8192), RangeError);
 });
+
+/** A body past a sweep's part (4 MiB), and a keeper whose sweep sends it a part at a time. */
+const WAY = { length: 6 * MIB, options: { budget: 64 * MIB, segmentBytes: 16 * MIB,
+    packBytes: 64 * MIB, goneAfterMs: 1e9 } };
+
+test('a save while a body is on its way to the disk a part a sweep finishes that way: one copy,'
+    + ' counted once, read back by the next run', async()=>{
+    const disk = memoryDisk();
+    const { reader, keeper, step } = await cacheOf({ ...WAY.options, disk });
+    await keeper.ready();
+    assert.equal(reader.put('big', bodyOf(WAY.length, 1)), true);
+    step(200);
+    assert.equal(keeper.figures().writtenBytes, 0, 'a part out, the body not yet');
+    assert.equal(keeper.save(), true);
+    step(200);
+    step(200);
+    const figures = keeper.figures();
+    assert.deepEqual([figures.written, figures.liveDiskBytes, figures.deadDiskBytes],
+        [1, WAY.length, 0]);
+    keeper.close();
+    const again = await cacheOf({ ...WAY.options, disk });
+    assert.deepEqual(again.reader.with('big', body=>[...body.subarray(WAY.length - 4)],
+        { wait: true }), [...bodyOf(WAY.length, 1).subarray(WAY.length - 4)]);
+});
+
+test('a close while a body is on its way to the disk ends that way: a sweep after writes nothing'
+    + ' and fails nothing', async()=>{
+    const disk = memoryDisk();
+    const { reader, keeper, step } = await cacheOf({ ...WAY.options, disk });
+    await keeper.ready();
+    assert.equal(reader.put('big', bodyOf(WAY.length, 2), reserveFlags({ disk: 'run' })), true);
+    step(200);
+    // Disk failures at the close are the close's: none are a sweep's after it.
+    disk.open = ()=>Promise.reject(new Error('closed'));
+    keeper.close();
+    const { diskFailures, writtenBytes } = keeper.figures();
+    step(200);
+    step(200);
+    assert.deepEqual([keeper.figures().diskFailures, keeper.figures().writtenBytes],
+        [diskFailures, writtenBytes]);
+});
+
+test('a body dropped while it is read, on its way to the disk, is no more of it written', async()=>{
+    const { reader, keeper, step } = await cacheOf({ ...WAY.options, disk: memoryDisk() });
+    await keeper.ready();
+    assert.equal(reader.put('big', bodyOf(WAY.length, 3)), true);
+    step(200);
+    reader.with('big', ()=>{
+        // Read: dropped once it is left (F_DROP), and on its way meanwhile.
+        reader.drop('big');
+        const dead = keeper.figures().deadDiskBytes;
+        for (let sweeps = 0; sweeps < 4; sweeps++)
+        {
+            step(200);
+        }
+        assert.equal(keeper.figures().writtenBytes, 0, 'never written whole');
+        assert.ok(keeper.figures().deadDiskBytes <= dead + WAY.length,
+            `its way given up once: ${keeper.figures().deadDiskBytes - dead} bytes dead`);
+    });
+});
