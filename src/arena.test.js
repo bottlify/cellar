@@ -114,3 +114,42 @@ test('taken and given at random, ranges never overlap, and all given back is one
         const size = arena.memory.buffer.byteLength;
         assert.equal(arena.take(size), 0, 'the whole memory, one range');
     });
+
+test('the most is one bound for every range, whether the memory starts at it or grows to it', ()=>{
+    for (const bytes of [0, RANGE_UNIT])
+    {
+        const arena = createArena({ most: RANGE_UNIT, bytes });
+        assert.equal(arena.take(RANGE_UNIT), 0, `from ${bytes}: the one range there is`);
+        assert.equal(arena.take(RANGE_UNIT), -1, `from ${bytes}: none past the most`);
+    }
+    const odd = createArena({ most: WASM_PAGE + 5000, bytes: 0 });
+    assert.equal(odd.take(WASM_PAGE + RANGE_UNIT), 0, 'whole units of the most');
+    assert.equal(odd.take(RANGE_UNIT), -1);
+});
+
+test('a range given back free already, in part or whole, or of no length is refused, and the'
+    + ' free ranges stay apart', ()=>{
+    const arena = createArena({ most: 16 * RANGE_UNIT, bytes: 0 });
+    const a = arena.take(4 * RANGE_UNIT);
+    const b = arena.take(4 * RANGE_UNIT);
+    arena.give(a, 4 * RANGE_UNIT);
+    assert.throws(()=>arena.give(a, 4 * RANGE_UNIT), RangeError, 'twice');
+    assert.throws(()=>arena.give(a + RANGE_UNIT, RANGE_UNIT), RangeError, 'inside a free range');
+    assert.throws(()=>arena.give(b - RANGE_UNIT, 2 * RANGE_UNIT), RangeError, 'over its end');
+    assert.throws(()=>arena.give(b + 8 * RANGE_UNIT, RANGE_UNIT), RangeError, 'into the free tail');
+    for (const given of [0, -RANGE_UNIT, 0.5, NaN])
+    {
+        assert.throws(()=>arena.give(b, given), RangeError, `${given} bytes`);
+    }
+    arena.give(b, 4 * RANGE_UNIT);
+    assert.equal(arena.take(16 * RANGE_UNIT), 0, 'all one range again, none given out twice');
+});
+
+test('an alignment is a power of two read whole, not its low 32 bits', ()=>{
+    const arena = createArena({ most: WASM_PAGE });
+    for (const align of [2 ** 32 + 1, 2 ** 33 + 2 ** 12, 2 ** 40, 3 * 2 ** 32])
+    {
+        assert.throws(()=>arena.take(RANGE_UNIT, align), RangeError, `${align}`);
+    }
+    assert.equal(arena.take(RANGE_UNIT, 2 ** 16), 0);
+});

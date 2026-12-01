@@ -60,6 +60,13 @@ export function createArena({ bytes = WASM_PAGE, most }){
     const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / WASM_PAGE),
         maximum: Math.ceil(most / WASM_PAGE), shared: canShare() });
     /**
+     * The most ranges reach, whole units of `most`: one bound however the
+     * memory's pages round it, at its making as when it grows.
+     */
+    const limit = Math.floor(most / RANGE_UNIT) * RANGE_UNIT;
+    /** Where ranges may lie now: the memory as far as the limit. */
+    const reach = ()=>Math.min(memory.buffer.byteLength, limit);
+    /**
      * The free ranges, in order of their offsets, as offset and length one
      * after the other: each pair apart from its neighbours, two that touch
      * made one.
@@ -87,9 +94,9 @@ export function createArena({ bytes = WASM_PAGE, most }){
             free.splice(at, 2);
         }
     };
-    if (memory.buffer.byteLength > 0)
+    if (reach() > 0)
     {
-        release(0, memory.buffer.byteLength);
+        release(0, reach());
     }
     /**
      * The first free range that holds `length` bytes from a multiple of
@@ -125,8 +132,10 @@ export function createArena({ bytes = WASM_PAGE, most }){
     return {
         memory,
         take(wanted, align = RANGE_UNIT){
-            if (!(Number.isInteger(wanted) && wanted > 0) || !(Number.isInteger(align) && align > 0
-                && (align & (align - 1)) === 0))
+            // A power of two read in doubles: a 32-bit test would drop the high bits.
+            if (!(Number.isInteger(wanted) && wanted > 0 && wanted <= 2 ** 32)
+                || !(Number.isInteger(align) && align > 0 && align <= 2 ** 32
+                && Number.isInteger(Math.log2(align))))
             {
                 throw new RangeError(`arena: a range of ${wanted} bytes aligned to ${align}`);
             }
@@ -136,33 +145,51 @@ export function createArena({ bytes = WASM_PAGE, most }){
             {
                 return found;
             }
-            // Grown by what the range needs past the free range at the end.
-            const size = memory.buffer.byteLength;
+            // Grown by what the range needs past the free range at the end,
+            // within the limit; the pages it lies in are the memory's.
+            const end = reach();
             const tail = free.length - 2;
-            const last = tail >= 0 && free[tail] + free[tail + 1] === size ? free[tail] : size;
-            const need = roundUp(last, align) + length - size;
-            const pages = Math.ceil(need / WASM_PAGE);
-            if (size + pages * WASM_PAGE > most)
+            const last = tail >= 0 && free[tail] + free[tail + 1] === end ? free[tail] : end;
+            if (roundUp(last, align) + length > limit)
             {
                 return -1;
             }
-            try
+            const pages = Math.ceil((roundUp(last, align) + length - memory.buffer.byteLength)
+                / WASM_PAGE);
+            if (pages > 0)
             {
-                memory.grow(pages);
+                try
+                {
+                    memory.grow(pages);
+                }
+                catch {
+                    return -1;
+                }
             }
-            catch {
-                return -1;
+            if (reach() > end)
+            {
+                release(end, reach() - end);
             }
-            release(size, pages * WASM_PAGE);
             found = firstFit(length, align);
             return found;
         },
         give(offset, given){
             const length = roundUp(given, RANGE_UNIT);
-            if (!(Number.isInteger(offset) && offset >= 0 && offset % RANGE_UNIT === 0
-                && offset + length <= memory.buffer.byteLength))
+            if (!(Number.isInteger(given) && given > 0 && Number.isInteger(offset) && offset >= 0
+                && offset % RANGE_UNIT === 0 && offset + length <= reach()))
             {
                 throw new RangeError(`arena: ${given} bytes at ${offset} given back`);
+            }
+            // Free already in part: the list is in order, so its neighbours tell.
+            let at = 0;
+            while (at < free.length && free[at] < offset)
+            {
+                at += 2;
+            }
+            if ((at < free.length && free[at] < offset + length)
+                || (at > 0 && free[at - 2] + free[at - 1] > offset))
+            {
+                throw new RangeError(`arena: ${given} bytes at ${offset} given back, free already`);
             }
             release(offset, length);
         },
