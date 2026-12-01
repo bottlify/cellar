@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,
     openDoorbell, publish,
     waitFor, waitForAsync, wake } from './bell.js';
-import { bytesPerCall } from './allocation.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 const WORD = 0;
 const SLEEPS = 1;
@@ -378,7 +378,7 @@ test('a wait on the event loop that ends without sleeping makes no promise of it
     assert.equal(await waitForAsync(words, WORD, 0, SLEEPS), 'moved');
     assert.equal(await waitForAsync(words, WORD, 1, SLEEPS, 0), 'timed-out');
     const bytes = await bytesPerCall(()=>waitForAsync(words, WORD, 0, SLEEPS));
-    assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a wait`);
+    assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a wait: ${allocatedWhere()}`);
 });
 
 test('waits on the event loop asleep at once hold a node thread with one'

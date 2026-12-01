@@ -27,8 +27,42 @@ const total = node=>node.selfSize
     + node.children.reduce((/** @type {number} */ sum, /** @type {any} */ child)=>sum + total(child), 0);
 
 /**
+ * Where a profile's bytes were allocated, the most first: function, file
+ * and line, the bytes a call.
+ *
+ * @param {any} head @param {number} calls @returns {string}
+ */
+const sitesOf = (head, calls)=>{
+    /** @type {Map<string, number>} */
+    const bytes = new Map();
+    /** @param {any} node */
+    const walk = node=>{
+        if (node.selfSize > 0)
+        {
+            const frame = node.callFrame;
+            const where = `${frame.functionName || '(anonymous)'} `
+                + `${String(frame.url).split('/').pop()}:${frame.lineNumber + 1}`;
+            bytes.set(where, (bytes.get(where) ?? 0) + node.selfSize);
+        }
+        node.children.forEach(walk);
+    };
+    walk(head);
+    return [...bytes].sort((a, b)=>b[1] - a[1]).slice(0, 4)
+        .map(([where, sum])=>`${where} ${(sum / calls).toFixed(1)} B`).join('; ');
+};
+
+/** Where the last measurement's least round allocated (`allocatedWhere`). */
+let lastSites = 'not measured';
+
+/**
+ * Where the bytes of the last `bytesPerCall` were allocated, its least round:
+ * for a test's message, so that a measurement over its bound says where.
+ */
+export const allocatedWhere = ()=>lastSites;
+
+/**
  * @param {Session} session @param {() => unknown} body @param {number} calls
- * @returns {Promise<number>}
+ * @returns {Promise<{ bytes: number, head: any }>}
  */
 async function sampled(session, body, calls){
     await session.post('HeapProfiler.startSampling', { samplingInterval: INTERVAL,
@@ -38,7 +72,7 @@ async function sampled(session, body, calls){
         await body();
     }
     const { profile } = await session.post('HeapProfiler.stopSampling');
-    return total(profile.head);
+    return { bytes: total(profile.head), head: profile.head };
 }
 
 /**
@@ -65,8 +99,13 @@ export async function bytesPerCall(body, { calls = 2000, empty = ()=>SETTLED } =
         let made = Infinity;
         for (let round = 0; round < 3; round++)
         {
-            around = Math.min(around, await sampled(session, empty, calls));
-            made = Math.min(made, await sampled(session, body, calls));
+            around = Math.min(around, (await sampled(session, empty, calls)).bytes);
+            const sample = await sampled(session, body, calls);
+            if (sample.bytes < made)
+            {
+                made = sample.bytes;
+                lastSites = sitesOf(sample.head, calls);
+            }
         }
         return Math.max(0, made - around) / calls;
     }

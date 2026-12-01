@@ -13,7 +13,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
-import { bytesPerCall } from './allocation.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { crashDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
@@ -411,7 +411,7 @@ test('a hot body read again is read through the same view, made anew only where 
         return undefined;
     } });
     assert.ok(sum > 0 && around > 0);
-    assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a read`);
+    assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a read: ${allocatedWhere()}`);
 });
 
 test('a put makes no object of its own, its flags a word and its place the reader\'s; a reserve'
@@ -436,7 +436,7 @@ test('a put makes no object of its own, its flags a word and its place the reade
         reader.put(names[n++ & 63], body, flags);
         return undefined;
     }, { calls: 4000, empty });
-    assert.ok(put < 16, `${put.toFixed(1)} bytes a put`);
+    assert.ok(put < 16, `${put.toFixed(1)} bytes a put: ${allocatedWhere()}`);
     /** @param {Uint8Array} read */
     const length = read=>read.length;
     const reserved = await bytesPerCall(()=>{

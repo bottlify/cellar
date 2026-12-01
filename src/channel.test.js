@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { BELLS, CLOSED_WORD, COUNTS, ChannelClosed, ChannelFailed, ChannelNotAnswered,
     ChannelNotSent,
     createChannel, openClient, openServer } from './channel.js';
-import { bytesPerCall } from './allocation.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 /** A handler answering each request with its bytes reversed. @param {Uint8Array} request */
 const reversed = request=>request.slice().reverse();
@@ -670,7 +670,8 @@ test('a call answered makes its answer\'s promise and its one wait, not a pump a
     });
     // 1.3 times the floor on Node 22; the pump a call made was over five times.
     const floor = await answeredFloor();
-    assert.ok(bytes < 2 * floor, `${bytes.toFixed(0)} bytes a call, the floor ${floor.toFixed(0)}`);
+    assert.ok(bytes < 2 * floor,
+        `${bytes.toFixed(0)} bytes a call, the floor ${floor.toFixed(0)}: ${allocatedWhere()}`);
     assert.equal(client.out(), 0);
 });
 
@@ -691,7 +692,8 @@ test('a serve on the event loop with a request waiting makes its answer\'s promi
         // the serve that was async and wrapped a wait made about nine.
         const floor = await answeredFloor();
         assert.ok(bytes < 3 * floor,
-            `${bytes.toFixed(0)} bytes a call served, the floor ${floor.toFixed(0)}`);
+            `${bytes.toFixed(0)} bytes a call served, the floor ${floor.toFixed(0)}: `
+            + allocatedWhere());
     });
 
 test('calls failed by a close reject, and the pump of answers starts again for the next', async()=>{
