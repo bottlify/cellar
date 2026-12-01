@@ -440,8 +440,10 @@ export function viewIndex(place){
     };
     /**
      * The word chunk `chunk` of records begins at: a chunk never moves once
-     * listed. An id past the records has no chunk listed: its words read as
-     * nothing (`NaN` places).
+     * listed, and the keeper lists it before it counts a record of it
+     * (`H_COUNT`), so an id under the count has its chunk for good. An id
+     * from anywhere else (a table range given back) is checked against the
+     * count first (`findIn`).
      *
      * @param {number} chunk
      */
@@ -519,15 +521,26 @@ export function viewIndex(place){
 
     /**
      * The record holding `name`, or -1; where the name lies in `matched`.
-     * An entry is a candidate only, checked against its record: a table
-     * whose range was given back and written over since is a miss (an id
-     * past the records has no chunk: its words read as nothing).
+     * An entry is a candidate only, checked against its record, and only
+     * for an id the keeper has counted.
      *
      * @param {string} name
      */
     const find = name=>{
         hashInto(name, lanes);
-        return findIn(tableNow(), lanes[0], lanes[1], name);
+        // An answer holds only from a table that did not move while it was
+        // read: a range given back may read as no entry, or as a record the
+        // name has left.
+        for (;;)
+        {
+            const slots = tableNow();
+            const seen = generation;
+            const id = findIn(slots, lanes[0], lanes[1], name);
+            if (Atomics.load(header, H_TABLE_GENERATION) === seen)
+            {
+                return id;
+            }
+        }
     };
     /**
      * The record holding `name` through `slots`, or -1.
@@ -544,7 +557,9 @@ export function viewIndex(place){
             {
                 return -1;
             }
-            if (entry < 0)
+            // A record not counted yet (or no record: a range given back
+            // holds anything) has no words to check.
+            if (entry < 0 || entry > Atomics.load(header, H_COUNT))
             {
                 continue;
             }

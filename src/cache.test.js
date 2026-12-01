@@ -1213,3 +1213,63 @@ async()=>{
     assert.deepEqual(reader.with('x', body=>[...body]), [2, 2, 2, 2]);
 });
 
+
+test('an entry of a table range given back that names a record not counted yet is passed over:'
+    + ' the record it names, made later, is read where it lies', async()=>{
+    const { keeper, reader } = await cacheOf({ budget: 64 * 1024 * 1024, segmentBytes: 1 << 20 });
+    assert.equal(reader.put('a', bodyOf(64, 1)), true);
+    const index = viewIndex(keeper.shared);
+    const table = index.table();
+    const kept = table.slice();
+    // What a range given back may hold: an id in a chunk of records not made yet.
+    const ahead = 5000;
+    table.fill(ahead + 1);
+    assert.equal(index.find('a'), -1, 'no record counted is a candidate');
+    table.set(kept);
+    for (let i = 0; i <= ahead; i++)
+    {
+        assert.equal(reader.put(`n${i}`, bodyOf(8, i)), true);
+    }
+    assert.equal(index.at(ahead), viewIndex(keeper.shared).at(ahead),
+        'the record read where its chunk lies');
+});
+
+test('a lookup the table moves under, its old range written over, finds the name in the new one',
+    async()=>{
+        const { keeper, reader } = await cacheOf({ budget: 64 * 1024 * 1024,
+            segmentBytes: 1 << 20 });
+        assert.equal(reader.put('stay', bodyOf(64, 1)), true);
+        const index = viewIndex(keeper.shared);
+        assert.ok(index.find('stay') >= 0);
+        const old = index.table();
+        const generation = index.header[H_TABLE_GENERATION];
+        // The thread reads the generation, then the keeper moves the table
+        // and the old range is placed again, before the thread reads a slot.
+        const load = Atomics.load;
+        let moved = false;
+        /** @param {Int32Array} array @param {number} at */
+        const moving = (array, at)=>{
+            if (!moved && array === index.header && at === H_TABLE_GENERATION)
+            {
+                moved = true;
+                Atomics.load = load;
+                for (let i = 0; load(index.header, H_TABLE_GENERATION) === generation; i++)
+                {
+                    reader.put(`n${i}`, bodyOf(8, i));
+                }
+                old.fill(0);
+                return generation;
+            }
+            return load(array, at);
+        };
+        Atomics.load = /** @type {any} */ (moving);
+        try
+        {
+            assert.ok(index.find('stay') >= 0, 'found though the table moved');
+        }
+        finally
+        {
+            Atomics.load = load;
+        }
+        assert.ok(moved, 'the table moved under the lookup');
+    });
