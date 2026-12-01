@@ -1149,7 +1149,7 @@ export async function openKeeper(options){
         {
             const s = list[i];
             const one = segmentAt(s);
-            if (one.reach > 0 && buddyOf(s).empty()
+            if (buddyOf(s).empty()
                 && (idleMs === 0 || age(tick(), one.emptySince) >= idleMs))
             {
                 letGoSegment(s);
@@ -1197,13 +1197,9 @@ export async function openKeeper(options){
         {
             return -1;
         }
-        for (let i = 0; i <= list.length; i++)
+        for (let i = 0; i < list.length; i++)
         {
-            const at = i < list.length ? list[i] : newShared(list);
-            if (at < 0)
-            {
-                return -1;
-            }
+            const at = list[i];
             const offset = buddyOf(at).place(length);
             if (offset < 0)
             {
@@ -1216,6 +1212,28 @@ export async function openKeeper(options){
             }
             return at * segmentBytes + offset;
         }
+        // One segment more, only where the budget holds the pages the body
+        // reaches in it: taken for a body refused, it would hold none.
+        if (!account.fits(pageOf(grainsOf(length)), kind))
+        {
+            return -1;
+        }
+        const at = newShared(list);
+        if (at < 0)
+        {
+            return -1;
+        }
+        const offset = buddyOf(at).place(length);
+        if (offset >= 0 && grow(at, pageOf(offset + grainsOf(length))))
+        {
+            return at * segmentBytes + offset;
+        }
+        if (offset >= 0)
+        {
+            buddyOf(at).give(offset, length);
+        }
+        list.pop();
+        letGoSegment(at);
         return -1;
     };
 
@@ -2836,11 +2854,15 @@ export async function openKeeper(options){
         let out = 0;
         while (out < views.length)
         {
-            // As many as one piece holds; a page past a piece alone.
+            // As many as one piece holds and the pack they go to: what is left
+            // of the open one where the first page fits there (the next may
+            // not be open yet), else a whole one; a page past either alone.
             const first = out;
             let last = first + 1;
             let bytes = views[first].length;
-            while (last < views.length && bytes + views[last].length <= IO_PIECE)
+            const bound = Math.min(IO_PIECE,
+                pack >= 0 && packTop + bytes <= packBytes ? packBytes - packTop : packBytes);
+            while (last < views.length && bytes + views[last].length <= bound)
             {
                 bytes += views[last++].length;
             }
@@ -4085,9 +4107,8 @@ export async function openKeeper(options){
                 records: header[H_COUNT], names: named, freeRecords: free.length, hot, hotBytes,
                 cold,
                 coldBytes,
-                // A shared one no body has reached holds no memory of the budget's.
-                segments: sharedOnes.filter(at=>segmentAt(at).reach > 0).length
-                    + ownSegments.length,
+                // Every one held holds memory of the budget's: none is taken ahead.
+                segments: sharedOnes.length + ownSegments.length,
                 segmentBytes: heldBytes,
                 placedBytes: shares.reduce((sum, one)=>sum + one.used(), ownBytes),
                 roundingBytes: shares.reduce((sum, one)=>sum + one.wasted(),

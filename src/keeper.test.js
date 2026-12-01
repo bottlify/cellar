@@ -1219,6 +1219,10 @@ test('a save of what changed leaves the index a base would: seeded runs of write
                 assert.deepEqual(new Map([...savedIndex(disk.files).entries].sort()),
                     new Map([...indexNow(keeper)].sort()), `seed ${seed}, step ${step}`);
             }
+            // Every segment taken and not let go of holds memory of the budget's.
+            const held = keeper.figures();
+            assert.equal(held.segmentsMade - held.segmentsLetGo, held.segments,
+                `seed ${seed}, step ${step}: a segment that holds nothing`);
             if (step % 25 === 0)
             {
                 // A pack opens behind a promise.

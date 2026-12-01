@@ -695,3 +695,80 @@ test('a reserve whose room\'s own preparation the account cannot hold as well mo
         assert.deepEqual([0, 1, 2, 3].map(n=>reader.look(`b/${n}`)),
             ['hot', 'hot', 'hot', 'hot'], 'no body left for a reserve refused');
     });
+
+test('a body the budget has no room for takes no segment: refusals leave the memory and the'
+    + ' segments as they were', async()=>{
+    const { keeper, reader } = await cacheOf({ budget: 1024 * KIB, segmentBytes: 256 * KIB });
+    // Only copies with no disk: none can leave.
+    for (let i = 0; reader.put(`f${i}`, bytes(24 * KIB, i), ONLY); i++)
+    {
+        assert.ok(i < 64, 'the budget fills');
+    }
+    const before = keeper.figures();
+    const memory = keeper.shared.memory.buffer.byteLength;
+    assert.ok(before.segmentsMade <= 5, `${before.segmentsMade} segments for a budget of four`);
+    for (let i = 0; i < 20; i++)
+    {
+        assert.equal(reader.reserve(`r${i}`, 32 * KIB), null);
+        assert.equal(reader.hold(`h${i}`, 32 * KIB), null);
+    }
+    const after = keeper.figures();
+    assert.equal(after.segmentsMade, before.segmentsMade);
+    assert.equal(after.segmentsMade - after.segmentsLetGo, after.segments, 'each holds memory');
+    assert.equal(keeper.shared.memory.buffer.byteLength, memory);
+});
+
+test('seeded runs on a budget too tight for them: every segment taken and not let go of holds'
+    + ' memory of the budget, and the memory grows no further than the budget', async()=>{
+    for (let seed = 1; seed <= 8; seed++)
+    {
+        let state = seed * 2654435761 >>> 0;
+        const next = ()=>{
+            state ^= state << 13;
+            state ^= state >>> 17;
+            state ^= state << 5;
+            return (state >>> 0) / 2 ** 32;
+        };
+        const { keeper, reader, step } = await cacheOf({ budget: 512 * KIB,
+            segmentBytes: 128 * KIB });
+        let most = 0;
+        for (let n = 0; n < 600; n++)
+        {
+            const name = `n${Math.floor(next() * 40)}`;
+            const length = 1 + Math.floor(next() ** 2 * 96 * KIB);
+            const roll = next();
+            if (roll < 0.35)
+            {
+                reader.put(name, bytes(length, n), next() < 0.5 ? ONLY : 0);
+            }
+            else if (roll < 0.5)
+            {
+                if (reader.reserve(name, length) !== null && next() < 0.5)
+                {
+                    reader.commit(name);
+                }
+            }
+            else if (roll < 0.6)
+            {
+                reader.hold(name, length);
+            }
+            else if (roll < 0.75)
+            {
+                reader.abandon(name);
+            }
+            else if (roll < 0.9)
+            {
+                reader.drop(name);
+            }
+            else
+            {
+                step(Math.floor(next() * 120));
+            }
+            const held = keeper.figures();
+            assert.equal(held.segmentsMade - held.segmentsLetGo, held.segments,
+                `seed ${seed}, step ${n}: a segment that holds nothing`);
+            most = Math.max(most, keeper.shared.memory.buffer.byteLength);
+        }
+        assert.ok(most <= 4 * 1024 * KIB, `seed ${seed}: the memory reached ${most} bytes`);
+    }
+});
