@@ -437,8 +437,9 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      * @param {number} flags
      */
     const pageOf = (op, name, offset, length, flags)=>{
+        // Each in a word of its own: a range that ends at 4 GiB holds a length a word does not.
         if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length <= 0
-            || offset + length > 0x1_0000_0000)
+            || length > 0xffff_ffff || offset + length > 0x1_0000_0000)
         {
             throw new RangeError(`remote keeper: ${length} bytes at ${offset} are no page`);
         }

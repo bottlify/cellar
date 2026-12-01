@@ -2777,16 +2777,32 @@ export async function openKeeper(options){
         return id;
     };
 
+    /** Whether `views[first]` to `views[last - 1]` lie one after another in one memory. @param {Uint8Array[]} views @param {number} first @param {number} last */
+    const together = (views, first, last)=>{
+        for (let i = first + 1; i < last; i++)
+        {
+            if (views[i].buffer !== views[first].buffer
+                || views[i].byteOffset !== views[i - 1].byteOffset + views[i - 1].length)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
     /**
      * Pages put out from where they lie (`evict`): the bytes of each of
-     * `views` written to the disk as the cold body of the name beside it,
-     * in memory the keeper does not place (a machine's RAM), so that the
-     * caller may use that memory for something else once this answers true.
-     * Pages that arrive together are written together: as many as the
-     * keeper's piece holds go in one write. False where the index has no
-     * room for a name or the disk would not take them now (a pack not open
-     * yet, a disk that failed, counted): the pages are not out, the caller's
-     * memory still holds them, and a name's earlier body is no longer its.
+     * `views` written to the disk as the cold body of the name beside it, in
+     * memory the keeper does not place (a machine's RAM), so that the caller
+     * may use that memory for something else once it is out. Pages that
+     * arrive together are written together: as many as the keeper's piece
+     * holds go in one write, from where they lie where they lie one after
+     * another. A page is its name's only once all of it is written, and only
+     * then is the name's earlier body no longer its; so a page not out leaves
+     * the name as it was. The pages out, from the first: the rest are not,
+     * the index having no room for a name or the disk not taking them now (a
+     * pack not open yet, asked again once `ready`; a disk that failed,
+     * counted), and are asked again on their own, nothing written twice.
      *
      * @param {string[]} pageNames @param {Uint8Array[]} views @param {number} flags
      */
@@ -2808,30 +2824,20 @@ export async function openKeeper(options){
                 throw new RangeError(`cache: the page ${pageNames[i]} is no bytes`);
             }
         }
+        // Two pages of one name in a batch: which is the name's would be the order's.
+        if (new Set(pageNames).size !== pageNames.length)
+        {
+            throw new RangeError('cache: a name twice in the pages put out');
+        }
         if (disk === null)
         {
-            return false;
+            return 0;
         }
-        // Each name's record first, its earlier body no longer its: a name
-        // the index has no room for refuses the pages before anything is
-        // written.
-        const ids = new Array(views.length);
-        for (let i = 0; i < views.length; i++)
+        let out = 0;
+        while (out < views.length)
         {
-            const id = recordOf(pageNames[i]);
-            ids[i] = id < 0 ? -1 : emptyRecord(id);
-            if (ids[i] < 0)
-            {
-                counts.refusedRoom++;
-                return false;
-            }
-        }
-        /** Where each page went: its pack and its place there. */
-        const packOf = new Array(views.length);
-        const atOf = new Array(views.length);
-        for (let first = 0; first < views.length;)
-        {
-            // As many as one piece holds, gathered into it; a page past a piece alone.
+            // As many as one piece holds; a page past a piece alone.
+            const first = out;
             let last = first + 1;
             let bytes = views[first].length;
             while (last < views.length && bytes + views[last].length <= IO_PIECE)
@@ -2839,53 +2845,59 @@ export async function openKeeper(options){
                 bytes += views[last++].length;
             }
             let from = views[first];
-            if (last - first > 1)
+            if (last - first > 1 && together(views, first, last))
+            {
+                from = new Uint8Array(from.buffer, from.byteOffset, bytes);
+            }
+            else if (last - first > 1)
             {
                 from = pieceOf(bytes);
                 if (from.length < bytes)
                 {
                     counts.diskFailures++;
-                    return false;
+                    break;
                 }
                 for (let i = first, at = 0; i < last; at += views[i++].length)
                 {
                     from.set(views[i], at);
                 }
             }
+            // A write cut short or not made leaves nothing: the next is written over it.
             const at = append(bytes, false, from);
             if (at < 0)
             {
-                // What was written before holds no body: no record leads there.
-                for (let i = 0; i < first; i++)
-                {
-                    counts.deadDiskBytes += views[i].length;
-                }
-                return false;
+                break;
             }
             for (let i = first, offset = at; i < last; offset += views[i++].length)
             {
-                packOf[i] = pack;
-                atOf[i] = offset;
+                const found = recordOf(pageNames[i]);
+                const id = found < 0 ? -1 : emptyRecord(found);
+                if (id < 0)
+                {
+                    // Written for a name the index has no room for: dead, as the rest of the write.
+                    counts.refusedRoom++;
+                    for (let rest = i; rest < last; rest++)
+                    {
+                        counts.deadDiskBytes += views[rest].length;
+                    }
+                    return out;
+                }
+                set(id, R_SEGMENT, -1);
+                set(id, R_LENGTH, views[i].length);
+                set(id, R_PACK, pack);
+                set(id, R_PACK_OFFSET, offset);
+                // The only copy, and on the disk: never let go of for room or age.
+                set(id, R_FLAGS, flags | F_ONLY_COPY | F_ON_DISK);
+                set(id, R_TICK, tick());
+                addLive(pack, views[i].length);
+                owe(id);
+                store(id, COLD);
+                counts.pagesOut++;
+                counts.pagesOutBytes += views[i].length;
+                out++;
             }
-            first = last;
         }
-        for (let i = 0; i < views.length; i++)
-        {
-            const id = ids[i];
-            set(id, R_SEGMENT, -1);
-            set(id, R_LENGTH, views[i].length);
-            set(id, R_PACK, packOf[i]);
-            set(id, R_PACK_OFFSET, atOf[i]);
-            // The only copy, and on the disk: never let go of for room or age.
-            set(id, R_FLAGS, flags | F_ONLY_COPY | F_ON_DISK);
-            set(id, R_TICK, tick());
-            addLive(packOf[i], views[i].length);
-            owe(id);
-            store(id, COLD);
-            counts.pagesOut++;
-            counts.pagesOutBytes += views[i].length;
-        }
-        return true;
+        return out;
     };
 
     /**
@@ -3514,21 +3526,25 @@ export async function openKeeper(options){
          * this run only, which the saved index leaves out; a page is the
          * only copy, never let go of for room or age, until dropped
          * (`drop`) or put out anew. False where the index has no room for
-         * the name or the disk would not take it now: the page is not out,
-         * and the memory it lies in still holds it.
+         * the name or the disk would not take it now (a pack not open yet:
+         * asked again once `ready`): the page is not out, the memory it lies
+         * in still holds it, and any body the name had is still its.
          * Synchronous, on the keeper's thread, as `save` is; the pack is
          * flushed by the next save.
          *
          * @param {string} name @param {Uint8Array} view @param {number} [flags]
          */
         evict(name, view, flags = 0){
-            return putOut([name], [view], flags);
+            return putOut([name], [view], flags) === 1;
         },
 
         /**
          * `evict` for pages that go out together (a page-out of many): as
-         * many as the keeper's piece of 1 MiB holds are written in one write.
-         * True where all are out; false where they could not all be.
+         * many as the keeper's piece of 1 MiB holds are written in one write,
+         * from where they lie where they lie one after another. The pages out,
+         * counted from the first: those after are not, and are asked again on
+         * their own (after `ready` where the next pack was not open). A name
+         * twice is refused.
          *
          * @param {string[]} pageNames @param {Uint8Array[]} views @param {number} [flags]
          */

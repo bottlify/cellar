@@ -12,6 +12,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createArena } from './arena.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { createChannel, openClient } from './channel.js';
 import { memoryDisk } from './disk.fixture.js';
@@ -68,7 +69,7 @@ test('a thousand pages put out, their memory used again, come back in any order'
     for (let n = 0; n < 500; n += 50)
     {
         const names = Array.from({ length: 50 }, (_, i)=>`page/${n + i}`);
-        assert.equal(keeper.evictAll(names, names.map((_, i)=>pageAt(n + i))), true);
+        assert.equal(keeper.evictAll(names, names.map((_, i)=>pageAt(n + i))), 50);
     }
     for (let n = 500; n < count; n++)
     {
@@ -103,7 +104,7 @@ test('pages that go out together go in one write, as many as a piece of 1 MiB ho
     const names = Array.from({ length: 8 }, (_, i)=>`page/${i}`);
     const views = names.map((_, i)=>ram.subarray(i * 64 * KIB, (i + 1) * 64 * KIB));
     writes = 0;
-    assert.equal(keeper.evictAll(names, views), true);
+    assert.equal(keeper.evictAll(names, views), 8);
     assert.equal(writes, 1, 'eight pages of 64 KiB, one write');
 });
 
@@ -176,7 +177,7 @@ test('pages put out and dropped are on no index after a save, and their pack goe
         const ram = ramOf(64 * KIB);
         const names = Array.from({ length: 16 }, (_, i)=>`page/${i}`);
         const views = names.map((_, i)=>ram.subarray(i * 4 * KIB, (i + 1) * 4 * KIB));
-        assert.equal(keeper.evictAll(names, views), true);
+        assert.equal(keeper.evictAll(names, views), 16);
         assert.equal(keeper.save(), true);
         for (const name of names)
         {
@@ -233,6 +234,9 @@ test('through the remote keeper a page is a range of the memory both sides share
         await assert.rejects(client.evictLater('page/2', 15 * KIB, 4 * KIB), /not in the pages/);
         await assert.rejects(client.restoreLater('page/1', 0, 8 * KIB), /4096 bytes, not 8192/);
         assert.throws(()=>client.evictLater('page/3', -1, 4 * KIB), RangeError);
+        // 4 GiB from 0 ends where a range may, and is no length a word holds.
+        assert.throws(()=>client.evictLater('page/3', 0, 2 ** 32), RangeError);
+        assert.throws(()=>client.evict('page/3', 0, 2 ** 32), RangeError);
     }
     finally
     {
@@ -255,4 +259,127 @@ test('a remote keeper given no pages refuses a page as a failure', async()=>{
         served.close();
         await served.ended;
     }
+});
+
+/**
+ * A memory disk that keeps the view of every pack write in `cut.views`, and
+ * writes half of each from the `cut.from`th on (0 the first).
+ */
+const watchedDisk = ()=>{
+    const disk = memoryDisk();
+    /** @type {{ from: number, views: Uint8Array[] }} */
+    const cut = { from: Infinity, views: [] };
+    const open = disk.open.bind(disk);
+    disk.open = async(/** @type {string} */ name)=>{
+        const file = await open(name);
+        const write = file.write.bind(file);
+        file.write = (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ at)=>{
+            if (!name.startsWith('pack-'))
+            {
+                return write(view, at);
+            }
+            const short = cut.views.length >= cut.from;
+            cut.views.push(view);
+            return write(short ? view.subarray(0, view.length >> 1) : view, at);
+        };
+        return file;
+    };
+    return { disk, cut };
+};
+
+test('pages past the packs open go out as far as a pack is open, the rest asked again once the next'
+    + ' is: each written once, nothing dead on the disk', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk(), packBytes: 1024 * KIB,
+        budget: 16 * 1024 * KIB, segmentBytes: 1024 * KIB });
+    const ram = ramOf(3 * 1024 * KIB);
+    ram.set(Uint8Array.from({ length: ram.length }, (_, i)=>i * 7 + (i >> 16)));
+    const names = ['a', 'b', 'c'];
+    const views = names.map((_, i)=>ram.subarray(i * 1024 * KIB, (i + 1) * 1024 * KIB));
+    let out = 0;
+    for (let tries = 0; tries < 6 && out < names.length; tries++)
+    {
+        await keeper.ready();
+        out += keeper.evictAll(names.slice(out), views.slice(out));
+    }
+    assert.equal(out, 3, 'every page out');
+    assert.equal(keeper.figures().deadDiskBytes, 0, 'none written twice');
+    const back = ramOf(1024 * KIB);
+    for (const [i, name] of names.entries())
+    {
+        assert.equal(keeper.restore(name, back), true, name);
+        assert.deepEqual(back, views[i], name);
+    }
+});
+
+test('a page the disk cuts short leaves the name\'s hot body as it was, read and dropped; a batch'
+    + ' cut midway has the pages before the cut out', async()=>{
+    const { disk, cut } = watchedDisk();
+    const { keeper, reader } = await cacheOf({ disk, budget: 16 * 1024 * KIB,
+        segmentBytes: 1024 * KIB });
+    await keeper.ready();
+    assert.equal(reader.put('p', bodyOf(4 * KIB, 1)), true);
+    cut.from = cut.views.length;
+    assert.equal(keeper.evict('p', ramOf(4 * KIB).fill(9)), false);
+    cut.from = Infinity;
+    assert.equal(reader.look('p'), 'hot');
+    const back = ramOf(4 * KIB);
+    assert.equal(keeper.restore('p', back), true);
+    assert.deepEqual(back, Uint8Array.from(bodyOf(4 * KIB, 1)));
+    assert.equal(keeper.drop('p'), true);
+    // Two pages of 768 KiB go in a write each: the second cut.
+    await keeper.ready();
+    assert.equal(reader.put('second', bodyOf(8 * KIB, 2)), true);
+    const ram = ramOf(1536 * KIB).fill(3);
+    cut.from = cut.views.length + 1;
+    assert.equal(keeper.evictAll(['first', 'second'],
+        [ram.subarray(0, 768 * KIB), ram.subarray(768 * KIB)]), 1, 'the first out');
+    cut.from = Infinity;
+    assert.equal(reader.look('second'), 'hot', 'the second as it was');
+    assert.equal(keeper.restore('first', ram.subarray(0, 768 * KIB)), true);
+    assert.equal(keeper.figures().pagesOut, 1);
+});
+
+test('a name twice in one batch is refused before anything is written', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    await keeper.ready();
+    const ram = ramOf(8 * KIB);
+    assert.throws(()=>keeper.evictAll(['a', 'a'], [ram.subarray(0, 4 * KIB),
+        ram.subarray(4 * KIB)]), RangeError);
+    assert.deepEqual([keeper.figures().pagesOut, keeper.figures().liveDiskBytes], [0, 0]);
+});
+
+test('pages lying one after another in one memory go out as that memory, no copy made', async()=>{
+    const { disk, cut } = watchedDisk();
+    const { keeper } = await cacheOf({ disk });
+    await keeper.ready();
+    const ram = ramOf(512 * KIB);
+    const names = Array.from({ length: 8 }, (_, i)=>`page/${i}`);
+    assert.equal(keeper.evictAll(names, names.map((_, i)=>ram.subarray(i * 64 * KIB,
+        (i + 1) * 64 * KIB))), 8);
+    assert.equal(cut.views.length, 1);
+    assert.equal(cut.views[0].buffer, ram.buffer, 'written from where the pages lie');
+    assert.equal(cut.views[0].length, 512 * KIB);
+});
+
+test('a batch the keeper\'s piece has no memory for midway has the pages before it out, and none'
+    + ' dead', async()=>{
+    const memory = createArena({ bytes: 0, most: 64 * 1024 * KIB });
+    const refuse = { piece: false };
+    const take = memory.take;
+    memory.take = (/** @type {number} */ bytes, /** @type {number | undefined} */ align)=>(
+        refuse.piece && bytes === 8 * KIB ? -1 : take(bytes, align));
+    const { keeper } = await cacheOf({ memory, disk: memoryDisk(), budget: 16 * 1024 * KIB,
+        segmentBytes: 1024 * KIB });
+    await keeper.ready();
+    // A page of 1 MiB alone, written from where it lies; then two apart, gathered into the piece.
+    const big = ramOf(1024 * KIB).fill(1);
+    const small = [ramOf(4 * KIB).fill(2), ramOf(4 * KIB).fill(3)];
+    refuse.piece = true;
+    assert.equal(keeper.evictAll(['big', 's0', 's1'], [big, ...small]), 1);
+    refuse.piece = false;
+    assert.equal(keeper.figures().deadDiskBytes, 0);
+    assert.equal(keeper.evictAll(['s0', 's1'], small), 2, 'asked again, out');
+    const back = ramOf(1024 * KIB);
+    assert.equal(keeper.restore('big', back), true);
+    assert.deepEqual(back, big);
 });
