@@ -700,6 +700,13 @@ export async function openKeeper(options){
                 break;
             }
         }
+        // The state looked at to replace it may have moved since (its last
+        // reader gone, its writer committed or abandoned): no one in it now
+        // marks it for letting go, so it goes here, not at a sweep.
+        if (stateWordOf(old) === stateWord(RETIRED))
+        {
+            takeRetired(old);
+        }
         // The name leads to the new record: its entry is said by that one.
         changed.delete(old);
         owe(id);

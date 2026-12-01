@@ -17,7 +17,8 @@ import { bytesPerCall } from './allocation.fixture.js';
 import { crashDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
-    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, HOT, H_NAMES, H_TABLE_GENERATION,
+    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_LET_GO, H_NAMES,
+    H_TABLE_GENERATION,
     H_TICK, MOVING, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
 
@@ -1297,3 +1298,81 @@ test('a lookup the table moves under, its old range written over, finds the name
         }
         assert.ok(moved, 'the table moved under the lookup');
     });
+
+/**
+ * Runs `meanwhile` once, as another thread would, after a keeper's `reserve`
+ * looked at the name's record and tried to hold it, and before it replaces
+ * it: at the first look at the table's generation after its look at the
+ * let-go count, which is the replacing's.
+ *
+ * @param {Int32Array} header @param {() => void} meanwhile @param {() => void} call
+ */
+const midReserve = (header, meanwhile, call)=>{
+    const load = Atomics.load;
+    // The keeper's own view of the root: the same words, another object,
+    // over another buffer object once the memory grew.
+    const root = (/** @type {Int32Array} */ array)=>array.byteOffset === header.byteOffset
+        && array.length === header.length;
+    let past = false;
+    /** @param {Int32Array} array @param {number} at */
+    const once = (array, at)=>{
+        if (root(array) && at === H_LET_GO)
+        {
+            past = true;
+        }
+        else if (past && root(array) && at === H_TABLE_GENERATION)
+        {
+            Atomics.load = load;
+            meanwhile();
+        }
+        return load(array, at);
+    };
+    Atomics.load = /** @type {any} */ (once);
+    try
+    {
+        call();
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+};
+
+test('a record a reserve retires that no one is in by then, its reader gone or its writer'
+    + ' done meanwhile, is let go of at once, not left for a sweep', async()=>{
+    for (const meanwhile of ['its reader leaves', 'its writer commits', 'its writer abandons'])
+    {
+        const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
+        const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+            raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
+        const index = viewIndex(keeper.shared);
+        let old = -1;
+        if (meanwhile === 'its reader leaves')
+        {
+            assert.equal(reader.put('x', bodyOf(64, 1)), true);
+            old = index.find('x');
+            assert.equal(index.enter(old), true, 'a reader in, on another thread');
+        }
+        else
+        {
+            assert.ok(other.reserve('x', 64));
+            old = index.find('x');
+        }
+        midReserve(index.header, ()=>{
+            if (meanwhile === 'its reader leaves')
+            {
+                index.leave(old);
+            }
+            else if (meanwhile === 'its writer commits')
+            {
+                assert.equal(other.commit('x'), true);
+            }
+            else
+            {
+                other.abandon('x');
+            }
+        }, ()=>assert.ok(reader.reserve('x', 64), meanwhile));
+        assert.notEqual(index.find('x'), old, `${meanwhile}: the name leads to a new record`);
+        assert.equal(index.state(old), GONE, `${meanwhile}: the old one let go of now`);
+    }
+});
