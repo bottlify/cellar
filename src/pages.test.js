@@ -40,6 +40,21 @@ test('pages from the bottom, single or in runs; the memory grows to the highest 
     assert.equal(memory.buffer.byteLength, 8 * PAGE_BYTES, 'never past what was given');
 });
 
+// A run that goes on where another ends: a machine's range grown keeps its pages one run.
+test('a run taken where it is asked for, when every page of it is free', ()=>{
+    const memory = memoryOf(64);
+    const pages = openPages({ memory, at: 0, first: 1, count: 64 });
+    assert.equal(pages.takeRun(2)?.page, 1);
+    assert.deepEqual(pages.takeAt(3, 2), { page: 3, given: [] }, 'right after it');
+    assert.equal(memory.buffer.byteLength, 5 * PAGE_BYTES, 'grown to it');
+    assert.equal(pages.takeAt(4, 2), null, 'one of them taken: none');
+    assert.equal(pages.taken(5), false, 'and nothing claimed for it');
+    assert.equal(pages.takeAt(64, 2), null, 'past the account: none');
+    assert.equal(pages.takeAt(0, 1), null, 'below it: none');
+    pages.give(3);
+    assert.deepEqual(pages.takeAt(3, 1), { page: 3, given: [3] }, 'given before, said so');
+});
+
 test('every page given, none left; a page not taken throws; a page given back taken again',
     ()=>{
         const memory = memoryOf(8);

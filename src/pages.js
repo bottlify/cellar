@@ -44,6 +44,9 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32))
  * @property {(length: number) => ({ page: number, given: number[] } | null)} takeRun
  *     `length` pages one after another, the lowest such run free: its first page and
  *     those of it given before; null where none is, or the memory would not grow to it
+ * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
+ *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
+ *     null where one is taken, they lie outside the account, or the memory would not grow
  * @property {(page: number) => void} give  a page taken, back; throws for one not taken
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free
@@ -136,6 +139,38 @@ export function openPages({ memory, at, first = 0, count }){
             Atomics.store(head, 0, 0);
         }
     };
+    /**
+     * The `length` pages from index `start` claimed whole, the memory grown to them: the
+     * run; null where one was taken (another thread's, meanwhile), false where the memory
+     * would not grow, those claimed given back either way.
+     *
+     * @param {number} start @param {number} length
+     */
+    const claimRun = (start, length)=>{
+        let claimed = 0;
+        while (claimed < length && claim(start + claimed))
+        {
+            claimed++;
+        }
+        if (claimed === length && holding(start + length))
+        {
+            /** @type {number[]} */
+            const given = [];
+            for (let index = start; index < start + length; index++)
+            {
+                if (givenOnce(index))
+                {
+                    given.push(first + index);
+                }
+            }
+            return { page: first + start, given };
+        }
+        for (let index = start; index < start + claimed; index++)
+        {
+            unclaim(index);
+        }
+        return claimed === length ? false : null;
+    };
     return {
         first,
         count,
@@ -164,6 +199,15 @@ export function openPages({ memory, at, first = 0, count }){
             }
             return null;
         },
+        takeAt(page, length){
+            const start = page - first;
+            if (!(Number.isInteger(start) && Number.isInteger(length) && length > 0
+                && start >= 0 && start + length <= count))
+            {
+                return null;
+            }
+            return claimRun(start, length) || null;
+        },
         // ponytail: a scan from the bottom per run; a free-run index if a profile asks for one.
         takeRun(length){
             if (!(Number.isInteger(length) && length > 0))
@@ -183,33 +227,10 @@ export function openPages({ memory, at, first = 0, count }){
                     start += free;
                     continue;
                 }
-                let claimed = 0;
-                while (claimed < length && claim(start + claimed))
+                const run = claimRun(start, length);
+                if (run !== null)
                 {
-                    claimed++;
-                }
-                if (claimed === length && holding(start + length))
-                {
-                    /** @type {number[]} */
-                    const given = [];
-                    for (let index = start; index < start + length; index++)
-                    {
-                        if (givenOnce(index))
-                        {
-                            given.push(first + index);
-                        }
-                    }
-                    return { page: first + start, given };
-                }
-                // Another thread took one of them meanwhile, or the memory would not grow:
-                // those claimed go back.
-                for (let index = start; index < start + claimed; index++)
-                {
-                    unclaim(index);
-                }
-                if (claimed === length)
-                {
-                    return null;
+                    return run || null;
                 }
             }
             return null;

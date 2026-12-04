@@ -5,6 +5,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 ## 1.3.0 - not released
 
 - **Pages of one memory.** `openPages` hands out a memory's 64 KiB pages to every thread from one account kept in the memory itself (from the bottom, the memory grown to the highest page given and no further), and `pageArena` makes those pages a keeper's memory: a machine's RAM and the cache are pages of one memory under one account.
+- **A run where it is asked for.** `pages.takeAt(page, length)` takes the pages from `page` when every one is free, so a range that grows keeps its pages one run.
 - **A paged memory is counted as held.** An arena that holds its pages from the take says so (`paged`, set by `pageArena`): a keeper on it counts each shared segment whole when it takes it, so its budget is the pages it holds and the machine beside it is refused only where the pages are gone.
 
 ## 1.2.0 - 2026-12-01

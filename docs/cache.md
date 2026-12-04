@@ -154,7 +154,8 @@ A name dropped, with no copy on disk and nothing owed to the next save, leaves t
 memory (`pagesAccountBytes(count)` long, outside those pages, in what the memory holds already).
 Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
 page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
-`length` pages free, `give(page)` gives one back. A page past the memory's length grows the memory
+`length` pages free, `takeAt(page, length)` the run from `page` where all of it is free (a
+machine's range grown goes on in the pages after its own), `give(page)` gives one back. A page past the memory's length grows the memory
 to it first, under the account's lock, so the memory holds what was given and no more: the system
 counts what was given, never the most the memory may hold. A thread's views made before the memory
 grew are made again once it reaches past them. A page given before comes back marked (`given`): its
