@@ -6,48 +6,57 @@
 
 /**
  * pages - one memory's 64 KiB pages handed out to every thread from one account
- * kept in the memory itself.
+ * kept in the memory itself, the memory as long as the highest page given.
  *
- * The account is two bit sets at a place of the memory the host names: the pages
- * given now, and the pages given once. Any thread that holds the memory opens
- * the same account and takes from it with Atomics, so two threads never take one
- * page. A page given before comes back with `given` set: its bytes are whoever
- * held it last, and the taker zeroes it where that matters. Single pages are
- * taken where asked or from the bottom; a run of pages that must follow one
- * another from the top, so the two meet as late as they can. A memory just made
- * is zero, so a new account needs no writing; one reused is zeroed by whoever
- * reuses it (`pagesAccountBytes` says how much).
+ * The account is a lock word and two bit sets at a place of the memory the host
+ * names: the pages given now, and the pages given once. Any thread that holds
+ * the memory opens the same account and takes from it with Atomics, so two
+ * threads never take one page. Pages are taken from the bottom, single or in
+ * runs, and a page past the memory's length grows the memory to it first: what
+ * the memory holds, and what the system counts of it, is what was given, never
+ * the most it may hold. A thread's views of the memory made before it grew are
+ * made again once it reaches past them (`buffer` says the memory's now).
+ *
+ * A page given before comes back with `given` set: its bytes are whoever held it
+ * last, and the taker zeroes it where that matters. A memory just made is zero,
+ * so a new account needs no writing; one reused is zeroed by whoever reuses it
+ * (`pagesAccountBytes` says how much).
  */
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
+/** The account's words before its bit sets: the lock its growing is taken under, and room. */
+const HEAD_WORDS = 2;
+
 /**
- * The bytes the account of `count` pages takes: two bit sets of whole words.
+ * The bytes the account of `count` pages takes: its head and two bit sets of whole words.
  *
  * @param {number} count
  */
-export const pagesAccountBytes = count=>2 * Math.ceil(count / 32) * 4;
+export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32)) * 4;
 
 /**
  * @typedef {Object} Pages
- * @property {(wanted?: number) => ({ page: number, given: boolean } | null)} take
- *     a page: `wanted` where it is free, else the lowest free; null where none is
+ * @property {() => ({ page: number, given: boolean } | null)} take
+ *     the lowest free page; null where none is, or the memory would not grow to it
  * @property {(length: number) => ({ page: number, given: number[] } | null)} takeRun
- *     `length` pages one after another, the highest such run free: its first page
- *     and those of it given before; null where none is
+ *     `length` pages one after another, the lowest such run free: its first page and
+ *     those of it given before; null where none is, or the memory would not grow to it
  * @property {(page: number) => void} give  a page taken, back; throws for one not taken
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free
  * @property {number} first  the first page handed out, a page number of the memory
- * @property {number} count  how many are handed out
+ * @property {number} count  how many are handed out at most
  */
 
 /**
  * Opens the account of pages `[first, first + count)` of `memory`, kept at byte
- * `at` (`pagesAccountBytes(count)` long, outside those pages).
+ * `at` (`pagesAccountBytes(count)` long, outside those pages, in what the memory
+ * holds already). The memory may hold fewer pages than that: it grows as pages
+ * past it are given, up to its maximum.
  *
- * @param {{ memory: { buffer: ArrayBufferLike }, at: number, first?: number, count: number }} where
+ * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number }} where
  * @returns {Pages}
  */
 export function openPages({ memory, at, first = 0, count }){
@@ -57,18 +66,18 @@ export function openPages({ memory, at, first = 0, count }){
         throw new RangeError(`pages: ${count} pages from ${first}, their account at ${at}`);
     }
     const words = Math.ceil(count / 32);
-    const accountEnd = at + 2 * words * 4;
-    if (accountEnd > memory.buffer.byteLength || (first + count) * PAGE_BYTES
-        > memory.buffer.byteLength)
+    const accountEnd = at + pagesAccountBytes(count);
+    if (accountEnd > memory.buffer.byteLength)
     {
-        throw new RangeError('pages: the memory has no room for the pages or their account');
+        throw new RangeError('pages: the memory does not hold the account');
     }
     if (at < (first + count) * PAGE_BYTES && accountEnd > first * PAGE_BYTES)
     {
         throw new RangeError('pages: the account lies in the pages it hands out');
     }
-    const used = new Int32Array(memory.buffer, at, words);
-    const once = new Int32Array(memory.buffer, at + words * 4, words);
+    const head = new Int32Array(memory.buffer, at, HEAD_WORDS);
+    const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
+    const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
     /** @param {Int32Array} set @param {number} index */
     const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
     /** Takes page `index` (from `first`) where it is free: whether it was. @param {number} index */
@@ -76,24 +85,53 @@ export function openPages({ memory, at, first = 0, count }){
         const bit = 1 << (index & 31);
         return (Atomics.or(used, index >>> 5, bit) & bit) === 0;
     };
+    /** @param {number} index */
+    const unclaim = index=>{
+        Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+    };
     /** Marks `index` given once: whether it was before. @param {number} index */
     const givenOnce = index=>{
         const bit = 1 << (index & 31);
         return (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
     };
-    /** @param {number} index */
-    const unclaim = index=>{
-        Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+    /**
+     * The memory made to hold pages up to index `end` (exclusive), grown under the
+     * account's lock so two threads growing at once grow it once: whether it holds them.
+     *
+     * @param {number} end
+     */
+    const holding = end=>{
+        const bytes = (first + end) * PAGE_BYTES;
+        if (memory.buffer.byteLength >= bytes)
+        {
+            return true;
+        }
+        // Held around one grow: a few microseconds.
+        while (Atomics.compareExchange(head, 0, 0, 1) !== 0)
+        {
+            // Spun: the holder only grows the memory.
+        }
+        try
+        {
+            const short = bytes - memory.buffer.byteLength;
+            if (short > 0)
+            {
+                memory.grow(Math.ceil(short / PAGE_BYTES));
+            }
+            return true;
+        }
+        catch {
+            return false;
+        }
+        finally
+        {
+            Atomics.store(head, 0, 0);
+        }
     };
     return {
         first,
         count,
-        take(wanted = -1){
-            const index = wanted - first;
-            if (index >= 0 && index < count && claim(index))
-            {
-                return { page: wanted, given: givenOnce(index) };
-            }
+        take(){
             for (let word = 0; word < words; word++)
             {
                 for (let value = Atomics.load(used, word); value !== -1;
@@ -107,19 +145,24 @@ export function openPages({ memory, at, first = 0, count }){
                     }
                     if (claim(free))
                     {
+                        if (!holding(free + 1))
+                        {
+                            unclaim(free);
+                            return null;
+                        }
                         return { page: first + free, given: givenOnce(free) };
                     }
                 }
             }
             return null;
         },
-        // ponytail: a scan from the top per run; a free-run index if a profile asks for one.
+        // ponytail: a scan from the bottom per run; a free-run index if a profile asks for one.
         takeRun(length){
             if (!(Number.isInteger(length) && length > 0))
             {
                 throw new RangeError(`pages: a run of ${length}`);
             }
-            for (let start = count - length; start >= 0; start--)
+            for (let start = 0; start + length <= count; start++)
             {
                 let free = 0;
                 while (free < length && !isSet(used, start + free))
@@ -128,8 +171,8 @@ export function openPages({ memory, at, first = 0, count }){
                 }
                 if (free < length)
                 {
-                    // Past the page taken, no run below it reaches over it.
-                    start -= length - 1 - free;
+                    // Past the page taken: no run from below it reaches over it.
+                    start += free;
                     continue;
                 }
                 let claimed = 0;
@@ -137,7 +180,7 @@ export function openPages({ memory, at, first = 0, count }){
                 {
                     claimed++;
                 }
-                if (claimed === length)
+                if (claimed === length && holding(start + length))
                 {
                     /** @type {number[]} */
                     const given = [];
@@ -150,10 +193,15 @@ export function openPages({ memory, at, first = 0, count }){
                     }
                     return { page: first + start, given };
                 }
-                // Another thread took one of them meanwhile: those claimed go back.
+                // Another thread took one of them meanwhile, or the memory would not grow:
+                // those claimed go back.
                 for (let index = start; index < start + claimed; index++)
                 {
                     unclaim(index);
+                }
+                if (claimed === length)
+                {
+                    return null;
                 }
             }
             return null;
@@ -187,10 +235,10 @@ export function openPages({ memory, at, first = 0, count }){
 /**
  * An arena (`arena.js`'s `Arena`) whose ranges are runs of pages of `pages`: what a
  * keeper opened on it (`openKeeper`'s `memory`) holds lies in the pages every other
- * taker of the memory takes from, under one account. A range is whole pages, from
- * the top; one of a page given before is zeroed as it is taken.
+ * taker of the memory takes from, under one account, the memory as long as what is
+ * given. A range is whole pages; one of a page given before is zeroed as it is taken.
  *
- * @param {{ buffer: ArrayBufferLike }} memory  the `WebAssembly.Memory` the pages are of
+ * @param {WebAssembly.Memory} memory  the memory the pages are of
  * @param {Pages} pages
  * @returns {import('./arena.js').Arena}
  */
@@ -198,7 +246,7 @@ export function openPages({ memory, at, first = 0, count }){
 // keeper's small ranges are found to weigh.
 export function pageArena(memory, pages){
     return {
-        memory: /** @type {WebAssembly.Memory} */ (memory),
+        memory,
         take(bytes, align = PAGE_BYTES){
             if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
             {
@@ -207,14 +255,13 @@ export function pageArena(memory, pages){
             const length = Math.ceil(bytes / PAGE_BYTES);
             // A coarser alignment than a page: a run long enough to start on one.
             const unit = Math.max(align, PAGE_BYTES) / PAGE_BYTES;
-            const slack = unit - 1;
-            const run = pages.takeRun(length + slack);
+            const run = pages.takeRun(length + unit - 1);
             if (run === null)
             {
                 return -1;
             }
             const start = Math.ceil(run.page / unit) * unit;
-            for (let page = run.page; page < run.page + length + slack; page++)
+            for (let page = run.page; page < run.page + length + unit - 1; page++)
             {
                 if (page < start || page >= start + length)
                 {

@@ -4,7 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## 1.3.0 - not released
 
-- **Pages of one memory.** `openPages` hands out a memory's 64 KiB pages to every thread from one account kept in the memory itself (single pages from the bottom, runs from the top), and `pageArena` makes those pages a keeper's memory: a machine's RAM and the cache are pages of one memory under one account.
+- **Pages of one memory.** `openPages` hands out a memory's 64 KiB pages to every thread from one account kept in the memory itself (from the bottom, the memory grown to the highest page given and no further), and `pageArena` makes those pages a keeper's memory: a machine's RAM and the cache are pages of one memory under one account.
 
 ## 1.2.0 - 2026-12-01
 
