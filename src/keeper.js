@@ -1110,12 +1110,27 @@ export async function openKeeper(options){
      * @param {number[]} list  `liveSegments` or `heldSegments`
      */
     const newShared = list=>{
-        const base = takeSegment(segmentBytes);
-        if (base < 0)
+        // A paged memory's segment holds its pages from the take (`Arena.paged`): the
+        // budget counts them all then, as an own segment's are.
+        if (arena.paged === true && !take(segmentBytes))
         {
             return -1;
         }
+        const base = takeSegment(segmentBytes);
+        if (base < 0)
+        {
+            if (arena.paged === true)
+            {
+                heldBytes -= segmentBytes;
+                account.give(segmentBytes, kind);
+            }
+            return -1;
+        }
         const at = addSegment(base, segmentBytes, createBuddy(segmentBytes));
+        if (arena.paged === true)
+        {
+            segmentAt(at).reach = segmentBytes;
+        }
         list.push(at);
         return at;
     };
@@ -1131,6 +1146,11 @@ export async function openKeeper(options){
      */
     const grow = (at, bytes)=>{
         const one = segmentAt(at);
+        // Counted that far already (a paged memory's segment, whole from its take).
+        if (bytes <= one.reach)
+        {
+            return true;
+        }
         if (!take(bytes - one.reach))
         {
             return false;
@@ -1224,8 +1244,9 @@ export async function openKeeper(options){
             return at * segmentBytes + offset;
         }
         // One segment more, only where the budget holds the pages the body
-        // reaches in it: taken for a body refused, it would hold none.
-        if (!account.fits(pageOf(grainsOf(length)), kind))
+        // reaches in it (all of a paged memory's): taken for a body refused, it would
+        // hold none.
+        if (!account.fits(arena.paged === true ? segmentBytes : pageOf(grainsOf(length)), kind))
         {
             return -1;
         }

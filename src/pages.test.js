@@ -142,3 +142,23 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
     assert.deepEqual(reader.with('blocks/1', view=>view.slice()), body);
     keeper.close();
 });
+
+test('a keeper on the pages counts a shared segment whole, as the pages it holds are', async()=>{
+    const count = 256;
+    const memory = memoryOf(count);
+    const pages = openPages({ memory, at: 0, first: 1, count });
+    const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 1 << 20, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = createReader({ shared: keeper.shared, keeper: {
+        reserve: keeper.reserve, raise: name=>keeper.raise(name),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        drop: name=>{
+            keeper.drop(name);
+        } } });
+    assert.equal(reader.put('blocks/1', new Uint8Array(4096)), true);
+    assert.equal(keeper.figures().segmentBytes, 1 << 20,
+        'a page arena gives the segment its pages at once: all of them counted');
+    keeper.close();
+});

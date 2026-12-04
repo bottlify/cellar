@@ -255,6 +255,8 @@ export function openPages({ memory, at, first = 0, count }){
 export function pageArena(memory, pages){
     return {
         memory,
+        // Its pages are the account's from the take: a range holds them all.
+        paged: true,
         take(bytes, align = PAGE_BYTES){
             if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
             {

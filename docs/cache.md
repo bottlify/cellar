@@ -164,4 +164,7 @@ zero, so a new account needs nothing written.
 `pageArena(memory, pages)` is an arena whose ranges are runs of those pages: a keeper opened on it
 (`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in the pages a
 machine takes its RAM from, all under one account and in one memory. A range takes whole pages,
-and one of a page given before is zeroed as it is taken.
+and one of a page given before is zeroed as it is taken. Its pages are held from the take, so it
+is `paged` (an `Arena` property): a keeper on it counts a shared segment whole in its budget when
+it takes it, not page by page as bodies are written, and a budget that has room is pages that
+have it.
