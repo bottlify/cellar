@@ -1,0 +1,241 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * pages - one memory's 64 KiB pages handed out to every thread from one account
+ * kept in the memory itself.
+ *
+ * The account is two bit sets at a place of the memory the host names: the pages
+ * given now, and the pages given once. Any thread that holds the memory opens
+ * the same account and takes from it with Atomics, so two threads never take one
+ * page. A page given before comes back with `given` set: its bytes are whoever
+ * held it last, and the taker zeroes it where that matters. Single pages are
+ * taken where asked or from the bottom; a run of pages that must follow one
+ * another from the top, so the two meet as late as they can. A memory just made
+ * is zero, so a new account needs no writing; one reused is zeroed by whoever
+ * reuses it (`pagesAccountBytes` says how much).
+ */
+
+/** A page: what a wasm memory grows by, and what the account hands out. */
+export const PAGE_BYTES = 65536;
+
+/**
+ * The bytes the account of `count` pages takes: two bit sets of whole words.
+ *
+ * @param {number} count
+ */
+export const pagesAccountBytes = count=>2 * Math.ceil(count / 32) * 4;
+
+/**
+ * @typedef {Object} Pages
+ * @property {(wanted?: number) => ({ page: number, given: boolean } | null)} take
+ *     a page: `wanted` where it is free, else the lowest free; null where none is
+ * @property {(length: number) => ({ page: number, given: number[] } | null)} takeRun
+ *     `length` pages one after another, the highest such run free: its first page
+ *     and those of it given before; null where none is
+ * @property {(page: number) => void} give  a page taken, back; throws for one not taken
+ * @property {(page: number) => boolean} taken
+ * @property {() => number} free  how many pages are free
+ * @property {number} first  the first page handed out, a page number of the memory
+ * @property {number} count  how many are handed out
+ */
+
+/**
+ * Opens the account of pages `[first, first + count)` of `memory`, kept at byte
+ * `at` (`pagesAccountBytes(count)` long, outside those pages).
+ *
+ * @param {{ memory: { buffer: ArrayBufferLike }, at: number, first?: number, count: number }} where
+ * @returns {Pages}
+ */
+export function openPages({ memory, at, first = 0, count }){
+    if (!(Number.isInteger(count) && count > 0 && Number.isInteger(first) && first >= 0
+        && Number.isInteger(at) && at >= 0 && at % 4 === 0))
+    {
+        throw new RangeError(`pages: ${count} pages from ${first}, their account at ${at}`);
+    }
+    const words = Math.ceil(count / 32);
+    const accountEnd = at + 2 * words * 4;
+    if (accountEnd > memory.buffer.byteLength || (first + count) * PAGE_BYTES
+        > memory.buffer.byteLength)
+    {
+        throw new RangeError('pages: the memory has no room for the pages or their account');
+    }
+    if (at < (first + count) * PAGE_BYTES && accountEnd > first * PAGE_BYTES)
+    {
+        throw new RangeError('pages: the account lies in the pages it hands out');
+    }
+    const used = new Int32Array(memory.buffer, at, words);
+    const once = new Int32Array(memory.buffer, at + words * 4, words);
+    /** @param {Int32Array} set @param {number} index */
+    const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
+    /** Takes page `index` (from `first`) where it is free: whether it was. @param {number} index */
+    const claim = index=>{
+        const bit = 1 << (index & 31);
+        return (Atomics.or(used, index >>> 5, bit) & bit) === 0;
+    };
+    /** Marks `index` given once: whether it was before. @param {number} index */
+    const givenOnce = index=>{
+        const bit = 1 << (index & 31);
+        return (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
+    };
+    /** @param {number} index */
+    const unclaim = index=>{
+        Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+    };
+    return {
+        first,
+        count,
+        take(wanted = -1){
+            const index = wanted - first;
+            if (index >= 0 && index < count && claim(index))
+            {
+                return { page: wanted, given: givenOnce(index) };
+            }
+            for (let word = 0; word < words; word++)
+            {
+                for (let value = Atomics.load(used, word); value !== -1;
+                    value = Atomics.load(used, word))
+                {
+                    // The word's lowest clear bit: ~w & (w + 1) keeps it alone.
+                    const free = word * 32 + 31 - Math.clz32(~value & (value + 1));
+                    if (free >= count)
+                    {
+                        return null;
+                    }
+                    if (claim(free))
+                    {
+                        return { page: first + free, given: givenOnce(free) };
+                    }
+                }
+            }
+            return null;
+        },
+        // ponytail: a scan from the top per run; a free-run index if a profile asks for one.
+        takeRun(length){
+            if (!(Number.isInteger(length) && length > 0))
+            {
+                throw new RangeError(`pages: a run of ${length}`);
+            }
+            for (let start = count - length; start >= 0; start--)
+            {
+                let free = 0;
+                while (free < length && !isSet(used, start + free))
+                {
+                    free++;
+                }
+                if (free < length)
+                {
+                    // Past the page taken, no run below it reaches over it.
+                    start -= length - 1 - free;
+                    continue;
+                }
+                let claimed = 0;
+                while (claimed < length && claim(start + claimed))
+                {
+                    claimed++;
+                }
+                if (claimed === length)
+                {
+                    /** @type {number[]} */
+                    const given = [];
+                    for (let index = start; index < start + length; index++)
+                    {
+                        if (givenOnce(index))
+                        {
+                            given.push(first + index);
+                        }
+                    }
+                    return { page: first + start, given };
+                }
+                // Another thread took one of them meanwhile: those claimed go back.
+                for (let index = start; index < start + claimed; index++)
+                {
+                    unclaim(index);
+                }
+            }
+            return null;
+        },
+        give(page){
+            const index = page - first;
+            const bit = 1 << (index & 31);
+            if (!(index >= 0 && index < count)
+                || (Atomics.and(used, index >>> 5, ~bit) & bit) === 0)
+            {
+                throw new Error(`pages: 0x${page.toString(16)} is not taken`);
+            }
+        },
+        taken: page=>page >= first && page < first + count && isSet(used, page - first),
+        free(){
+            let taken = 0;
+            for (let word = 0; word < words; word++)
+            {
+                let value = Atomics.load(used, word);
+                while (value !== 0)
+                {
+                    value &= value - 1;
+                    taken++;
+                }
+            }
+            return count - taken;
+        },
+    };
+}
+
+/**
+ * An arena (`arena.js`'s `Arena`) whose ranges are runs of pages of `pages`: what a
+ * keeper opened on it (`openKeeper`'s `memory`) holds lies in the pages every other
+ * taker of the memory takes from, under one account. A range is whole pages, from
+ * the top; one of a page given before is zeroed as it is taken.
+ *
+ * @param {{ buffer: ArrayBufferLike }} memory  the `WebAssembly.Memory` the pages are of
+ * @param {Pages} pages
+ * @returns {import('./arena.js').Arena}
+ */
+// ponytail: a range smaller than a page takes a whole one; a placer inside pages if a
+// keeper's small ranges are found to weigh.
+export function pageArena(memory, pages){
+    return {
+        memory: /** @type {WebAssembly.Memory} */ (memory),
+        take(bytes, align = PAGE_BYTES){
+            if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
+            {
+                return -1;
+            }
+            const length = Math.ceil(bytes / PAGE_BYTES);
+            // A coarser alignment than a page: a run long enough to start on one.
+            const unit = Math.max(align, PAGE_BYTES) / PAGE_BYTES;
+            const slack = unit - 1;
+            const run = pages.takeRun(length + slack);
+            if (run === null)
+            {
+                return -1;
+            }
+            const start = Math.ceil(run.page / unit) * unit;
+            for (let page = run.page; page < run.page + length + slack; page++)
+            {
+                if (page < start || page >= start + length)
+                {
+                    pages.give(page);
+                }
+            }
+            const bytesOf = new Uint8Array(memory.buffer);
+            for (const page of run.given)
+            {
+                if (page >= start && page < start + length)
+                {
+                    bytesOf.fill(0, page * PAGE_BYTES, (page + 1) * PAGE_BYTES);
+                }
+            }
+            return start * PAGE_BYTES;
+        },
+        give(offset, bytes){
+            for (let page = offset / PAGE_BYTES; page < (offset + bytes) / PAGE_BYTES; page++)
+            {
+                pages.give(page);
+            }
+        },
+    };
+}

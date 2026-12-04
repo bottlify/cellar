@@ -146,3 +146,20 @@ Only one Keeper may manage a directory. OPFS sync handles lock files; custom Dis
 | Names | Strings only; 2^20 names and 2^25 UTF-16 units held at once. |
 
 A name dropped, with no copy on disk and nothing owed to the next save, leaves the index at the next sweep: its record is reused for another name, and once dead names are at least 64 Ki units and as many as the live ones, a sweep packs the live names together (`figures().namesPacked`). The index is sized by the names held, not by every name a run wrote. A reader that remembered a name gone misses; it never reads the body of the name its record went to. Retired records can be reused after their readers leave. The budget refers to hot body segments, not total process RSS or index storage.
+
+## Pages of one memory
+
+`openPages({ memory, at, first, count })` opens an account of pages `[first, first + count)` of a
+memory, 64 KiB each, kept as two bit sets at byte `at` of the same memory
+(`pagesAccountBytes(count)` long, outside those pages). Every thread that holds the memory opens
+it the same way and takes from it with Atomics, so no page is taken twice. `take(wanted)` takes
+`wanted` where it is free, else the lowest free page; `takeRun(length)` the highest run of
+`length` pages free; `give(page)` gives one back. A page given before comes back marked
+(`given`): its bytes are the last holder's, and the taker zeroes it where that matters. A memory
+just made is zero, so a new account needs nothing written.
+
+`pageArena(memory, pages)` is an arena whose ranges are runs of those pages, from the top: a keeper
+opened on it (`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in
+the pages a machine takes its RAM from, single pages from the bottom, all under one account. A
+range takes whole pages, and one of a page given before is zeroed as it is taken.
+

@@ -2,6 +2,10 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced`. A name is added only with a reason, and a name that exists is not removed or changed in meaning without a major version - with two exceptions: 1.1.0, which by the owner's decision of 2026-11-29 changes the 1.0.0 API where its design was wrong rather than keep it beside a second form, and 1.2.0, which by the owner's decision of 2026-11-30 puts the whole cache in one memory and drops the calls that handed its pieces around.
 
+## 1.3.0 - not released
+
+- **Pages of one memory.** `openPages` hands out a memory's 64 KiB pages to every thread from one account kept in the memory itself (single pages from the bottom, runs from the top), and `pageArena` makes those pages a keeper's memory: a machine's RAM and the cache are pages of one memory under one account.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

@@ -19,6 +19,7 @@
 export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
+export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';
@@ -38,6 +39,7 @@ export { createTableMemory, openTable } from './table.js';
 /** @typedef {import('./account.js').AccountMemory} AccountMemory */
 /** @typedef {import('./account.js').AccountReport} AccountReport */
 /** @typedef {import('./keeper.js').Keeper} Keeper */
+/** @typedef {import('./pages.js').Pages} Pages */
 /** @typedef {import('./keeper.js').KeeperOptions} KeeperOptions */
 /** @typedef {import('./keeper.js').Disk} Disk */
 /** @typedef {import('./keeper.js').DiskFile} DiskFile */

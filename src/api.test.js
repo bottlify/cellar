@@ -18,7 +18,7 @@ import { cacheOf } from './cache.fixture.js';
  */
 const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
-    'LinkClosed', 'LinkNotAnswered', 'LinkNotSent',
+    'LinkClosed', 'LinkNotAnswered', 'LinkNotSent', 'PAGE_BYTES',
     'RUN_HOLDER',
     'RingClosed', 'SPIN_MS', 'answerKeeper', 'createAccountMemory', 'createArena', 'createChannel',
     'createDoorbell',
@@ -26,7 +26,8 @@ const ROOT = [
     'createTableMemory', 'deadlineOf', 'grainsOf', 'keeperWords', 'linkCarrier', 'mayWait',
     'memoryBytes',
     'openAccount', 'openCharge', 'openClient', 'openDoorbell', 'openJournal', 'openKeeper',
-    'openKeeperClient', 'openLink', 'openRing', 'openServer', 'openTable', 'publish',
+    'openKeeperClient', 'openLink', 'openPages', 'openRing', 'openServer', 'openTable',
+    'pageArena', 'pagesAccountBytes', 'publish',
     'reserveFlags',
     'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync',
 ];
