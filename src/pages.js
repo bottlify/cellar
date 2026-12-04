@@ -10,8 +10,8 @@
  *
  * The account is a lock word, its count of pages and two bit sets at a place of
  * the memory the host names: the pages given now, and the pages given once. Any
- * thread that holds
- * the memory opens the same account and takes from it with Atomics, so two
+ * thread that holds the memory opens the same account and takes from it with
+ * Atomics, so two
  * threads never take one page. Pages are taken from the bottom, single or in
  * runs, and a page past the memory's length grows the memory to it first: what
  * the memory holds, and what the system counts of it, is what was given, never
