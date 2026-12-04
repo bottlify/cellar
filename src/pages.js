@@ -8,8 +8,9 @@
  * pages - one memory's 64 KiB pages handed out to every thread from one account
  * kept in the memory itself, the memory as long as the highest page given.
  *
- * The account is a lock word and two bit sets at a place of the memory the host
- * names: the pages given now, and the pages given once. Any thread that holds
+ * The account is a lock word, its count of pages and two bit sets at a place of
+ * the memory the host names: the pages given now, and the pages given once. Any
+ * thread that holds
  * the memory opens the same account and takes from it with Atomics, so two
  * threads never take one page. Pages are taken from the bottom, single or in
  * runs, and a page past the memory's length grows the memory to it first: what
@@ -26,7 +27,7 @@
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
-/** The account's words before its bit sets: the lock its growing is taken under, and room. */
+/** The account's words before its bit sets: the lock its growing is taken under, and its count. */
 const HEAD_WORDS = 2;
 
 /**
@@ -76,6 +77,13 @@ export function openPages({ memory, at, first = 0, count }){
         throw new RangeError('pages: the account lies in the pages it hands out');
     }
     const head = new Int32Array(memory.buffer, at, HEAD_WORDS);
+    // The account says how many pages it is of: one opened by another thread with
+    // another count would read the bits of other pages.
+    const said = Atomics.compareExchange(head, 1, 0, count);
+    if (said !== 0 && said !== count)
+    {
+        throw new RangeError(`pages: the account at ${at} is of ${said} pages, not ${count}`);
+    }
     const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
     const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
     /** @param {Int32Array} set @param {number} index */

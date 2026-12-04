@@ -74,6 +74,9 @@ test('the account lies in what the memory holds and never in the pages it hands 
     assert.throws(()=>openPages({ memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
     assert.equal(pagesAccountBytes(12), 16);
+    openPages({ memory, at: 0, first: 1, count: 12 });
+    assert.throws(()=>openPages({ memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
+        'opened again with another count');
 });
 
 test('two threads over one account never take one page, and grow the memory once for both',
