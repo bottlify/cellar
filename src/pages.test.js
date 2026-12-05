@@ -158,22 +158,60 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
     keeper.close();
 });
 
-test('a keeper on the pages counts a shared segment whole, as the pages it holds are', async()=>{
-    const count = 256;
+/**
+ * A reader over `keeper` in this thread, its calls the keeper's own.
+ *
+ * @param {import('./keeper.js').Keeper} keeper
+ */
+const readerOf = keeper=>createReader({ shared: keeper.shared, keeper: {
+    reserve: keeper.reserve, raise: name=>keeper.raise(name),
+    raiseLater: name=>{
+        keeper.raise(name);
+    },
+    drop: name=>{
+        keeper.drop(name);
+    } } });
+
+// Measured before: a 70 000-byte body's own segment held 128 KiB of pages and was
+// counted 72 KiB, a 16 KiB shared segment held a page and was counted 16 KiB, each
+// control range held a page and was counted 4 KiB.
+test('a keeper on the pages counts every range it takes as the pages it holds', async()=>{
+    const count = 512;
     const memory = memoryOf(count);
     const pages = openPages({ memory, at: 0, first: 1, count });
-    const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 1 << 20, disk: null,
+    const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 16 << 10, disk: null,
         memory: pageArena(memory, pages) });
-    const reader = createReader({ shared: keeper.shared, keeper: {
-        reserve: keeper.reserve, raise: name=>keeper.raise(name),
-        raiseLater: name=>{
-            keeper.raise(name);
-        },
-        drop: name=>{
-            keeper.drop(name);
-        } } });
-    assert.equal(reader.put('blocks/1', new Uint8Array(4096)), true);
-    assert.equal(keeper.figures().segmentBytes, 1 << 20,
-        'a page arena gives the segment its pages at once: all of them counted');
+    const reader = readerOf(keeper);
+    const held = ()=>(count - pages.free()) * PAGE_BYTES;
+    const counted = ()=>{
+        const figures = keeper.figures();
+        assert.equal(figures.account.kinds.cache.bytes, figures.segmentBytes,
+            'the account holds what the segments count');
+        return figures.segmentBytes + figures.indexBytes;
+    };
+    assert.equal(counted(), held(), 'the index and the account alone');
+    assert.equal(reader.put('own', new Uint8Array(70000)), true);
+    assert.equal(counted(), held(), 'an own segment of a body not a page long');
+    for (let k = 0; k < 6; k++)
+    {
+        assert.equal(reader.put(`small/${k}`, new Uint8Array(3000)), true);
+    }
+    assert.equal(counted(), held(), 'shared segments smaller than a page');
+    // Records past the first chunk, the names and the table grown.
+    for (let k = 0; k < 5000; k++)
+    {
+        assert.equal(reader.put(`name/${'x'.repeat(40)}/${k}`, new Uint8Array(1)), true);
+    }
+    assert.ok(keeper.figures().indexBytes > 4 * PAGE_BYTES, 'the index took ranges more');
+    assert.equal(counted(), held(), 'the record chunks and the names');
+    assert.equal(reader.put('own', new Uint8Array(5000)), true, 'the own body rewritten smaller');
+    assert.equal(counted(), held(), 'an own segment made smaller');
+    keeper.drop('own');
+    for (let k = 0; k < 6; k++)
+    {
+        keeper.drop(`small/${k}`);
+    }
+    keeper.sweep();
+    assert.equal(counted(), held(), 'segments let go of');
     keeper.close();
 });
