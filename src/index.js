@@ -27,7 +27,7 @@ export { memoryBytes, reserveFlags } from './shared.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, createChannel,
     openClient, openServer } from './channel.js';
 export { SPIN_MS, createDoorbell, createSpin, deadlineOf, mayWait, openDoorbell, publish, ring,
-    wake, waitFor, waitForAsync } from './bell.js';
+    wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
 export { RingClosed, createRingMemory, openRing } from './ring.js';
 export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
 export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,

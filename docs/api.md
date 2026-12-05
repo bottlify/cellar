@@ -18,6 +18,7 @@ Every call that takes an amount, a size or a position refuses one outside its do
 | `createJournalMemory`, `openJournal` | One writer, any readers; the oldest records written over | sync | [Journal](journal.md) |
 | `createTableMemory`, `openTable` | Numbers one thread stores and any reads; slots any thread claims | sync | [Table](table.md) |
 | `waitFor`, `waitForAsync`, `wake`, `publish`, `ring`, `createDoorbell`, `openDoorbell`, `createSpin`, `deadlineOf`, `mayWait`, `SPIN_MS` | Waiting on a shared word, one wait for several sources | blocking or async | [Bell](bell.md) |
+| `whileWaiting` | What a thread serves while any blocking wait of Cellar holds it (a link's or channel's `ask`, a ring's, a doorbell's), so a thread another waits on answers it even while it waits itself | sync | [Bell](bell.md#serving-while-waiting) |
 
 ## @bottlify/cellar/advanced
 

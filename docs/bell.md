@@ -8,6 +8,16 @@ Bell is the synchronization primitive under Channel and Ring. A waiting thread l
 
 A registered wait is not necessarily physically asleep. A worker terminated during a registered wait leaves its count behind; subsequent moves notify unnecessarily (the project measured about 50 ns per move on x86).
 
+## Serving while waiting
+
+A thread that blocks still serves what it is asked: `whileWaiting(hook, sliceMs)` gives the thread a function every blocking wait of Cellar runs before it sleeps and between sleeps of `sliceMs` (1 ms by default) - a link's or channel's `ask`, a ring's wait for room, a doorbell's wait, a frame read back for a fault. It is the thread's, not a wait's: one hook serves every wait at any depth, and a wait made inside the hook does not run it again. A thread others wait on gives it once - a keeper's thread serving its remote keeper's channel, say, so a worker it asks, which faults on a page only the keeper can read back, gets its answer while the keeper waits for that worker:
+
+```js
+whileWaiting(()=>{ server.serve(answer, { timeoutMs: 0 }); });
+```
+
+Without it, two threads each waiting on the other wait until one's time runs out. What the hook throws ends the wait it ran in. `whileWaiting(null)` takes it away. The spin before a sleep does not run it: a wait whose word moves within the spin costs nothing more.
+
 ## Adaptive spin
 
 Blocking waits can learn how many times to inspect the shared word before sleeping. A wait that still has to sleep decreases the next spin budget by one eighth down to a floor. A wait that sees a move keeps twice the work it needed; one in sixteen explores the full spin budget. This reduces wasted CPU when the other thread does long work, while preserving responsiveness for short handoffs.

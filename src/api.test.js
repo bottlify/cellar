@@ -29,7 +29,7 @@ const ROOT = [
     'openKeeperClient', 'openLink', 'openPages', 'openRing', 'openServer', 'openTable',
     'pageArena', 'pagesAccountBytes', 'publish',
     'reserveFlags',
-    'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync',
+    'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT', 'decodeValue',

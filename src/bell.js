@@ -268,8 +268,42 @@ export function mayWait(){
 }
 
 /**
+ * What this thread serves while it blocks (`whileWaiting`), and how long it
+ * sleeps between two turns of it.
+ *
+ * @type {{ hook: (() => void) | null, sliceMs: number, running: boolean }}
+ */
+const serving = { hook: null, sliceMs: 1, running: false };
+
+/**
+ * Gives this thread something to serve while any blocking wait of Cellar holds
+ * it - a link's `ask`, a channel's, a ring's wait for room, a doorbell's, a
+ * frame's restore: `hook` runs before each sleep and between sleeps of
+ * `sliceMs` at most, so a thread another one waits on answers it even while it
+ * waits on that one itself (a keeper's thread asking a worker that faults on a
+ * page only the keeper can read back). It is the thread's, not a wait's: every
+ * wait serves it, at any depth, and a wait inside the hook does not run it again.
+ * What it throws ends the wait it ran in. Null takes it away.
+ *
+ * @param {(() => void) | null} hook @param {number} [sliceMs]
+ */
+export function whileWaiting(hook, sliceMs = 1){
+    if (hook !== null && typeof hook !== 'function')
+    {
+        throw new TypeError('bell: a hook to serve while waiting is a function or null');
+    }
+    if (!(sliceMs > 0 && sliceMs <= MAX_SPIN_MS))
+    {
+        throw new RangeError(`bell: slices of ${sliceMs} ms between turns of the hook`);
+    }
+    serving.hook = hook;
+    serving.sliceMs = sliceMs;
+}
+
+/**
  * Blocks until `words[index]` is no longer `seen`: for a thread that may
- * block (`mayWait`: a worker, never a page's own thread).
+ * block (`mayWait`: a worker, never a page's own thread). The thread's hook
+ * (`whileWaiting`) runs while it sleeps.
  *
  * @param {Int32Array} words @param {number} index @param {number} seen
  * @param {number} sleeps  the word counting the waits asleep on `index`
@@ -367,10 +401,29 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
             }
             return 'closed';
         }
-        const left = deadline === Infinity ? Infinity : deadline - clock.now();
+        let left = deadline === Infinity ? Infinity : deadline - clock.now();
         if (left <= 0)
         {
             return 'timed-out';
+        }
+        const hook = serving.running ? null : serving.hook;
+        if (hook !== null)
+        {
+            serving.running = true;
+            try
+            {
+                hook();
+            }
+            finally
+            {
+                serving.running = false;
+            }
+            // What it served may be what this wait waits for.
+            if (Atomics.load(words, index) !== seen)
+            {
+                break;
+            }
+            left = Math.min(left, serving.sliceMs);
         }
         Atomics.add(words, sleeps, 1);
         slept = true;
