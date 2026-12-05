@@ -719,7 +719,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         }
     };
 
-    /** Views handed out in debug mode, revoked at their release. @type {Map<string, (() => void)[]>} */
+    /**
+     * Views handed out here in debug mode, by range: one set of revokers a view, in
+     * the order they were handed out; a release of the range revokes the oldest set.
+     *
+     * @type {Map<string, (() => void)[][]>}
+     */
     const revokers = new Map();
 
     const frames = {
@@ -952,11 +957,15 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 count1('releases', frameCount);
                 return true;
             });
-            const revoke = revokers.get(`${from}:${length}`);
-            if (done && revoke !== undefined)
+            const sets = revokers.get(`${from}:${length}`);
+            if (done && sets !== undefined)
             {
-                revokers.delete(`${from}:${length}`);
-                for (const one of revoke)
+                const oldest = /** @type {(() => void)[]} */ (sets.shift());
+                if (sets.length === 0)
+                {
+                    revokers.delete(`${from}:${length}`);
+                }
+                for (const one of oldest)
                 {
                     one();
                 }
@@ -1003,7 +1012,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 return pieces;
             }
             /** @type {(() => void)[]} */
-            const revoke = revokers.get(`${from}:${length}`) ?? [];
+            const revoke = [];
             const shown = pieces.map(piece=>{
                 const { proxy, revoke: one } = Proxy.revocable(piece, {
                     get: (target, key)=>{
@@ -1015,7 +1024,15 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 revoke.push(one);
                 return proxy;
             });
-            revokers.set(`${from}:${length}`, revoke);
+            const sets = revokers.get(`${from}:${length}`);
+            if (sets === undefined)
+            {
+                revokers.set(`${from}:${length}`, [revoke]);
+            }
+            else
+            {
+                sets.push(revoke);
+            }
             return shown;
         },
 

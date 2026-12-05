@@ -333,3 +333,15 @@ test('a page given back by a thread that never settles again is given by the nex
     assert.equal(other.space.figures().onDisk, 1);
     assert.equal(b.space.settle(), 0);
 });
+
+test('two debug views of one range: a release revokes the oldest only', async()=>{
+    const s = await spaceOf(4, 4, { debug: true });
+    assert.equal(s.space.map(0, F), 'ok');
+    const first = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    const second = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    assert.equal(s.space.release(0, 16), true);
+    assert.throws(()=>first[0][0], TypeError, 'the first view, released');
+    assert.doesNotThrow(()=>second[0][0], 'the second view is still pinned');
+    assert.equal(s.space.release(0, 16), true);
+    assert.throws(()=>second[0][0], TypeError);
+});
