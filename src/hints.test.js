@@ -113,3 +113,31 @@ test('cold now and keep through the remote keeper', async()=>{
         close();
     }
 });
+
+test('a name written anew while its old body is kept is kept again; unkeep lets the oldest go'
+    + ' first', async()=>{
+    const { keeper, reader } = await cacheWithDisk();
+    assert.equal(reader.put('x', bodyOf(100, 1)), true);
+    assert.equal(reader.keep('x'), true, 'kept');
+    assert.equal(reader.put('x', bodyOf(100, 2)), true, 'written anew while kept');
+    assert.equal(reader.with('x', body=>body[0]), bodyOf(100, 2)[0], 'the name reads its new body');
+    assert.equal(reader.keep('x'), true, 'the name has a body: keep it');
+    assert.equal(reader.keep('x'), true, 'and again');
+    assert.equal(reader.figures().keeping, 3);
+    assert.equal(keeper.figures().entered, 2, 'the retired body and the new one');
+    assert.equal(reader.unkeep('x'), true);
+    assert.equal(keeper.figures().entered, 1, 'the retired body let go of first');
+    assert.equal(reader.unkeep('x'), true);
+    assert.equal(reader.unkeep('x'), true);
+    assert.equal(reader.unkeep('x'), false);
+    assert.equal(keeper.figures().entered, 0);
+});
+
+test('cold now of a name with no body is no refusal', async()=>{
+    const { keeper, reader } = await cacheWithDisk();
+    assert.equal(reader.put('gone', bodyOf(100, 1)), true);
+    reader.drop('gone');
+    assert.equal(reader.coolNow('gone'), false);
+    assert.equal(reader.coolNow('never'), false);
+    assert.equal(keeper.figures().coolNowRefused, 0);
+});

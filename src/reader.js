@@ -144,11 +144,11 @@ export function createReader({ shared, keeper }){
         refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
     };
     /**
-     * The records kept here (`keep`) by name, and how many times each: a reader
-     * in each, which keeps it hot until `unkeep`. One entry a name kept, not a
-     * frame or a byte.
+     * The records kept here (`keep`) by name, one id a keep, the oldest first: a
+     * reader in each, which keeps it hot until `unkeep`. A name written anew while
+     * kept leads to a new record; the old one, retired, stays kept until let go of.
      *
-     * @type {Map<string, { id: number, times: number }>}
+     * @type {Map<string, number[]>}
      */
     const keeping = new Map();
 
@@ -451,14 +451,15 @@ export function createReader({ shared, keeper }){
         {
             if (index.holds(found.id, found.nameAt, name.length, found.epoch))
             {
-                const one = keeping.get(name);
-                if (one !== undefined && one.id !== found.id)
+                const ids = keeping.get(name);
+                if (ids === undefined)
                 {
-                    // The name written anew since: each keep its own record.
-                    index.leave(found.id);
-                    return GONE;
+                    keeping.set(name, [found.id]);
                 }
-                keeping.set(name, { id: found.id, times: (one?.times ?? 0) + 1 });
+                else
+                {
+                    ids.push(found.id);
+                }
                 return HOT;
             }
             index.leave(found.id);
@@ -695,7 +696,10 @@ export function createReader({ shared, keeper }){
          * index: the keeper neither cools nor moves it meanwhile, and a pin never
          * let go of shows in `figures().keeping` here and in the keeper's
          * `entered`. False where the name has no body or it could not be brought
-         * back (counted, `keepFailed`). A name kept twice is let go of twice.
+         * back (counted, `keepFailed`). Each keep enters the record the name leads to
+         * now, so a name written anew while kept is kept again (its retired body
+         * stays kept too); `unkeep` lets go of one keep, the oldest first, so a
+         * retired body goes before the name's current one.
          *
          * @param {string} name
          */
@@ -737,21 +741,22 @@ export function createReader({ shared, keeper }){
         },
 
         /**
-         * Lets go of one `keep` of `name`: false where it is not kept here.
+         * Lets go of one `keep` of `name`, the oldest: false where it is not kept here.
          *
          * @param {string} name
          */
         unkeep(name){
-            const one = keeping.get(name);
-            if (one === undefined)
+            const ids = keeping.get(name);
+            if (ids === undefined)
             {
                 return false;
             }
-            if (--one.times === 0)
+            const id = /** @type {number} */ (ids.shift());
+            if (ids.length === 0)
             {
                 keeping.delete(name);
             }
-            index.leave(one.id);
+            index.leave(id);
             counts.unkept++;
             return true;
         },

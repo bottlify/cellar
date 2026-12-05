@@ -3649,8 +3649,8 @@ export async function openKeeper(options){
          * first, or away where it can be made again and the disk policy says so.
          * True where it is cold (or gone) now, a body cold already too. False,
          * and counted (`coolNowRefused`), where it is read or written now, kept
-         * (`Reader.keep`), held memory, or an only copy the disk cannot take; and
-         * where the name has no body.
+         * (`Reader.keep`), held memory, or an only copy the disk cannot take; and,
+         * not counted, where the name has no body.
          *
          * @param {string} name
          */
@@ -3665,6 +3665,11 @@ export async function openKeeper(options){
             if (stateOf(word) === COLD)
             {
                 return true;
+            }
+            // A record the name left: no body, nothing refused.
+            if (stateOf(word) === GONE)
+            {
+                return false;
             }
             if (stateOf(word) !== HOT || readersOf(word) !== 0
                 || (get(id, R_FLAGS) & F_HELD) !== 0 || !cool(id))
