@@ -12,7 +12,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -68,6 +68,42 @@ try
         console.log('package: both entries imported, a call answered, the account taken');
     `);
     execFileSync(process.execPath, [join(work, 'check.mjs')], { cwd: work, stdio: 'inherit' });
+    // "sideEffects": false lets a bundler drop a module nothing imports from: true only
+    // where importing one does nothing - no global made or changed, nothing left
+    // running. Each entry and each module of the package imported alone, in a
+    // process of its own.
+    const modules = readdirSync(join(work, 'node_modules/@bottlify/cellar/src'))
+        .filter(name=>name.endsWith('.js')).map(name=>`@bottlify/cellar/src/${name}`);
+    writeFileSync(join(work, 'quiet-import.mjs'), `
+        const before = Object.getOwnPropertyNames(globalThis).sort().join();
+        const resources = process.getActiveResourcesInfo().length;
+        await import(process.argv[2]);
+        if (Object.getOwnPropertyNames(globalThis).sort().join() !== before)
+        {
+            throw new Error(process.argv[2] + ' changed the globals as it was imported');
+        }
+        if (process.getActiveResourcesInfo().length !== resources)
+        {
+            throw new Error(process.argv[2] + ' left something running as it was imported');
+        }
+    `);
+    const manifest = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
+    if (manifest.sideEffects !== false)
+    {
+        throw new Error('package: "sideEffects": false is not said');
+    }
+    for (const entry of ['@bottlify/cellar', '@bottlify/cellar/advanced'])
+    {
+        execFileSync(process.execPath, [join(work, 'quiet-import.mjs'), entry],
+            { cwd: work, stdio: 'inherit' });
+    }
+    for (const one of modules)
+    {
+        // A module, not an entry: reached by its path in the package.
+        execFileSync(process.execPath, [join(work, 'quiet-import.mjs'),
+            join(work, 'node_modules', one)], { cwd: work, stdio: 'inherit' });
+    }
+    console.log(`package: both entries and ${modules.length} modules imported with no effect`);
     writeFileSync(join(work, 'check.ts'), `
         import { createChannel, openClient } from '@bottlify/cellar';
         import { decodeValue } from '@bottlify/cellar/advanced';

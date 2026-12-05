@@ -18,6 +18,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **The frame table's reader, said exactly.** An entry keeps why it has `FRAME_CHECK` (`FRAME_CLOSED`, `FRAME_OUT`, `FRAME_TRIMMED`), so a slow path tells them apart in place. A reader that took a delta as `entry & ~3` on its slow path must take `deltaOf(entry)` there (`entry & ~FRAME_ENTRY_BITS`): with a reason in the entry, `& ~3` is 4, 16 or 20 bytes off. `& ~3` stays right on the fast path, where the entry has no `FRAME_CHECK`. `readPlace` is the reader for one address: a place, a fault to ask the owner about, or a real fault.
 
+- **Nothing to run at import.** The package says `"sideEffects": false`, so a bundler drops the modules a program does not use; the package gate imports each entry and each module alone and fails where one changes a global or leaves something running.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:
