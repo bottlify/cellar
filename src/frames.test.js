@@ -12,44 +12,15 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, deltaOf, isUnmapped, placeOf }
-    from './frame-table.js';
-import { FIRST_PAGE, NULL_FRAME, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
-    openSpace, readByte,
-    writeByte } from './frames.fixture.js';
+import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
+import { FIRST_PAGE, STOPPED, closeTable, keeperFile, layoutOf, memoryFor, openSpace, spaceOf,
+    whole } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { pageArena } from './pages.js';
 
 const F = FRAME_BYTES;
-
-/**
- * A space of `frames` frames over `ram` pages, its page file a keeper on its own
- * memory with a disk, `wrap` changing the page file a test needs to.
- *
- * @param {number} frames @param {number} ram
- * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile,
- *     debug?: boolean }} [options]
- */
-const spaceOf = async(frames, ram, options = {})=>{
-    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16, disk: memoryDisk() });
-    await keeper.ready();
-    const memory = memoryFor(frames, ram);
-    const file = keeperFile(keeper);
-    const opened = openSpace(memory, frames, ram, options.wrap?.(file) ?? file,
-        { debug: options.debug });
-    closeTable(opened.table);
-    return { keeper, memory, ...opened,
-        /** @param {number} address */
-        read: address=>readByte(memory, opened.table, opened.space, address),
-        /** @param {number} address @param {number} value */
-        write: (address, value)=>writeByte(memory, opened.table, opened.space, address, value),
-        /** Pages the account shows taken. */
-        taken: ()=>ram - opened.pages.free(),
-        /** The frames' names the keeper holds. */
-        onDisk: ()=>keeper.under('frames/').bodies };
-};
 
 test('frames mapped to zeroed pages, a range one run; read and written through the table',
     async()=>{
@@ -231,9 +202,9 @@ test('a view is one piece where the frames lie in a run, pieces where not, never
     + ' frames read back land in one run', async()=>{
     const s = await spaceOf(8, 8);
     assert.equal(s.space.map(0, 3 * F), 'ok');
-    const whole = s.space.view(100, 3 * F - 200);
-    assert.ok(Array.isArray(whole) && whole.length === 1);
-    whole[0][0] = 31;
+    const one = s.space.view(100, 3 * F - 200);
+    assert.ok(Array.isArray(one) && one.length === 1);
+    one[0][0] = 31;
     assert.equal(s.read(100), 31, 'the view is the space\'s bytes');
     assert.equal(s.space.release(100, 3 * F - 200), true);
     // Out and back, the three into one run again.
@@ -465,40 +436,6 @@ test('an opening gone while it held the lock: gone breaks it, named in the figur
     assert.equal(s.space.map(0, F), 'ok', 'the lock free again');
     assert.throws(()=>s.space.gone(s.space.id), /not another's/);
 });
-
-/**
- * What a space says of itself after an opening died, checked against itself:
- * both locks free, nothing written or read by the dead, no page taken and not
- * placed, each page mapped by one frame at most and taken, and the pages taken
- * those the resident frames hold.
- *
- * @param {Awaited<ReturnType<typeof spaceOf>>} s @param {string} said
- */
-const whole = (s, said)=>{
-    for (let k = 0; k < 5 && s.space.settle() > 0; k++)
-    {
-        // Pages given back once quiet.
-    }
-    const figures = s.space.figures();
-    assert.deepEqual([figures.lockedBy, figures.pages.lockedBy, figures.writing,
-        figures.restoring, figures.pages.unplaced, figures.giving, figures.evicting],
-    [0, 0, 0, 0, 0, 0, 0], `${said}: ${JSON.stringify(figures)}`);
-    const held = new Set();
-    for (let frame = 0; frame < s.table.length; frame++)
-    {
-        const entry = s.table[frame];
-        if ((entry & FRAME_OUT) !== 0 || isUnmapped(entry, frame, NULL_FRAME))
-        {
-            continue;
-        }
-        const page = ((frame * F + deltaOf(entry)) >>> 0) / F;
-        assert.ok(!held.has(page) && s.pages.taken(page), `${said}: page ${page} of frame`
-            + ` ${frame} held twice, or not taken`);
-        held.add(page);
-    }
-    assert.equal(figures.resident, held.size, `${said}: the resident frames are the mapped`);
-    assert.equal(s.taken(), held.size, `${said}: the pages taken are the resident frames'`);
-};
 
 for (const [said, stop, work] of /** @type {const} */ ([
     ['a map, after the frame recorded its page and before it was placed', 'pages.placed',

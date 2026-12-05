@@ -10,8 +10,11 @@
  * frames' state; its second the null frame; the pages handed out after them.
  */
 
-import { FRAME_BYTES, mapFrame, placeOf } from './frame-table.js';
+import assert from 'node:assert/strict';
+import { memoryDisk } from './disk.fixture.js';
+import { FRAME_BYTES, FRAME_OUT, deltaOf, isUnmapped, mapFrame, placeOf } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
+import { openKeeper } from './keeper.js';
 import { openPages, pagesAccountBytes } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
@@ -168,3 +171,64 @@ export const remoteFile = client=>({
     restore: (name, view)=>client.restore(name, view.byteOffset, view.length),
     drop: name=>client.keeper.drop(name),
 });
+
+/**
+ * A space of `frames` frames over `ram` pages, its page file a keeper on its own
+ * memory with a disk, `wrap` changing the page file a test needs to.
+ *
+ * @param {number} frames @param {number} ram
+ * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile,
+ *     debug?: boolean }} [options]
+ */
+export const spaceOf = async(frames, ram, options = {})=>{
+    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16, disk: memoryDisk() });
+    await keeper.ready();
+    const memory = memoryFor(frames, ram);
+    const file = keeperFile(keeper);
+    const opened = openSpace(memory, frames, ram, options.wrap?.(file) ?? file,
+        { debug: options.debug });
+    closeTable(opened.table);
+    return { keeper, memory, ...opened,
+        /** @param {number} address */
+        read: address=>readByte(memory, opened.table, opened.space, address),
+        /** @param {number} address @param {number} value */
+        write: (address, value)=>writeByte(memory, opened.table, opened.space, address, value),
+        /** Pages the account shows taken. */
+        taken: ()=>ram - opened.pages.free(),
+        /** The frames' names the keeper holds. */
+        onDisk: ()=>keeper.under('frames/').bodies };
+};
+
+/**
+ * What a space says of itself after an opening died, checked against itself:
+ * both locks free, nothing written or read by the dead, no page taken and not
+ * placed, each page mapped by one frame at most and taken, and the pages taken
+ * those the resident frames hold.
+ *
+ * @param {Awaited<ReturnType<typeof spaceOf>>} s @param {string} said
+ */
+export const whole = (s, said)=>{
+    for (let k = 0; k < 5 && s.space.settle() > 0; k++)
+    {
+        // Pages given back once quiet.
+    }
+    const figures = s.space.figures();
+    assert.deepEqual([figures.lockedBy, figures.pages.lockedBy, figures.writing,
+        figures.restoring, figures.pages.unplaced, figures.giving, figures.evicting],
+    [0, 0, 0, 0, 0, 0, 0], `${said}: ${JSON.stringify(figures)}`);
+    const held = new Set();
+    for (let frame = 0; frame < s.table.length; frame++)
+    {
+        const entry = s.table[frame];
+        if ((entry & FRAME_OUT) !== 0 || isUnmapped(entry, frame, NULL_FRAME))
+        {
+            continue;
+        }
+        const page = ((frame * FRAME_BYTES + deltaOf(entry)) >>> 0) / FRAME_BYTES;
+        assert.ok(!held.has(page) && s.pages.taken(page), `${said}: page ${page} of frame`
+            + ` ${frame} held twice, or not taken`);
+        held.add(page);
+    }
+    assert.equal(figures.resident, held.size, `${said}: the resident frames are the mapped`);
+    assert.equal(s.taken(), held.size, `${said}: the pages taken are the resident frames'`);
+};
