@@ -8,7 +8,8 @@
  * What the frames cost as a space grows past its RAM: a 2 GiB space (32 768
  * frames) over 256 pages (16 MiB), every page resident. Times a trim pass, a
  * map that must evict one frame and a fault that must read one back (the page
- * file a Map in memory: no disk), `figures()`, and a soft fault (a touch).
+ * file a Map in memory: no disk), `figures()` (and over a RAM of 8192 pages), and
+ * a soft fault (a touch).
  *
  *   node scripts/bench-frames.mjs [root] [--runs N]
  *
@@ -37,14 +38,14 @@ const FRAMES = 32768;
 const RAM = 256;
 
 /** One space laid out: account, quiet, table, state; the null frame; then the RAM. */
-const spaceOf = ()=>{
-    const quietAt = Math.ceil(pagesAccountBytes(RAM) / 64) * 64;
+const spaceOf = (ram = RAM)=>{
+    const quietAt = Math.ceil(pagesAccountBytes(ram) / 64) * 64;
     const tableAt = quietAt + Math.ceil(quietBytes(4) / 64) * 64;
     const stateAt = tableAt + FRAMES * 4;
-    const nullPage = Math.ceil((stateAt + framesBytes(FRAMES, RAM)) / F);
+    const nullPage = Math.ceil((stateAt + framesBytes(FRAMES, ram)) / F);
     const first = nullPage + 1;
-    const memory = new WebAssembly.Memory({ initial: first, maximum: first + RAM, shared: true });
-    const pages = openPages({ memory, at: 0, first, count: RAM });
+    const memory = new WebAssembly.Memory({ initial: first, maximum: first + ram, shared: true });
+    const pages = openPages({ memory, at: 0, first, count: ram });
     const quiet = openQuiet({ memory, at: quietAt, slots: 4 });
     const table = new Uint32Array(memory.buffer, tableAt, FRAMES);
     for (let frame = 0; frame < FRAMES; frame++)
@@ -81,7 +82,8 @@ const summary = values=>{
 };
 
 /** @type {Record<string, number[]>} */
-const results = { trim64: [], mapEvicting: [], faultRestoring: [], figures: [], touch: [] };
+const results = { trim64: [], mapEvicting: [], faultRestoring: [], figures: [], touch: [],
+    figures8192: [] };
 for (let run = 0; run < runs; run++)
 {
     const { space, table } = spaceOf();
@@ -139,6 +141,15 @@ for (let run = 0; run < runs; run++)
         space.fault(frame);
     }
     results.touch.push((performance.now() - started) * 1000 / Math.max(1, trimmed.length));
+    // The same figures over a RAM of 8192 pages (512 MiB): they read counters, so
+    // the RAM's size must not show.
+    const large = spaceOf(8192).space;
+    started = performance.now();
+    for (let k = 0; k < 20; k++)
+    {
+        large.figures();
+    }
+    results.figures8192.push((performance.now() - started) * 1000 / 20);
 }
 console.log(JSON.stringify({ root, runs, frames: FRAMES, ram: RAM,
     us: Object.fromEntries(Object.entries(results).map(([name, values])=>[name,

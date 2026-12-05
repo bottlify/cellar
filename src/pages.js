@@ -36,15 +36,17 @@ export const PAGE_BYTES = 65536;
 
 /**
  * The account's words before its bit sets and its takers: the lock its growing is
- * taken under (its taker's id), its count, the openings made, the locks broken and
- * the pages given back for takers gone.
+ * taken under (its taker's id), its count, the openings made, the locks broken, the
+ * pages given back for takers gone and the pages taken and not placed.
  */
 const H_LOCK = 0;
 const H_COUNT = 1;
 const H_OPENED = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
-const HEAD_WORDS = 5;
+/** The pages taken and not placed now, kept as they are: `figures` reads, never counts. */
+const H_UNPLACED = 5;
+const HEAD_WORDS = 6;
 
 /**
  * The bytes the account of `count` pages takes: its head, two bit sets of whole
@@ -118,6 +120,13 @@ export function openPages({ memory, at, first = 0, count }){
     /** Each page's taker while it is taken and not placed; 0 otherwise. */
     const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, count);
     const id = Atomics.add(head, H_OPENED, 1) + 1;
+    /** Page `index` no longer waits to be placed, where it did. @param {number} index */
+    const unplace = index=>{
+        if (Atomics.exchange(takers, index, 0) !== 0)
+        {
+            Atomics.sub(head, H_UNPLACED, 1);
+        }
+    };
     /** @param {Int32Array} set @param {number} index */
     const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
     /**
@@ -134,11 +143,12 @@ export function openPages({ memory, at, first = 0, count }){
             return false;
         }
         Atomics.store(takers, index, id);
+        Atomics.add(head, H_UNPLACED, 1);
         return true;
     };
     /** @param {number} index */
     const unclaim = index=>{
-        Atomics.store(takers, index, 0);
+        unplace(index);
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
     };
     /** Marks `index` given once: whether it was before. @param {number} index */
@@ -285,7 +295,7 @@ export function openPages({ memory, at, first = 0, count }){
             {
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
             }
-            Atomics.store(takers, index, 0);
+            unplace(index);
             if ((Atomics.and(used, index >>> 5, ~bit) & bit) === 0)
             {
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
@@ -300,6 +310,7 @@ export function openPages({ memory, at, first = 0, count }){
                     throw new Error(`pages: 0x${(first + index).toString(16)} was not taken`
                         + ` by opening ${id}, or was placed`);
                 }
+                Atomics.sub(head, H_UNPLACED, 1);
             }
         },
         gone(opening){
@@ -320,18 +331,14 @@ export function openPages({ memory, at, first = 0, count }){
                     reclaimed++;
                 }
             }
+            Atomics.sub(head, H_UNPLACED, reclaimed);
             Atomics.add(head, H_RECLAIMED, reclaimed);
             return reclaimed;
         },
-        figures(){
-            let unplaced = 0;
-            for (let index = 0; index < count; index++)
-            {
-                unplaced += Atomics.load(takers, index) !== 0 ? 1 : 0;
-            }
-            return { lockedBy: Atomics.load(head, H_LOCK), locksBroken: Atomics.load(head,
-                H_BROKEN), reclaimed: Atomics.load(head, H_RECLAIMED), unplaced };
-        },
+        figures: ()=>({ lockedBy: Atomics.load(head, H_LOCK),
+            locksBroken: Atomics.load(head, H_BROKEN),
+            reclaimed: Atomics.load(head, H_RECLAIMED),
+            unplaced: Atomics.load(head, H_UNPLACED) }),
         taken: page=>page >= first && page < first + count && isSet(used, page - first),
         free(){
             let taken = 0;

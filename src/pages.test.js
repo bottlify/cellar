@@ -88,7 +88,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes(12), (5 + 2 + 12) * 4, 'head, two bit sets, a taker a page');
+    assert.equal(pagesAccountBytes(12), (6 + 2 + 12) * 4, 'head, two bit sets, a taker a page');
     openPages({ memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
         'opened again with another count');
