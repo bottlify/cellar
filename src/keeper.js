@@ -498,7 +498,7 @@ export async function openKeeper(options){
         diskFailures: 0, lostOnDisk: 0, abandoned: 0, skippedEntries: 0,
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
-        pagesOut: 0, pagesOutBytes: 0, pagesIn: 0,
+        pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0,
@@ -3644,6 +3644,39 @@ export async function openKeeper(options){
         },
 
         /**
+         * The owner's word that `name`'s body will not be needed soon: it goes
+         * cold now, not after `coldAfterMs` - to the disk, an only copy written
+         * first, or away where it can be made again and the disk policy says so.
+         * True where it is cold (or gone) now, a body cold already too. False,
+         * and counted (`coolNowRefused`), where it is read or written now, kept
+         * (`Reader.keep`), held memory, or an only copy the disk cannot take; and
+         * where the name has no body.
+         *
+         * @param {string} name
+         */
+        coolNow(name){
+            checkName(name);
+            const id = index.find(name);
+            if (id < 0)
+            {
+                return false;
+            }
+            const word = stateWordOf(id);
+            if (stateOf(word) === COLD)
+            {
+                return true;
+            }
+            if (stateOf(word) !== HOT || readersOf(word) !== 0
+                || (get(id, R_FLAGS) & F_HELD) !== 0 || !cool(id))
+            {
+                counts.coolNowRefused++;
+                return false;
+            }
+            counts.cooledNow++;
+            return true;
+        },
+
+        /**
          * Writes `view`'s bytes to the disk as `name`'s cold body, from where
          * they lie in memory the keeper does not place: a page of a machine's
          * RAM put out, whose memory the caller may use for something else
@@ -4200,9 +4233,12 @@ export async function openKeeper(options){
             let coldBytes = 0;
             let hot = 0;
             let cold = 0;
+            let entered = 0;
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
+                entered += readersOf(stateWordOf(id)) > 0 && (state === HOT || state === RETIRED)
+                    ? 1 : 0;
                 if (state === HOT || state === WRITING || state === RETIRED
                     || state === RETIRED_WRITING)
                 {
@@ -4222,6 +4258,9 @@ export async function openKeeper(options){
             const ownBytes = ownSegments.reduce((sum, one)=>sum + one.size, 0);
             return {
                 records: header[H_COUNT], names: named, freeRecords: free.length, hot, hotBytes,
+                // Bodies a reader is in now: read, or kept (`Reader.keep`) - one kept and
+                // never let go of stays here.
+                entered,
                 cold,
                 coldBytes,
                 // Every one held holds memory of the budget's: none is taken ahead.

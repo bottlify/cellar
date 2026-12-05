@@ -37,15 +37,16 @@
  *     EVICT    a: the page's offset in the pages both sides share, b: its length, c: flags
  *              (`reserveFlags`: 0, or the disk for this run)
  *     RESTORE  a: the offset where the body is read to, b: its length
+ *     COOL     the body cold now (`Keeper.coolNow`)
  *
  * An answer: five words, the first its status, or a failure.
  *
  *     OK    RESERVE: id, segment, offset (the memory's), mark; RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -;
- *           EVICT, RESTORE: -
+ *           EVICT, RESTORE, COOL: -
  *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
- *           ROOM none made, EVICT not out, RESTORE no body
+ *           ROOM none made, EVICT not out, RESTORE no body, COOL refused
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -70,6 +71,7 @@ export const RELEASE = 5;
 export const ROOM = 6;
 export const EVICT = 7;
 export const RESTORE = 8;
+export const COOL = 9;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -112,8 +114,9 @@ const lyingOf = view=>{
  *
  * @typedef {Object} KeeperServed
  * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
- *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore'>>} keeper  `evict` and
- *     `restore` where `pages` are shared
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow'>>} keeper
+ *     `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be cooled
+ *     from the other side
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
@@ -169,7 +172,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > RESTORE)
+        if (op < RESERVE || op > COOL)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -194,6 +197,14 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 keeper.drop(name);
                 return say(OK);
+            }
+            if (op === COOL)
+            {
+                if (!keeper.coolNow)
+                {
+                    return sayText(FAILED, 'remote keeper: no body is cooled from here');
+                }
+                return say(keeper.coolNow(name) ? OK : NONE);
             }
             if (op === ROOM)
             {
@@ -506,6 +517,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             drop: name=>{
                 carrier.ask(write(DROP, name, 0, 0, 0), { read: answered });
             },
+            raiseAsync: name=>carrier.call(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            coolNow: name=>carrier.ask(write(COOL, name, 0, 0, 0), { read: readYes }),
         },
 
         /**

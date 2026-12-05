@@ -10,6 +10,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **A thread serves while it waits.** `whileWaiting(hook)` gives a thread a function every blocking wait of Cellar runs between short sleeps - a link's or channel's `ask`, a ring's, a doorbell's. A thread another one waits on answers it even while it waits on that one: before, a side blocked in a link's `ask` to a worker that needed a channel the side serves waited until the worker's time ran out.
 
+- **The owner says what a body is for.** `coolNow(name)` sends a body to the disk now (or away, where it can be made again), not after `coldAfterMs`, and says no where it is read or written. `keep(name)` and `keepLater(name)` bring a cold body back and keep it hot until `unkeep(name)`, for a body read many times in a row; a pin never let go of shows in the figures. Both work through the remote keeper too (op 9, cool).
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

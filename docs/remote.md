@@ -44,6 +44,7 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | room | 6 | units of 4 KiB wanted ([account](account.md)) | | | none |
 | evict | 7 | the page's offset in the pages shared | its length | flags: 0, or 8 for this run only | the page's |
 | restore | 8 | the offset it is read to | its length | | the body's |
+| cool | 9 | | | | the body's: cold now (`coolNow`) |
 
 Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`). Any other bit, or 8 and 16 together, is malformed.
 
@@ -52,7 +53,7 @@ An answer is five words, the first its status:
 | Status | | Words after |
 | ---: | --- | --- |
 | 0 | ok | reserve: id, segment, offset (in the memory, as an unsigned word), mark; own: the prefix's byte count, then its bytes; release: bodies, bytes (low, high), waiting |
-| 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body |
+| 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
 | -1 | unknown op | the byte count of what is said, then its text |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |
 | -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, or a page where no pages are shared |
