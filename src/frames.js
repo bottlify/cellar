@@ -40,7 +40,8 @@ import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, isUnm
     mapFrame } from './frame-table.js';
 
 /*
- * The header's words, then the counters (`COUNTERS`), then each frame's words.
+ * The header's words, then the counters (`COUNTERS`), then each frame's words,
+ * then a word a page of the account: the ticket of its giving back, 0 for none.
  */
 const H_COUNT = 0;
 const H_LOCK = 1;
@@ -49,6 +50,8 @@ const H_PASS = 3;
 const H_HAND = 4;
 /** Pages given back once quiet, not yet. */
 const H_GIVING = 5;
+/** Frames unmapped for eviction, not yet written out. */
+const H_EVICTING = 6;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
@@ -61,7 +64,9 @@ const F_STATE = 0;
 const F_GEN = 1;
 const F_STAMP = 2;
 const F_PAGE = 3;
-const FRAME_WORDS = 4;
+/** The quiet ticket an eviction waits on (`EVICTING`). */
+const F_TICKET = 4;
+const FRAME_WORDS = 5;
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
 const FREE = 0;
@@ -78,11 +83,13 @@ const PIN = 16;
 const BUSY_WAIT_MS = 30_000;
 
 /**
- * The bytes the state of `count` frames takes, beside their table.
+ * The bytes the state of `count` frames over an account of `pageCount` pages
+ * (`Pages.count`) takes, beside their table.
  *
- * @param {number} count
+ * @param {number} count @param {number} pageCount
  */
-export const framesBytes = count=>(HEAD_WORDS + count * FRAME_WORDS) * 4;
+export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS + pageCount)
+    * 4;
 
 /**
  * What a fault, a map or a view comes to: `ok` - done, access again (a fault's
@@ -133,14 +140,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 {
     const count = table.length;
     if (!(count > 0 && count <= 0x10000 && Number.isInteger(at) && at >= 0 && at % 4 === 0
-        && at + framesBytes(count) <= memory.buffer.byteLength
+        && at + framesBytes(count, pages.count) <= memory.buffer.byteLength
         && Number.isInteger(base) && base % FRAME_BYTES === 0 && base >= 0
         && Number.isInteger(nullFrame) && nullFrame >= 0 && nullFrame % FRAME_BYTES === 0))
     {
         throw new RangeError(`frames: ${count} frames, their state at ${at}, base ${base},`
             + ` the null frame at ${nullFrame}`);
     }
-    const words = new Int32Array(memory.buffer, at, HEAD_WORDS + count * FRAME_WORDS);
+    const words = new Int32Array(memory.buffer, at, HEAD_WORDS + count * FRAME_WORDS
+        + pages.count);
+    /** Where the pages' giving tickets begin among `words`. */
+    const GIVES = HEAD_WORDS + count * FRAME_WORDS;
     const said = Atomics.compareExchange(words, H_COUNT, 0, count);
     if (said !== 0 && said !== count)
     {
@@ -202,13 +212,51 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     const mapTo = (frame, page, bits)=>{
         mapFrame(table, nullFrame, frame, physicalOf(page), bits);
     };
-    /** A page given back once no thread holds a delta that led to it. @param {number} page */
+    /**
+     * A page given back once no thread holds a delta that led to it: its ticket kept
+     * in the memory, so whichever thread settles after the quiet gives it.
+     *
+     * @param {number} page
+     */
     const giveWhenQuiet = page=>{
         Atomics.add(words, H_GIVING, 1);
-        quiet.after(()=>{
-            pages.give(page);
-            Atomics.sub(words, H_GIVING, 1);
-        });
+        Atomics.store(words, GIVES + page - pages.first, quiet.ticket());
+    };
+    /** A frame leaves `EVICTING`, its write-out no longer waited for. @param {number} frame @param {number} state */
+    const leaveEvicting = (frame, state)=>{
+        Atomics.sub(words, H_EVICTING, 1);
+        setState(frame, state);
+    };
+    /**
+     * The work that waited for quiet and may be done now, by this thread whoever
+     * asked for it: pages given back, and - where this thread has a page file -
+     * frames written out. How much still waits, of every thread's.
+     */
+    const settle = ()=>{
+        if (Atomics.load(words, H_GIVING) > 0)
+        {
+            for (let k = 0; k < pages.count; k++)
+            {
+                const ticket = Atomics.load(words, GIVES + k);
+                if (ticket !== 0 && quiet.passed(ticket)
+                    && Atomics.compareExchange(words, GIVES + k, ticket, 0) === ticket)
+                {
+                    pages.give(pages.first + k);
+                    Atomics.sub(words, H_GIVING, 1);
+                }
+            }
+        }
+        if (pageFile !== null && Atomics.load(words, H_EVICTING) > 0)
+        {
+            for (let frame = 0; frame < count; frame++)
+            {
+                if (stateOf(frame) === EVICTING && quiet.passed(get(frame, F_TICKET)))
+                {
+                    writeOut(frame, get(frame, F_GEN), get(frame, F_PAGE));
+                }
+            }
+        }
+        return Atomics.load(words, H_GIVING) + Atomics.load(words, H_EVICTING);
     };
     /**
      * The frames `[from, from + length)` lies in: the first and how many.
@@ -260,8 +308,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 
     /**
      * Frame `frame` unmapped for eviction, where it is resident and not pinned: its
-     * page written out once quiet (`writeOut`, handed over by `writeWhenQuiet` once the
-     * lock is let go). Under the lock. Whether it began.
+     * page written out once quiet (`writeOut`), by the first thread with a page file
+     * that settles after it (`settle`). Under the lock. Whether it began.
      *
      * @param {number} frame
      */
@@ -271,29 +319,14 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         {
             return false;
         }
-        const page = get(frame, F_PAGE);
         mapFrame(table, nullFrame, frame, -1,
             FRAME_OUT | (Atomics.load(table, frame) & FRAME_CLOSED));
+        // The ticket after the entry is stored: who enters later sees it unmapped.
+        put(frame, F_TICKET, quiet.ticket());
+        Atomics.add(words, H_EVICTING, 1);
         setState(frame, EVICTING);
-        toWrite.push(frame, get(frame, F_GEN), page);
         count1('evictions');
         return true;
-    };
-    /**
-     * The evictions this thread began under the lock, as frame, generation and
-     * page: their writes handed to quiet once it is let go (`writeWhenQuiet`), as
-     * a write takes the lock itself.
-     *
-     * @type {number[]}
-     */
-    const toWrite = [];
-    const writeWhenQuiet = ()=>{
-        const list = toWrite.splice(0);
-        for (let k = 0; k < list.length; k += 3)
-        {
-            const [frame, generation, page] = list.slice(k, k + 3);
-            quiet.after(()=>writeOut(frame, generation, page));
-        }
     };
 
     /**
@@ -306,12 +339,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const writeOut = (frame, generation, page)=>{
         const started = locked(()=>{
+            // Another thread's settle took it first, or it was cancelled or freed.
             if (get(frame, F_GEN) !== generation || stateOf(frame) !== EVICTING)
             {
-                count1('stale');
                 return false;
             }
-            setState(frame, WRITING);
+            leaveEvicting(frame, WRITING);
             return true;
         });
         if (!started)
@@ -417,29 +450,29 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         {
             unlock();
         }
-        writeWhenQuiet();
         return started;
     };
 
     /**
-     * Room for `wanted` pages more: evictions begun and this thread's quiet work run.
-     * `ok` where the pages may be there now, `later` where an eviction waits for
-     * quiet, `failed` where none could begin.
+     * Room for `wanted` pages more: evictions begun and the work quiet allows done.
+     * `ok` where the pages may be there now, `later` where room is on its way and this
+     * thread can finish it (an eviction waiting for quiet, a page waiting to be given
+     * back, a frame written or read by a thread at work), `failed` where none is.
      *
      * @param {number} wanted @returns {FrameAnswer}
      */
     const makeRoom = wanted=>{
         // Evictions begun before, quiet now, are room already: none more for it.
-        quiet.settle();
+        settle();
         if (pages.free() >= wanted)
         {
             return 'ok';
         }
-        const begun = evictCold(wanted - pages.free(), true);
-        quiet.settle();
+        evictCold(wanted - pages.free(), true);
+        settle();
         // Pages another thread gave back since the look above are room too: a page
         // given is counted given before its eviction leaves the frame's state.
-        if (begun === 0 && quiet.waiting() === 0 && !roomComing() && pages.free() < wanted)
+        if (!roomComing() && pages.free() < wanted)
         {
             count1('refused');
             return 'failed';
@@ -447,19 +480,21 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         return pages.free() >= wanted ? 'ok' : laterSaid();
     };
     /**
-     * Whether another thread is making room now, or holds pages only for a moment: a
-     * frame on its way out, or one being read back (resident, and so evictable, once
-     * read).
+     * Whether room is on its way that does not wait on a thread that may never run
+     * again: a page whose giving back any thread's settle does, a frame waiting to be
+     * written out where this thread has a page file to do it, a frame a thread is
+     * writing or reading now (resident, and so evictable, once read).
      */
     const roomComing = ()=>{
-        if (Atomics.load(words, H_GIVING) > 0)
+        if (Atomics.load(words, H_GIVING) > 0
+            || (pageFile !== null && Atomics.load(words, H_EVICTING) > 0))
         {
             return true;
         }
         for (let frame = 0; frame < count; frame++)
         {
             const kind = stateOf(frame) & KIND;
-            if (kind === EVICTING || kind === WRITING || kind === RESTORING)
+            if (kind === WRITING || kind === RESTORING)
             {
                 return true;
             }
@@ -624,9 +659,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     if ((state & KIND) === EVICTING)
                     {
                         // Its page is still its own: mapped again, the eviction stale.
-                        mapTo(frame, get(frame, F_PAGE), Atomics.load(table, frame) & FRAME_CLOSED);
+                        mapTo(frame, get(frame, F_PAGE),
+                            Atomics.load(table, frame) & FRAME_CLOSED);
                         put(frame, F_GEN, get(frame, F_GEN) + 1);
-                        setState(frame, RESIDENT);
+                        leaveEvicting(frame, RESIDENT);
                         count1('cancelled');
                     }
                     else if ((state & KIND) !== RESIDENT)
@@ -795,11 +831,20 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                         dropped.push(nameOf(frame, generation));
                     }
                     // WRITING: its writer gives the page back and drops what it wrote.
-                    setState(frame, FREE);
+                    if (kind === EVICTING)
+                    {
+                        leaveEvicting(frame, FREE);
+                    }
+                    else
+                    {
+                        setState(frame, FREE);
+                    }
                     count1('freed');
                 }
                 return true;
             });
+            // Given back now where no thread is inside a section.
+            settle();
             for (const name of dropped)
             {
                 if (pageFile === null)
@@ -850,7 +895,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 {
                     mapTo(frame, get(frame, F_PAGE), entry & FRAME_CLOSED);
                     put(frame, F_GEN, get(frame, F_GEN) + 1);
-                    setState(frame, RESIDENT);
+                    leaveEvicting(frame, RESIDENT);
                     count1('cancelled');
                     return 'ok';
                 }
@@ -1006,8 +1051,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 }
                 return evicted;
             });
-            writeWhenQuiet();
-            quiet.settle();
+            settle();
             return started;
         },
 
@@ -1053,15 +1097,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          */
         evictCold(limit){
             const begun = evictCold(limit);
-            quiet.settle();
+            settle();
             return begun;
         },
 
         /**
-         * Runs this thread's work that waited for quiet (evictions written out, pages
-         * given back): how much still waits.
+         * Does the work that waited for quiet and may be done now, whichever thread
+         * asked for it: pages given back, and frames written out where this thread
+         * has a page file. How much of it still waits, every thread's.
          */
-        settle: ()=>quiet.settle(),
+        settle,
 
         /**
          * Runs `work` under the frames' lock: a caller that maps a frame itself

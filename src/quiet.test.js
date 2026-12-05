@@ -5,8 +5,8 @@
  */
 
 /**
- * Work that waits for every thread inside a section to leave it, the epochs in
- * shared memory.
+ * Tickets that pass once no thread inside a section entered before them, the
+ * threads' words in shared memory, asked by any thread.
  */
 
 import assert from 'node:assert/strict';
@@ -18,57 +18,55 @@ const quietOf = (slots = 4)=>{
     return { memory, quiet: openQuiet({ memory, at: 8, slots }) };
 };
 
-test('work waits for the threads inside a section when it was asked for, and no longer', ()=>{
+test('a ticket passes once the threads inside a section when it was taken have left', ()=>{
     const { memory, quiet } = quietOf();
     const other = openQuiet({ memory, at: 8, slots: 4 });
     const a = quiet.join();
     const b = other.join();
     assert.deepEqual([a, b], [0, 1]);
-    /** @type {string[]} */
-    const done = [];
-    quiet.after(()=>done.push('none inside'));
-    assert.deepEqual(done, ['none inside'], 'at once');
+    assert.equal(quiet.passed(quiet.ticket()), true, 'none inside: passed at once');
     other.enter(b);
-    quiet.after(()=>done.push('after b'));
-    assert.equal(quiet.settle(), 1, 'b still inside');
+    const ticket = quiet.ticket();
+    assert.equal(quiet.passed(ticket), false, 'b inside since before');
+    assert.equal(other.passed(ticket), false, 'the same for any thread');
     other.leave(b);
     other.enter(b);
-    // b is inside again, in a section begun after the work was asked for.
-    assert.equal(quiet.settle(), 0);
-    assert.deepEqual(done, ['none inside', 'after b']);
-    quiet.after(()=>done.push('after part'));
+    // b is inside again, in a section begun after the ticket.
+    assert.equal(quiet.passed(ticket), true);
+    const later = quiet.ticket();
+    assert.equal(quiet.passed(later), false);
     other.part(b);
-    assert.equal(quiet.settle(), 0, 'a thread gone holds nothing');
-    assert.equal(done.length, 3);
+    assert.equal(quiet.passed(later), true, 'a thread gone holds nothing');
 });
 
-test('the asking thread inside its own section holds its work back too', ()=>{
+test('the thread that takes a ticket inside its own section holds it back too', ()=>{
     const { quiet } = quietOf(1);
     const slot = quiet.join();
     quiet.enter(slot);
-    let ran = false;
-    quiet.after(()=>{
-        ran = true;
-    });
-    assert.equal(quiet.settle(), 1);
+    const ticket = quiet.ticket();
+    assert.equal(quiet.passed(ticket), false);
     quiet.leave(slot);
-    assert.equal(quiet.settle(), 0);
-    assert.equal(ran, true);
+    assert.equal(quiet.passed(ticket), true);
     assert.equal(quiet.join(), -1, 'every slot taken');
 });
 
-test('a section entered twice, left unentered, or of a thread not joined throws', ()=>{
-    const { memory, quiet } = quietOf(2);
-    const slot = quiet.join();
-    quiet.enter(slot);
-    assert.throws(()=>quiet.enter(slot), /entered twice/);
-    quiet.leave(slot);
-    assert.throws(()=>quiet.leave(slot), /not in/);
-    assert.throws(()=>quiet.enter(1), /not joined/);
-    assert.throws(()=>openQuiet({ memory, at: 8, slots: 3 }), /of 2 threads/);
-    // An epoch that wraps past 2^32 is never read as a free slot.
-    new Int32Array(memory, 8)[1 + slot] = -2;
-    quiet.enter(slot);
-    quiet.leave(slot);
-    assert.equal(new Int32Array(memory, 8)[1 + slot], 2);
-});
+test('a section entered twice, left unentered, or of a thread not joined throws; eras wrap',
+    ()=>{
+        const { memory, quiet } = quietOf(2);
+        const slot = quiet.join();
+        quiet.enter(slot);
+        assert.throws(()=>quiet.enter(slot), /entered twice/);
+        quiet.leave(slot);
+        assert.throws(()=>quiet.leave(slot), /not in/);
+        assert.throws(()=>quiet.enter(1), /not joined/);
+        assert.throws(()=>openQuiet({ memory, at: 8, slots: 3 }), /of 2 threads/);
+        // The era at its last value: the next ticket wraps to 1 and still compares after.
+        new Int32Array(memory, 8)[0] = 0x3fffffff;
+        quiet.enter(slot);
+        const ticket = quiet.ticket();
+        assert.equal(ticket, 1);
+        assert.equal(quiet.passed(ticket), false, 'entered at the last era: before the wrap');
+        quiet.leave(slot);
+        quiet.enter(slot);
+        assert.equal(quiet.passed(ticket), true);
+    });

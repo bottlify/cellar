@@ -24,7 +24,7 @@ export const layoutOf = (/** @type {number} */ frames, /** @type {number} */ ram
     const quietAt = Math.ceil(pagesAccountBytes(ram) / 64) * 64;
     const tableAt = quietAt + Math.ceil(quietBytes(SLOTS) / 64) * 64;
     const stateAt = tableAt + frames * 4;
-    if (stateAt + framesBytes(frames) > FRAME_BYTES)
+    if (stateAt + framesBytes(frames, ram) > FRAME_BYTES)
     {
         throw new RangeError('frames fixture: the first page does not hold the space');
     }
@@ -45,12 +45,12 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  *
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
- * @param {{ debug?: boolean, accountPages?: number }} [options]
+ * @param {{ debug?: boolean }} [options]
  */
 export function openSpace(memory, frames, ram, pageFile, options = {}){
     const { quietAt, tableAt, stateAt } = layoutOf(frames, ram);
     const pages = openPages({ memory, at: 0, first: FIRST_PAGE,
-        count: options.accountPages ?? ram });
+        count: ram });
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
     const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME, pages, quiet,

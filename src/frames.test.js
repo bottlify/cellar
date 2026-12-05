@@ -132,7 +132,7 @@ test('an access to a frame whose eviction waits for quiet takes it back, nothing
         s.quiet.leave(executor);
         s.space.settle();
         const figures = s.space.figures();
-        assert.deepEqual([figures.cancelled, figures.stale, figures.pagesOut], [1, 1, 0]);
+        assert.deepEqual([figures.cancelled, figures.pagesOut], [1, 0]);
         assert.equal(s.onDisk(), 0);
     });
 
@@ -285,7 +285,7 @@ test('the frames and a keeper on the same pages: one account, the pages the figu
         const frames = 8;
         const ram = 64;
         const memory = memoryFor(frames, ram);
-        const { pages, quiet, table } = openSpace(memory, frames, ram, null);
+        const { pages, table } = openSpace(memory, frames, ram, null);
         const keeper = await openKeeper({ budget: 2 << 20, segmentBytes: 1 << 16,
             disk: memoryDisk(), memory: pageArena(memory, pages) });
         await keeper.ready();
@@ -293,10 +293,43 @@ test('the frames and a keeper on the same pages: one account, the pages the figu
         closeTable(table);
         assert.equal(space.map(0, 4 * F), 'ok');
         space.evictNow(0, 2 * F);
-        quiet.settle();
+        space.settle();
         const figures = space.figures();
         const keeperPages = (keeper.figures().segmentBytes + keeper.figures().indexBytes) / F;
         assert.equal(ram - pages.free(), figures.resident + keeperPages);
         assert.equal(keeper.under('frames/').bodies, figures.onDisk);
         assert.equal(memory.buffer.byteLength <= (FIRST_PAGE + ram) * F, true);
     });
+
+test('a page given back by a thread that never settles again is given by the next that does;'
+    + ' an eviction it began is written out by another', async()=>{
+    const memory = memoryFor(4, 2);
+    const a = openSpace(memory, 4, 2, null);
+    closeTable(a.table);
+    const b = openSpace(memory, 4, 2, null);
+    const x = openSpace(memory, 4, 2, null).quiet;
+    assert.equal(a.space.map(0, 2 * F), 'ok');
+    const slot = x.join();
+    x.enter(slot);
+    assert.equal(a.space.unmap(0, F), true, 'frame 0 unmapped while a thread is inside');
+    x.leave(slot);
+    // Thread a is gone (a worker ended) and never settles again.
+    const answers = new Set();
+    for (let i = 0; i < 1000; i++)
+    {
+        answers.add(b.space.map(2 * F, F));
+    }
+    assert.deepEqual([...answers], ['ok'], `b's map answered ${[...answers]}`);
+    // An eviction begun by a thread that then ends: written out by another's settle.
+    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16,
+        disk: memoryDisk() });
+    await keeper.ready();
+    const gone = openSpace(memory, 4, 2, keeperFile(keeper));
+    const other = openSpace(memory, 4, 2, keeperFile(keeper));
+    x.enter(slot);
+    assert.equal(gone.space.evictNow(F, F), 1);
+    x.leave(slot);
+    assert.equal(other.space.settle(), 0, 'nothing left waiting');
+    assert.equal(other.space.figures().onDisk, 1);
+    assert.equal(b.space.settle(), 0);
+});
