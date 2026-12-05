@@ -245,6 +245,30 @@ test('through the remote keeper a page is a range of the memory both sides share
     }
 });
 
+test('through the remote keeper the pages may be a memory that grows: a page past its first'
+    + ' length is put out and read back', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    const pages = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const served = serveKeeperChannel(memory, answerKeeper({ keeper, pages }));
+    const client = openKeeperClient(openClient(memory));
+    try
+    {
+        pages.grow(2);
+        new Uint8Array(pages.buffer).set(bodyOf(4 * KIB, 5), 128 * KIB);
+        assert.equal(await client.evictLater('page/far', 128 * KIB, 4 * KIB), true);
+        assert.equal(await client.restoreLater('page/far', 160 * KIB, 4 * KIB), true);
+        assert.deepEqual(new Uint8Array(pages.buffer, 160 * KIB, 4 * KIB),
+            Uint8Array.from(bodyOf(4 * KIB, 5)));
+        await assert.rejects(client.evictLater('page/2', 190 * KIB, 4 * KIB), /not in the pages/);
+    }
+    finally
+    {
+        served.close();
+        await served.ended;
+    }
+});
+
 test('a remote keeper given no pages refuses a page as a failure', async()=>{
     const { keeper } = await cacheOf({ disk: memoryDisk() });
     const memory = createChannel({ slots: 4, slotBytes: 512 });

@@ -12,6 +12,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **The owner says what a body is for.** `coolNow(name)` sends a body to the disk now (or away, where it can be made again), not after `coldAfterMs`, and says no where it is read or written. `keep(name)` and `keepLater(name)` bring a cold body back and keep it hot until `unkeep(name)`, for a body read many times in a row; a pin never let go of shows in the figures. Both work through the remote keeper too (op 9, cool).
 
+- **A remote keeper's pages may grow.** `answerKeeper({ pages })` takes the `WebAssembly.Memory` itself as well as a view of it, and reads it as long as it is now: a page placed after the memory grew is put out and read back where before it was refused as outside the pages.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

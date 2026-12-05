@@ -123,9 +123,9 @@ const lyingOf = view=>{
  *     release: (prefix: string, held: number) => { bodies: number, bytes: number,
  *     waiting: number } | null }}
  *     [owners]
- * @property {Uint8Array} [pages]  the memory both sides share whose pages are put out
- *     and read back (`evict`, `restore`), a request naming a range of it; none: such a
- *     request is a failure
+ * @property {Uint8Array | WebAssembly.Memory} [pages]  the memory both sides share whose
+ *     pages are put out and read back (`evict`, `restore`), a request naming a range of it:
+ *     a view, or a memory, read as long as it is now; none: such a request is a failure
  */
 
 /**
@@ -159,6 +159,15 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
     };
     /** Where the keeper answers a reserve. */
     const place = new Int32Array(PLACE_WORDS);
+    /** The pages as long as they are now: a memory that grew is viewed again. */
+    let pagesNow = pages instanceof Uint8Array ? pages : null;
+    const pagesView = ()=>{
+        if (pages instanceof WebAssembly.Memory && pagesNow?.buffer !== pages.buffer)
+        {
+            pagesNow = new Uint8Array(pages.buffer);
+        }
+        return pagesNow;
+    };
     return (request, length, answer, answerRoom)=>{
         out = answer;
         room = answerRoom;
@@ -214,16 +223,17 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 const at = a >>> 0;
                 const bytes = b >>> 0;
-                if (!pages || !keeper.evict || !keeper.restore)
+                const shared = pagesView();
+                if (!shared || !keeper.evict || !keeper.restore)
                 {
                     return sayText(FAILED, 'remote keeper: no pages are shared here');
                 }
-                if (bytes === 0 || at + bytes > pages.length)
+                if (bytes === 0 || at + bytes > shared.length)
                 {
                     return sayText(MALFORMED,
                         `remote keeper: ${bytes} bytes at ${at} are not in the pages shared`);
                 }
-                const view = pages.subarray(at, at + bytes);
+                const view = shared.subarray(at, at + bytes);
                 return say((op === EVICT ? keeper.evict(name, view, c) : keeper.restore(name, view))
                     ? OK : NONE);
             }
