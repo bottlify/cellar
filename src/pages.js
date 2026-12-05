@@ -162,8 +162,6 @@ export function openPages({ memory, at, first = 0, count }){
             clearBit(index);
         }
     };
-    /** @param {Int32Array} set @param {number} index */
-    const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
     /**
      * Takes page `index` (from `first`) where it is free, this opening its taker, in
      * its word's one step: whether it was. Its bit set after; where the page was
@@ -301,29 +299,51 @@ export function openPages({ memory, at, first = 0, count }){
             }
             return claimRun(start, length) || null;
         },
-        // ponytail: a scan from the bottom per run; a free-run index if a profile asks for one.
         takeRun(length){
             if (!(Number.isInteger(length) && length > 0))
             {
                 throw new RangeError(`pages: a run of ${length}`);
             }
-            for (let start = 0; start + length <= count; start++)
+            // The lowest run the hints say free, a hint word read once for the 32
+            // pages it holds: a word all free or all taken is passed whole.
+            // `[start, index)` is free so far.
+            let start = 0;
+            let index = 0;
+            while (start + length <= count)
             {
-                let free = 0;
-                while (free < length && !isSet(used, start + free))
+                if (index - start >= length)
                 {
-                    free++;
-                }
-                if (free < length)
-                {
-                    // Past the page taken: no run from below it reaches over it.
-                    start += free;
+                    const run = claimRun(start, length);
+                    if (run !== null)
+                    {
+                        return run || null;
+                    }
+                    // Taken meanwhile: its hint is mended, look again from the next.
+                    start++;
+                    index = start;
                     continue;
                 }
-                const run = claimRun(start, length);
-                if (run !== null)
+                const word = index >>> 5;
+                const value = Atomics.load(used, word);
+                const end = Math.min(count, (word + 1) << 5);
+                if (value === 0)
                 {
-                    return run || null;
+                    index = Math.min(end, start + length);
+                }
+                else if (value === -1)
+                {
+                    index = end;
+                    start = end;
+                }
+                else
+                {
+                    for (; index < end && index - start < length; index++)
+                    {
+                        if ((value & (1 << (index & 31))) !== 0)
+                        {
+                            start = index + 1;
+                        }
+                    }
                 }
             }
             return null;

@@ -41,6 +41,55 @@ test('pages from the bottom, single or in runs; the memory grows to the highest 
 });
 
 // A run that goes on where another ends: a machine's range grown keeps its pages one run.
+test('a run is the lowest free one, across the hint words and past whole words taken', ()=>{
+    const count = 200;
+    const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+        shared: true });
+    const pages = openPages({ memory, at: 0, first: 1, count });
+    let seed = 7;
+    const random = ()=>(seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
+    while (pages.take() !== null)
+    {
+        // all taken
+    }
+    // Pages 0-63 stay taken (two whole words), the rest freed at random.
+    for (let page = 1 + 64; page <= count; page++)
+    {
+        if (random() < 0.6)
+        {
+            pages.give(page);
+        }
+    }
+    for (let k = 0; k < 400; k++)
+    {
+        const length = 1 + Math.floor(random() * 6);
+        let lowest = -1;
+        for (let page = 1; page + length <= count + 1 && lowest < 0; page++)
+        {
+            let free = 0;
+            while (free < length && !pages.taken(page + free))
+            {
+                free++;
+            }
+            lowest = free === length ? page : -1;
+        }
+        const run = pages.takeRun(length);
+        assert.equal(run?.page ?? -1, lowest, `a run of ${length}, step ${k}`);
+        if (run !== null && random() < 0.5)
+        {
+            for (let page = run.page; page < run.page + length; page++)
+            {
+                pages.give(page);
+            }
+        }
+        const given = 65 + Math.floor(random() * (count - 64));
+        if (pages.taken(given))
+        {
+            pages.give(given);
+        }
+    }
+});
+
 test('a run taken where it is asked for, when every page of it is free', ()=>{
     const memory = memoryOf(64);
     const pages = openPages({ memory, at: 0, first: 1, count: 64 });
