@@ -76,6 +76,10 @@ export function openQuiet({ memory, at, slots }){
         return HEAD_WORDS + slot;
     };
     return {
+        /** Where its words lie: the memory it was opened over, their byte and their length. */
+        memory,
+        at,
+        bytes: quietBytes(slots),
         /** A slot for this thread, outside: -1 where every one is taken. */
         join(){
             for (let slot = 0; slot < slots; slot++)

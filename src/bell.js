@@ -163,6 +163,26 @@ export const checkBound = (owner, name, limit)=>{
 };
 
 /**
+ * `value`, where it is an integer from `least` to `most`; a RangeError naming
+ * `owner` and `what` where it is not. The one rule for every position, length
+ * and sequence a public method takes: a fraction is never truncated into
+ * another place. A call of `Number.isInteger` and two comparisons.
+ *
+ * @param {string} owner @param {string} what @param {unknown} value
+ * @param {number} [least] @param {number} [most]
+ * @returns {number}
+ */
+export const whole = (owner, what, value, least = 0, most = Number.MAX_SAFE_INTEGER)=>{
+    if (!(Number.isInteger(value) && /** @type {number} */ (value) >= least
+        && /** @type {number} */ (value) <= most))
+    {
+        throw new RangeError(`${owner}: ${what} ${String(value)}, not an integer from ${least}`
+            + ` to ${most}`);
+    }
+    return /** @type {number} */ (value);
+};
+
+/**
  * Calls `fire` on the event loop once `deadline` passes, a finite one: a
  * watch whose `clear()` ends it. A timer past 2^31-1 ms fires at once, so a
  * longer wait is armed in steps of that.

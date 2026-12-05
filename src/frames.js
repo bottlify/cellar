@@ -37,7 +37,7 @@
  * outlived a free, a remap or a cancel do nothing.
  */
 
-import { deadlineOf, mayWait, sharedOnly, waitFor, wake } from './bell.js';
+import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, deltaOf,
     isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
@@ -148,21 +148,33 @@ export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS
 
 /**
  * Refuses, before anything is written, frames whose parts would write over
- * each other: the pages' account not of this memory, or the frames' state
- * `[at, at + bytes)` over the table, the pages' account or the pages handed
- * out. A host's mistake here would otherwise corrupt another part's bytes in
- * silence; checked once, at open.
+ * each other: the pages' account or quiet's words not of this memory, or the
+ * frames' state `[at, at + bytes)` over the table, the pages' account, quiet's
+ * words or the pages handed out. A host's mistake here would otherwise
+ * corrupt another part's bytes in silence; checked once, at open.
  *
  * @param {WebAssembly.Memory} memory @param {ArrayBufferView} table
  * @param {number} at @param {number} bytes @param {import('./pages.js').Pages} pages
+ * @param {import('./quiet.js').Quiet} quiet
  */
-const apart = (memory, table, at, bytes, pages)=>{
+const apart = (memory, table, at, bytes, pages, quiet)=>{
     if (pages.memory !== memory)
     {
         throw new RangeError('frames: the pages\' account is not in the memory');
     }
+    // Quiet's words over the memory, or over its buffer: that one, or one it
+    // had before it grew, whose words read the same.
+    if (quiet.memory !== memory && quiet.memory !== memory.buffer
+        && (!(quiet.memory instanceof SharedArrayBuffer)
+            || quiet.at + quiet.bytes > memory.buffer.byteLength
+            || Atomics.load(new Int32Array(quiet.memory, quiet.at, 2), 1)
+                !== Atomics.load(new Int32Array(memory.buffer, quiet.at, 2), 1)))
+    {
+        throw new RangeError('frames: quiet\'s words are not in the memory');
+    }
     /** @type {[string, number, number][]} */
     const parts = [['the pages\' account', pages.at, pagesAccountBytes(pages.count)],
+        ['quiet\'s words', quiet.at, quiet.bytes],
         ['the table', table.byteOffset, table.byteLength],
         ['the pages', pages.first * PAGE_BYTES, pages.count * PAGE_BYTES]];
     for (const [name, from, length] of parts)
@@ -210,7 +222,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         throw new RangeError(`frames: ${count} frames, their state at ${at}, base ${base},`
             + ` the null frame at ${nullFrame}`);
     }
-    apart(memory, table, at, framesBytes(count, ram), pages);
+    apart(memory, table, at, framesBytes(count, ram), pages, quiet);
     const words = new Int32Array(memory.buffer, at, framesBytes(count, ram) / 4);
     const said = Atomics.compareExchange(words, H_COUNT, 0, count);
     if (said !== 0 && said !== count)
@@ -358,8 +370,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     let rangeCount = 0;
     /** @param {number} from @param {number} length */
     const rangeOf = (from, length)=>{
-        if (!(Number.isInteger(from) && Number.isInteger(length) && length > 0 && from >= 0
-            && from + length <= count * FRAME_BYTES))
+        whole('frames', 'an address', from);
+        whole('frames', 'a length', length, 1);
+        if (from + length > count * FRAME_BYTES)
         {
             throw new RangeError(`frames: ${length} bytes at ${from} in a space of ${count}`
                 + ' frames');

@@ -35,7 +35,7 @@
  * back, and the hints and counts are made again from the words.
  */
 
-import { sharedOnly } from './bell.js';
+import { sharedOnly, whole } from './bell.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
@@ -291,9 +291,9 @@ export function openPages({ memory, at, first = 0, count }){
             return null;
         },
         takeAt(page, length){
-            const start = page - first;
-            if (!(Number.isInteger(start) && Number.isInteger(length) && length > 0
-                && start >= 0 && start + length <= count))
+            const start = whole('pages', 'a page', page) - first;
+            whole('pages', 'a run of', length, 1);
+            if (!(start >= 0 && start + length <= count))
             {
                 return null;
             }
@@ -349,7 +349,7 @@ export function openPages({ memory, at, first = 0, count }){
             return null;
         },
         give(page){
-            const index = page - first;
+            const index = whole('pages', 'a page', page) - first;
             const was = index >= 0 && index < count ? Atomics.exchange(takers, index, 0) : 0;
             if (was === 0)
             {
@@ -362,6 +362,8 @@ export function openPages({ memory, at, first = 0, count }){
             clearBit(index);
         },
         placed(page, length = 1){
+            whole('pages', 'a page', page);
+            whole('pages', 'a run of', length, 1);
             for (let index = page - first; index < page - first + length; index++)
             {
                 if (!(index >= 0 && index < count)

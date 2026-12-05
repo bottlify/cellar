@@ -658,6 +658,9 @@ test('frames whose table, state and pages are not apart in one memory are refuse
             quiet, ...change });
         assert.throws(open({ at: tableAt + 16 }), /the frames' state overlaps the table/);
         assert.throws(open({ at: 8 }), /the frames' state overlaps the pages' account/);
+        assert.throws(open({ at: quietAt }), /the frames' state overlaps quiet's words/);
+        assert.throws(open({ quiet: openQuiet({ memory: memoryFor(8, 4), at: quietAt,
+            slots: 8 }) }), /quiet's words are not in the memory/);
         memory.grow(1);
         assert.throws(open({ at: FIRST_PAGE * F - 64 }), /the frames' state overlaps the pages/);
         const other = memoryFor(8, 4);

@@ -115,7 +115,10 @@
  *    not stamp it - to the same index said lost, in one compareExchange: a
  *    writer that ended before its mark, or after its stamp (its word not yet
  *    cleared, or its clear not yet seen), left the slot under another stamp,
- *    and nothing is undone. A slot said lost is lost to
+ *    and nothing is undone. The stamp's index has 30 bits: a `gone` said more
+ *    than 2^30 records after the writer ended could find a live writer's
+ *    stamp of the same 30 bits, so a host says a writer gone when its thread
+ *    ends, not later. A slot said lost is lost to
  *    readers at once (`lost`), and the next lap's writer takes it as from a
  *    record done. `gone` is for a thread that ended only: one still running
  *    would write on into a slot taken again.
@@ -128,6 +131,8 @@
  * `ArrayBuffer` (`shared: false`) they are on the writer's, and nothing else
  * changes.
  */
+
+import { whole } from './bell.js';
 
 /** Control words. */
 const VERSION = 0;
@@ -470,7 +475,8 @@ class Sides {
      */
     read(sequence, take){
         const depth = this.#depth;
-        const length = this[COPY_OUT](sequence >>> 0, depth);
+        const length = this[COPY_OUT](whole('journal', 'a sequence', sequence, 0, 0xffffffff),
+            depth);
         if (length < 0)
         {
             return undefined;
@@ -662,6 +668,7 @@ class OneWriter extends Sides {
      * @param {number} sequence
      */
     lost(sequence){
+        whole('journal', 'a sequence', sequence, 0, 0xffffffff);
         return ((this.oldest() - sequence) | 0) > 0;
     }
 
@@ -959,6 +966,7 @@ class SlotJournal extends Sides {
      * @param {number} sequence
      */
     lost(sequence){
+        whole('journal', 'a sequence', sequence, 0, 0xffffffff);
         const index = (sequence - this.#firstSequence) >>> 0;
         const stamp = this.#base + (index & this.#mask) * this.#stride;
         return Atomics.load(this.#words, stamp) === (doneStamp(index) | LOST)

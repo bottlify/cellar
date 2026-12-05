@@ -37,7 +37,7 @@
  * reader is rung to find it closed, after it has read what was written before.
  */
 
-import { createDoorbell, createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync,
+import { createDoorbell, createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync, whole,
     wake } from './bell.js';
 import { bytesOf } from './bytes.js';
 
@@ -346,10 +346,7 @@ export function openRing(memory){
             {
                 throw new Error('ring: reserved again before the last reservation was committed');
             }
-            if (!Number.isInteger(length) || length < 0)
-            {
-                throw new RangeError(`ring: a record of ${length} bytes`);
-            }
+            whole('ring', 'a record of bytes', length);
             if (length > maxRecord)
             {
                 throw new RangeError(
@@ -388,10 +385,7 @@ export function openRing(memory){
             {
                 throw new Error('ring: commit with nothing reserved');
             }
-            if (!Number.isInteger(length) || length < 0 || length > reserved)
-            {
-                throw new RangeError(`ring: a commit of ${length} bytes, ${reserved} reserved`);
-            }
+            whole('ring', 'a commit of reserved bytes', length, 0, reserved);
             reserved = -1;
             if (Atomics.load(control, CLOSED) !== 0)
             {
@@ -628,8 +622,8 @@ export function openByteRing(memory){
     let reserved = -1;
     /** Bytes there to read now, from the reader's side. */
     const available = ()=>(load(WRITTEN) - load(READ)) >>> 0;
-    /** Bytes free to write now, from the writer's side. */
-    const free = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0);
+    /** Bytes free to write now, from the writer's side: less what it holds reserved. */
+    const free = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0) - Math.max(reserved, 0);
     /**
      * The buffer seen as elements of one type, made the first time a type is
      * asked for and kept: a copy in a reader's or writer's own element type
@@ -746,10 +740,7 @@ export function openByteRing(memory){
             {
                 throw new Error('ring: reserved again before the last reservation was committed');
             }
-            if (!Number.isInteger(length) || length < 0 || length > capacity)
-            {
-                throw new RangeError(`ring: ${length} bytes in a ring of ${capacity}`);
-            }
+            whole('ring', 'a reservation of bytes', length, 0, capacity);
             if (length > free())
             {
                 return -1;
@@ -769,10 +760,7 @@ export function openByteRing(memory){
             {
                 throw new Error('ring: commit with nothing reserved');
             }
-            if (!Number.isInteger(length) || length < 0 || length > reserved)
-            {
-                throw new RangeError(`ring: a commit of ${length} bytes, ${reserved} reserved`);
-            }
+            whole('ring', 'a commit of reserved bytes', length, 0, reserved);
             reserved = -1;
             if (Atomics.load(control, CLOSED) !== 0)
             {
@@ -859,7 +847,9 @@ export function openByteRing(memory){
          * @param {number} at @param {number} length
          */
         peek(at, length){
-            if (!(at >= 0 && length >= 0) || at + length > available())
+            whole('ring', 'an offset', at);
+            whole('ring', 'a length', length);
+            if (at + length > available())
             {
                 return -1;
             }
@@ -923,10 +913,7 @@ export function openByteRing(memory){
          * @param {number} length
          */
         consume(length){
-            if (!(Number.isInteger(length) && length >= 0 && length <= available()))
-            {
-                throw new RangeError(`ring: ${length} bytes consumed, ${available()} there`);
-            }
+            whole('ring', 'bytes consumed of those there', length, 0, available());
             freed(load(READ) + length);
         },
 

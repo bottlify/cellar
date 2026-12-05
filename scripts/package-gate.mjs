@@ -15,7 +15,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
 // The npm that runs this gate (`npm run test:package`): where npm itself
@@ -100,8 +100,10 @@ try
     for (const one of modules)
     {
         // A module, not an entry: reached by its path in the package.
+        // As a file URL: `import` takes a bare name or a URL, and a Windows
+        // path (`C:\...`) reads as a URL of the scheme `c:`.
         execFileSync(process.execPath, [join(work, 'quiet-import.mjs'),
-            join(work, 'node_modules', one)], { cwd: work, stdio: 'inherit' });
+            pathToFileURL(join(work, 'node_modules', one)).href], { cwd: work, stdio: 'inherit' });
     }
     console.log(`package: both entries and ${modules.length} modules imported with no effect`);
     writeFileSync(join(work, 'check.ts'), `

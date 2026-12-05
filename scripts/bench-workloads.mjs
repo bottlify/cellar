@@ -17,9 +17,11 @@
  */
 
 import { Worker } from 'node:worker_threads';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const root = pathToFileURL(`${process.argv[2] ?? new URL('..', import.meta.url).pathname}/`).href;
+// A path made a file URL: a URL's pathname is no path on Windows (`/C:/...`).
+const root = pathToFileURL(`${process.argv[2]
+    ?? fileURLToPath(new URL('..', import.meta.url))}/`).href;
 const only = new Set(process.argv.slice(3));
 const lib = await import(`${root}src/index.js`);
 const RUNS = 5;
