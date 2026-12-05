@@ -22,20 +22,37 @@
  * last, and the taker zeroes it where that matters. A memory just made is zero,
  * so a new account needs no writing; one reused is zeroed by whoever reuses it
  * (`pagesAccountBytes` says how much).
+ *
+ * A thread can end at any point - a worker terminated - so nothing it holds is
+ * left nobody's: each opening has an id, the grow lock holds its taker's id,
+ * and a page taken holds its taker's id until the taker says it placed it
+ * somewhere of its own (`placed`). Whoever owns a thread that ended says it gone
+ * (`gone(id)`): the lock it held is broken (a grow is one call, so nothing is
+ * left half done) and the pages it took and had not placed are given back.
  */
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
-/** The account's words before its bit sets: the lock its growing is taken under, and its count. */
-const HEAD_WORDS = 2;
+/**
+ * The account's words before its bit sets and its takers: the lock its growing is
+ * taken under (its taker's id), its count, the openings made, the locks broken and
+ * the pages given back for takers gone.
+ */
+const H_LOCK = 0;
+const H_COUNT = 1;
+const H_OPENED = 2;
+const H_BROKEN = 3;
+const H_RECLAIMED = 4;
+const HEAD_WORDS = 5;
 
 /**
- * The bytes the account of `count` pages takes: its head and two bit sets of whole words.
+ * The bytes the account of `count` pages takes: its head, two bit sets of whole
+ * words, and a word a page for its taker until it is placed.
  *
  * @param {number} count
  */
-export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32)) * 4;
+export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) + count) * 4;
 
 /**
  * @typedef {Object} Pages
@@ -48,8 +65,17 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32))
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
  * @property {(page: number) => void} give  a page taken, back; throws for one not taken
+ * @property {(page: number, length?: number) => void} placed  the `length` pages from
+ *     `page`, taken by this opening, placed where its owner keeps them: no longer given
+ *     back if this opening is said gone; throws for one this opening did not take
+ * @property {(id: number) => number} gone  another opening's thread ended: the grow lock
+ *     it held broken and the pages it took and had not placed given back (how many)
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free
+ * @property {() => { lockedBy: number, locksBroken: number, reclaimed: number,
+ *     unplaced: number }} figures  the grow lock's holder (0 for none), the locks broken
+ *     and pages given back for openings gone, and the pages taken and not placed now
+ * @property {number} id  this opening's id: what the host keeps to say it gone
  * @property {number} first  the first page handed out, a page number of the memory
  * @property {number} count  how many are handed out at most
  */
@@ -82,22 +108,37 @@ export function openPages({ memory, at, first = 0, count }){
     const head = new Int32Array(memory.buffer, at, HEAD_WORDS);
     // The account says how many pages it is of: one opened by another thread with
     // another count would read the bits of other pages.
-    const said = Atomics.compareExchange(head, 1, 0, count);
+    const said = Atomics.compareExchange(head, H_COUNT, 0, count);
     if (said !== 0 && said !== count)
     {
         throw new RangeError(`pages: the account at ${at} is of ${said} pages, not ${count}`);
     }
     const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
     const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
+    /** Each page's taker while it is taken and not placed; 0 otherwise. */
+    const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, count);
+    const id = Atomics.add(head, H_OPENED, 1) + 1;
     /** @param {Int32Array} set @param {number} index */
     const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
-    /** Takes page `index` (from `first`) where it is free: whether it was. @param {number} index */
+    /**
+     * Takes page `index` (from `first`) where it is free, this opening its taker:
+     * whether it was. The two stores one after the other, with no call or loop
+     * between them where a thread can be stopped.
+     *
+     * @param {number} index
+     */
     const claim = index=>{
         const bit = 1 << (index & 31);
-        return (Atomics.or(used, index >>> 5, bit) & bit) === 0;
+        if ((Atomics.or(used, index >>> 5, bit) & bit) !== 0)
+        {
+            return false;
+        }
+        Atomics.store(takers, index, id);
+        return true;
     };
     /** @param {number} index */
     const unclaim = index=>{
+        Atomics.store(takers, index, 0);
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
     };
     /** Marks `index` given once: whether it was before. @param {number} index */
@@ -117,8 +158,9 @@ export function openPages({ memory, at, first = 0, count }){
         {
             return true;
         }
-        // Held around one grow: a few microseconds.
-        while (Atomics.compareExchange(head, 0, 0, 1) !== 0)
+        // Held around one grow, by its taker's id: a taker gone holding it is broken
+        // free by `gone`.
+        while (Atomics.compareExchange(head, H_LOCK, 0, id) !== 0)
         {
             // Spun: the holder only grows the memory.
         }
@@ -136,7 +178,7 @@ export function openPages({ memory, at, first = 0, count }){
         }
         finally
         {
-            Atomics.store(head, 0, 0);
+            Atomics.store(head, H_LOCK, 0);
         }
     };
     /**
@@ -172,6 +214,7 @@ export function openPages({ memory, at, first = 0, count }){
         return claimed === length ? false : null;
     };
     return {
+        id,
         first,
         count,
         take(){
@@ -238,11 +281,56 @@ export function openPages({ memory, at, first = 0, count }){
         give(page){
             const index = page - first;
             const bit = 1 << (index & 31);
-            if (!(index >= 0 && index < count)
-                || (Atomics.and(used, index >>> 5, ~bit) & bit) === 0)
+            if (!(index >= 0 && index < count) || !isSet(used, index))
             {
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
             }
+            Atomics.store(takers, index, 0);
+            if ((Atomics.and(used, index >>> 5, ~bit) & bit) === 0)
+            {
+                throw new Error(`pages: 0x${page.toString(16)} is not taken`);
+            }
+        },
+        placed(page, length = 1){
+            for (let index = page - first; index < page - first + length; index++)
+            {
+                if (!(index >= 0 && index < count)
+                    || Atomics.compareExchange(takers, index, id, 0) !== id)
+                {
+                    throw new Error(`pages: 0x${(first + index).toString(16)} was not taken`
+                        + ` by opening ${id}, or was placed`);
+                }
+            }
+        },
+        gone(opening){
+            if (opening === id || !(Number.isInteger(opening) && opening > 0))
+            {
+                throw new RangeError(`pages: opening ${opening} is not another's`);
+            }
+            if (Atomics.compareExchange(head, H_LOCK, opening, 0) === opening)
+            {
+                Atomics.add(head, H_BROKEN, 1);
+            }
+            let reclaimed = 0;
+            for (let index = 0; index < count; index++)
+            {
+                if (Atomics.compareExchange(takers, index, opening, 0) === opening)
+                {
+                    Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+                    reclaimed++;
+                }
+            }
+            Atomics.add(head, H_RECLAIMED, reclaimed);
+            return reclaimed;
+        },
+        figures(){
+            let unplaced = 0;
+            for (let index = 0; index < count; index++)
+            {
+                unplaced += Atomics.load(takers, index) !== 0 ? 1 : 0;
+            }
+            return { lockedBy: Atomics.load(head, H_LOCK), locksBroken: Atomics.load(head,
+                H_BROKEN), reclaimed: Atomics.load(head, H_RECLAIMED), unplaced };
         },
         taken: page=>page >= first && page < first + count && isSet(used, page - first),
         free(){
@@ -307,6 +395,9 @@ export function pageArena(memory, pages){
                     bytesOf.fill(0, page * PAGE_BYTES, (page + 1) * PAGE_BYTES);
                 }
             }
+            // The keeper records the range as this answers, on the thread that took it:
+            // a thread gone there is the keeper gone, and its cache with it.
+            pages.placed(start, length);
             return start * PAGE_BYTES;
         },
         give(offset, bytes){

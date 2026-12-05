@@ -71,12 +71,12 @@ A thread blocked in `fault` while another reads the frame back still serves what
 
 ## A thread that ends
 
-A worker terminated in the middle of its work cannot say what it held, so whoever owns it says it for it, from its `exit` event, as `Keeper.writerGone` is said for a writer. The host keeps each worker's quiet slot and its opening's `frames.id`, and when it ends calls:
+A worker terminated in the middle of its work cannot say what it held, so whoever owns it says it for it, from its `exit` event, as `Keeper.writerGone` is said for a writer. The host keeps each worker's quiet slot and its opening's `frames.id` (its pages' opening's id, `Pages.id`), and when it ends calls:
 
 - `quiet.part(slot)` - a thread that ended inside its section held back every ticket taken since it entered: no page was given back and no frame written out, and making room answered `later` for ever. Parted, the tickets pass and the next `settle` of any thread does the work. Until then the figures name it: `figures().heldBy` lists the slots that hold back the oldest work waiting, and by how many eras.
-- `frames.gone(id)` - what the opening held: the frames' lock, where it died holding it (`lockedBy` names the holder; `locksBroken` counts it; the few words it was storing, one frame's, may be half stored), a frame it was writing out (mapped again from its page, whose bytes are whole) and a frame it was reading back (on the disk again, the page it read into given back); `recovered` counts the frames. Until then such a frame stays `writing` or `restoring` in the figures, and a thread that waits on it is answered `failed` after 30 s (`waitTimedOut`), the frame left as it is.
+- `frames.gone(id)` - what the opening held, its pages' opening's included (`Pages.gone`: the grow lock, pages taken and not yet a frame's, as a thread that ends inside a map or a restore leaves them): the frames' lock, where it died holding it (`lockedBy` names the holder; `locksBroken` counts it; the few words it was storing, one frame's, may be half stored), a frame it was writing out (mapped again from its page, whose bytes are whole) and a frame it was reading back (on the disk again, the page it read into given back); `recovered` counts the frames. Until then such a frame stays `writing` or `restoring` in the figures, and a thread that waits on it is answered `failed` after 30 s (`waitTimedOut`), the frame left as it is.
 
-Not recovered: a thread that ends between taking pages from the account and naming them its frame's (a few statements of a restore or a map) leaves those pages taken and nobody's - the account shows them taken, the frames' figures do not. The pages' own lock word, held around one `memory.grow`, is held for good by a thread that ends inside that call; every later grow of the memory spins on it.
+`figures().pages` says what the pages' account holds the same way: the grow lock's holder, the locks broken and pages given back for openings gone, and the pages taken and not placed now.
 
 ## Failures and what is not checked
 

@@ -253,3 +253,36 @@ for (const stall of /** @type {const} */ (['evict', 'restore']))
             }
         });
 }
+
+test('a thread ended between taking a page and placing it: the frames\' gone gives it back',
+    async()=>{
+        const s = await served(4, 4, 0);
+        try
+        {
+            const source = `
+                const { workerData, parentPort } = require('node:worker_threads');
+                import(workerData.fixture).then(({ openSpace })=>{
+                    const { pages, space } = openSpace(workerData.memory, 4, 4, null);
+                    // A map's window: the page taken, not yet its frame's.
+                    pages.take();
+                    parentPort.postMessage(space.id);
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+                });`;
+            const worker = new Worker(source, { eval: true, workerData: { memory: s.memory,
+                fixture: new URL('./frames.fixture.js', import.meta.url).href } });
+            const opening = /** @type {number} */ (await new Promise((resolve, reject)=>{
+                worker.once('message', resolve);
+                worker.once('error', reject);
+            }));
+            await worker.terminate();
+            assert.equal(s.pages.free(), 3);
+            assert.equal(s.space.figures().pages.unplaced, 1);
+            s.space.gone(opening);
+            assert.equal(s.pages.free(), 4, 'one call reaches the pages too');
+            assert.equal(s.space.figures().pages.reclaimed, 1);
+        }
+        finally
+        {
+            await s.close();
+        }
+    });

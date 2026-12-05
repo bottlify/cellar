@@ -66,10 +66,8 @@ const H_HAND = 4;
 const H_GIVING = 5;
 const H_PINNED = 6;
 const H_PINS = 7;
-/** Openings made: each opening's id (`Frames.id`), what the lock word holds while it holds it. */
-const H_OPENED = 8;
 /** The frames in each state, `K_AT + state`. */
-const K_AT = 9;
+const K_AT = 8;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
@@ -174,8 +172,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     }
     const PAGES_AT = HEAD_WORDS + count * FRAME_WORDS - pages.first * PAGE_WORDS;
     const canWait = mayWait();
-    /** This opening's id: what its lock holds and its busy frames say (`gone`). */
-    const id = Atomics.add(words, H_OPENED, 1) + 1;
+    /**
+     * This opening's id, its pages' opening's (`Pages.id`): what its lock holds, its
+     * busy frames say and its pages taken and not placed say, so one `gone` reaches
+     * them all.
+     */
+    const id = pages.id;
     /** @param {number} frame @param {number} word */
     const fw = (frame, word)=>HEAD_WORDS + frame * FRAME_WORDS + word;
     /** @param {number} page @param {number} word */
@@ -608,6 +610,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 put(first + k, F_PAGE, got[next].page);
                 put(first + k, F_TICKET, id);
                 own(got[next].page, first + k);
+                pages.placed(got[next].page);
             }
             next += generations[k] === -1 ? 0 : 1;
         }
@@ -880,6 +883,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     }
                     put(placed, F_PAGE, page);
                     own(page, placed);
+                    pages.placed(page);
                     put(placed, F_GEN, get(placed, F_GEN) + 1);
                     mapTo(placed, page, 0);
                     setState(placed, RESIDENT);
@@ -1210,11 +1214,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         /**
          * What opening `opening` (another thread's `id`) held, given back once its
          * thread ended - a worker terminated, its `exit` event - as `quiet.part` gives
-         * back its slot: the lock where it died holding it (`locksBroken`: the few
-         * words it was storing may be half stored), a frame it was writing out mapped
-         * again from its page, whose bytes are whole, and a frame it was reading back
-         * on the disk again, its page given back (`recovered`). Walks the RAM's
-         * pages. How many frames it recovered.
+         * back its slot: what its pages' opening held (`Pages.gone`: the grow lock, the
+         * pages it took and had not placed), the frames' lock where it died holding it
+         * (`locksBroken`: the few words it was storing may be half stored), a frame it
+         * was writing out mapped again from its page, whose bytes are whole, and a
+         * frame it was reading back on the disk again, its page given back
+         * (`recovered`). Walks the RAM's pages. How many frames it recovered.
          *
          * @param {number} opening
          */
@@ -1223,6 +1228,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 throw new RangeError(`frames: opening ${opening} is not another's`);
             }
+            pages.gone(opening);
             if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
             {
                 count1('locksBroken');
@@ -1279,7 +1285,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 restoring: inState(RESTORING), pinned: Atomics.load(words, H_PINNED),
                 pinsNow: Atomics.load(words, H_PINS), giving: Atomics.load(words, H_GIVING),
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
-                heldBy: heldBy() };
+                heldBy: heldBy(), pages: pages.figures() };
         },
     };
     return frames;

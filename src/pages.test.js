@@ -88,7 +88,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes(12), 16);
+    assert.equal(pagesAccountBytes(12), (5 + 2 + 12) * 4, 'head, two bit sets, a taker a page');
     openPages({ memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
         'opened again with another count');
@@ -215,3 +215,51 @@ test('a keeper on the pages counts every range it takes as the pages it holds', 
     assert.equal(counted(), held(), 'segments let go of');
     keeper.close();
 });
+
+test('a thread that ends holding pages it took and had not placed: gone gives them back', async()=>{
+    const count = 16;
+    const memory = memoryOf(count);
+    const pages = openPages({ memory, at: 0, first: 1, count });
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openPages })=>{
+            const pages = openPages({ memory: workerData.memory, at: 0, first: 1, count: 16 });
+            const one = pages.take();
+            const run = pages.takeRun(3);
+            pages.placed(run.page, 1);
+            parentPort.postMessage({ id: pages.id, one: one.page, run: run.page });
+            // Between the take and its placing, for good: a thread terminated there.
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { memory,
+        url: new URL('./pages.js', import.meta.url).href } });
+    const said = /** @type {{ id: number, one: number, run: number }} */ (
+        await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        }));
+    await worker.terminate();
+    assert.equal(pages.free(), count - 4);
+    assert.equal(pages.figures().unplaced, 3, 'the one, and two of the run not placed');
+    assert.equal(pages.gone(said.id), 3);
+    assert.equal(pages.free(), count - 1, 'the page it placed stays its owner\'s');
+    assert.equal(pages.taken(said.run), true);
+    assert.equal(pages.taken(said.one), false);
+    assert.deepEqual(pages.figures(), { lockedBy: 0, locksBroken: 0, reclaimed: 3,
+        unplaced: 0 });
+    assert.throws(()=>pages.gone(pages.id), /not another's/);
+    assert.throws(()=>pages.placed(said.run), /not taken by opening/);
+});
+
+test('a thread that ends holding the grow lock: gone breaks it, its holder named meanwhile',
+    ()=>{
+        const memory = memoryOf(8);
+        const pages = openPages({ memory, at: 0, first: 1, count: 8 });
+        const dead = openPages({ memory, at: 0, first: 1, count: 8 });
+        // What a thread terminated inside `memory.grow` leaves: the lock its id.
+        Atomics.store(new Int32Array(memory.buffer, 0, 1), 0, dead.id);
+        assert.equal(pages.figures().lockedBy, dead.id);
+        assert.equal(pages.gone(dead.id), 0);
+        assert.equal(pages.figures().locksBroken, 1);
+        assert.equal(pages.take()?.page, 1, 'a take that grows the memory goes on');
+    });

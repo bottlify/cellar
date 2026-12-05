@@ -20,7 +20,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **Nothing to run at import.** The package says `"sideEffects": false`, so a bundler drops the modules a program does not use; the package gate imports each entry and each module alone and fails where one changes a global or leaves something running.
 
-- **A thread that ends is said gone.** A worker terminated inside its section held back every page given back and every eviction for good. Whoever owns it now parts its quiet slot from its `exit` event (`quiet.part`), and calls `frames.gone(id)` to take back the frames' lock it held, a frame it was writing out and one it was reading back. Meanwhile `figures().heldBy` names the thread the waiting work is held by, and `lockedBy` the holder of the lock.
+- **A thread that ends is said gone.** A worker terminated inside its section held back every page given back and every eviction for good. Whoever owns it now parts its quiet slot from its `exit` event (`quiet.part`), and calls `frames.gone(id)` to take back the frames' lock it held, a frame it was writing out and one it was reading back. Meanwhile `figures().heldBy` names the thread the waiting work is held by, and `lockedBy` the holder of the lock. The pages' account does the same: its grow lock holds its taker's id and a page taken its taker's until placed (`placed`), so `pages.gone(id)` - which `frames.gone` calls - breaks a lock a thread ended holding and gives back the pages it took and never placed. The account takes a word a page more for it (`pagesAccountBytes`).
 
 ## 1.2.0 - 2026-12-01
 

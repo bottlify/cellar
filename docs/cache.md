@@ -164,6 +164,17 @@ grew are made again once it reaches past them. A page given before comes back ma
 bytes are the last holder's, and the taker zeroes it where that matters. A memory just made is
 zero, so a new account needs nothing written.
 
+A thread can end at any point (a worker terminated), so nothing it holds is left nobody's. Each
+opening of the account has an `id`; the grow lock holds its taker's id while it grows the memory,
+and a page taken holds its taker's id (a word a page of the account) until the taker says it
+placed it where it keeps it (`placed(page, length)`). Whoever owns a thread that ended says it
+gone from its `exit` event: `gone(id)` breaks the lock it held (a grow is one call, so nothing is
+left half done) and gives back the pages it took and had not placed. `figures()` says who holds
+the lock, how many locks were broken and pages given back, and how many pages are taken and not
+placed now. A taker that never calls `placed` loses nothing while it lives; it only keeps `gone`
+from telling its pages from those it took and lost. `pageArena` places each range as it hands it
+to the keeper.
+
 `pageArena(memory, pages)` is an arena whose ranges are runs of those pages: a keeper opened on it
 (`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in the pages a
 machine takes its RAM from, all under one account and in one memory. A range takes whole pages,
