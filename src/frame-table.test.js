@@ -11,7 +11,8 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { CHECK, CLOSED, ENTRY_BITS, FRAME_BYTES, OUT, SEAM, TRIMMED, deltaOf, isUnmapped,
+import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
+    FRAME_TRIMMED, deltaOf, isUnmapped,
     mapFrame, markFrameClosed, markSeams, placeOf } from './frame-table.js';
 
 const NULL = 15 * FRAME_BYTES;
@@ -31,14 +32,14 @@ test('a mapped frame is its delta alone; frames that follow one another have no 
     mapFrame(table, NULL, 2, 5 * FRAME_BYTES);
     mapFrame(table, NULL, 3, 6 * FRAME_BYTES);
     assert.equal(table[2] & 3, 0, 'frame 3 follows frame 2: no bit');
-    assert.equal(table[3] & 3, SEAM, 'frame 4 is not mapped: a seam');
-    assert.equal(table[1] & 3, CHECK | SEAM, 'unmapped');
+    assert.equal(table[3] & 3, FRAME_SEAM, 'frame 4 is not mapped: a seam');
+    assert.equal(table[1] & 3, FRAME_CHECK | FRAME_SEAM, 'unmapped');
     assert.equal(placeOf(table, 2 * FRAME_BYTES + 7), 5 * FRAME_BYTES + 7);
     assert.equal(placeOf(table, 3 * FRAME_BYTES + 1), 6 * FRAME_BYTES + 1);
     assert.equal(placeOf(table, FRAME_BYTES), -1);
     // Mapped apart: the frame before carries the seam.
     mapFrame(table, NULL, 3, 1 * FRAME_BYTES);
-    assert.equal(table[2] & 3, SEAM);
+    assert.equal(table[2] & 3, FRAME_SEAM);
 });
 
 test('deltas wrap mod 2^32: a high frame mapped low', ()=>{
@@ -46,55 +47,57 @@ test('deltas wrap mod 2^32: a high frame mapped low', ()=>{
     mapFrame(table, NULL, 0xffff, 2 * FRAME_BYTES);
     assert.equal(deltaOf(table[0xffff]), (2 * FRAME_BYTES - 0xffff * FRAME_BYTES) >>> 0);
     assert.equal(placeOf(table, 0xffff * FRAME_BYTES + 3), 2 * FRAME_BYTES + 3);
-    assert.equal(table[0xffff] & SEAM, SEAM, 'the space\'s last frame is followed by none');
+    assert.equal(table[0xffff] & FRAME_SEAM, FRAME_SEAM,
+        'the space\'s last frame is followed by none');
 });
 
-test('paged out and trimmed come with CHECK, and the frame before gets a seam', ()=>{
+test('paged out and trimmed come with FRAME_CHECK, and the frame before gets a seam', ()=>{
     const table = tableOf(4);
     mapFrame(table, NULL, 0, 4 * FRAME_BYTES);
     mapFrame(table, NULL, 1, 5 * FRAME_BYTES);
     assert.equal(table[0] & 3, 0);
-    for (const bit of [OUT, TRIMMED, CLOSED])
+    for (const bit of [FRAME_OUT, FRAME_TRIMMED, FRAME_CLOSED])
     {
-        mapFrame(table, NULL, 1, bit === OUT ? -1 : 5 * FRAME_BYTES, bit);
-        assert.equal(table[1] & (CHECK | bit), CHECK | bit, `bit ${bit} with CHECK`);
+        mapFrame(table, NULL, 1, bit === FRAME_OUT ? -1 : 5 * FRAME_BYTES, bit);
+        assert.equal(table[1] & (FRAME_CHECK | bit), FRAME_CHECK | bit, `bit ${bit} with CHECK`);
         // A window read from frame 0's entry into frame 1 meets the test too.
         assert.notEqual(table[0] & 3, 0, `the window across into a frame with bit ${bit}`);
         assert.equal(placeOf(table, FRAME_BYTES), -1);
     }
-    mapFrame(table, NULL, 1, -1, OUT);
+    mapFrame(table, NULL, 1, -1, FRAME_OUT);
     assert.equal(isUnmapped(table[1], 1, NULL), false, 'paged out is not unmapped');
     mapFrame(table, NULL, 1, -1);
     assert.equal(isUnmapped(table[1], 1, NULL), true);
-    assert.throws(()=>mapFrame(table, NULL, 1, -1, SEAM), /bits/);
+    assert.throws(()=>mapFrame(table, NULL, 1, -1, FRAME_SEAM), /bits/);
     assert.throws(()=>mapFrame(table, NULL, 1, 100), /frame 1/);
 });
 
-test('a frame closed and opened: CHECK follows while no other reason holds it', ()=>{
+test('a frame closed and opened: FRAME_CHECK follows while no other reason holds it', ()=>{
     const table = tableOf(4);
     mapFrame(table, NULL, 0, 4 * FRAME_BYTES);
     mapFrame(table, NULL, 1, 5 * FRAME_BYTES);
     markFrameClosed(table, NULL, 1, true);
-    assert.equal(table[1] & (CHECK | CLOSED), CHECK | CLOSED);
-    assert.equal(table[0] & SEAM, SEAM);
+    assert.equal(table[1] & (FRAME_CHECK | FRAME_CLOSED), FRAME_CHECK | FRAME_CLOSED);
+    assert.equal(table[0] & FRAME_SEAM, FRAME_SEAM);
     markFrameClosed(table, NULL, 1, false);
-    assert.equal(table[1] & ENTRY_BITS & ~SEAM, 0);
+    assert.equal(table[1] & FRAME_ENTRY_BITS & ~FRAME_SEAM, 0);
     assert.equal(table[0] & 3, 0, 'the seam gone with it');
-    // Trimmed and closed: opened, it stays CHECK for the trim.
-    mapFrame(table, NULL, 1, 5 * FRAME_BYTES, TRIMMED | CLOSED);
+    // Trimmed and closed: opened, it stays FRAME_CHECK for the trim.
+    mapFrame(table, NULL, 1, 5 * FRAME_BYTES, FRAME_TRIMMED | FRAME_CLOSED);
     markFrameClosed(table, NULL, 1, false);
-    assert.equal(table[1] & (CHECK | CLOSED | TRIMMED), CHECK | TRIMMED);
-    // An unmapped frame keeps its CHECK whatever is said of its pages.
+    assert.equal(table[1] & (FRAME_CHECK | FRAME_CLOSED | FRAME_TRIMMED),
+        FRAME_CHECK | FRAME_TRIMMED);
+    // An unmapped frame keeps its FRAME_CHECK whatever is said of its pages.
     markFrameClosed(table, NULL, 2, false);
-    assert.equal(table[2] & CHECK, CHECK);
+    assert.equal(table[2] & FRAME_CHECK, FRAME_CHECK);
 });
 
 test('seams marked over a range as the entries say', ()=>{
     const table = tableOf(6);
     for (let frame = 0; frame < 6; frame++)
     {
-        table[frame] = (8 * FRAME_BYTES) | SEAM;
+        table[frame] = (8 * FRAME_BYTES) | FRAME_SEAM;
     }
     markSeams(table, 0, 5);
-    assert.deepEqual([...table].map(entry=>entry & 3), [0, 0, 0, 0, 0, SEAM]);
+    assert.deepEqual([...table].map(entry=>entry & 3), [0, 0, 0, 0, 0, FRAME_SEAM]);
 });
