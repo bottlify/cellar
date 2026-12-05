@@ -1576,10 +1576,16 @@ test('a blocking call whose wait for room ended past its time is not sent, thoug
     }
     const wait = Atomics.wait;
     const now = performance.now;
+    // The clock is the test's: it stands still but for the wait. On the host's
+    // clock a loaded machine spun the call's 10 ms away before the wait slept,
+    // the wait timed out without sleeping, and the ring was never emptied.
+    const base = now.call(performance);
     let skew = 0;
-    performance.now = ()=>now.call(performance) + skew;
+    performance.now = ()=>base + skew;
+    let waits = 0;
     // The wait for room sleeps past the call's time, and room comes as it ends.
     Atomics.wait = ()=>{
+        waits++;
         reading.drain(()=>{});
         skew += 1000;
         return 'timed-out';
@@ -1594,6 +1600,7 @@ test('a blocking call whose wait for room ended past its time is not sent, thoug
         Atomics.wait = wait;
         performance.now = now;
     }
+    assert.equal(waits, 1, 'the call slept once for room, the ring full');
     assert.ok(outcome instanceof LinkNotSent, `${outcome}: not sent`);
     assert.equal(reading.drain(()=>{}), 0, 'nothing of it written');
     asking.close();
