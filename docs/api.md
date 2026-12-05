@@ -17,7 +17,7 @@ Every call that takes an amount, a size or a position refuses one outside its do
 | `createChannel`, `openClient`, `openServer`, `ChannelClosed`, `ChannelFailed`, `ChannelNotAnswered`, `ChannelNotSent` | Calls from one thread to another | blocking or async | [Channel](channel.md) |
 | `createLinkMemory`, `openLink`, `LinkClosed`, `LinkNotAnswered`, `LinkNotSent` | Calls both ways with values; word calls in place | blocking or async | [Link](link.md) |
 | `createRingMemory`, `openRing`, `openByteRing`, `RingClosed` | One writer, one reader: records, or a stream of bytes read at any offset and consumed by any count (`createRingMemory(..., 'bytes')`), its reader never waiting | sync; the writer's waits blocking or async | [Ring](ring.md) |
-| `createJournalMemory`, `openJournal` | One writer, any readers; the oldest records written over | sync | [Journal](journal.md) |
+| `createJournalMemory`, `openJournal` | One writer or many (`writers: 'many'`, a record a slot), any readers; the oldest records written over, a record lost said so | sync | [Journal](journal.md) |
 | `createTableMemory`, `openTable` | Numbers one thread stores and any reads; slots any thread claims | sync | [Table](table.md) |
 | `waitFor`, `waitForAsync`, `wake`, `publish`, `ring`, `createDoorbell`, `openDoorbell`, `createSpin`, `deadlineOf`, `mayWait`, `SPIN_MS` | Waiting on a shared word, one wait for several sources | blocking or async | [Bell](bell.md) |
 | `whileWaiting` | What a thread serves while any blocking wait of Cellar holds it (a link's or channel's `ask`, a ring's, a doorbell's), so a thread another waits on answers it even while it waits itself | sync | [Bell](bell.md#serving-while-waiting) |

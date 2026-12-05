@@ -309,9 +309,14 @@ try
 
     console.log('ordering, on the page:');
     const ordering = { module: '/src/ordering.cases.fixture.js', cases: 'orderingCases' };
-    const [journalCase, controlCase] = Object.keys(orderingCases);
-    report(journalCase, 'page', await gate({ ...ordering, name: journalCase, arg: raceMs }, false),
-        true);
+    // The journals' cases, one writer and many, then the control last.
+    const journalCases = Object.keys(orderingCases).slice(0, -1);
+    const controlCase = Object.keys(orderingCases).at(-1) ?? '';
+    for (const journalCase of journalCases)
+    {
+        report(journalCase, 'page', await gate({ ...ordering, name: journalCase, arg: raceMs },
+            false), true);
+    }
     const control = report(controlCase, 'page', await gate({ ...ordering, name: controlCase,
         arg: raceMs }, false),
     !mustMeasure);
@@ -325,13 +330,20 @@ try
     {
         for (const [n, mutant] of mutants.entries())
         {
-            const verdict = await gate({ module: `/mutant/${n}/ordering.cases.fixture.js`, cases: 'orderingCases',
-                name: journalCase, arg: MUTANT_RACE_MS }, false);
-            const killed = verdict.fail !== undefined;
+            // Killed where any journal's case fails under it.
+            const said = [];
+            let killed = false;
+            for (const journalCase of journalCases)
+            {
+                const verdict = await gate({ module: `/mutant/${n}/ordering.cases.fixture.js`,
+                    cases: 'orderingCases', name: journalCase, arg: MUTANT_RACE_MS }, false);
+                killed ||= verdict.fail !== undefined;
+                said.push(...verdict.said);
+            }
             failures += !killed && mutant.required ? 1 : 0;
             console.log(`  ${mutant.name}:`
                 + ` ${killed ? 'killed' : mutant.required ? 'SURVIVED' : 'survived (not required)'}`
-                + ` (${verdict.said.join('; ')})`);
+                + ` (${said.join('; ')})`);
         }
     }
 

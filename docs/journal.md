@@ -1,8 +1,8 @@
-# Journal - one writer, many readers
+# Journal - one writer or many, many readers
 
 [Home](../README.md) · [Ring](ring.md) · [Benchmarks](benchmarks.md)
 
-A bounded journal for logs, traces and frame measurements. The writer does not wait for readers: old records are overwritten. Each reader follows its own sequence. Missing records are normal, unlike a Ring where unread records must be preserved.
+A bounded journal for logs, traces and frame measurements, and for what many threads note at once (the stores a process makes into its code, every worker's trace). Writers do not wait for readers: old records are overwritten. Each reader follows its own sequence. Missing records are normal, unlike a Ring where unread records must be preserved.
 
 ## Example
 
@@ -44,6 +44,53 @@ Do not retain the scratch view beyond the callback. The next read reuses it; a n
 
 `oldest()` and `written()` bound candidate sequences; bytes may be overwritten before a reader reaches them. Counts use unsigned 32-bit wrapping arithmetic, including after 2^32 records and after 2^32 bytes: the journal marks where the count of bytes last wrapped, so a record whose bytes were written over is reported absent even when the writer has since written whole multiples of 4 GiB and the index still names it. The `first` memory option starts the sequence at a specified value. `shared: false` uses an ArrayBuffer for readers on the writer's own thread.
 
+## Many writers
+
+`createJournalMemory({ writers: 'many', records, slotBytes })` makes a journal any number of threads write: a record a slot, `records` slots (rounded up to a power of two) of `slotBytes` each (rounded up to 8; the longest record, `maxRecord`). It is opened with `openJournal` like the one writer's, and the names are the same: a writer drafts in its own memory (`draft(length)`, `length <= slotBytes`) and `commit()` claims the next sequence by an atomic add, marks its slot at work, copies the record in and stamps it done; a reader asks `read(sequence, take)`, `written()`, `oldest()` and `first()`.
+
+```js
+const memory = createJournalMemory({ writers: 'many', records: 1024, slotBytes: 16 });
+// on any thread
+const journal = openJournal(memory);
+const note = journal.draft(12);
+note.setUint32(0, address, true);
+note.setUint32(4, size, true);
+note.setUint32(8, writer, true);
+journal.commit();                 // its sequence, or -1: dropped (below)
+
+// a reader, at its next slice
+while (next !== journal.written())
+{
+    if (journal.read(next, take) !== undefined)
+    {
+        next = (next + 1) >>> 0;  // read
+    }
+    else if (((journal.oldest() - next) | 0) > 0)
+    {
+        dropAll();                // lost: what it held is stale
+        next = journal.oldest();
+    }
+    else
+    {
+        break;                    // claimed, not done yet: here again next time, never passed
+    }
+}
+```
+
+What differs from one writer:
+
+| Case | What happens |
+| --- | --- |
+| `written()` | The next sequence to be claimed. A record before it may be claimed and not done yet: `read` answers undefined and `oldest()` stays at or before it, so a reader stops there and comes back - it never passes it. |
+| Lost | A record more than a lap behind the claims (`oldest()` past it): written over, or never done before the record a lap on, in its slot, was claimed. `read` never answers one, so every sequence a reader passes is read or said lost. |
+| Two writers on one slot | Index `i` and `i + slots` in flight at once, when writers outrun the ring: one compareExchange takes the slot from a record done before both; the other writer drops its own record, `commit()` answers -1, and readers find it lost once its slot is claimed again. A writer that finds the slot at work drops its record whoever is at work: a writer's bytes cannot be stopped, so a slot taken under them would be handed on torn. |
+| A writer that ends between claim and stamp | Readers wait for its record until a lap later, then say it lost - not for ever. If it ended with its slot marked at work, every later record that lands on that slot is dropped and said lost. |
+| Cost | Four atomics a record on each side: the writer's add, compareExchange, load and store; the reader's load of the claims, load of the stamp, a store of its own and the stamp loaded again. |
+
+The proofs, step by step, are in the header of [`src/journal.js`](../src/journal.js). [`src/journal-slots.itest.js`](../src/journal-slots.itest.js) runs 2, 4 and 8 writers and two readers on threads of their own over 1 to 4 096 slots: every record a reader accepts carries a checksum and is the one its writer was answered at that sequence, and accepted plus lost is every sequence passed.
+
+Measured on 4 cores (`scripts/bench-journal-writers.mjs`, 5 runs of 1 000 000 records of 16 bytes a writer, 4 096 slots, medians): one writer's journal 25.4 M records a second; many writers 22.0 M with one writer, 7.6 M with 2, 7.5 M with 4 and 7.7 M with 8 (8 on 4 cores); a bare slot ring (an add, the bytes, a stamp - no mark, no check, a reader that can be handed a torn slot) 42.8 M with one, 10.1 M, 10.3 M and 10.8 M. Contended, the count of claims every writer adds to is the cost. A reader's record: 42 ns many writers, 41 ns one writer, 7 ns bare (no copy, no check).
+
 ## Memory ordering
 
 **Portability contract:** as of 0.12.2, shared Journal copies use plain memory operations bracketed by a sequentially consistent atomic store/load pair on each side. The writer publishes its byte head and loads it back before copying; the reader stores its own word after copying and loads the head to validate the copy.
@@ -74,6 +121,6 @@ The journal itself, under the gate below, on CI's runners with Node 22, 2026-11-
 
 The journal tears without its bracket on both machines. Which side alone a machine needs differs: the Linux runner needed the writer's, the Chrome copy on the M4 Pro the reader's. So the contract is both sides.
 
-The contract is held by a gate, not by these tables. [`src/ordering.itest.js`](../src/ordering.itest.js) races the journal's writer against two readers, and fails on any torn record it is handed. It then runs a control with no atomics and a copy with no bracket. A machine that tears neither cannot show that the bracket is what holds the journal, and there the second test says "not measured". [`scripts/ordering-mutants.mjs`](../scripts/ordering-mutants.mjs) (`npm run test:ordering`) takes the bracket out of the journal: both sides, and each side alone. It requires the first test to fail without the bracket and reports each side alone, which machines answer differently. CI runs both on ARM64 (Linux and macOS) with `CELLAR_EXPECT_REORDERING=1`, where "not measured" fails the job. The same bodies (`src/ordering.cases.fixture.js`) and mutants run in Chrome under [`scripts/browser-gate.mjs`](../scripts/browser-gate.mjs) (`npm run test:browser`), on CI's arm Mac: a copy in Chrome tore on the side Node.js did not.
+The contract is held by a gate, not by these tables. [`src/ordering.itest.js`](../src/ordering.itest.js) races the journal's writer against two readers, and many writers' journal - two writers, two readers - the same way, and fails on any torn record it is handed. It then runs a control with no atomics and a copy with no bracket. A machine that tears neither cannot show that the bracket is what holds the journal, and there the second test says "not measured". [`scripts/ordering-mutants.mjs`](../scripts/ordering-mutants.mjs) (`npm run test:ordering`) takes the bracket out of the journal: both sides, and each side alone, for one writer and for many. It requires the first test to fail without the bracket and reports each side alone, which machines answer differently. CI runs both on ARM64 (Linux and macOS) with `CELLAR_EXPECT_REORDERING=1`, where "not measured" fails the job. The same bodies (`src/ordering.cases.fixture.js`) and mutants run in Chrome under [`scripts/browser-gate.mjs`](../scripts/browser-gate.mjs) (`npm run test:browser`), on CI's arm Mac: a copy in Chrome tore on the side Node.js did not.
 
 See the source comments in [`src/journal.js`](../src/journal.js) and the [benchmark notes](benchmarks.md#journal).

@@ -50,11 +50,16 @@ export const mutants = [
     { name: 'no bracket', cut: ['reader', 'writer'], required: true },
     { name: 'no reader side', cut: ['reader'], required: false },
     { name: 'no writer side', cut: ['writer'], required: false },
+    { name: 'many writers: no bracket', cut: ['slotsReader', 'slotsWriter'], required: true },
+    { name: 'many writers: no reader side', cut: ['slotsReader'], required: false },
+    { name: 'many writers: no writer side', cut: ['slotsWriter'], required: false },
 ];
 /** @type {Record<string, string>} */
 const SIDES = {
-    reader: '            Atomics.store(this.#ownWord, 0, 0);\n',
+    reader: '            Atomics.store(this.ownWord, 0, 0);\n',
     writer: '            Atomics.load(words, HEAD);\n',
+    slotsReader: '            Atomics.store(this.ownWord, 0, 1);\n',
+    slotsWriter: '            Atomics.load(words, stamp);\n',
 };
 
 /**
@@ -84,7 +89,7 @@ const WORKER = new URL('./ordering.worker.fixture.js', import.meta.url);
  * One thread of a race, its answer when it stops: a node worker, or a
  * browser's module worker.
  *
- * @param {{ role: string, memory: unknown, control: SharedArrayBuffer }} data
+ * @param {{ role: string, memory: unknown, control: SharedArrayBuffer, id?: number }} data
  * @returns {Promise<any>}
  */
 async function start(data){
@@ -111,22 +116,28 @@ async function start(data){
 /**
  * One writer and the readers of a shape over `memory`, for `ms`.
  *
- * @param {string} shape @param {unknown} memory @param {number} ms
+ * @param {string} shape @param {unknown} memory @param {number} ms @param {number} [writers]
  * @returns {Promise<{ written: number, read: number, torn: number }>}
  */
-async function race(shape, memory, ms){
+async function race(shape, memory, ms, writers = 1){
     const control = new SharedArrayBuffer(4);
     const readers = Array.from({ length: READERS }, ()=>start({ role: `${shape}Reader`, memory,
         control }));
-    const writer = start({ role: `${shape}Writer`, memory, control });
+    const writing = Array.from({ length: writers }, (_, id)=>start({ role: `${shape}Writer`, memory,
+        control, id }));
     await new Promise(resolve=>setTimeout(resolve, ms));
     Atomics.store(new Int32Array(control), 0, 1);
-    const [w, ...r] = await Promise.all([writer, ...readers]);
-    return { written: w.written, read: r.reduce((n, x)=>n + x.read, 0), torn: r.reduce((n, x)=>n
-        + x.torn, 0) };
+    const w = await Promise.all(writing);
+    const r = await Promise.all(readers);
+    return { written: w.reduce((n, x)=>n + x.written, 0), read: r.reduce((n, x)=>n + x.read, 0),
+        torn: r.reduce((n, x)=>n + x.torn, 0) };
 }
 
-/** The cases, by name: each races for `ms`. @type {Record<string, (ms: number) => Promise<Verdict>>} */
+/**
+ * The cases, by name: each races for `ms`. The journals' first, the control
+ * last: a host runs the mutants under every case before the control.
+ *
+ * @type {Record<string, (ms: number) => Promise<Verdict>>} */
 export const orderingCases = {
     async 'the journal never hands on a torn record to readers racing its writer'(ms){
         const journal = await race('journal', createJournalMemory({ records: 64, bytes: 1 << 12 }),
@@ -135,6 +146,14 @@ export const orderingCases = {
             + ` ${journal.written} written`];
         return { said, fail: journal.read === 0 ? 'the readers read no record'
             : journal.torn > 0 ? `${journal.torn} records handed on torn` : undefined };
+    },
+    async 'the journal of many writers never hands on a torn record to readers racing them'(ms){
+        const slots = await race('slots', createJournalMemory({ writers: 'many', records: 16,
+            slotBytes: 64 }), ms, 2);
+        const said = [`journal of many writers: ${slots.torn} torn of ${slots.read} records read,`
+            + ` ${slots.written} written`];
+        return { said, fail: slots.read === 0 ? 'the readers read no record'
+            : slots.torn > 0 ? `${slots.torn} records handed on torn` : undefined };
     },
     async ['this machine tears unbracketed copies, so the journal\'s 0 above'
         + ' shows its bracket holding'](ms){

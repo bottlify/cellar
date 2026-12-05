@@ -21,7 +21,7 @@ const WORDS = 16;
 const SEQ = 0;
 const DATA = 128;
 
-/** @type {Record<string, (memory: any, stopped: () => boolean) => Record<string, number>>} */
+/** @type {Record<string, (memory: any, stopped: () => boolean, id?: number) => Record<string, number>>} */
 const roles = {
     journalWriter(memory, stopped){
         const journal = openJournal(memory);
@@ -79,6 +79,55 @@ const roles = {
                 torn += whole ? 0 : 1;
             }
             next = (next + 1) >>> 0;
+        }
+        return { read, torn };
+    },
+    // Many writers: every word of a record says its writer and its count.
+    slotsWriter(memory, stopped, id = 0){
+        const journal = openJournal(memory);
+        let written = 0;
+        while (!stopped())
+        {
+            for (let k = 0; k < 4096; k++)
+            {
+                const tag = (id << 24) | (written & 0xffffff);
+                const view = journal.draft(WORDS * 4);
+                for (let i = 0; i < WORDS; i++)
+                {
+                    view.setUint32(i * 4, tag, true);
+                }
+                journal.commit();
+                written++;
+            }
+        }
+        return { written };
+    },
+    slotsReader(memory, stopped){
+        const journal = openJournal(memory);
+        let read = 0;
+        let torn = 0;
+        const take = (/** @type {DataView} */ view, /** @type {number} */ length)=>{
+            const tag = view.getUint32(0, true);
+            let mixed = length !== WORDS * 4;
+            for (let i = 1; i < WORDS && !mixed; i++)
+            {
+                mixed = view.getUint32(i * 4, true) !== tag;
+            }
+            return mixed;
+        };
+        while (!stopped())
+        {
+            // The newest records, where the writers are lapping them.
+            const end = journal.written();
+            for (let back = 1; back <= 8; back++)
+            {
+                const mixed = journal.read((end - back) >>> 0, take);
+                if (mixed !== undefined)
+                {
+                    read++;
+                    torn += mixed ? 1 : 0;
+                }
+            }
         }
         return { read, torn };
     },
@@ -174,10 +223,10 @@ const roles = {
     },
 };
 
-/** @param {{ role: string, memory: unknown, control: SharedArrayBuffer }} data */
-const run = ({ role, memory, control })=>{
+/** @param {{ role: string, memory: unknown, control: SharedArrayBuffer, id?: number }} data */
+const run = ({ role, memory, control, id })=>{
     const stop = new Int32Array(control);
-    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0);
+    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0, id);
 };
 
 if (typeof process === 'object' && process.versions?.node)
