@@ -20,6 +20,11 @@ export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
 export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
+export { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
+    FRAME_TRIMMED, deltaOf, isUnmapped, mapFrame, markFrameClosed, markSeams,
+    placeOf } from './frame-table.js';
+export { framesBytes, openFrames } from './frames.js';
+export { openQuiet, quietBytes } from './quiet.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';
@@ -40,6 +45,11 @@ export { createTableMemory, openTable } from './table.js';
 /** @typedef {import('./account.js').AccountReport} AccountReport */
 /** @typedef {import('./keeper.js').Keeper} Keeper */
 /** @typedef {import('./pages.js').Pages} Pages */
+/** @typedef {import('./frames.js').Frames} Frames */
+/** @typedef {import('./frames.js').FrameAnswer} FrameAnswer */
+/** @typedef {import('./frames.js').PageFile} PageFile */
+/** @typedef {import('./frame-table.js').FrameTable} FrameTable */
+/** @typedef {import('./quiet.js').Quiet} Quiet */
 /** @typedef {import('./keeper.js').KeeperOptions} KeeperOptions */
 /** @typedef {import('./keeper.js').Disk} Disk */
 /** @typedef {import('./keeper.js').DiskFile} DiskFile */

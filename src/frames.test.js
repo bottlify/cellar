@@ -1,0 +1,302 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * A virtual space over one memory: frames mapped to its pages, trimmed and
+ * touched, evicted to a keeper and read back on the access that needs them,
+ * pinned, viewed in place - each a case a thread meets, one at a time.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
+import { FIRST_PAGE, closeTable, keeperFile, memoryFor, openSpace, readByte, writeByte }
+    from './frames.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
+import { openKeeper } from './keeper.js';
+import { pageArena } from './pages.js';
+
+const F = FRAME_BYTES;
+
+/**
+ * A space of `frames` frames over `ram` pages, its page file a keeper on its own
+ * memory with a disk, `wrap` changing the page file a test needs to.
+ *
+ * @param {number} frames @param {number} ram
+ * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile,
+ *     debug?: boolean }} [options]
+ */
+const spaceOf = async(frames, ram, options = {})=>{
+    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16, disk: memoryDisk() });
+    await keeper.ready();
+    const memory = memoryFor(frames, ram);
+    const file = keeperFile(keeper);
+    const opened = openSpace(memory, frames, ram, options.wrap?.(file) ?? file,
+        { debug: options.debug });
+    closeTable(opened.table);
+    return { keeper, memory, ...opened,
+        /** @param {number} address */
+        read: address=>readByte(memory, opened.table, opened.space, address),
+        /** @param {number} address @param {number} value */
+        write: (address, value)=>writeByte(memory, opened.table, opened.space, address, value),
+        /** Pages the account shows taken. */
+        taken: ()=>ram - opened.pages.free(),
+        /** The frames' names the keeper holds. */
+        onDisk: ()=>keeper.under('frames/').bodies };
+};
+
+test('frames mapped to zeroed pages, a range one run; read and written through the table',
+    async()=>{
+        const s = await spaceOf(16, 8);
+        assert.equal(s.space.map(2 * F, 3 * F), 'ok');
+        assert.equal(s.taken(), 3);
+        assert.equal(s.table[2] & 3, 0, 'frame 3 follows: no seam');
+        assert.equal(s.table[4] & 3, 2, 'frame 5 is not mapped: a seam');
+        assert.equal(placeOf(s.table, 3 * F) - placeOf(s.table, 2 * F), F, 'one run');
+        s.write(3 * F + 5, 77);
+        assert.equal(s.read(3 * F + 5), 77);
+        assert.equal(s.space.map(2 * F, F), 'ok', 'mapped already: nothing more');
+        assert.equal(s.taken(), 3);
+        assert.throws(()=>s.read(9 * F), /real/);
+        assert.equal(s.space.unmap(3 * F, F), true);
+        assert.equal(s.taken(), 2, 'no thread inside a section: given back at once');
+        assert.equal(s.space.map(3 * F, F), 'ok');
+        assert.equal(s.read(3 * F + 5), 0, 'a page given before comes back zeroed');
+        assert.deepEqual([s.space.figures().mapped, s.space.figures().freed], [4, 1]);
+    });
+
+test('a trim marks frames, an access says one is used; one still trimmed later goes first',
+    async()=>{
+        const s = await spaceOf(8, 8);
+        assert.equal(s.space.map(0, 4 * F), 'ok');
+        for (let frame = 0; frame < 4; frame++)
+        {
+            s.write(frame * F, frame + 1);
+        }
+        assert.equal(s.space.trim(2), 2);
+        assert.equal(s.table[0] & (FRAME_CHECK | FRAME_TRIMMED), FRAME_CHECK | FRAME_TRIMMED);
+        assert.equal(s.space.trim(2), 2, 'the next pass goes on where the last stopped');
+        assert.equal(s.read(0), 1, 'frame 0 used: a soft fault, no disk');
+        assert.equal(s.table[0] & FRAME_CHECK, 0);
+        assert.equal(s.space.figures().touched, 1);
+        s.space.trim(0);
+        // Frames 1 (trimmed first), 2 and 3: the two oldest go.
+        assert.equal(s.space.evictCold(2), 2);
+        assert.equal(s.table[1] & (FRAME_CHECK | FRAME_OUT), FRAME_CHECK | FRAME_OUT);
+        assert.equal(s.table[2] & (FRAME_CHECK | FRAME_OUT), FRAME_CHECK | FRAME_OUT);
+        assert.equal(s.table[3] & FRAME_OUT, 0, 'trimmed last: still in memory');
+        assert.equal(s.table[0] & FRAME_OUT, 0, 'used: never a candidate');
+        assert.equal(s.onDisk(), 2);
+        assert.equal(s.taken(), 2);
+        assert.equal(s.read(F), 2, 'read back on the access');
+        assert.equal(s.read(2 * F), 3);
+        assert.equal(s.onDisk(), 0, 'the disk\'s copy dropped once back');
+        assert.equal(s.space.figures().pagesIn, 2);
+    });
+
+test('a reader after an eviction never reads the frame as live; one that held the delta'
+    + ' before keeps its write', async()=>{
+    const s = await spaceOf(4, 4);
+    const executor = s.quiet.join();
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    s.write(F + 10, 1);
+    // An executor inside a section loads frame 1's delta and keeps it.
+    s.quiet.enter(executor);
+    const held = placeOf(s.table, F + 10);
+    assert.equal(s.space.evictNow(F, F), 1);
+    assert.equal(placeOf(s.table, F + 10), -1, 'a reader after it: the slow path');
+    assert.notEqual(s.table[0] & 3, 0, 'a window from frame 0 into it too');
+    assert.equal(s.space.figures().pagesOut, 0, 'not written while the delta may be held');
+    assert.equal(s.taken(), 2, 'nor its page given back');
+    new Uint8Array(s.memory.buffer)[held] = 99;
+    s.quiet.leave(executor);
+    assert.equal(s.space.settle(), 0);
+    assert.equal(s.space.figures().pagesOut, 1);
+    assert.equal(s.taken(), 1);
+    assert.equal(s.read(F + 10), 99, 'the write made through the old delta kept');
+});
+
+test('an access to a frame whose eviction waits for quiet takes it back, nothing written',
+    async()=>{
+        const s = await spaceOf(4, 4);
+        const executor = s.quiet.join();
+        assert.equal(s.space.map(0, F), 'ok');
+        s.write(3, 42);
+        s.quiet.enter(executor);
+        s.space.evictNow(0, F);
+        assert.equal(s.space.fault(0), 'ok');
+        assert.equal(s.read(3), 42);
+        s.quiet.leave(executor);
+        s.space.settle();
+        const figures = s.space.figures();
+        assert.deepEqual([figures.cancelled, figures.stale, figures.pagesOut], [1, 1, 0]);
+        assert.equal(s.onDisk(), 0);
+    });
+
+test('a restore that outlived a free does nothing, its page given back', async()=>{
+    /** @type {() => void} */
+    let during = ()=>{};
+    const s = await spaceOf(4, 4, { wrap: file=>({ ...file,
+        restore: (name, view)=>{
+            const read = file.restore(name, view);
+            during();
+            return read;
+        } }) });
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(0, 5);
+    s.space.evictNow(0, F);
+    assert.equal(s.onDisk(), 1);
+    during = ()=>{
+        assert.equal(s.space.unmap(0, F), true);
+    };
+    assert.equal(s.space.fault(0), 'ok', 'access again: it finds the frame unmapped');
+    assert.equal(s.space.fault(0), 'real');
+    assert.equal(s.taken(), 0, 'the page read into is given back');
+    assert.equal(s.onDisk(), 0, 'the copy dropped by the free');
+    assert.equal(s.space.figures().stale, 1);
+});
+
+test('an eviction freed while it is written gives its page back and drops what it wrote',
+    async()=>{
+        /** @type {() => void} */
+        let during = ()=>{};
+        const s = await spaceOf(4, 4, { wrap: file=>({ ...file,
+            evict: (name, view)=>{
+                const written = file.evict(name, view);
+                during();
+                return written;
+            } }) });
+        assert.equal(s.space.map(0, F), 'ok');
+        during = ()=>{
+            assert.equal(s.space.unmap(0, F), true);
+        };
+        s.space.evictNow(0, F);
+        assert.equal(s.taken(), 0);
+        assert.equal(s.onDisk(), 0);
+        assert.equal(s.space.figures().onDisk, 0);
+    });
+
+test('a disk that refuses or throws keeps the frame in memory, mapped, its bytes whole',
+    async()=>{
+        let refuse = /** @type {'no' | 'throw' | null} */ (null);
+        const s = await spaceOf(4, 4, { wrap: file=>({ ...file,
+            evict: (name, view)=>{
+                if (refuse === 'throw')
+                {
+                    throw new Error('disk gone');
+                }
+                return refuse === null && file.evict(name, view);
+            } }) });
+        assert.equal(s.space.map(0, F), 'ok');
+        s.write(100, 7);
+        for (const way of /** @type {const} */ (['no', 'throw']))
+        {
+            refuse = way;
+            s.space.evictNow(0, F);
+            assert.equal(placeOf(s.table, 100) >= 0, true, `mapped again (${way})`);
+            assert.equal(s.read(100), 7);
+        }
+        assert.equal(s.space.figures().evictFailed, 2);
+        assert.equal(s.taken(), 1);
+    });
+
+test('a pin reads a frame back first, keeps it from trims and evictions, and is let go of by'
+    + ' anyone; one left shows', async()=>{
+    const s = await spaceOf(4, 4);
+    const other = openSpace(s.memory, 4, 4, keeperFile(s.keeper)).space;
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    s.write(F + 1, 9);
+    s.space.evictNow(F, F);
+    assert.equal(s.space.pin(0, 2 * F), 'ok');
+    assert.equal(placeOf(s.table, F + 1) >= 0, true, 'pinned: resident');
+    assert.equal(s.space.trim(4), 0, 'pinned frames are not trimmed');
+    assert.equal(s.space.evictNow(0, 2 * F), 0, 'nor evicted');
+    assert.equal(s.space.unmap(0, F), false, 'nor freed');
+    assert.equal(s.space.figures().pinsNow, 2);
+    assert.equal(other.release(0, 2 * F), true, 'let go of by another opening');
+    assert.equal(other.release(0, F), false, 'none left to let go of');
+    assert.equal(s.space.figures().badReleases, 1);
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.figures().pinned, 1, 'a pin never let go of is there to see');
+    assert.equal(s.space.pin(2 * F, F), 'real', 'not mapped: nothing pinned');
+});
+
+test('a view is one piece where the frames lie in a run, pieces where not, never a copy;'
+    + ' frames read back land in one run', async()=>{
+    const s = await spaceOf(8, 8);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    const whole = s.space.view(100, 3 * F - 200);
+    assert.ok(Array.isArray(whole) && whole.length === 1);
+    whole[0][0] = 31;
+    assert.equal(s.read(100), 31, 'the view is the space\'s bytes');
+    assert.equal(s.space.release(100, 3 * F - 200), true);
+    // Out and back, the three into one run again.
+    assert.equal(s.space.evictNow(0, 3 * F), 3);
+    assert.equal(s.taken(), 0);
+    s.space.map(5 * F, F);
+    const back = s.space.view(0, 3 * F);
+    assert.ok(Array.isArray(back) && back.length === 1, 'read back into one run');
+    assert.equal(back[0][100], 31);
+    s.space.release(0, 3 * F);
+    // A frame mapped apart: two pieces.
+    s.space.unmap(F, F);
+    s.space.map(4 * F, F);
+    s.space.map(F, F);
+    const apart = s.space.view(0, 2 * F);
+    assert.ok(Array.isArray(apart));
+    assert.deepEqual(apart.map(piece=>piece.length), [F, F]);
+    s.space.release(0, 2 * F);
+    assert.equal(s.space.view(6 * F, F), 'real');
+});
+
+test('a debug view throws once released', async()=>{
+    const s = await spaceOf(4, 4, { debug: true });
+    s.space.map(0, F);
+    const pieces = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    pieces[0][3] = 4;
+    assert.equal(pieces[0][3], 4);
+    assert.equal(pieces[0].subarray(3, 4)[0], 4);
+    s.space.release(0, 16);
+    assert.throws(()=>pieces[0][3], TypeError);
+});
+
+test('no page and nothing to evict is failed and counted; room waiting for quiet is later',
+    async()=>{
+        const s = await spaceOf(4, 2);
+        assert.equal(s.space.map(0, 2 * F), 'ok');
+        assert.equal(s.space.pin(0, 2 * F), 'ok');
+        assert.equal(s.space.map(2 * F, F), 'failed', 'every frame pinned');
+        assert.equal(s.space.figures().refused, 1);
+        s.space.release(0, 2 * F);
+        const executor = s.quiet.join();
+        s.quiet.enter(executor);
+        assert.equal(s.space.map(2 * F, F), 'later', 'an eviction waits for the executor');
+        s.quiet.leave(executor);
+        assert.equal(s.space.map(2 * F, F), 'ok');
+        assert.equal(s.taken(), 2);
+        assert.equal(s.onDisk(), 1, 'the frame that made room is on the disk');
+    });
+
+test('the frames and a keeper on the same pages: one account, the pages the figures say',
+    async()=>{
+        const frames = 8;
+        const ram = 64;
+        const memory = memoryFor(frames, ram);
+        const { pages, quiet, table } = openSpace(memory, frames, ram, null);
+        const keeper = await openKeeper({ budget: 2 << 20, segmentBytes: 1 << 16,
+            disk: memoryDisk(), memory: pageArena(memory, pages) });
+        await keeper.ready();
+        const { space } = openSpace(memory, frames, ram, keeperFile(keeper));
+        closeTable(table);
+        assert.equal(space.map(0, 4 * F), 'ok');
+        space.evictNow(0, 2 * F);
+        quiet.settle();
+        const figures = space.figures();
+        const keeperPages = (keeper.figures().segmentBytes + keeper.figures().indexBytes) / F;
+        assert.equal(ram - pages.free(), figures.resident + keeperPages);
+        assert.equal(keeper.under('frames/').bodies, figures.onDisk);
+        assert.equal(memory.buffer.byteLength <= (FIRST_PAGE + ram) * F, true);
+    });

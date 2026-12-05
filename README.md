@@ -10,6 +10,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 | --- | --- |
 | [Cache](docs/cache.md) | Shared bodies by name in one `WebAssembly.Memory`, read in place, one memory budget, optional disk storage. |
 | [Account](docs/account.md) | One budget for every byte: the cache's segments and the memory it does not place (a WebAssembly memory, compiled code), by kind and by holder; a take that does not fit has cold bodies go first. |
+| [Frames](docs/frames.md) | A virtual space whose addresses stay put over one memory: a frame table, frames trimmed to learn use, cold ones in the cache's page file and read back on the access that needs them. |
 | [Remote keeper](docs/remote.md) | The cache's keeper from another thread: one binary protocol over a channel or a link. |
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
 | [Link](docs/link.md) | Calls both ways with values; a waiting side answers the other's calls meanwhile, and small word calls take turns in place. |
@@ -113,7 +114,7 @@ For browser isolation, a common starting configuration is `Cross-Origin-Opener-P
 
 ## Documentation and examples
 
-[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 

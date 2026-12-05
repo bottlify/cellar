@@ -1,0 +1,172 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The frames' gate: two threads over one space in one memory, the page file
+ * a keeper on the main thread reached over channels, seeded programs of every
+ * call checked against a plain model (`frames.worker.fixture.js`); then what
+ * the memory says checked against itself - no page held twice, the pages'
+ * account, the keeper's names and the table telling the same, nothing left.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { createChannel } from './channel.js';
+import { FRAME_BYTES, deltaOf, isUnmapped } from './frame-table.js';
+import { NULL_FRAME, closeTable, keeperFile, memoryFor, openSpace } from './frames.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
+import { openKeeper } from './keeper.js';
+import { answerKeeper, serveKeeperChannel } from './remote.js';
+
+const F = FRAME_BYTES;
+const fixture = new URL('./frames.worker.fixture.js', import.meta.url);
+
+/**
+ * A space of `frames` over `ram` pages, its keeper here, served to `threads`
+ * threads over a channel each.
+ *
+ * @param {number} frames @param {number} ram @param {number} threads
+ */
+const served = async(frames, ram, threads)=>{
+    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16,
+        disk: memoryDisk() });
+    await keeper.ready();
+    const memory = memoryFor(frames, ram);
+    const here = openSpace(memory, frames, ram, keeperFile(keeper));
+    closeTable(here.table);
+    const channels = Array.from({ length: threads }, ()=>createChannel({ slots: 4,
+        slotBytes: 256 }));
+    const servers = channels.map(channel=>serveKeeperChannel(channel,
+        answerKeeper({ keeper, pages: memory })));
+    /** @param {Record<string, unknown>} data @returns {Promise<any>} */
+    const run = (data, at = 0)=>new Promise((resolve, reject)=>{
+        const worker = new Worker(fixture, { workerData: { memory, frames, ram,
+            channel: channels[at], ...data } });
+        worker.once('message', message=>{
+            worker.terminate().then(()=>resolve(message), reject);
+        });
+        worker.once('error', reject);
+    });
+    const close = async()=>{
+        for (const server of servers)
+        {
+            server.close();
+            await server.ended;
+        }
+        keeper.close();
+    };
+    return { keeper, memory, ...here, run, close };
+};
+
+/** Accesses whose frame was evicted while they held its delta, over every seed. */
+let evictedWhileHeld = 0;
+
+for (const seed of [1, 2, 3, 4, 5, 6])
+{
+    test(`seed ${seed}: two threads map, write, read, view, pin, trim, evict and restore one`
+        + ' space; every read is what was written, and nothing is left', async()=>{
+        const frames = 24;
+        const ram = 10;
+        const s = await served(frames, ram, 2);
+        try
+        {
+            const a = Array.from({ length: 8 }, (_, k)=>k);
+            const b = Array.from({ length: 8 }, (_, k)=>12 + k);
+            const barrier = new SharedArrayBuffer(4);
+            const results = await Promise.all([
+                s.run({ own: a, other: b, seed: seed * 7919, ops: 1500, barrier }, 0),
+                s.run({ own: b, other: a, seed: seed * 104729, ops: 1500, barrier }, 1),
+            ]);
+            for (const { wrong } of results)
+            {
+                assert.deepEqual(wrong, []);
+            }
+            const figures = s.space.figures();
+            assert.ok(figures.pagesOut > 0 && figures.pagesIn > 0 && figures.touched > 0,
+                `frames went out and came back: ${JSON.stringify(figures)}`);
+            assert.ok(results.every(({ counts })=>counts.views > 0 && counts.peeks > 0));
+            for (const { counts } of results)
+            {
+                evictedWhileHeld += counts.moved;
+            }
+            // Nothing left: every frame given back, every page, every name.
+            assert.deepEqual([figures.resident, figures.evicting, figures.writing, figures.onDisk,
+                figures.restoring, figures.pinsNow, figures.giving], [0, 0, 0, 0, 0, 0, 0]);
+            assert.equal(s.pages.free(), ram);
+            assert.equal(s.keeper.under('frames/').bodies, 0);
+            for (let frame = 0; frame < frames; frame++)
+            {
+                assert.ok(isUnmapped(s.table[frame], frame, NULL_FRAME), `frame ${frame}`);
+            }
+        }
+        finally
+        {
+            await s.close();
+        }
+    });
+}
+
+test('the seeds met what the gate is for: frames evicted while a thread held their delta',
+    ()=>{
+        assert.ok(evictedWhileHeld > 0, `${evictedWhileHeld}`);
+    });
+
+test('mid-run, the table, the pages and the keeper tell the same: no page held twice', async()=>{
+    const frames = 24;
+    const ram = 10;
+    const s = await served(frames, ram, 1);
+    try
+    {
+        // A worker that keeps its frames: their states read once it has settled.
+        const own = Array.from({ length: 12 }, (_, k)=>k);
+        // Alone: the barrier counts it twice.
+        const barrier = new SharedArrayBuffer(4);
+        new Int32Array(barrier)[0] = 1;
+        const [{ wrong }] = await Promise.all([s.run({ own, other: [20], seed: 99, ops: 400,
+            keep: true, barrier }, 0)]);
+        assert.deepEqual(wrong, []);
+        const figures = s.space.figures();
+        assert.equal(figures.resident, ram - s.pages.free() - figures.giving);
+        assert.equal(s.keeper.under('frames/').bodies, figures.onDisk);
+        const held = new Set();
+        for (let frame = 0; frame < frames; frame++)
+        {
+            const entry = s.table[frame];
+            if ((entry & 1) === 0)
+            {
+                const page = ((frame * F + deltaOf(entry)) >>> 0) / F;
+                assert.ok(!held.has(page), `page ${page} mapped twice`);
+                assert.ok(s.pages.taken(page), `page ${page} mapped, not taken`);
+                held.add(page);
+            }
+        }
+    }
+    finally
+    {
+        await s.close();
+    }
+});
+
+test('two threads faulting on one frame read it back once', async()=>{
+    const s = await served(4, 4, 2);
+    try
+    {
+        assert.equal(s.space.map(F, F), 'ok');
+        s.space.evictNow(F, F);
+        assert.equal(s.space.figures().onDisk, 1);
+        const barrier = new SharedArrayBuffer(4);
+        const answers = await Promise.all([0, 1].map(at=>s.run({ role: 'fault', frame: 1,
+            barrier }, at)));
+        assert.deepEqual(answers, ['ok', 'ok']);
+        assert.equal(s.space.figures().pagesIn, 1, 'restored once');
+        assert.equal(s.space.figures().resident, 1);
+    }
+    finally
+    {
+        await s.close();
+    }
+});

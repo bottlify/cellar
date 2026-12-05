@@ -14,6 +14,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **A remote keeper's pages may grow.** `answerKeeper({ pages })` takes the `WebAssembly.Memory` itself as well as a view of it, and reads it as long as it is now: a page placed after the memory grew is put out and read back where before it was refused as outside the pages.
 
+- **A virtual space over one memory.** For a host whose addresses must stay put (an emulator, a translator): `openFrames` maps a space's 64 KiB frames onto the memory's pages through a frame table every reader reads with one test (`entry & 3`), learns which frames are used without an accessed bit (a trim pass, then a soft fault), puts cold frames out to the keeper and reads them back on the access that needs them. Frames are pinned by any thread and released by any other, viewed in place as one piece where they lie in a run, and an eviction writes a frame out only once no thread still holds where it was (`openQuiet`), so a write made through an old mapping is kept. Everything about a frame lies in the shared memory, the same for every thread. A host that names its data needs none of it: it keeps bodies by name.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

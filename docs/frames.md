@@ -1,0 +1,68 @@
+# Frames - a virtual space over one memory
+
+[Home](../README.md) · [Cache](cache.md) · [API](api.md)
+
+A host whose addresses must stay put - an emulator's guest memory, a translator's generated code reading it - maps a virtual space onto the pages of one shared `WebAssembly.Memory` ([Pages](cache.md#pages-of-one-memory)) through a frame table, and lets cold frames go to the cache's page file. A host that names its data (a video editor's frames, decoded images) does not need any of this: it keeps bodies in the cache by name, `keep`s the ones it reads many times and says `coolNow` of the ones it is done with ([Cache](cache.md#reading)). Nothing at that level goes through a frame table.
+
+## The table
+
+One 32-bit entry per 64 KiB frame of the space (`FRAME_BYTES`), in a table that lies in the shared memory, every reader reading it: generated wasm, an interpreter, plain JS in any thread. An entry is the frame's delta - where its bytes lie less its virtual address, mod 2^32, a multiple of 64 KiB - and bits in its low half:
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| 0 | `FRAME_CHECK` | Take the slow path. An entry with it is never added to an address. |
+| 1 | `FRAME_SEAM` | The next frame does not follow this one physically: an access running past this frame's end takes the slow path. |
+| 2 | `FRAME_CLOSED` | A page of the frame is closed by its owner. Always with `FRAME_CHECK`. |
+| 3 | `FRAME_OUT` | The frame is in the page file. Always with `FRAME_CHECK`. |
+| 4 | `FRAME_TRIMMED` | The frame was trimmed to learn whether it is used. Always with `FRAME_CHECK`. |
+
+A reader tests `entry & 3` and goes straight to `address + entry` where it is 0. A reader that checks a window of bytes once through its first frame's entry finds a window crossing into a frame that is paged out, trimmed, closed or not next to it by the same test, as the frame before such a frame carries `FRAME_SEAM`. An unmapped frame is `FRAME_CHECK` pointing at the null frame, one frame of the memory never written, so a slow path that reads anyway reads zeros, never another frame's bytes (`isUnmapped`).
+
+`mapFrame(table, nullFrame, frame, physical, bits)` maps a frame (or unmaps it, `physical` -1) in the order readers rely on: the frame before it and the entry itself carry `FRAME_SEAM` while it changes, and the entry is stored last. `markSeams`, `markFrameClosed`, `deltaOf` and `placeOf` (where an address lies, or -1 where its entry has `FRAME_CHECK`) complete the format. Writers of one table are serialized: `openFrames` writes under its lock, and a caller mapping a frame itself (a cached body mapped into the space) does so inside `frames.locked(work)`.
+
+## The frames
+
+```js
+const pages = openPages({ memory, at: 0, first: 2, count: 1024 });
+const quiet = openQuiet({ memory, at: quietAt, slots: 16 });
+const space = openFrames({ memory, table, at: stateAt, nullFrame: 65536, pages, quiet,
+    pageFile: { evict: (name, view)=>keeper.evict(name, view),
+        restore: (name, view)=>keeper.restore(name, view), drop: name=>keeper.drop(name) } });
+space.map(0x400000, 0x100000);                    // 16 frames, zeroed pages, one run where it can
+const pieces = space.view(0x400000, 4096);        // pinned; bytes where they lie
+space.release(0x400000, 4096);
+```
+
+Every thread that maps, reads or faults opens the frames the same way over the same memory: a frame's state, the pins on it, its generation, the pass it was trimmed at and the page that holds it lie in the memory (`framesBytes(count)` at `at`), changed with Atomics under one lock word that is never held over a wait or the disk. A thread keeps only its own pending work. `pageFile` is this thread's way to the page file: a keeper's own calls on its thread, or a [remote keeper](remote.md) whose pages are this memory on another (`evict: (name, view)=>client.evict(name, view.byteOffset, view.length)`, and so `restore`; `answerKeeper({ pages: memory })`). A cold frame is a keeper body, put out and read back by name.
+
+| Call | Behaviour |
+| --- | --- |
+| `map(from, length)` | Backs the frames of the range not backed yet with pages, zeroed; a range lies in one run of pages where it can (after the page of the frame before it, else any run). |
+| `unmap(from, length)` | Unmaps the whole frames at once, gives each page back once no thread holds its old delta (`quiet`), drops a copy in the page file. False, nothing changed, where a frame is pinned. |
+| `fault(frame)` | The slow path's call for a frame whose entry had `FRAME_CHECK`. Trimmed: marked used, no disk. Paged out: read back and mapped. Being written or read by another thread: waited for. Answers `ok` (access again), `real` (not backed here, or only a page its owner closed: the caller's fault), `later`, `failed`. |
+| `pin(from, length)`, `release(from, length)` | A pin reads a frame back first where it is out, so a pinned frame is always resident; it is never trimmed, evicted or unmapped until released. Any thread releases a pin any other took (a buffer lent to a GPU worker). A release of a frame with no pin is refused and counted (`badReleases`); pins never released show (`pinned`, `pinsNow`). |
+| `view(from, length)` | Pins the frames of the range (reading back those out) and answers its bytes where they lie: one `Uint8Array` where the frames follow one another in the memory, else one piece a run - never a copy. Valid until `release(from, length)`. |
+| `pageIn(from, length)` | The owner's word that a range will be needed: frames out are read back now (in one run where they can be), not pinned. |
+| `evictNow(from, length)` | The owner's word that a range will not be needed soon: its resident frames not pinned go out now. |
+| `trim(limit)` | One pass: up to `limit` resident frames not pinned, from where the last pass stopped, marked `FRAME_TRIMMED`. The next access to one faults softly and says it is used. |
+| `evictCold(limit)` | Up to `limit` frames trimmed at an earlier pass and not used since go out, oldest first. |
+| `settle()` | Runs this thread's work that waited for quiet: evictions written out, pages given back. |
+| `figures()` | Read from the memory, the same on every thread: frames resident, evicting, writing, on the disk, being read back, pinned; the counts of maps, frees, pins, trims, touches, evictions, pages out and in, cancels, stale work, failures. |
+
+`later` says room is being made: an eviction waits until no thread holds an old delta, so a thread inside its own section (below) leaves it, `settle`s and asks again. `failed` says it cannot be done: no page free and nothing that can be evicted (every frame pinned), the page file refused a read, or a frame another thread had busy did not come back in 30 s. Each is counted.
+
+## Use without an accessed bit
+
+Wasm has no accessed bit, so the frames learn use as a system without one does: a trim pass sets `FRAME_CHECK` on a bounded batch of frames (`FRAME_TRIMMED`), and the first access to one takes the slow path, whose `fault` clears it. A frame still trimmed at a later pass was not used since: `evictCold` takes those, oldest first, and when a page is needed and none is free the frames evict such frames first, then any resident frame not pinned from a clock's hand.
+
+## Quiet
+
+Generated code keeps a frame's delta in a local for as long as a region runs, and writes through it. So an eviction unmaps the frame at once - every reader from then on takes the slow path - and writes its bytes out only once every thread that was inside a section has left it: a region running on writes the page nobody has been given yet, and the write goes out with it. `openQuiet({ memory, at, slots })` keeps one epoch word a thread in the memory (`quietBytes(slots)`): a thread `join`s for a slot, `enter`s before it reads deltas it may keep and `leave`s when it holds none, `part`s when it ends. `after(work)` runs at once where no thread is inside, else at a later `settle` of the asking thread. An access to a frame whose eviction still waits takes it back (`cancelled`) - its page is still its own. A generation per frame makes an eviction or a restore that outlived a free, a remap or a cancel do nothing (`stale`), its page given back.
+
+A thread blocked in `fault` while another reads the frame back still serves what it serves ([Bell](bell.md#serving-while-waiting)): the keeper's thread waiting on a worker that faults is the case it is for. The keeper's own thread touches frames only through `pin` or `view`.
+
+## Failures and what is not checked
+
+A disk that refuses or throws while a frame is written out leaves the frame mapped again, its bytes whole (`evictFailed`); one that cannot read a frame back leaves it out (`restoreFailed`, `failed`). A thread without a page file evicts nothing and reads nothing back; a frame out freed there leaves its copy (`undropped`).
+
+A view kept after its `release` reads whatever the page holds next: nothing in a plain `Uint8Array` can say it was released. `openFrames({ debug: true })` hands out views revoked at their release, so a use after it throws; such a view is a `Proxy`, which host APIs that take a typed array (`VideoFrame.copyTo`, `GPUQueue.writeTexture`) refuse, so it is for JS-side checks. What is always checked: a release without a pin, an unmap of a pinned frame, and every pin still out, in `figures()`.
