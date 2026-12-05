@@ -177,7 +177,9 @@ through `recorded(page)` when `gone` asks - a page the dead thread took that the
 (the frames pass the pages their own words record) is kept, the rest go back. A taker that does
 neither loses its pages to a `gone` of its id. `gone` makes the hints and the counts again from
 the words. `figures()` says, from counters, who holds the lock, how many locks were broken and
-pages given back, and how many pages are taken and not placed now. `pageArena` places each range as it hands it to the keeper.
+pages given back, and how many pages are taken and not placed now. That last count is made again
+by `gone` while other threads may be taking pages: it can be off by the takes made meanwhile,
+until the next `gone` - a figure, never what a page is. `pageArena` places each range as it hands it to the keeper.
 
 `pageArena(memory, pages)` is an arena whose ranges are runs of those pages: a keeper opened on it
 (`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in the pages a

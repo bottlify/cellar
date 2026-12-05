@@ -86,7 +86,9 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) 
  * @property {() => number} free  how many pages are free
  * @property {() => { lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number }} figures  the grow lock's holder (0 for none), the locks broken
- *     and pages given back for openings gone, and the pages taken and not placed now
+ *     and pages given back for openings gone, and the pages taken and not placed now -
+ *     a count `gone` makes again while others may take pages, so off by the takes made
+ *     meanwhile until the next `gone`
  * @property {number} id  this opening's id: what the host keeps to say it gone
  * @property {number} first  the first page handed out, a page number of the memory
  * @property {number} count  how many are handed out at most
