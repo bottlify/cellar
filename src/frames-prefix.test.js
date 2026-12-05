@@ -8,7 +8,9 @@
  * A thread can end between any two of its stores. For every operation an opening
  * makes - a map, a map that evicts, a read back, a pin that reads back, an
  * eviction, a trim and its evictions, an unmap of one frame and of all, a settle
- * giving a page back, and a `gone` itself - the opening is stopped after its
+ * giving a page back, a discard (of a frame resident and of one on the disk), an
+ * offer, an offer taken for room, a reclaim, and a `gone` itself - the opening is
+ * stopped after its
  * N-th change of the space's memory, for every N up to all it makes: every
  * Atomics store, add, sub, and, or, xor, exchange and compareExchange on that
  * memory counts, and from the stop on none goes through, nor a notify or a wait.
@@ -153,6 +155,28 @@ const WORKS = {
     unmapAll: { work: (s, dead)=>{
         dead.space.unmap(0, 8 * F);
     } },
+    discard: { work: (s, dead)=>{
+        dead.space.discard(F, F);
+    } },
+    discardOnDisk: { before: s=>{
+        s.space.evictNow(F, F);
+    }, work: (s, dead)=>{
+        dead.space.discard(F, F);
+    } },
+    offer: { work: (s, dead)=>{
+        dead.space.offer(F, 2 * F);
+    } },
+    // The RAM short of a page: the frame offered is the one taken.
+    offerTaken: { before: s=>{
+        s.space.offer(2 * F, F);
+    }, work: (s, dead)=>{
+        dead.space.map(3 * F, 4 * F);
+    } },
+    reclaim: { before: s=>{
+        s.space.offer(F, 2 * F);
+    }, work: (s, dead)=>{
+        dead.space.reclaim(F, 2 * F);
+    } },
     // A page waiting for quiet: a thread was inside its section as frame 2 was
     // unmapped, and has left since.
     settle: { before: s=>{
@@ -207,7 +231,7 @@ for (const [name, { before, work }] of Object.entries(WORKS))
                     s.space.release(F, F);
                 }
                 whole(s, `${name}@${stop}`);
-                if (name !== 'unmap' && name !== 'unmapAll')
+                if (!['unmap', 'unmapAll', 'discard', 'discardOnDisk'].includes(name))
                 {
                     assert.equal(s.read(F + 5), 9, `${name}@${stop}: frame 1's bytes kept`);
                 }

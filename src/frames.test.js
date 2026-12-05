@@ -491,3 +491,115 @@ for (const [said, stop, work] of /** @type {const} */ ([
             assert.equal(s.taken(), 0);
         });
 }
+
+/** A space whose page file counts its writes. @param {number} frames @param {number} ram */
+const countingSpace = async(frames, ram)=>{
+    const writes = { count: 0 };
+    const s = await spaceOf(frames, ram, { wrap: file=>({ ...file,
+        evict: (name, view)=>{
+            writes.count++;
+            return file.evict(name, view);
+        } }) });
+    return { s, writes };
+};
+
+test('discard lets a frame\'s contents go with no write; its next access reads a zeroed page',
+    async()=>{
+        const { s, writes } = await countingSpace(8, 4);
+        assert.equal(s.space.map(0, 2 * F), 'ok');
+        s.write(F + 7, 5);
+        assert.equal(s.space.discard(F, F), 1);
+        assert.equal(writes.count, 0, 'nothing written to the page file');
+        assert.equal(s.taken(), 1, 'its page given back');
+        assert.equal(s.space.figures().discarded, 1);
+        assert.equal(s.read(F + 7), 0, 'read as a zeroed page, mapped again');
+        assert.equal(s.taken(), 2);
+        // A frame on the disk: its copy dropped, no write.
+        s.space.evictNow(0, F);
+        assert.equal(s.onDisk(), 1);
+        writes.count = 0;
+        assert.equal(s.space.discard(0, F), 1);
+        assert.equal(s.onDisk(), 0, 'its copy in the page file dropped');
+        assert.equal(s.read(3), 0);
+        assert.equal(writes.count, 0);
+    });
+
+test('discard does not take a pinned frame, and counts it', async()=>{
+    const { s } = await countingSpace(8, 4);
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(9, 3);
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.discard(0, F), 0);
+    assert.equal(s.space.figures().discardPinned, 1);
+    assert.equal(s.read(9), 3);
+    s.space.release(0, F);
+});
+
+test('offered and reclaimed with no pressure: the bytes kept; under pressure the offered go'
+    + ' first, with no write, and reclaim says so and reads zeros', async()=>{
+    const { s, writes } = await countingSpace(8, 3);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    for (let frame = 0; frame < 3; frame++)
+    {
+        s.write(frame * F, 10 + frame);
+    }
+    assert.equal(s.space.offer(F, F), 1);
+    assert.equal(s.space.reclaim(F, F), true, 'nothing taken meanwhile');
+    assert.equal(s.read(F), 11);
+    assert.equal(s.space.offer(2 * F, F), 1);
+    assert.equal(s.space.figures().offeredNow, 1);
+    // Pressure: a frame more than the RAM holds.
+    assert.equal(s.space.map(5 * F, F), 'ok');
+    assert.equal(writes.count, 0, 'the offered frame went with no write');
+    assert.equal(s.read(0), 10, 'the frames not offered kept their place');
+    assert.equal(s.read(F), 11);
+    assert.equal(s.space.figures().evictions, 0, 'no other frame evicted');
+    assert.equal(s.space.reclaim(2 * F, F), false, 'taken meanwhile');
+    assert.equal(s.space.figures().reclaimedLost, 1);
+    assert.equal(s.space.figures().offeredNow, 0);
+    assert.equal(s.read(2 * F), 0, 'reads zeros');
+});
+
+test('discard of a frame being written out cancels the write and drops its copy', async()=>{
+    /** @type {() => void} */
+    let during = ()=>{};
+    const s = await spaceOf(4, 4, { wrap: file=>({ ...file,
+        evict: (name, view)=>{
+            const written = file.evict(name, view);
+            during();
+            return written;
+        } }) });
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(4, 8);
+    during = ()=>{
+        during = ()=>{};
+        assert.equal(s.space.discard(0, F), 1);
+    };
+    s.space.evictNow(0, F);
+    assert.equal(s.onDisk(), 0, 'the copy written dropped');
+    assert.equal(s.space.figures().onDisk, 0);
+    assert.equal(s.read(4), 0);
+});
+
+test('discard of a frame being read back: what is read is stale, the frame reads zeros',
+    async()=>{
+        /** @type {() => void} */
+        let during = ()=>{};
+        const s = await spaceOf(4, 4, { wrap: file=>({ ...file,
+            restore: (name, view)=>{
+                const read = file.restore(name, view);
+                during();
+                return read;
+            } }) });
+        assert.equal(s.space.map(0, F), 'ok');
+        s.write(4, 8);
+        s.space.evictNow(0, F);
+        during = ()=>{
+            during = ()=>{};
+            assert.equal(s.space.discard(0, F), 1);
+        };
+        assert.equal(s.read(4), 0);
+        assert.equal(s.space.figures().stale, 1);
+        assert.equal(s.onDisk(), 0);
+        assert.equal(s.taken(), 1);
+    });

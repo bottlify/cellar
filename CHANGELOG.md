@@ -22,6 +22,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **A thread that ends is said gone.** A worker terminated inside its section held back every page given back and every eviction for good. Whoever owns it now parts its quiet slot from its `exit` event (`quiet.part`), and calls `frames.gone(id)` to take back the frames' lock it held, a frame it was writing out and one it was reading back. Meanwhile `figures().heldBy` names the thread the waiting work is held by, and `lockedBy` the holder of the lock. The pages' account does the same: its grow lock holds its taker's id and a page taken its taker's until placed, so `pages.gone(id, recorded)` - which `frames.gone` calls once the frames are whole - breaks a lock a thread ended holding and gives back the pages it took that the account's owner does not keep, the owner saying which it keeps through `placed` or `recorded`. A thread can end between any two of its stores: the frames and the account are made whole again from their own words, each page always a frame's, on its way back, or free. A dead thread's pins are its host's to let go of (`pinsAtGone` shows them). The account takes a word a page more for it (`pagesAccountBytes`).
 
+- **Frames whose contents may go.** `frames.discard(from, length)` lets a range's contents go now with nothing written - its pages given back, its copies in the page file dropped, its next access a zeroed page. `offer(from, length)` makes a range the first room is made from, its contents going with nothing written, and `reclaim` answers whether they are still there. What went reads as zeros.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

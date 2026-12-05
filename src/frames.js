@@ -49,6 +49,11 @@ const EVICTING = 2;
 const WRITING = 3;
 const ON_DISK = 4;
 const RESTORING = 5;
+/**
+ * Mapped, its contents let go of (`discard`, an offer taken): no page, the next
+ * access backs it with a zeroed one as `map` does.
+ */
+const ZERO = 6;
 const KIND = 15;
 const PIN = 16;
 
@@ -66,15 +71,17 @@ const H_HAND = 4;
 const H_GIVING = 5;
 const H_PINNED = 6;
 const H_PINS = 7;
+/** Frames offered now (`F_FLAGS` OFFERED). */
+const H_OFFERED = 8;
 /** The frames in each state, `K_AT + state`. */
-const K_AT = 8;
+const K_AT = 9;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
     'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked', 'recovered',
-    'locksBroken', 'pinsAtGone',
+    'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
 ]);
-const C_AT = K_AT + 6;
+const C_AT = K_AT + 7;
 const HEAD_WORDS = C_AT + COUNTERS.length;
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>C_AT + COUNTERS.indexOf(name);
@@ -88,7 +95,11 @@ const F_PAGE = 3;
  * writes or reads the frame (`WRITING`, `RESTORING`), for `gone`.
  */
 const F_TICKET = 4;
-const FRAME_WORDS = 5;
+/** OFFERED, and LOST once its contents went while offered. */
+const F_FLAGS = 5;
+const FRAME_WORDS = 6;
+const OFFERED = 1;
+const LOST = 2;
 
 /** The frame a page holds, plus one; 0 for none. */
 const P_OWNER = 0;
@@ -330,27 +341,83 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     /**
      * Frame `frame` unmapped for eviction, where it is resident and not pinned: its
      * page written out once quiet (`writeOut`), by the first thread with a page file
-     * that settles after it (`settle`). Under the lock. Whether it began.
+     * that settles after it (`settle`); or, not `write`, its contents let go of - the
+     * page given back once quiet with nothing written, the frame zero (`ZERO`). Under
+     * the lock. Whether it began.
      *
-     * @param {number} frame
+     * @param {number} frame @param {boolean} [write]
      */
-    const beginEvict = frame=>{
-        if (stateOf(frame) !== RESIDENT || pageFile === null)
+    const beginEvict = (frame, write = true)=>{
+        if (stateOf(frame) !== RESIDENT || (write && pageFile === null))
         {
             return false;
         }
         mapFrame(table, nullFrame, frame, -1,
             FRAME_OUT | (Atomics.load(table, frame) & FRAME_CLOSED));
+        if (!write)
+        {
+            put(frame, F_GEN, get(frame, F_GEN) + 1);
+            giveWhenQuiet(get(frame, F_PAGE));
+            setZero(frame);
+            return true;
+        }
         // The ticket after the entry is stored: who enters later sees it unmapped.
         put(frame, F_TICKET, quiet.ticket());
         setState(frame, EVICTING);
         count1('evictions');
         return true;
     };
-    /** `beginEvict` under a lock of its own. @param {number} frame */
-    const evictOne = frame=>{
+    /**
+     * Frame `frame`, its contents let go of, zero from now on: lost, where it was
+     * offered. Under the lock.
+     *
+     * @param {number} frame
+     */
+    const setZero = frame=>{
+        if ((get(frame, F_FLAGS) & OFFERED) !== 0)
+        {
+            put(frame, F_FLAGS, OFFERED | LOST);
+        }
+        setState(frame, ZERO);
+        count1('discarded');
+    };
+    /**
+     * `beginEvict` under a lock of its own; not `write`, a frame busy or on the disk
+     * is let go of too: a write going on is stale and drops what it wrote, a read
+     * going on is stale, a copy on the disk is dropped (named in `dropped`).
+     *
+     * @param {number} frame @param {boolean} [write] @param {string[]} [dropped]
+     */
+    const evictOne = (frame, write = true, dropped = [])=>{
         lock();
-        const begun = beginEvict(frame);
+        let begun = beginEvict(frame, write);
+        const state = stateOf(frame);
+        const kind = state & KIND;
+        if (!write && !begun)
+        {
+            if (kind === RESIDENT)
+            {
+                count1('discardPinned');
+            }
+            else if (kind === EVICTING || kind === WRITING || kind === ON_DISK
+                || kind === RESTORING)
+            {
+                const generation = get(frame, F_GEN);
+                put(frame, F_GEN, generation + 1);
+                if (kind === EVICTING)
+                {
+                    giveWhenQuiet(get(frame, F_PAGE));
+                }
+                else if (kind === ON_DISK || kind === RESTORING)
+                {
+                    dropped.push(nameOf(frame, generation));
+                }
+                // WRITING: its writer finds its generation gone, gives the page back
+                // and drops what it wrote; RESTORING: its reader finds it stale.
+                setZero(frame);
+                begun = true;
+            }
+        }
         unlock();
         return begun;
     };
@@ -518,15 +585,29 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         settle();
         let free = pages.free();
         let begun = 0;
+        if (free < wanted && Atomics.load(words, H_OFFERED) > 0)
+        {
+            // The frames offered first, their contents let go of with nothing written.
+            for (let page = pages.first; page < pages.first + ram && begun < wanted - free;
+                page++)
+            {
+                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                if (frame >= 0 && (get(frame, F_FLAGS) & OFFERED) !== 0
+                    && stateOf(frame) === RESIDENT)
+                {
+                    begun += evictOne(frame, false) ? 1 : 0;
+                }
+            }
+            count1('looked', ram);
+            settle();
+            free = pages.free();
+        }
         if (free < wanted)
         {
             // Twice round the RAM at most, the first lap trimming what the second evicts;
             // a third takes any frame not pinned, where all were used again meanwhile.
-            begun = clock(wanted - free, 2 * ram);
-            if (begun < wanted - free)
-            {
-                begun += clock(wanted - free - begun, ram, true);
-            }
+            const laps = clock(wanted - free, 2 * ram);
+            begun += laps < wanted - free ? laps + clock(wanted - free - laps, ram, true) : laps;
             settle();
             free = pages.free();
         }
@@ -742,7 +823,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             /** @type {FrameAnswer} */
             let got;
-            if (kind === ON_DISK)
+            if (kind === ZERO)
+            {
+                got = frames.map(blocked * FRAME_BYTES, FRAME_BYTES);
+            }
+            else if (kind === ON_DISK)
             {
                 // The run of frames on the disk from it read back together.
                 let end = blocked + 1;
@@ -936,9 +1021,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 if (!kept)
                 {
-                    // Its unmap was cut short: finished.
+                    // Its unmap or its discard was cut short: finished - unmapped, or
+                    // still mapped with its contents gone, as its entry says.
                     letGo(frame, page);
-                    now = FREE;
+                    now = (entry & FRAME_OUT) !== 0 ? ZERO : FREE;
                 }
                 else if (kind === RESIDENT && ((entry & FRAME_OUT) !== 0
                     || ((frame * FRAME_BYTES + deltaOf(entry)) >>> 0) !== physicalOf(page)))
@@ -970,7 +1056,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 letGo(frame, page);
                 now = state - RESTORING + ON_DISK;
             }
-            else if (kind === ON_DISK || kind === FREE)
+            else if (kind === ON_DISK || kind === FREE || kind === ZERO)
             {
                 letGo(frame, page);
             }
@@ -984,8 +1070,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 mapFrame(table, nullFrame, frame, -1);
             }
-            else if (((now & KIND) === ON_DISK || (now & KIND) === RESTORING)
-                && (Atomics.load(table, frame) & FRAME_OUT) === 0)
+            else if (((now & KIND) === ON_DISK || (now & KIND) === RESTORING
+                || (now & KIND) === ZERO) && (Atomics.load(table, frame) & FRAME_OUT) === 0)
             {
                 mapFrame(table, nullFrame, frame, -1, outBits);
             }
@@ -1001,16 +1087,19 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
         }
         // The counts made again from the words.
-        const kinds = [0, 0, 0, 0, 0, 0];
+        const kinds = [0, 0, 0, 0, 0, 0, 0];
         let pinned = 0;
         let pins = 0;
+        let offered = 0;
         for (let frame = 0; frame < count; frame++)
         {
             const state = stateOf(frame);
             kinds[state & KIND]++;
             pinned += state >= PIN ? 1 : 0;
             pins += state >>> 4;
+            offered += (get(frame, F_FLAGS) & OFFERED) !== 0 ? 1 : 0;
         }
+        Atomics.store(words, H_OFFERED, offered);
         kinds[FREE] -= count;
         kinds.forEach((one, kind)=>Atomics.store(words, K_AT + kind, one));
         Atomics.store(words, H_PINNED, pinned);
@@ -1024,6 +1113,14 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         markSeams(table, 0, count - 1);
         return changed;
     };
+
+    /**
+     * Whether frame `frame` is one `map` backs: not mapped, or mapped with its
+     * contents let go of (`ZERO`) - the one way a frame comes to a zeroed page.
+     *
+     * @param {number} frame
+     */
+    const backable = frame=>stateOf(frame) === FREE || stateOf(frame) === ZERO;
 
     const frames = {
         /**
@@ -1040,18 +1137,19 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const end = rangeFirst + rangeCount;
             for (let frame = rangeFirst; frame < end;)
             {
-                if (stateOf(frame) !== FREE)
+                if (!backable(frame))
                 {
                     frame++;
                     continue;
                 }
-                if (!isUnmapped(Atomics.load(table, frame), frame, nullFrame))
+                if (stateOf(frame) === FREE
+                    && !isUnmapped(Atomics.load(table, frame), frame, nullFrame))
                 {
                     count1('refused');
                     return 'failed';
                 }
                 let last = frame + 1;
-                while (last < end && stateOf(last) === FREE)
+                while (last < end && backable(last))
                 {
                     last++;
                 }
@@ -1062,7 +1160,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     const placed = frame + k;
                     const { page, given } = got[k];
                     // Another thread mapped it meanwhile: the page is not needed.
-                    if (stateOf(placed) !== FREE)
+                    if (!backable(placed))
                     {
                         pages.give(page);
                         continue;
@@ -1131,6 +1229,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     dropped.push(nameOf(frame, generation));
                 }
                 // WRITING: its writer gives the page back and drops what it wrote.
+                if (get(frame, F_FLAGS) !== 0)
+                {
+                    put(frame, F_FLAGS, 0);
+                    Atomics.sub(words, H_OFFERED, 1);
+                }
                 setState(frame, FREE);
                 count1('freed');
             }
@@ -1181,6 +1284,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             if (kind === ON_DISK)
             {
                 return restore(frame, 1);
+            }
+            if (kind === ZERO)
+            {
+                return frames.map(frame * FRAME_BYTES, FRAME_BYTES);
             }
             if (kind === WRITING || kind === RESTORING)
             {
@@ -1323,14 +1430,97 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * @param {number} from @param {number} length
          */
         evictNow(from, length){
+            return frames.discard(from, length, true);
+        },
+
+        /**
+         * The owner's word that the contents of `[from, from + length)` may go now
+         * (`evictNow` with nothing written): each frame not pinned lets go of its page
+         * - given back once quiet - and of its copy on the disk; a write going on is
+         * stale and drops what it wrote, a read going on is stale. The frames stay
+         * mapped, with no page: the next access backs each with a zeroed page, as
+         * `map` does. A pinned frame is not let go of (`discardPinned`). How many
+         * were (`discarded`).
+         *
+         * @param {number} from @param {number} length @param {boolean} [write]  `evictNow`'s
+         */
+        discard(from, length, write = false){
             rangeOf(from, length);
+            /** @type {string[]} */
+            const dropped = [];
             let started = 0;
             for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
             {
-                started += evictOne(frame) ? 1 : 0;
+                started += evictOne(frame, write, dropped) ? 1 : 0;
             }
             settle();
+            for (const name of dropped)
+            {
+                if (pageFile === null)
+                {
+                    count1('undropped');
+                }
+                else
+                {
+                    pageFile.drop(name);
+                }
+            }
             return started;
+        },
+
+        /**
+         * The owner's offer of `[from, from + length)`: its frames are the first room
+         * is made from, their contents let go of with nothing written, until
+         * `reclaim`. An access before that reads either the contents or zeros - the
+         * owner's error. How many frames were offered.
+         *
+         * @param {number} from @param {number} length
+         */
+        offer(from, length){
+            rangeOf(from, length);
+            let offered = 0;
+            lock();
+            for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
+            {
+                if (stateOf(frame) !== FREE && get(frame, F_FLAGS) === 0)
+                {
+                    put(frame, F_FLAGS, OFFERED);
+                    Atomics.add(words, H_OFFERED, 1);
+                    offered++;
+                }
+            }
+            unlock();
+            count1('offered', offered);
+            return offered;
+        },
+
+        /**
+         * Takes `[from, from + length)` out of the offer: false where the contents of
+         * a frame of it went meanwhile (`reclaimedLost`) - it reads zeros.
+         *
+         * @param {number} from @param {number} length
+         */
+        reclaim(from, length){
+            rangeOf(from, length);
+            let kept = true;
+            lock();
+            for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
+            {
+                const flags = get(frame, F_FLAGS);
+                if (flags === 0)
+                {
+                    continue;
+                }
+                put(frame, F_FLAGS, 0);
+                Atomics.sub(words, H_OFFERED, 1);
+                if ((flags & LOST) !== 0)
+                {
+                    kept = false;
+                    count1('reclaimedLost');
+                }
+            }
+            unlock();
+            return kept;
         },
 
         /**
@@ -1456,7 +1646,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 Object.fromEntries(COUNTERS.map(name=>[name, Atomics.load(words, C(name))])));
             return { ...figures, resident: inState(RESIDENT), evicting: inState(EVICTING),
                 writing: inState(WRITING), onDisk: inState(ON_DISK),
-                restoring: inState(RESTORING), pinned: Atomics.load(words, H_PINNED),
+                restoring: inState(RESTORING), zero: inState(ZERO),
+                offeredNow: Atomics.load(words, H_OFFERED), pinned: Atomics.load(words, H_PINNED),
                 pinsNow: Atomics.load(words, H_PINS), giving: Atomics.load(words, H_GIVING),
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
                 heldBy: heldBy(), pages: pages.figures() };
