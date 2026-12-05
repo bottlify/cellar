@@ -92,6 +92,8 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) 
  *     a count `gone` makes again while others may take pages, so off by the takes made
  *     meanwhile until the next `gone`
  * @property {number} id  this opening's id: what the host keeps to say it gone
+ * @property {WebAssembly.Memory} memory  the memory the pages and their account are of
+ * @property {number} at  the account's byte in the memory (`pagesAccountBytes(count)` long)
  * @property {number} first  the first page handed out, a page number of the memory
  * @property {number} count  how many are handed out at most
  */
@@ -261,6 +263,8 @@ export function openPages({ memory, at, first = 0, count }){
     };
     return {
         id,
+        memory,
+        at,
         first,
         count,
         take(){

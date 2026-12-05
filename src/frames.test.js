@@ -644,3 +644,27 @@ test('frames over a memory that is not shared are refused at open', ()=>{
             count: 4 }), quiet: openQuiet({ memory: shared, at: quietAt, slots: 8 }) }),
     /not shared/);
 });
+
+test('frames whose table, state and pages are not apart in one memory are refused at open',
+    ()=>{
+        // A host's mistake here would have one part write over another's bytes.
+        const memory = memoryFor(8, 4);
+        const { quietAt, tableAt, stateAt } = layoutOf(8, 4);
+        const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: 4 });
+        const quiet = openQuiet({ memory, at: quietAt, slots: 8 });
+        const table = new Uint32Array(memory.buffer, tableAt, 8);
+        /** @param {Partial<Parameters<typeof openFrames>[0]>} change */
+        const open = change=>()=>openFrames({ memory, table, at: stateAt, nullFrame: F, pages,
+            quiet, ...change });
+        assert.throws(open({ at: tableAt + 16 }), /the frames' state overlaps the table/);
+        assert.throws(open({ at: 8 }), /the frames' state overlaps the pages' account/);
+        memory.grow(1);
+        assert.throws(open({ at: FIRST_PAGE * F - 64 }), /the frames' state overlaps the pages/);
+        const other = memoryFor(8, 4);
+        assert.throws(open({ table: new Uint32Array(other.buffer, tableAt, 8) }),
+            /the table is no view of the memory/);
+        const otherPages = openPages({ memory: other, at: 0, first: FIRST_PAGE, count: 4 });
+        assert.throws(open({ pages: otherPages, at: stateAt + 64 }),
+            /the pages' account is not in the memory/);
+        assert.doesNotThrow(open({}));
+    });

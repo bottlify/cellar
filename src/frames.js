@@ -40,6 +40,7 @@
 import { deadlineOf, mayWait, sharedOnly, waitFor, wake } from './bell.js';
 import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, deltaOf,
     isUnmapped, mapFrame, markSeams } from './frame-table.js';
+import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
 const FREE = 0;
@@ -146,6 +147,35 @@ export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS
  */
 
 /**
+ * Refuses, before anything is written, frames whose parts would write over
+ * each other: the pages' account not of this memory, or the frames' state
+ * `[at, at + bytes)` over the table, the pages' account or the pages handed
+ * out. A host's mistake here would otherwise corrupt another part's bytes in
+ * silence; checked once, at open.
+ *
+ * @param {WebAssembly.Memory} memory @param {ArrayBufferView} table
+ * @param {number} at @param {number} bytes @param {import('./pages.js').Pages} pages
+ */
+const apart = (memory, table, at, bytes, pages)=>{
+    if (pages.memory !== memory)
+    {
+        throw new RangeError('frames: the pages\' account is not in the memory');
+    }
+    /** @type {[string, number, number][]} */
+    const parts = [['the pages\' account', pages.at, pagesAccountBytes(pages.count)],
+        ['the table', table.byteOffset, table.byteLength],
+        ['the pages', pages.first * PAGE_BYTES, pages.count * PAGE_BYTES]];
+    for (const [name, from, length] of parts)
+    {
+        if (at < from + length && from < at + bytes)
+        {
+            throw new RangeError(`frames: the frames' state overlaps ${name}`
+                + ` ([${at}, ${at + bytes}) and [${from}, ${from + length}))`);
+        }
+    }
+};
+
+/**
  * Opens the frames of a virtual space. Every thread that maps, reads or faults
  * opens them the same way over the same memory.
  *
@@ -180,11 +210,20 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         throw new RangeError(`frames: ${count} frames, their state at ${at}, base ${base},`
             + ` the null frame at ${nullFrame}`);
     }
+    apart(memory, table, at, framesBytes(count, ram), pages);
     const words = new Int32Array(memory.buffer, at, framesBytes(count, ram) / 4);
     const said = Atomics.compareExchange(words, H_COUNT, 0, count);
     if (said !== 0 && said !== count)
     {
         throw new RangeError(`frames: the state at ${at} is of ${said} frames, not ${count}`);
+    }
+    // A table of another memory: the state's count read through the table's
+    // buffer is not the count just said. (One of the same layout holding the
+    // same count there passes: a check, not a proof.)
+    if (table.buffer !== memory.buffer && (at + 4 * (H_COUNT + 1) > table.buffer.byteLength
+        || Atomics.load(new Int32Array(table.buffer, at, H_COUNT + 1), H_COUNT) !== count))
+    {
+        throw new RangeError('frames: the table is no view of the memory as it is now');
     }
     const PAGES_AT = HEAD_WORDS + count * FRAME_WORDS - pages.first * PAGE_WORDS;
     const canWait = mayWait();

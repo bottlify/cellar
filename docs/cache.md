@@ -152,7 +152,7 @@ A name dropped, with no copy on disk and nothing owed to the next save, leaves t
 ## Pages of one memory
 
 `openPages({ memory, at, first, count })` opens an account of pages `[first, first + count)` of a
-`WebAssembly.Memory`, 64 KiB each, kept as a lock word and two bit sets at byte `at` of the same
+shared `WebAssembly.Memory` (one not shared is refused at open: a grow detaches its buffer), 64 KiB each, kept as a lock word and two bit sets at byte `at` of the same
 memory (`pagesAccountBytes(count)` long, outside those pages, in what the memory holds already).
 Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
 page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
