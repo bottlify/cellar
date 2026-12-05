@@ -36,7 +36,7 @@ const peekBytes = (reader, at, length)=>{
 test('bytes written are read at any offset without consuming, then consumed by any count',
     ()=>{
         const { memory, writer, reader } = ringOf(64);
-        assert.equal(writer.room(), 64);
+        assert.equal(writer.free(), 64);
         assert.equal(writer.write(Uint8Array.from({ length: 10 }, (_, k)=>k)), true);
         assert.equal(reader.available(), 10);
         assert.deepEqual(peekBytes(reader, 3, 4), Uint8Array.of(3, 4, 5, 6));
@@ -51,7 +51,7 @@ test('bytes written are read at any offset without consuming, then consumed by a
         assert.deepEqual(peekBytes(reader, 0, 3), Uint8Array.of(7, 8, 9));
         assert.throws(()=>reader.consume(4), RangeError, 'more than there is');
         assert.equal(writer.write(new Uint8Array(62)), false, 'no room: nothing written');
-        assert.equal(writer.room(), 61);
+        assert.equal(writer.free(), 61);
         assert.throws(()=>openRing(memory), /not a ring of this layout/,
             'a byte ring is no ring of records');
     });
@@ -98,6 +98,38 @@ test('a reservation that wraps is two pieces of the buffer; commit publishes wha
         writer.abandon();
     });
 
+test('elements of any width go in and out in their own type, across the end, in place',
+    ()=>{
+        for (let start = 0; start < 64; start += 4)
+        {
+            const { writer, reader } = ringOf(64);
+            writer.write(new Uint8Array(start));
+            reader.consume(start);
+            const samples = Float32Array.from({ length: 12 }, (_, k)=>k / 3 - start);
+            assert.equal(writer.write(samples), true, 'a Float32Array written as it is');
+            assert.equal(reader.available(), 48);
+            const out = new Float32Array(10);
+            assert.equal(reader.copy(out, 8), true);
+            assert.deepEqual(out, samples.subarray(2), `from ${start}`);
+            const view = reader.viewOf(Float32Array);
+            assert.equal(reader.viewOf(Float32Array), view, 'one view, made once');
+            const at = reader.peek(4, 4);
+            assert.equal(view[at >> 2], samples[1], 'read in place after peek');
+            const words = new Int16Array(3);
+            reader.copy(words, 0);
+            assert.deepEqual(words, new Int16Array(samples.buffer, 0, 3));
+        }
+        const { writer, reader } = ringOf(64);
+        writer.write(Uint8Array.of(1, 2, 3, 4, 5, 6));
+        assert.throws(()=>reader.copy(new Float32Array(1), 1), RangeError,
+            'an offset no float starts at');
+        assert.throws(()=>reader.copy(new Float32Array(1), 0, 2), RangeError,
+            'a length no whole float');
+        assert.throws(()=>writer.write(new Float32Array(1)), RangeError,
+            'the stream is at no float');
+        assert.equal(writer.free(), 58, 'nothing held by the refusal');
+    });
+
 test('the counts wrap at 2^32', ()=>{
     const { memory, writer, reader } = ringOf(64);
     const control = new Int32Array(memory.control);
@@ -110,7 +142,7 @@ test('the counts wrap at 2^32', ()=>{
     assert.deepEqual(peekBytes(reader, 10, 30), data.subarray(10, 40));
     reader.consume(45);
     assert.equal(reader.available(), 5);
-    assert.equal(writer.room(), 59);
+    assert.equal(writer.free(), 59);
     assert.deepEqual(peekBytes(reader, 0, 5), data.subarray(45));
 });
 
@@ -143,10 +175,11 @@ test('a writer waiting for room is woken by a consume, through its room bell as 
         const worker = new Worker(source, { eval: true, workerData: { memory,
             url: new URL('./ring.js', import.meta.url).href } });
         await new Promise(resolve=>setTimeout(resolve, 50));
-        const seen = writer.roomCount();
+        const seen = writer.room();
         writer.wantRoom(true);
         reader.consume(40);
-        assert.notEqual(writer.roomCount(), seen, 'a consume moves the room count');
+        assert.notEqual(writer.room(), seen,
+            'a consume moves the room count, as in a ring of records');
         const said = /** @type {{ written: boolean, ms: number }} */ (await new Promise(
             (resolve, reject)=>{
                 worker.once('message', resolve);
@@ -189,4 +222,24 @@ test('10 ms PCM chunks written, peeked and consumed in uneven pieces allocate no
         }, { calls: 4000, empty });
         assert.ok(around > 0);
         assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a chunk: ${allocatedWhere()}`);
+        const samples = new Float32Array(960);
+        const out = new Float32Array(250);
+        const floats = await bytesPerCall(()=>{
+            if (!writer.write(samples))
+            {
+                throw new Error('no room');
+            }
+            for (let left = 3840; left > 0;)
+            {
+                const piece = Math.min(left, 4 * (175 + (step++ % 5) * 12));
+                if (!reader.copy(out, 0, piece))
+                {
+                    throw new Error('not there');
+                }
+                reader.consume(piece);
+                left -= piece;
+            }
+            return undefined;
+        }, { calls: 4000, empty });
+        assert.ok(floats < 16, `${floats.toFixed(1)} bytes a chunk of floats: ${allocatedWhere()}`);
     });

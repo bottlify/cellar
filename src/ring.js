@@ -629,23 +629,78 @@ export function openByteRing(memory){
     /** Bytes there to read now, from the reader's side. */
     const available = ()=>(load(WRITTEN) - load(READ)) >>> 0;
     /** Bytes free to write now, from the writer's side. */
-    const room = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0);
+    const free = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0);
     /**
-     * Copies `length` bytes of `from` into the buffer from offset `at`: in one
-     * copy where they do not wrap, byte by byte where they do - a view of each
-     * piece would be an object made each time.
+     * The buffer seen as elements of one type, made the first time a type is
+     * asked for and kept: a copy in a reader's or writer's own element type
+     * moves elements, not bytes, and makes nothing. Few types are ever asked
+     * of one ring, so a short list, not a map.
      *
-     * @param {Uint8Array} from @param {number} at @param {number} length
+     * @type {Elements[]}
+     */
+    const views = [bytes];
+    /**
+     * @template {Elements} T
+     * @param {{ new (buffer: ArrayBufferLike, offset: number, length: number): T,
+     *   BYTES_PER_ELEMENT: number }} Type @returns {T}
+     */
+    const viewOf = Type=>{
+        for (const view of views)
+        {
+            if (view.constructor === Type)
+            {
+                return /** @type {T} */ (view);
+            }
+        }
+        if (Type.BYTES_PER_ELEMENT > capacity)
+        {
+            throw new RangeError(`ring: a ${Type.name} wider than a ring of ${capacity} bytes`);
+        }
+        const view = new Type(bytes.buffer, bytes.byteOffset, capacity / Type.BYTES_PER_ELEMENT);
+        views.push(view);
+        return view;
+    };
+    /**
+     * The shift of an element's width, where `offset` and `length` (bytes)
+     * both fall on whole elements of `array`; a RangeError where they do not.
+     *
+     * @param {Elements} array @param {number} offset @param {number} length
+     */
+    const shiftOf = (array, offset, length)=>{
+        const size = array.BYTES_PER_ELEMENT;
+        if (((offset | length) & (size - 1)) !== 0)
+        {
+            throw new RangeError(`ring: ${length} bytes at ${offset} are no whole`
+                + ` ${array.constructor.name} elements`);
+        }
+        return 31 - Math.clz32(size);
+    };
+    /**
+     * Copies `length` bytes of `from` into the buffer from offset `at`, element
+     * by element in `from`'s own type: in one copy where they do not wrap, two
+     * runs where they do - a view of each piece would be an object made each
+     * time.
+     *
+     * @param {Elements} from @param {number} at @param {number} length
      */
     const copyIn = (from, at, length)=>{
-        if (at + length <= capacity && length === from.length)
+        const shift = shiftOf(from, at, length);
+        const view = viewOf(/** @type {any} */ (from.constructor));
+        const start = at >> shift;
+        const count = length >> shift;
+        if (at + length <= capacity && count === from.length)
         {
-            bytes.set(from, at);
+            view.set(/** @type {any} */ (from), start);
             return;
         }
-        for (let k = 0; k < length; k++)
+        const first = Math.min(count, (capacity >> shift) - start);
+        for (let k = 0; k < first; k++)
         {
-            bytes[(at + k) & mask] = from[k];
+            view[start + k] = from[k];
+        }
+        for (let k = first; k < count; k++)
+        {
+            view[k - first] = from[k];
         }
     };
     const self = {
@@ -657,7 +712,7 @@ export function openByteRing(memory){
         bytes,
 
         /** The writer's: bytes free to write now. */
-        room,
+        free,
         /**
          * The writer's: room for `length` bytes from `bytes[at]`, the offset it
          * returns, wrapping at the buffer's end (`capacity - at` bytes there, the
@@ -680,7 +735,7 @@ export function openByteRing(memory){
             {
                 throw new RangeError(`ring: ${length} bytes in a ring of ${capacity}`);
             }
-            if (length > room())
+            if (length > free())
             {
                 return -1;
             }
@@ -723,17 +778,20 @@ export function openByteRing(memory){
         },
         /**
          * The writer's: `data` as long as it is now, all of it or none: false and
-         * nothing written where there is not room for it now.
+         * nothing written where there is not room for it now. Any typed array of
+         * numbers, copied in its own type: a RangeError, nothing held, where the
+         * stream is not at a whole element of it.
          *
-         * @param {Uint8Array} data
+         * @param {Elements} data
          */
         write(data){
-            const at = self.reserve(data.length);
+            shiftOf(data, load(WRITTEN), data.byteLength);
+            const at = self.reserve(data.byteLength);
             if (at < 0)
             {
                 return false;
             }
-            copyIn(data, at, data.length);
+            copyIn(data, at, data.byteLength);
             self.commit();
             return true;
         },
@@ -741,34 +799,37 @@ export function openByteRing(memory){
          * The writer's, where it may block: `write`, waiting up to `timeoutMs` in all
          * for the reader to make room. Whether it was written.
          *
-         * @param {Uint8Array} data @param {number} [timeoutMs]
+         * @param {Elements} data @param {number} [timeoutMs]
          */
         writeWaiting(data, timeoutMs){
-            const at = sides.waiting(self.reserve, data.length, timeoutMs);
+            shiftOf(data, load(WRITTEN), data.byteLength);
+            const at = sides.waiting(self.reserve, data.byteLength, timeoutMs);
             if (at < 0)
             {
                 return false;
             }
-            copyIn(data, at, data.length);
+            copyIn(data, at, data.byteLength);
             self.commit();
             return true;
         },
         /**
          * `writeWaiting` without blocking the thread.
          *
-         * @param {Uint8Array} data @param {number} [timeoutMs] @returns {Promise<boolean>}
+         * @param {Elements} data @param {number} [timeoutMs] @returns {Promise<boolean>}
          */
         async writeWaitingAsync(data, timeoutMs){
-            const at = await sides.waitingAsync(self.reserve, data.length, timeoutMs);
+            shiftOf(data, load(WRITTEN), data.byteLength);
+            const at = await sides.waitingAsync(self.reserve, data.byteLength, timeoutMs);
             if (at < 0)
             {
                 return false;
             }
-            copyIn(data, at, data.length);
+            copyIn(data, at, data.byteLength);
             self.commit();
             return true;
         },
-        roomCount: sides.roomCount,
+        /** The count the reader moves when it frees room, as a ring of records' `room`. */
+        room: sides.roomCount,
         wantRoom: sides.wantRoom,
         roomAsync: sides.roomAsync,
 
@@ -790,22 +851,40 @@ export function openByteRing(memory){
             return (load(READ) + at) & mask;
         },
         /**
-         * The reader's: `length` bytes from `at` past the read position copied into
-         * the reader's own `target` (all of it by default), consuming nothing:
-         * one run where they wrap. False, and nothing copied, where fewer are there.
-         *
-         * @param {Uint8Array} target @param {number} [at] @param {number} [length]
+         * The buffer as elements of `Type` (a Float32Array, an Int16Array), made
+         * once and kept: where `peek` says, shifted by the element's width, a
+         * reader reads samples in place with no copy.
          */
-        copy(target, at = 0, length = target.length){
+        viewOf,
+        /**
+         * The reader's: `length` bytes from `at` past the read position copied into
+         * the reader's own `target` (all of it by default), element by element in
+         * its type, consuming nothing: one run where they wrap. False, and nothing
+         * copied, where fewer are there; a RangeError where `at` or `length` falls
+         * inside an element. A float moves as a number, as any read of it does:
+         * a signalling NaN may come out quiet, so exact bits go through an
+         * integer array of the same width.
+         *
+         * @param {Elements} target @param {number} [at] @param {number} [length]
+         */
+        copy(target, at = 0, length = target.byteLength){
             const offset = self.peek(at, length);
-            if (offset < 0 || length > target.length)
+            if (offset < 0 || length > target.byteLength)
             {
                 return false;
             }
-            // Byte by byte: a view of the bytes to copy would be an object made a read.
-            for (let k = 0; k < length; k++)
+            const shift = shiftOf(target, offset, length);
+            const view = viewOf(/** @type {any} */ (target.constructor));
+            const start = offset >> shift;
+            const count = length >> shift;
+            const first = Math.min(count, (capacity >> shift) - start);
+            for (let k = 0; k < first; k++)
             {
-                target[k] = bytes[(offset + k) & mask];
+                target[k] = view[start + k];
+            }
+            for (let k = first; k < count; k++)
+            {
+                target[k] = view[k - first];
             }
             return true;
         },
@@ -832,4 +911,9 @@ export function openByteRing(memory){
 
 /** @typedef {ReturnType<typeof openRing>} Ring */
 /** @typedef {ReturnType<typeof openByteRing>} ByteRing */
+/**
+ * A typed array of numbers: what a byte ring writes from and copies into.
+ * @typedef {Uint8Array | Int8Array | Uint8ClampedArray | Int16Array | Uint16Array
+ *   | Int32Array | Uint32Array | Float32Array | Float64Array} Elements
+ */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */

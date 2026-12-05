@@ -87,19 +87,22 @@ ring.writeWaiting(chunk);                     // all of it, waiting for room
 // reader: an AudioWorklet's process(), which must never wait
 const there = ring.available();
 const at = ring.peek(0, there);               // where the bytes lie; nothing consumed
-ring.copy(scratch, 0, needed);                // one run in the reader's own scratch
+ring.copy(samples, 0, needed);                // one run in the reader's own Float32Array
+const view = ring.viewOf(Float32Array);       // or the samples in place, no copy:
+const first = view[at >> 2];                  //   where peek said, by the element's width
 ring.consume(used);                           // any count, not a record's
 ```
 
 | Side | API | Behaviour |
 | --- | --- | --- |
-| writer | `room()` | Bytes free to write now. |
-| writer | `write(data)`, `writeWaiting(data, timeoutMs)`, `writeWaitingAsync` | All of `data` or nothing: false where there is not room now (or by its time). |
+| writer | `free()` | Bytes free to write now. |
+| writer | `write(data)`, `writeWaiting(data, timeoutMs)`, `writeWaitingAsync` | All of `data` or nothing: false where there is not room now (or by its time). `data` is any typed array of numbers, copied in its own type; a RangeError, nothing held, where the stream is not at a whole element of it. |
 | writer | `reserve(length)`, `commit(length)`, `abandon()` | Room for `length` bytes from `bytes[at]`, the offset `reserve` returns; it wraps at the buffer's end (`capacity - at` bytes there, the rest from `bytes[0]`), and the writer writes the two pieces itself. `commit` publishes the first `length` of them. One reservation at a time. |
-| writer | `roomCount()`, `wantRoom(wanted)`, `roomAsync(seen)` | As a ring of records' `room`, `wantRoom` and `roomAsync`: a consume moves the count, wakes a writer waiting, and rings its room bell where it wants room. |
+| writer | `room()`, `wantRoom(wanted)`, `roomAsync(seen)` | As a ring of records': `room()` is the count a consume moves, and a consume wakes a writer waiting and rings its room bell where it wants room. |
 | reader | `available()` | Bytes there to read now. |
 | reader | `peek(at, length)` | Where the `length` bytes from `at` past the read position lie in `bytes`, consuming nothing: an offset, the bytes wrapping at the end, or -1 where fewer are there. A number, not a view, so a read makes no object. |
-| reader | `copy(target, at, length)` | Those bytes copied into the reader's own `target`, one run however they wrap, nothing consumed; false where fewer are there. |
+| reader | `copy(target, at, length)` | Those bytes (`at` and `length` in bytes) copied into the reader's own `target`, any typed array of numbers, element by element in its type, one run however they wrap, nothing consumed; false where fewer are there, a RangeError where `at` or `length` falls inside an element. A float moves as a number: a signalling NaN may come out quiet, so exact bits go through an integer array of the same width. |
+| both | `viewOf(Type)` | The buffer as elements of `Type` (`Float32Array`, `Int16Array`, ...), made the first time and kept: a reader reads samples in place at `peek`'s offset shifted by the element's width. |
 | reader | `consume(length)` | Gives the first `length` bytes back to the writer. |
 | both | `close()`, `closed()`, `held()` | As a ring of records'. The reader reads what was written before a close. |
 
