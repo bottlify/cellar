@@ -45,7 +45,10 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  *
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
- * @param {{ debug?: boolean }} [options]
+ * @param {{ debug?: boolean, stop?: { at: string, nth?: number } }} [options]  `stop`: the
+ *     call (`pages.placed`, `quiet.ticket`, `file.evict`...) at whose `nth` time (1st by
+ *     default) the opening stops for good, as a thread terminated at that call's entry
+ *     would: it throws `STOPPED` there, leaving whatever lock it holds held
  */
 export function openSpace(memory, frames, ram, pageFile, options = {}){
     const { quietAt, tableAt, stateAt } = layoutOf(frames, ram);
@@ -53,10 +56,30 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
         count: ram });
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
-    const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME, pages, quiet,
-        pageFile, debug: options.debug });
+    const stop = options.stop;
+    let calls = 0;
+    /**
+     * `object` with each of its functions stopping where `stop` says.
+     *
+     * @template {object} T @param {T} object @param {string} name @returns {T}
+     */
+    const stopping = (object, name)=>/** @type {T} */ (Object.fromEntries(
+        Object.entries(object).map(([key, value])=>[key, typeof value !== 'function' ? value
+            : (/** @type {unknown[]} */ ...args)=>{
+                if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
+                {
+                    throw STOPPED;
+                }
+                return value(...args);
+            }])));
+    const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
+        pages: stopping(pages, 'pages'), quiet: stopping(quiet, 'quiet'),
+        pageFile: pageFile && stopping(pageFile, 'file'), debug: options.debug });
     return { pages, quiet, table, space };
 }
+
+/** What an opening told to stop throws where it stops (`openSpace`'s `stop`). */
+export const STOPPED = new Error('frames fixture: stopped here, as a thread terminated');
 
 /**
  * The table made whole the first time: every frame unmapped (FRAME_CHECK at the null frame).

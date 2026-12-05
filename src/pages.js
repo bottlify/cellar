@@ -70,8 +70,12 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) 
  * @property {(page: number, length?: number) => void} placed  the `length` pages from
  *     `page`, taken by this opening, placed where its owner keeps them: no longer given
  *     back if this opening is said gone; throws for one this opening did not take
- * @property {(id: number) => number} gone  another opening's thread ended: the grow lock
- *     it held broken and the pages it took and had not placed given back (how many)
+ * @property {(id: number, recorded?: (page: number) => boolean) => number} gone  another
+ *     opening's thread ended: the grow lock it held broken, and the pages it took and had
+ *     not placed given back (how many) - but those `recorded` says the account's owner
+ *     keeps somewhere of its own, placed now
+ * @property {(page: number) => number} takerOf  the opening that took `page` and has not
+ *     placed it; 0 for a page placed or free
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free
  * @property {() => { lockedBy: number, locksBroken: number, reclaimed: number,
@@ -313,7 +317,9 @@ export function openPages({ memory, at, first = 0, count }){
                 Atomics.sub(head, H_UNPLACED, 1);
             }
         },
-        gone(opening){
+        takerOf: page=>(page >= first && page < first + count
+            ? Atomics.load(takers, page - first) : 0),
+        gone(opening, recorded = ()=>false){
             if (opening === id || !(Number.isInteger(opening) && opening > 0))
             {
                 throw new RangeError(`pages: opening ${opening} is not another's`);
@@ -325,13 +331,22 @@ export function openPages({ memory, at, first = 0, count }){
             let reclaimed = 0;
             for (let index = 0; index < count; index++)
             {
-                if (Atomics.compareExchange(takers, index, opening, 0) === opening)
+                if (Atomics.load(takers, index) !== opening)
+                {
+                    continue;
+                }
+                const kept = recorded(first + index);
+                if (Atomics.compareExchange(takers, index, opening, 0) !== opening)
+                {
+                    continue;
+                }
+                Atomics.sub(head, H_UNPLACED, 1);
+                if (!kept)
                 {
                     Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
                     reclaimed++;
                 }
             }
-            Atomics.sub(head, H_UNPLACED, reclaimed);
             Atomics.add(head, H_RECLAIMED, reclaimed);
             return reclaimed;
         },

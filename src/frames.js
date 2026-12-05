@@ -38,8 +38,8 @@
  */
 
 import { deadlineOf, mayWait, waitFor, wake } from './bell.js';
-import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, isUnmapped,
-    mapFrame } from './frame-table.js';
+import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, deltaOf,
+    isUnmapped, mapFrame, markSeams } from './frame-table.js';
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
 const FREE = 0;
@@ -270,9 +270,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @param {number} page
      */
     const giveWhenQuiet = page=>{
-        own(page, -1);
-        Atomics.add(words, H_GIVING, 1);
+        // Its ticket first, its record last: a thread that ends between leaves the
+        // page recorded either way (`repair`).
         Atomics.store(words, pw(page, P_GIVE), quiet.ticket());
+        Atomics.add(words, H_GIVING, 1);
+        own(page, -1);
     };
     // The frames `[from, from + length)` lies in, left here by `rangeOf`: no array
     // made for a pin or a view.
@@ -385,12 +387,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         }
         lock();
         const freed = get(frame, F_GEN) !== generation;
+        if (freed || written)
+        {
+            // Given first, its record after, the state last: a thread that ends between
+            // any two leaves what `repair` reads right. Freed while it was written: past
+            // quiet, nobody maps the page.
+            pages.give(page);
+            own(page, -1);
+        }
         if (!freed && written)
         {
-            // Given before the state says so: a thread that finds no frame on its way
-            // out finds the page free.
-            own(page, -1);
-            pages.give(page);
             setState(frame, ON_DISK);
             count1('pagesOut');
         }
@@ -403,10 +409,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         unlock();
         if (freed)
         {
-            // Freed while it was written: past quiet, nobody maps the page.
             count1('stale');
-            own(page, -1);
-            pages.give(page);
             if (written)
             {
                 pageFile?.drop(name);
@@ -575,6 +578,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 return -1;
             }
+            // Its reader named before it is busy: an opening gone is found by it.
+            put(first + k, F_TICKET, id);
             setState(first + k, RESTORING);
             return get(first + k, F_GEN);
         }));
@@ -640,33 +645,35 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const stale = get(frame, F_GEN) !== generations[k] || stateOf(frame) !== RESTORING;
             if (!stale && read)
             {
+                mapTo(frame, page, Atomics.load(table, frame) & FRAME_CLOSED);
+                setState(frame, RESIDENT);
                 // A generation of its own: the next eviction's copy is not the one this
                 // thread drops below, after the lock is let go.
                 put(frame, F_GEN, generations[k] + 1);
-                mapTo(frame, page, Atomics.load(table, frame) & FRAME_CLOSED);
-                setState(frame, RESIDENT);
                 count1('pagesIn');
             }
-            else if (!stale)
+            else
+            {
+                // Never mapped: nobody holds it. Given first, its record after.
+                pages.give(page);
+                if (Atomics.load(words, pw(page, P_OWNER)) === frame + 1)
+                {
+                    own(page, -1);
+                }
+            }
+            if (!stale && !read)
             {
                 setState(frame, ON_DISK);
                 count1('restoreFailed');
                 answer = 'failed';
-            }
-            if (!(!stale && read))
-            {
-                own(page, -1);
             }
             unlock();
             if (!stale && read)
             {
                 // The copy on the disk is of no use now: the frame is in memory.
                 pageFile.drop(name);
-                continue;
             }
             count1('stale', stale ? 1 : 0);
-            // Never mapped: nobody holds it.
-            pages.give(page);
         }
         return answer;
     };
@@ -833,6 +840,204 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
         }
         return oldest === 0 ? [] : quiet.holders(oldest);
+    };
+
+    /**
+     * The frames opening `dead` was writing out or reading back, its sections all
+     * whole (it did not die holding the lock): a write mapped again from its page,
+     * whose bytes are whole; a read on the disk again, its page given back where the
+     * frame recorded it (else the account gives it back, `Pages.gone`). Under the
+     * lock; walks the frames until it has seen every busy one. How many.
+     *
+     * @param {number} dead
+     */
+    const recoverBusy = dead=>{
+        let busy = inState(WRITING) + inState(RESTORING);
+        let recovered = 0;
+        for (let frame = 0; frame < count && busy > 0; frame++)
+        {
+            const state = stateOf(frame);
+            const kind = state & KIND;
+            if (kind !== WRITING && kind !== RESTORING)
+            {
+                continue;
+            }
+            busy--;
+            if (get(frame, F_TICKET) !== dead)
+            {
+                continue;
+            }
+            const page = get(frame, F_PAGE);
+            if (kind === WRITING)
+            {
+                remap(frame, 0);
+                setState(frame, state - WRITING + RESIDENT);
+            }
+            else
+            {
+                if (owns(page, frame) && pages.taken(page))
+                {
+                    pages.give(page);
+                    own(page, -1);
+                }
+                setState(frame, state - RESTORING + ON_DISK);
+            }
+            recovered++;
+        }
+        return recovered;
+    };
+    /**
+     * Whether page `page` is recorded as frame `frame`'s.
+     *
+     * @param {number} page @param {number} frame
+     */
+    const owns = (page, frame)=>page >= pages.first && page < pages.first + ram
+        && Atomics.load(words, pw(page, P_OWNER)) === frame + 1;
+    /**
+     * Whether page `page`, recorded somewhere, is taken and no other opening's but
+     * `dead`'s since: still where it was recorded.
+     *
+     * @param {number} page @param {number} dead
+     */
+    const stillOurs = (page, dead)=>{
+        const taker = pages.takerOf(page);
+        return pages.taken(page) && (taker === 0 || taker === dead);
+    };
+    /**
+     * Every frame and page made whole again after opening `dead` died inside one of
+     * its sections, whatever it had done of it: the frame's words and the pages'
+     * records are the truth, the table and the counts are made again from them.
+     * A frame whose page went (an unmap or an eviction cut short) is finished; one
+     * whose page is still its own is mapped as its state says; `dead`'s writes and
+     * reads are undone as `recoverBusy` does; a page recorded by no frame is given
+     * back once quiet. Under the lock; walks the space, as rare as a thread killed
+     * inside a few stores. How many frames it changed.
+     *
+     * @param {number} dead
+     */
+    const repair = dead=>{
+        let changed = 0;
+        /**
+         * Frame `frame` lets go of page `page` where it records it: given back once
+         * quiet, where it is still taken as the frame's and not on its way already.
+         *
+         * @param {number} frame @param {number} page
+         */
+        const letGo = (frame, page)=>{
+            if (!owns(page, frame))
+            {
+                return;
+            }
+            if (stillOurs(page, dead) && Atomics.load(words, pw(page, P_GIVE)) === 0)
+            {
+                giveWhenQuiet(page);
+                return;
+            }
+            own(page, -1);
+        };
+        for (let frame = 0; frame < count; frame++)
+        {
+            const state = stateOf(frame);
+            const kind = state & KIND;
+            const page = get(frame, F_PAGE);
+            const entry = Atomics.load(table, frame);
+            // Its page still its own: recorded, taken as it was, and not on its way back.
+            const kept = owns(page, frame) && stillOurs(page, dead)
+                && Atomics.load(words, pw(page, P_GIVE)) === 0;
+            const deads = (kind === WRITING || kind === RESTORING)
+                && get(frame, F_TICKET) === dead;
+            let now = state;
+            if (kind === RESIDENT || kind === EVICTING)
+            {
+                if (!kept)
+                {
+                    // Its unmap was cut short: finished.
+                    letGo(frame, page);
+                    now = FREE;
+                }
+                else if (kind === RESIDENT && ((entry & FRAME_OUT) !== 0
+                    || ((frame * FRAME_BYTES + deltaOf(entry)) >>> 0) !== physicalOf(page)))
+                {
+                    // An eviction or an unmap cut short before it was one: mapped again.
+                    remap(frame, 0);
+                }
+                else if (kind === EVICTING && (entry & FRAME_OUT) === 0)
+                {
+                    mapFrame(table, nullFrame, frame, -1, FRAME_OUT | (entry & FRAME_CLOSED));
+                }
+            }
+            else if (deads && kind === WRITING)
+            {
+                // Its page given (written out) or still its own (not yet).
+                if (kept)
+                {
+                    remap(frame, 0);
+                    now = state - WRITING + RESIDENT;
+                }
+                else
+                {
+                    letGo(frame, page);
+                    now = state - WRITING + ON_DISK;
+                }
+            }
+            else if (deads)
+            {
+                letGo(frame, page);
+                now = state - RESTORING + ON_DISK;
+            }
+            else if (kind === ON_DISK || kind === FREE)
+            {
+                letGo(frame, page);
+            }
+            if (now !== state)
+            {
+                put(frame, F_STATE, now);
+                changed++;
+            }
+            const outBits = FRAME_OUT | (Atomics.load(table, frame) & FRAME_CLOSED);
+            if ((now & KIND) === FREE && !isUnmapped(Atomics.load(table, frame), frame, nullFrame))
+            {
+                mapFrame(table, nullFrame, frame, -1);
+            }
+            else if (((now & KIND) === ON_DISK || (now & KIND) === RESTORING)
+                && (Atomics.load(table, frame) & FRAME_OUT) === 0)
+            {
+                mapFrame(table, nullFrame, frame, -1, outBits);
+            }
+            wake(words, fw(frame, F_STATE), H_SLEEPS);
+        }
+        // A page recorded as a frame's that is not that frame's page, or by no frame.
+        for (let page = pages.first; page < pages.first + ram; page++)
+        {
+            const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+            if (frame >= 0 && get(frame, F_PAGE) !== page)
+            {
+                letGo(frame, page);
+            }
+        }
+        // The counts made again from the words.
+        const kinds = [0, 0, 0, 0, 0, 0];
+        let pinned = 0;
+        let pins = 0;
+        for (let frame = 0; frame < count; frame++)
+        {
+            const state = stateOf(frame);
+            kinds[state & KIND]++;
+            pinned += state >= PIN ? 1 : 0;
+            pins += state >>> 4;
+        }
+        kinds[FREE] -= count;
+        kinds.forEach((one, kind)=>Atomics.store(words, K_AT + kind, one));
+        Atomics.store(words, H_PINNED, pinned);
+        Atomics.store(words, H_PINS, pins);
+        let giving = 0;
+        for (let page = pages.first; page < pages.first + ram; page++)
+        {
+            giving += Atomics.load(words, pw(page, P_GIVE)) !== 0 ? 1 : 0;
+        }
+        Atomics.store(words, H_GIVING, giving);
+        markSeams(table, 0, count - 1);
+        return changed;
     };
 
     const frames = {
@@ -1228,36 +1433,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 throw new RangeError(`frames: opening ${opening} is not another's`);
             }
-            pages.gone(opening);
-            if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+            // Died holding the lock: a section of its was cut short somewhere.
+            const cut = Atomics.compareExchange(words, H_LOCK, opening, 0) === opening;
+            if (cut)
             {
                 count1('locksBroken');
             }
-            let recovered = 0;
-            lock();
-            for (let page = pages.first; page < pages.first + ram; page++)
-            {
-                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-                const kind = frame < 0 ? FREE : stateOf(frame) & KIND;
-                if ((kind !== WRITING && kind !== RESTORING) || get(frame, F_TICKET) !== opening
-                    || get(frame, F_PAGE) !== page)
-                {
-                    continue;
-                }
-                if (kind === WRITING)
-                {
-                    remap(frame, 0);
-                    setState(frame, stateOf(frame) - WRITING + RESIDENT);
-                }
-                else
-                {
-                    own(page, -1);
-                    pages.give(page);
-                    setState(frame, stateOf(frame) - RESTORING + ON_DISK);
-                }
-                recovered++;
-            }
-            unlock();
+            const recovered = locked(()=>(cut ? repair(opening) : recoverBusy(opening)));
+            // The frames' records first, then the account: a page the frames record (or
+            // give back once quiet) is theirs, its taker cleared; the rest go back.
+            pages.gone(opening, page=>Atomics.load(words, pw(page, P_OWNER)) !== 0
+                || Atomics.load(words, pw(page, P_GIVE)) !== 0);
             count1('recovered', recovered);
             return recovered;
         },

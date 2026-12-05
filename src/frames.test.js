@@ -12,8 +12,10 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
-import { FIRST_PAGE, closeTable, keeperFile, layoutOf, memoryFor, openSpace, readByte,
+import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, deltaOf, isUnmapped, placeOf }
+    from './frame-table.js';
+import { FIRST_PAGE, NULL_FRAME, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
+    openSpace, readByte,
     writeByte } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
@@ -463,3 +465,92 @@ test('an opening gone while it held the lock: gone breaks it, named in the figur
     assert.equal(s.space.map(0, F), 'ok', 'the lock free again');
     assert.throws(()=>s.space.gone(s.space.id), /not another's/);
 });
+
+/**
+ * What a space says of itself after an opening died, checked against itself:
+ * both locks free, nothing written or read by the dead, no page taken and not
+ * placed, each page mapped by one frame at most and taken, and the pages taken
+ * those the resident frames hold.
+ *
+ * @param {Awaited<ReturnType<typeof spaceOf>>} s @param {string} said
+ */
+const whole = (s, said)=>{
+    for (let k = 0; k < 5 && s.space.settle() > 0; k++)
+    {
+        // Pages given back once quiet.
+    }
+    const figures = s.space.figures();
+    assert.deepEqual([figures.lockedBy, figures.pages.lockedBy, figures.writing,
+        figures.restoring, figures.pages.unplaced, figures.giving, figures.evicting],
+    [0, 0, 0, 0, 0, 0, 0], `${said}: ${JSON.stringify(figures)}`);
+    const held = new Set();
+    for (let frame = 0; frame < s.table.length; frame++)
+    {
+        const entry = s.table[frame];
+        if ((entry & FRAME_OUT) !== 0 || isUnmapped(entry, frame, NULL_FRAME))
+        {
+            continue;
+        }
+        const page = ((frame * F + deltaOf(entry)) >>> 0) / F;
+        assert.ok(!held.has(page) && s.pages.taken(page), `${said}: page ${page} of frame`
+            + ` ${frame} held twice, or not taken`);
+        held.add(page);
+    }
+    assert.equal(figures.resident, held.size, `${said}: the resident frames are the mapped`);
+    assert.equal(s.taken(), held.size, `${said}: the pages taken are the resident frames'`);
+};
+
+for (const [said, stop, work] of /** @type {const} */ ([
+    ['a map, after the frame recorded its page and before it was placed', 'pages.placed',
+        'map'],
+    ['a map of two, its second frame recorded and not placed', 'pages.placed#2', 'map'],
+    ['a read back, its page recorded and not placed', 'pages.placed', 'restore'],
+    ['a write out, giving its page back', 'pages.give', 'evict'],
+    ['an eviction begun, its entry out and its ticket not taken', 'quiet.ticket', 'evict'],
+    ['an unmap, giving its page back', 'quiet.ticket', 'unmap'],
+]))
+{
+    test(`an opening stopped in ${said}: gone leaves the frames and the pages whole`,
+        async()=>{
+            const s = await spaceOf(8, 6);
+            const [at, nth] = stop.split('#');
+            const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+                { stop: { at, nth: Number(nth ?? 1) } }).space;
+            assert.equal(s.space.map(0, 3 * F), 'ok');
+            s.write(F + 5, 9);
+            if (work === 'restore')
+            {
+                assert.equal(s.space.evictNow(F, F), 1);
+            }
+            assert.throws(()=>{
+                if (work === 'map')
+                {
+                    dead.map(4 * F, 2 * F);
+                }
+                else if (work === 'restore')
+                {
+                    dead.fault(1);
+                }
+                else if (work === 'evict')
+                {
+                    dead.evictNow(F, F);
+                }
+                else
+                {
+                    dead.unmap(F, F);
+                }
+            }, STOPPED);
+            assert.doesNotThrow(()=>s.space.gone(dead.id));
+            whole(s, said);
+            if (work !== 'unmap')
+            {
+                assert.equal(s.read(F + 5), 9, `${said}: frame 1's bytes kept`);
+            }
+            // Everything goes on: the space maps, evicts and gives back as before.
+            assert.equal(s.space.map(6 * F, F), 'ok');
+            s.space.evictNow(0, F);
+            assert.equal(s.space.unmap(0, 8 * F), true);
+            whole(s, `${said}, then all given back`);
+            assert.equal(s.taken(), 0);
+        });
+}
