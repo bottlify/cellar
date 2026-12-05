@@ -24,6 +24,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **Frames whose contents may go.** `frames.discard(from, length)` lets a range's contents go now with nothing written - its pages given back, its copies in the page file dropped, its next access a zeroed page. `offer(from, length)` makes a range the first room is made from, its contents going with nothing written, and `reclaim` answers whether they are still there. What went reads as zeros.
 
+- **A ring of bytes.** `createRingMemory(capacity, bell, roomBell, 'bytes')` and `openByteRing` make the ring a stream with no records: the reader reads at any offset from its read position without consuming (`peek`, `copy` into its own scratch), consumes any count, and never waits, so an AudioWorklet reads PCM a worker writes. The same counts, close, bells and waits for room as a ring of records, and nothing made per call.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

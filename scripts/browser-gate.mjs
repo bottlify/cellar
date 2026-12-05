@@ -92,6 +92,86 @@ registerProcessor('cellar-ring', class extends AudioWorkletProcessor {
         return true;
     }
 });`;
+/**
+ * An AudioWorklet's processor that reads PCM from a byte ring as an audio thread
+ * does: each block what is there, a read ahead that consumes nothing, then a
+ * consume of a count that is no chunk's. Atomics.wait in its scope throws and
+ * is counted, so a reader's path that waits fails the gate.
+ */
+const BYTES_WORKLET = `import { openByteRing } from '/src/index.js';
+let waited = 0;
+const wait = Atomics.wait;
+Atomics.wait = (...args)=>{
+    waited++;
+    return wait(...args);
+};
+registerProcessor('cellar-bytes', class extends AudioWorkletProcessor {
+    constructor(options){
+        super();
+        this.ring = openByteRing(options.processorOptions.memory);
+        this.total = options.processorOptions.total;
+        this.scratch = new Uint8Array(1500);
+        this.read = 0;
+        this.wrong = 0;
+        this.step = 0;
+    }
+    process(){
+        const ring = this.ring;
+        let there = ring.available();
+        while (there > 0 && this.read < this.total)
+        {
+            const piece = Math.min(there, 300 + (this.step++ % 7) * 150);
+            // A read ahead of the next two bytes, consuming nothing.
+            if (ring.peek(0, Math.min(there, piece + 2)) < 0 || !ring.copy(this.scratch, 0, piece))
+            {
+                this.wrong++;
+                break;
+            }
+            for (let k = 0; k < piece; k++)
+            {
+                this.wrong += this.scratch[k] === ((this.read + k) * 7) % 251 ? 0 : 1;
+            }
+            ring.consume(piece);
+            this.read += piece;
+            there -= piece;
+        }
+        if (this.read >= this.total && !this.said)
+        {
+            this.said = true;
+            this.port.postMessage({ read: this.read, wrong: this.wrong, waited });
+        }
+        return true;
+    }
+});`;
+/** The page's side: a worker writes the PCM, the worklet reads it, run offline. */
+const BYTES_RUN = `(async()=>{
+    const { createDoorbell, createRingMemory } = await import('/src/index.js');
+    const total = 96000;
+    const memory = createRingMemory(1 << 17, createDoorbell(), null, 'bytes');
+    const source = 'import { openByteRing } from "' + location.origin + '/src/index.js";'
+        + 'onmessage = ({ data })=>{ const ring = openByteRing(data.memory);'
+        + 'const chunk = new Uint8Array(3840); let written = 0;'
+        + 'while (written < data.total) { const length = Math.min(3840, data.total - written);'
+        + 'for (let k = 0; k < length; k++) chunk[k] = ((written + k) * 7) % 251;'
+        + 'ring.writeWaiting(chunk.subarray(0, length), 5000); written += length; }'
+        + 'postMessage(written); };';
+    const worker = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })),
+        { type: 'module' });
+    const written = new Promise(resolve=>{ worker.onmessage = ({ data })=>resolve(data); });
+    worker.postMessage({ memory, total });
+    await written;
+    worker.terminate();
+    const context = new OfflineAudioContext(1, 128 * 64, 48000);
+    await context.audioWorklet.addModule('/bytes.worklet.js');
+    const node = new AudioWorkletNode(context, 'cellar-bytes', { processorOptions: { memory,
+        total } });
+    node.connect(context.destination);
+    const heard = new Promise(resolve=>{ node.port.onmessage = ({ data })=>resolve(data); });
+    await context.startRendering();
+    return await Promise.race([heard,
+        new Promise(resolve=>setTimeout(()=>resolve({ none: 'no answer from the worklet' }),
+            2000))]);
+})()`;
 /** The page's side: the ring written, the worklet loaded and run offline. */
 const WORKLET_RUN = `(async()=>{
     const { createDoorbell, createRingMemory, openRing } = await import('/src/index.js');
@@ -133,6 +213,10 @@ const server = createServer((request, response)=>{
     else if (path === '/ring.worklet.js')
     {
         body = WORKLET;
+    }
+    else if (path === '/bytes.worklet.js')
+    {
+        body = BYTES_WORKLET;
     }
     else if ((mutant || path.startsWith('/src/')) && !file.startsWith('..') && existsSync(join(root, 'src', file)))
     {
@@ -269,6 +353,14 @@ try
     failures += right ? 0 : 1;
     console.log(`  worklet: public entry, three records: ${right ? 'pass'
         : `FAIL: ${answer.none ?? JSON.stringify(answer)}`}`);
+    const pcm = await cdp('Runtime.evaluate',
+        { expression: BYTES_RUN, awaitPromise: true, returnByValue: true });
+    const read = pcm.exceptionDetails ? { none: pcm.exceptionDetails.exception?.description
+        ?? pcm.exceptionDetails.text } : pcm.result.value;
+    const whole = read.read === 96000 && read.wrong === 0 && read.waited === 0;
+    failures += whole ? 0 : 1;
+    console.log(`  worklet: PCM a worker wrote, read from a byte ring in uneven pieces, no`
+        + ` wait: ${whole ? 'pass' : `FAIL: ${read.none ?? JSON.stringify(read)}`}`);
 }
 catch (e){
     console.error(`browser gate: ${/** @type {Error} */ (e).stack ?? e}`);

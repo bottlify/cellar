@@ -33,7 +33,7 @@ export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, creat
     openClient, openServer } from './channel.js';
 export { SPIN_MS, createDoorbell, createSpin, deadlineOf, mayWait, openDoorbell, publish, ring,
     wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
-export { RingClosed, createRingMemory, openRing } from './ring.js';
+export { RingClosed, createRingMemory, openByteRing, openRing } from './ring.js';
 export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
 export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
@@ -64,6 +64,7 @@ export { createTableMemory, openTable } from './table.js';
 /** @typedef {import('./bell.js').Doorbell} Doorbell */
 /** @typedef {import('./ring.js').RingMemory} RingMemory */
 /** @typedef {import('./ring.js').Ring} Ring */
+/** @typedef {import('./ring.js').ByteRing} ByteRing */
 /** @typedef {import('./journal.js').JournalMemory} JournalMemory */
 /** @typedef {import('./journal.js').Journal} Journal */
 /** @typedef {import('./link.js').LinkEnd} LinkEnd */

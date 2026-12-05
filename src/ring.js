@@ -5,8 +5,9 @@
  */
 
 /**
- * Records from one thread to another through shared memory, and a doorbell
- * the reader waits on until there is something to read.
+ * Records - or a stream of bytes (`openByteRing`) - from one thread to another
+ * through shared memory, and a doorbell the reader waits on until there is
+ * something to read.
  *
  * A thread that runs something long cannot stop to take a message: a message
  * is delivered only when the thread returns to its event loop. What it is
@@ -58,8 +59,10 @@ const LAYOUT = 5;
 const CAPACITY = 6;
 const ROOM_WANTED = 7;
 const CONTROL_WORDS = 8;
-/** A word no zeroed or foreign memory holds: "RNG" and the layout's version. */
+/** A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records. */
 const RING_LAYOUT = 0x524e4702;
+/** The same of a ring of bytes: a stream, no records (`openByteRing`). */
+const BYTES_LAYOUT = 0x524e4742;
 /** The word a writer waiting for room sleeps on, for a test of the close. */
 export const ROOM_WORD = ROOM;
 
@@ -100,9 +103,17 @@ const aligned = n=>(n + ALIGN - 1) & ~(ALIGN - 1);
  *     as the reader frees room while the writer wants room (`wantRoom`), so
  *     that a writer waiting on its bell for everything it is told (a link's
  *     side) waits on one word: none by default
+ * @param {'records' | 'bytes'} [mode]  records (`openRing`), or a stream of bytes
+ *     (`openByteRing`): what every opening of the memory finds
  * @returns {RingMemory}
  */
-export function createRingMemory(capacity, bell = createDoorbell(), roomBell = null){
+export function createRingMemory(capacity, bell = createDoorbell(), roomBell = null,
+    mode = 'records')
+{
+    if (mode !== 'records' && mode !== 'bytes')
+    {
+        throw new RangeError(`ring: a ring of ${mode}`);
+    }
     if (typeof capacity !== 'number' || !(capacity > 0))
     {
         throw new RangeError(`ring: a capacity of ${capacity} bytes`);
@@ -118,30 +129,30 @@ export function createRingMemory(capacity, bell = createDoorbell(), roomBell = n
     }
     const control = new SharedArrayBuffer(CONTROL_WORDS * 4);
     const words = new Int32Array(control);
-    words[LAYOUT] = RING_LAYOUT;
+    words[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
     words[CAPACITY] = size;
     return { control, data: new SharedArrayBuffer(size), bell, roomBell };
 }
 
 /**
- * One side of a ring. Either side may be opened from the same memory in any
- * thread; each method belongs to one of them, as its comment says.
+ * What both modes of a ring are made of: its memory checked as one of `layout`,
+ * its counts, its bells, the reader's freeing of room as the writer is told of
+ * it, the writer's waits for room, and the close. One mechanism; each mode adds
+ * the methods it has of its own.
  *
- * @param {RingMemory} memory
+ * @param {RingMemory} memory @param {number} layout
  */
-export function openRing(memory){
+function openSides(memory, layout){
     const control = new Int32Array(memory.control);
     const bytes = new Uint8Array(memory.data);
-    const words = new DataView(memory.data);
     const capacity = bytes.length;
     // A control block of another ring, or memory that is none, would be read
     // as counts: a ring that holds nothing, or a wait for room that never ends.
-    if (control.length < CONTROL_WORDS || control[LAYOUT] !== RING_LAYOUT
+    if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout
         || control[CAPACITY] !== capacity || capacity < 64 || (capacity & (capacity - 1)) !== 0)
     {
         throw new Error('ring: the memory is not a ring of this layout');
     }
-    const mask = capacity - 1;
     const bell = openDoorbell(memory.bell);
     /**
      * The writer's doorbell, rung as room is freed while the writer wants it.
@@ -151,23 +162,147 @@ export function openRing(memory){
      * and a writer that wants none is not woken by every release.
      */
     const roomRung = memory.roomBell ? openDoorbell(memory.roomBell) : null;
-    const roomTold = ()=>{
-        if (roomRung !== null && Atomics.load(control, ROOM_WANTED) !== 0)
-        {
-            roomRung.ring();
-        }
+    /** @param {number} index */
+    const load = index=>Atomics.load(control, index) >>> 0;
+    /** The spin of the writer's waits for room. */
+    const roomSpin = createSpin();
+    return {
+        control, bytes, capacity, mask: capacity - 1, bell, roomSpin, load,
+        /**
+         * The reader's: the read count moved to `read`, room freed, and a writer
+         * waiting for it told - on its word, and on its room bell where it wants.
+         * No wait: an audio thread frees room through it.
+         *
+         * @param {number} read
+         */
+        freed(read){
+            Atomics.store(control, READ, read | 0);
+            Atomics.add(control, ROOM, 1);
+            wake(control, ROOM, ROOM_SLEEPS);
+            if (roomRung !== null && Atomics.load(control, ROOM_WANTED) !== 0)
+            {
+                roomRung.ring();
+            }
+        },
+        /**
+         * The writer's, where it may block: `reserve(length)` (an offset, or -1
+         * for no room now) asked again each time the reader frees room, up to
+         * `timeoutMs` in all. -1 when there was still no room once its time ran
+         * out. The side's own `reserve` and a length, not a closure: a blocking
+         * write is a hot call and must make no garbage.
+         *
+         * @param {(length: number) => number} reserve @param {number} length
+         * @param {number} [timeoutMs] @returns {number}
+         */
+        waiting(reserve, length, timeoutMs){
+            const deadline = deadlineOf(timeoutMs);
+            for (;;)
+            {
+                const room = Atomics.load(control, ROOM);
+                const at = reserve(length);
+                if (at >= 0)
+                {
+                    return at;
+                }
+                const end = waitFor(control, ROOM, room, ROOM_SLEEPS, deadline, roomSpin, CLOSED);
+                if (end === 'closed')
+                {
+                    throw new RingClosed();
+                }
+                if (end === 'timed-out')
+                {
+                    // A last look: room made while the wait slept is room.
+                    return reserve(length);
+                }
+            }
+        },
+        /**
+         * `waiting` without blocking the thread: for a writer with an event loop
+         * to keep, a page's own above all.
+         *
+         * @param {(length: number) => number} reserve @param {number} length
+         * @param {number} [timeoutMs] @returns {Promise<number>}
+         */
+        async waitingAsync(reserve, length, timeoutMs){
+            const deadline = deadlineOf(timeoutMs);
+            for (;;)
+            {
+                const room = Atomics.load(control, ROOM);
+                const at = reserve(length);
+                if (at >= 0)
+                {
+                    return at;
+                }
+                const end = await waitForAsync(control, ROOM, room, ROOM_SLEEPS, deadline, CLOSED);
+                if (end === 'closed')
+                {
+                    throw new RingClosed();
+                }
+                if (end === 'timed-out')
+                {
+                    return reserve(length);
+                }
+            }
+        },
+        /** The count the reader moves when it frees room: what `roomAsync` waits past. */
+        roomCount: ()=>Atomics.load(control, ROOM),
+        /**
+         * The writer's: whether it wants room, waiting on the ring's room
+         * bell. Said before its last try to write, so that room freed after
+         * that try rings the bell.
+         *
+         * @param {boolean} wanted
+         */
+        wantRoom: (/** @type {boolean} */ wanted)=>{
+            Atomics.store(control, ROOM_WANTED, wanted ? 1 : 0);
+        },
+        /**
+         * Settles once the reader has freed room since the count was `seen`
+         * (`roomCount`), or the ring closed: for a writer with something waiting
+         * for room and an event loop to keep, which reserves nothing by waiting.
+         *
+         * @param {number} seen @returns {Promise<string>}
+         */
+        roomAsync: (/** @type {number} */ seen)=>waitForAsync(control, ROOM, seen, ROOM_SLEEPS,
+            Infinity, CLOSED),
+        /**
+         * Ends the ring for both sides: a writer waiting for room, and every
+         * write after, end with `RingClosed`; the reader is rung, reads what
+         * was written before, and finds `closed()` true.
+         */
+        close(){
+            Atomics.store(control, CLOSED, 1);
+            // Moved, not only notified: a writer that looked at the closed
+            // word just before and sleeps just after finds the word moved.
+            Atomics.add(control, ROOM, 1);
+            Atomics.notify(control, ROOM);
+            bell.ring();
+            roomRung?.ring();
+        },
+        /** Whether either side closed the ring. */
+        closed: ()=>Atomics.load(control, CLOSED) !== 0,
+        /** Bytes held: for diagnostics. */
+        held: ()=>(load(WRITTEN) - load(READ)) >>> 0,
     };
+}
+
+/**
+ * One side of a ring of records. Either side may be opened from the same memory
+ * in any thread; each method belongs to one of them, as its comment says.
+ *
+ * @param {RingMemory} memory
+ */
+export function openRing(memory){
+    const sides = openSides(memory, RING_LAYOUT);
+    const { control, bytes, capacity, mask, bell, load, roomSpin, freed } = sides;
+    const words = new DataView(memory.data);
     /** The longest record: one that fits however the ring is positioned. */
     const maxRecord = capacity / 2 - ALIGN;
 
-    /** @param {number} index */
-    const load = index=>Atomics.load(control, index) >>> 0;
     /** The reader holds a record `peek` returned and has not released. */
     let peeked = false;
     /** The reader is inside `drain`'s `take`. */
     let draining = false;
-    /** The spin of the writer's waits for room. */
-    const roomSpin = createSpin();
 
     /**
      * The reservation `reserve` holds until `commit` or `abandon`: the bytes
@@ -299,48 +434,13 @@ export function openRing(memory){
          * @returns {number}
          */
         reserveWaiting(length, timeoutMs){
-            const deadline = deadlineOf(timeoutMs);
-            for (;;)
-            {
-                const room = Atomics.load(control, ROOM);
-                const at = self.reserve(length);
-                if (at >= 0)
-                {
-                    return at;
-                }
-                const end = waitFor(control, ROOM, room, ROOM_SLEEPS, deadline, roomSpin, CLOSED);
-                if (end === 'closed')
-                {
-                    throw new RingClosed();
-                }
-                if (end === 'timed-out')
-                {
-                    // A last look: room made while the wait slept is room.
-                    return self.reserve(length);
-                }
-            }
+            return sides.waiting(self.reserve, length, timeoutMs);
         },
 
         /** The count the reader moves when it frees room: what `roomAsync` waits past. */
-        room: ()=>Atomics.load(control, ROOM),
-        /**
-         * The writer's: whether it wants room, waiting on the ring's room
-         * bell. Said before its last try to write, so that room freed after
-         * that try rings the bell.
-         *
-         * @param {boolean} wanted
-         */
-        wantRoom: wanted=>{
-            Atomics.store(control, ROOM_WANTED, wanted ? 1 : 0);
-        },
-        /**
-         * Settles once the reader has freed room since the count was `seen`
-         * (`room`), or the ring closed: for a writer with records waiting for
-         * room and an event loop to keep, which reserves nothing by waiting.
-         *
-         * @param {number} seen @returns {Promise<string>}
-         */
-        roomAsync: seen=>waitForAsync(control, ROOM, seen, ROOM_SLEEPS, Infinity, CLOSED),
+        room: sides.roomCount,
+        wantRoom: sides.wantRoom,
+        roomAsync: sides.roomAsync,
 
         /**
          * `reserveWaiting` without blocking the thread: for a writer with an
@@ -350,26 +450,8 @@ export function openRing(memory){
          * @param {number} [timeoutMs]
          * @returns {Promise<number>}
          */
-        async reserveWaitingAsync(length, timeoutMs){
-            const deadline = deadlineOf(timeoutMs);
-            for (;;)
-            {
-                const room = Atomics.load(control, ROOM);
-                const at = self.reserve(length);
-                if (at >= 0)
-                {
-                    return at;
-                }
-                const end = await waitForAsync(control, ROOM, room, ROOM_SLEEPS, deadline, CLOSED);
-                if (end === 'closed')
-                {
-                    throw new RingClosed();
-                }
-                if (end === 'timed-out')
-                {
-                    return self.reserve(length);
-                }
-            }
+        reserveWaitingAsync(length, timeoutMs){
+            return sides.waitingAsync(self.reserve, length, timeoutMs);
         },
 
         /**
@@ -453,10 +535,7 @@ export function openRing(memory){
                 // The tail skipped is room, as much as a record released: a
                 // writer waiting for it is told the same way.
                 read = (read + (capacity - at)) >>> 0;
-                Atomics.store(control, READ, read | 0);
-                Atomics.add(control, ROOM, 1);
-                wake(control, ROOM, ROOM_SLEEPS);
-                roomTold();
+                freed(read);
                 at = 0;
                 length = words.getUint32(0, true);
             }
@@ -478,10 +557,7 @@ export function openRing(memory){
             const read = load(READ);
             const at = read & mask;
             const length = words.getUint32(at, true);
-            Atomics.store(control, READ, (read + ALIGN + aligned(length)) | 0);
-            Atomics.add(control, ROOM, 1);
-            wake(control, ROOM, ROOM_SLEEPS);
-            roomTold();
+            freed(read + ALIGN + aligned(length));
         },
 
         /**
@@ -522,28 +598,238 @@ export function openRing(memory){
             return count;
         },
 
-        /**
-         * Ends the ring for both sides: a writer waiting for room, and every
-         * write after, end with `RingClosed`; the reader is rung, reads what
-         * was written before, and finds `closed()` true.
-         */
-        close(){
-            Atomics.store(control, CLOSED, 1);
-            // Moved, not only notified: a writer that looked at the closed
-            // word just before and sleeps just after finds the word moved.
-            Atomics.add(control, ROOM, 1);
-            Atomics.notify(control, ROOM);
-            bell.ring();
-            roomRung?.ring();
-        },
-        /** Whether either side closed the ring. */
-        closed: ()=>Atomics.load(control, CLOSED) !== 0,
-
+        close: sides.close,
+        closed: sides.closed,
         /** Bytes held, records and their framing: for diagnostics. */
-        held: ()=>(load(WRITTEN) - load(READ)) >>> 0,
+        held: sides.held,
+    };
+    return self;
+}
+
+/**
+ * One side of a ring of bytes: a stream with no records - what an audio thread
+ * reads PCM from, or any parser of a stream. The writer puts bytes in and the
+ * reader reads them where they lie, at any offset from its read position and
+ * without consuming them (a read ahead), then consumes any count. The reader's
+ * side never waits: it asks what is there (`available`) and takes it, so an
+ * audio thread, which must not block, reads with it. Either side may be opened
+ * from the same memory in any thread.
+ *
+ * Bytes wrap at the end of the buffer, so what is read or reserved may lie in
+ * two pieces: `bytes[at]` up to the end, then from `bytes[0]`. Where a reader
+ * needs one run it copies into a scratch of its own (`copy`), nothing made.
+ *
+ * @param {RingMemory} memory
+ */
+export function openByteRing(memory){
+    const sides = openSides(memory, BYTES_LAYOUT);
+    const { control, bytes, capacity, mask, load, freed } = sides;
+    /** The bytes `reserve` holds until `commit` or `abandon` (-1: none). */
+    let reserved = -1;
+    /** Bytes there to read now, from the reader's side. */
+    const available = ()=>(load(WRITTEN) - load(READ)) >>> 0;
+    /** Bytes free to write now, from the writer's side. */
+    const room = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0);
+    /**
+     * Copies `length` bytes of `from` into the buffer from offset `at`: in one
+     * copy where they do not wrap, byte by byte where they do - a view of each
+     * piece would be an object made each time.
+     *
+     * @param {Uint8Array} from @param {number} at @param {number} length
+     */
+    const copyIn = (from, at, length)=>{
+        if (at + length <= capacity && length === from.length)
+        {
+            bytes.set(from, at);
+            return;
+        }
+        for (let k = 0; k < length; k++)
+        {
+            bytes[(at + k) & mask] = from[k];
+        }
+    };
+    const self = {
+        capacity,
+        bell: sides.bell,
+        /** What the writer's waits for room learnt of their spin, for diagnostics. */
+        roomSpin: sides.roomSpin,
+        /** The whole buffer: where `reserve` and `peek` say, wrapping at its end. */
+        bytes,
+
+        /** The writer's: bytes free to write now. */
+        room,
+        /**
+         * The writer's: room for `length` bytes from `bytes[at]`, the offset it
+         * returns, wrapping at the buffer's end (`capacity - at` bytes there, the
+         * rest from 0); -1 and nothing held where there is not room now;
+         * `RingClosed` once the ring is closed. The reader sees nothing of it
+         * before `commit`. One reservation at a time.
+         *
+         * @param {number} length
+         */
+        reserve(length){
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                throw new RingClosed();
+            }
+            if (reserved >= 0)
+            {
+                throw new Error('ring: reserved again before the last reservation was committed');
+            }
+            if (!Number.isInteger(length) || length < 0 || length > capacity)
+            {
+                throw new RangeError(`ring: ${length} bytes in a ring of ${capacity}`);
+            }
+            if (length > room())
+            {
+                return -1;
+            }
+            reserved = length;
+            return load(WRITTEN) & mask;
+        },
+        /**
+         * The writer's: publishes the first `length` bytes `reserve` gave (all of
+         * them by default) and rings the doorbell; `RingClosed` where the ring was
+         * closed by the time they were out.
+         *
+         * @param {number} [length]
+         */
+        commit(length = reserved){
+            if (reserved < 0)
+            {
+                throw new Error('ring: commit with nothing reserved');
+            }
+            if (!Number.isInteger(length) || length < 0 || length > reserved)
+            {
+                throw new RangeError(`ring: a commit of ${length} bytes, ${reserved} reserved`);
+            }
+            reserved = -1;
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                throw new RingClosed();
+            }
+            // Published by the count, as a record is: a reader that sees it sees
+            // the bytes stored before it.
+            Atomics.store(control, WRITTEN, (load(WRITTEN) + length) | 0);
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                throw new RingClosed();
+            }
+            sides.bell.ring();
+        },
+        /** The writer's: gives back the room `reserve` gave, nothing published. */
+        abandon(){
+            reserved = -1;
+        },
+        /**
+         * The writer's: `data` as long as it is now, all of it or none: false and
+         * nothing written where there is not room for it now.
+         *
+         * @param {Uint8Array} data
+         */
+        write(data){
+            const at = self.reserve(data.length);
+            if (at < 0)
+            {
+                return false;
+            }
+            copyIn(data, at, data.length);
+            self.commit();
+            return true;
+        },
+        /**
+         * The writer's, where it may block: `write`, waiting up to `timeoutMs` in all
+         * for the reader to make room. Whether it was written.
+         *
+         * @param {Uint8Array} data @param {number} [timeoutMs]
+         */
+        writeWaiting(data, timeoutMs){
+            const at = sides.waiting(self.reserve, data.length, timeoutMs);
+            if (at < 0)
+            {
+                return false;
+            }
+            copyIn(data, at, data.length);
+            self.commit();
+            return true;
+        },
+        /**
+         * `writeWaiting` without blocking the thread.
+         *
+         * @param {Uint8Array} data @param {number} [timeoutMs] @returns {Promise<boolean>}
+         */
+        async writeWaitingAsync(data, timeoutMs){
+            const at = await sides.waitingAsync(self.reserve, data.length, timeoutMs);
+            if (at < 0)
+            {
+                return false;
+            }
+            copyIn(data, at, data.length);
+            self.commit();
+            return true;
+        },
+        roomCount: sides.roomCount,
+        wantRoom: sides.wantRoom,
+        roomAsync: sides.roomAsync,
+
+        /** The reader's: bytes there to read now. Never waits. */
+        available,
+        /**
+         * The reader's: where the `length` bytes from `at` past the read position
+         * lie, consuming nothing - an offset of `bytes`, the bytes wrapping at its
+         * end (`capacity - offset` there, the rest from 0) - or -1 where fewer
+         * are there. A number, not a view: a read makes nothing.
+         *
+         * @param {number} at @param {number} length
+         */
+        peek(at, length){
+            if (!(at >= 0 && length >= 0) || at + length > available())
+            {
+                return -1;
+            }
+            return (load(READ) + at) & mask;
+        },
+        /**
+         * The reader's: `length` bytes from `at` past the read position copied into
+         * the reader's own `target` (all of it by default), consuming nothing:
+         * one run where they wrap. False, and nothing copied, where fewer are there.
+         *
+         * @param {Uint8Array} target @param {number} [at] @param {number} [length]
+         */
+        copy(target, at = 0, length = target.length){
+            const offset = self.peek(at, length);
+            if (offset < 0 || length > target.length)
+            {
+                return false;
+            }
+            // Byte by byte: a view of the bytes to copy would be an object made a read.
+            for (let k = 0; k < length; k++)
+            {
+                target[k] = bytes[(offset + k) & mask];
+            }
+            return true;
+        },
+        /**
+         * The reader's: the first `length` bytes there given back to the writer, a
+         * writer waiting for room told. Never waits.
+         *
+         * @param {number} length
+         */
+        consume(length){
+            if (!(Number.isInteger(length) && length >= 0 && length <= available()))
+            {
+                throw new RangeError(`ring: ${length} bytes consumed, ${available()} there`);
+            }
+            freed(load(READ) + length);
+        },
+
+        close: sides.close,
+        closed: sides.closed,
+        held: sides.held,
     };
     return self;
 }
 
 /** @typedef {ReturnType<typeof openRing>} Ring */
+/** @typedef {ReturnType<typeof openByteRing>} ByteRing */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */
