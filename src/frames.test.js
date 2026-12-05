@@ -603,3 +603,32 @@ test('discard of a frame being read back: what is read is stale, the frame reads
         assert.equal(s.onDisk(), 0);
         assert.equal(s.taken(), 1);
     });
+
+test('an offer taken and never reclaimed costs room made later nothing: the pages looked at a'
+    + ' map stay as with nothing offered', async()=>{
+    /** @param {boolean} offering */
+    const lookedAfter = async offering=>{
+        const s = await spaceOf(64, 8);
+        assert.equal(s.space.map(0, 8 * F), 'ok', 'the RAM full');
+        if (offering)
+        {
+            assert.equal(s.space.offer(0, F), 1);
+        }
+        assert.equal(s.space.map(8 * F, F), 'ok');
+        if (offering)
+        {
+            assert.equal(s.space.figures().takeableNow, 0, 'the offer taken: none to take');
+            assert.equal(s.space.figures().offeredNow, 1, 'and still offered, lost');
+        }
+        const before = s.space.figures().looked;
+        for (let frame = 9; frame < 29; frame++)
+        {
+            assert.equal(s.space.map(frame * F, F), 'ok');
+        }
+        return s.space.figures().looked - before;
+    };
+    const plain = await lookedAfter(false);
+    const offered = await lookedAfter(true);
+    assert.ok(offered <= plain + 20, `20 maps looked at ${offered} pages with a lost offer,`
+        + ` ${plain} with none`);
+});
