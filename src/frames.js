@@ -66,12 +66,15 @@ const H_HAND = 4;
 const H_GIVING = 5;
 const H_PINNED = 6;
 const H_PINS = 7;
+/** Openings made: each opening's id (`Frames.id`), what the lock word holds while it holds it. */
+const H_OPENED = 8;
 /** The frames in each state, `K_AT + state`. */
-const K_AT = 8;
+const K_AT = 9;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
-    'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked',
+    'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked', 'recovered',
+    'locksBroken',
 ]);
 const C_AT = K_AT + 6;
 const HEAD_WORDS = C_AT + COUNTERS.length;
@@ -82,7 +85,10 @@ const F_STATE = 0;
 const F_GEN = 1;
 const F_STAMP = 2;
 const F_PAGE = 3;
-/** The quiet ticket an eviction waits on (`EVICTING`). */
+/**
+ * The quiet ticket an eviction waits on (`EVICTING`); the id of the opening that
+ * writes or reads the frame (`WRITING`, `RESTORING`), for `gone`.
+ */
 const F_TICKET = 4;
 const FRAME_WORDS = 5;
 
@@ -168,6 +174,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     }
     const PAGES_AT = HEAD_WORDS + count * FRAME_WORDS - pages.first * PAGE_WORDS;
     const canWait = mayWait();
+    /** This opening's id: what its lock holds and its busy frames say (`gone`). */
+    const id = Atomics.add(words, H_OPENED, 1) + 1;
     /** @param {number} frame @param {number} word */
     const fw = (frame, word)=>HEAD_WORDS + frame * FRAME_WORDS + word;
     /** @param {number} page @param {number} word */
@@ -218,7 +226,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     // Held around a few stores of one frame's words and entries: never over a wait,
     // the disk or a scan. A spin with no pause: the holder only stores words.
     const lock = ()=>{
-        while (Atomics.compareExchange(words, H_LOCK, 0, 1) !== 0)
+        while (Atomics.compareExchange(words, H_LOCK, 0, id) !== 0)
         {
             // Spun.
         }
@@ -356,6 +364,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         const started = stateOf(frame) === EVICTING;
         if (started)
         {
+            put(frame, F_TICKET, id);
             setState(frame, WRITING);
         }
         unlock();
@@ -589,6 +598,20 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const room = makeRoom(wanted);
             return room === 'ok' ? restore(first, length) : room;
         }
+        // Each page its frame's while it is read, the reader named: an opening gone
+        // mid-read is found by its pages (`gone`).
+        lock();
+        for (let k = 0, next = 0; k < length; k++)
+        {
+            if (generations[k] !== -1 && get(first + k, F_GEN) === generations[k])
+            {
+                put(first + k, F_PAGE, got[next].page);
+                put(first + k, F_TICKET, id);
+                own(got[next].page, first + k);
+            }
+            next += generations[k] === -1 ? 0 : 1;
+        }
+        unlock();
         /** @type {FrameAnswer} */
         let answer = 'ok';
         for (let k = 0, next = 0; k < length; k++)
@@ -614,8 +637,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const stale = get(frame, F_GEN) !== generations[k] || stateOf(frame) !== RESTORING;
             if (!stale && read)
             {
-                put(frame, F_PAGE, page);
-                own(page, frame);
                 // A generation of its own: the next eviction's copy is not the one this
                 // thread drops below, after the lock is let go.
                 put(frame, F_GEN, generations[k] + 1);
@@ -628,6 +649,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 setState(frame, ON_DISK);
                 count1('restoreFailed');
                 answer = 'failed';
+            }
+            if (!(!stale && read))
+            {
+                own(page, -1);
             }
             unlock();
             if (!stale && read)
@@ -780,6 +805,31 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             reach += FRAME_BYTES;
         }
         return Math.min(reach, end);
+    };
+
+    /**
+     * The threads that hold back the oldest work waiting for quiet (`Quiet.holders`):
+     * none where nothing waits. A wait that never ends names its thread here. Walks
+     * the RAM's pages, only where work waits.
+     */
+    const heldBy = ()=>{
+        let oldest = 0;
+        if (Atomics.load(words, H_GIVING) > 0 || inState(EVICTING) > 0)
+        {
+            for (let page = pages.first; page < pages.first + ram; page++)
+            {
+                const giving = Atomics.load(words, pw(page, P_GIVE));
+                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                const evicting = frame >= 0 && stateOf(frame) === EVICTING
+                    ? get(frame, F_TICKET) : 0;
+                for (const ticket of [giving, evicting])
+                {
+                    oldest = ticket === 0 ? oldest : oldest === 0 ? ticket
+                        : quiet.older(oldest, ticket);
+                }
+            }
+        }
+        return oldest === 0 ? [] : quiet.holders(oldest);
     };
 
     const frames = {
@@ -1154,6 +1204,58 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 
         settle,
 
+        /** This opening's id: what the host keeps for `gone`, and the lock says (`lockedBy`). */
+        id,
+
+        /**
+         * What opening `opening` (another thread's `id`) held, given back once its
+         * thread ended - a worker terminated, its `exit` event - as `quiet.part` gives
+         * back its slot: the lock where it died holding it (`locksBroken`: the few
+         * words it was storing may be half stored), a frame it was writing out mapped
+         * again from its page, whose bytes are whole, and a frame it was reading back
+         * on the disk again, its page given back (`recovered`). Walks the RAM's
+         * pages. How many frames it recovered.
+         *
+         * @param {number} opening
+         */
+        gone(opening){
+            if (opening === id || !(Number.isInteger(opening) && opening > 0))
+            {
+                throw new RangeError(`frames: opening ${opening} is not another's`);
+            }
+            if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+            {
+                count1('locksBroken');
+            }
+            let recovered = 0;
+            lock();
+            for (let page = pages.first; page < pages.first + ram; page++)
+            {
+                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                const kind = frame < 0 ? FREE : stateOf(frame) & KIND;
+                if ((kind !== WRITING && kind !== RESTORING) || get(frame, F_TICKET) !== opening
+                    || get(frame, F_PAGE) !== page)
+                {
+                    continue;
+                }
+                if (kind === WRITING)
+                {
+                    remap(frame, 0);
+                    setState(frame, stateOf(frame) - WRITING + RESIDENT);
+                }
+                else
+                {
+                    own(page, -1);
+                    pages.give(page);
+                    setState(frame, stateOf(frame) - RESTORING + ON_DISK);
+                }
+                recovered++;
+            }
+            unlock();
+            count1('recovered', recovered);
+            return recovered;
+        },
+
         /**
          * Runs `work` under the frames' lock: a caller that maps a frame itself
          * (`mapFrame`, a body of the cache mapped into the space) writes the table
@@ -1176,7 +1278,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 writing: inState(WRITING), onDisk: inState(ON_DISK),
                 restoring: inState(RESTORING), pinned: Atomics.load(words, H_PINNED),
                 pinsNow: Atomics.load(words, H_PINS), giving: Atomics.load(words, H_GIVING),
-                pass: Atomics.load(words, H_PASS) };
+                pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
+                heldBy: heldBy() };
         },
     };
     return frames;

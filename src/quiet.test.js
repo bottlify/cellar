@@ -70,3 +70,20 @@ test('a section entered twice, left unentered, or of a thread not joined throws;
         quiet.enter(slot);
         assert.equal(quiet.passed(ticket), true);
     });
+
+test('a slot a thread left inside is parted by another; the tickets it held back pass, and'
+    + ' until then it is named', ()=>{
+    const { memory, quiet } = quietOf(3);
+    const worker = openQuiet({ memory, at: 8, slots: 3 });
+    const slot = worker.join();
+    worker.enter(slot);
+    quiet.ticket();
+    const ticket = quiet.ticket();
+    assert.equal(quiet.passed(ticket), false);
+    assert.deepEqual(quiet.holders(ticket), [{ slot, behind: 2 }], 'named, two eras behind');
+    // The worker ended inside its section; whoever owned it parts its slot.
+    quiet.part(slot);
+    assert.equal(quiet.passed(ticket), true);
+    assert.deepEqual(quiet.holders(ticket), []);
+    assert.equal(quiet.older(ticket, ticket - 1), ticket - 1);
+});

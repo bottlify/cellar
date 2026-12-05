@@ -13,8 +13,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
-import { FIRST_PAGE, closeTable, keeperFile, memoryFor, openSpace, readByte, writeByte }
-    from './frames.fixture.js';
+import { FIRST_PAGE, closeTable, keeperFile, layoutOf, memoryFor, openSpace, readByte,
+    writeByte } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
@@ -431,3 +431,35 @@ test('a touch, a pin and its release, and a view of a resident run make nothing 
         assert.ok(held > 0);
         assert.ok(around > 0);
     });
+
+test('a thread that ended inside its section holds every page given back until its slot is'
+    + ' parted; meanwhile it is named in the figures', async()=>{
+    const s = await spaceOf(4, 2);
+    const worker = openSpace(s.memory, 4, 2, null).quiet;
+    const slot = worker.join();
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    worker.enter(slot);
+    assert.equal(s.space.unmap(0, F), true);
+    // The worker is gone (terminated mid-region), never leaving or parting.
+    assert.equal(s.space.map(2 * F, F), 'later');
+    const held = s.space.figures().heldBy;
+    assert.equal(held.length, 1);
+    assert.equal(held[0].slot, slot);
+    assert.ok(held[0].behind >= 1);
+    s.quiet.part(slot);
+    assert.equal(s.space.map(2 * F, F), 'ok', 'parted by another thread: the page is given');
+    assert.deepEqual(s.space.figures().heldBy, []);
+});
+
+test('an opening gone while it held the lock: gone breaks it, named in the figures', async()=>{
+    const s = await spaceOf(4, 2);
+    const dead = openSpace(s.memory, 4, 2, null).space;
+    const { stateAt } = layoutOf(4, 2);
+    // What a worker terminated between taking the lock and letting it go leaves.
+    Atomics.store(new Int32Array(s.memory.buffer, stateAt, 2), 1, dead.id);
+    assert.equal(s.space.figures().lockedBy, dead.id);
+    assert.equal(s.space.gone(dead.id), 0);
+    assert.equal(s.space.figures().locksBroken, 1);
+    assert.equal(s.space.map(0, F), 'ok', 'the lock free again');
+    assert.throws(()=>s.space.gone(s.space.id), /not another's/);
+});

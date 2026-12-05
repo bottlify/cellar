@@ -86,7 +86,10 @@ export function openQuiet({ memory, at, slots }){
             return -1;
         },
         /**
-         * The slot given back: the thread holds nothing from now on.
+         * The slot given back: the thread holds nothing from now on. Any thread
+         * parts it - the thread itself as it ends, or whoever owns a thread that
+         * ended without (a worker terminated inside a section: its `exit` event),
+         * as only then do the tickets it held back pass.
          *
          * @param {number} slot
          */
@@ -138,6 +141,33 @@ export function openQuiet({ memory, at, slots }){
                 }
             }
         },
+        /**
+         * The threads that hold ticket `ticket` back: each inside a section it entered
+         * before the ticket, and how many eras before. A ticket that never passes
+         * names here the thread it waits on - one that ended inside its section and
+         * was never parted.
+         *
+         * @param {number} ticket @returns {{ slot: number, behind: number }[]}
+         */
+        holders(ticket){
+            /** @type {{ slot: number, behind: number }[]} */
+            const held = [];
+            for (let slot = 0; slot < slots; slot++)
+            {
+                const word = Atomics.load(words, HEAD_WORDS + slot);
+                if ((word & 1) !== 0 && before(word >>> 1, ticket))
+                {
+                    held.push({ slot, behind: (ticket - (word >>> 1)) & ERA_MASK });
+                }
+            }
+            return held;
+        },
+        /**
+         * Of two tickets, the older: in a window that wraps.
+         *
+         * @param {number} a @param {number} b
+         */
+        older: (a, b)=>(before(a, b) ? a : b),
         /**
          * Whether ticket `ticket` has passed: every thread inside a section now
          * entered at its era or later. Any thread asks it.

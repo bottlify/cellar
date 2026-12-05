@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';
-import { FRAME_BYTES, deltaOf, isUnmapped } from './frame-table.js';
+import { FRAME_BYTES, deltaOf, isUnmapped, placeOf } from './frame-table.js';
 import { NULL_FRAME, closeTable, keeperFile, memoryFor, openSpace } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { openKeeper } from './keeper.js';
@@ -170,3 +170,86 @@ test('two threads faulting on one frame read it back once', async()=>{
         await s.close();
     }
 });
+
+/**
+ * A worker that opens the space and blocks for good inside its page file's
+ * `evict` or `restore` (`stall`), as one terminated mid-I/O: posts its opening's
+ * id, then that it is inside.
+ */
+const stalling = `
+    const { workerData, parentPort } = require('node:worker_threads');
+    import(workerData.fixture).then(({ openSpace })=>{
+        const forever = new Int32Array(new SharedArrayBuffer(4));
+        const stall = ()=>{
+            parentPort.postMessage('inside');
+            Atomics.wait(forever, 0, 0);
+            return false;
+        };
+        const file = { evict: workerData.stall === 'evict' ? stall : ()=>true,
+            restore: workerData.stall === 'restore' ? stall : ()=>true, drop: ()=>{} };
+        const { space } = openSpace(workerData.memory, 4, 4, file);
+        parentPort.postMessage(space.id);
+        if (workerData.stall === 'evict')
+        {
+            space.evictNow(0, 65536);
+        }
+        else
+        {
+            space.fault(1);
+        }
+    });`;
+
+for (const stall of /** @type {const} */ (['evict', 'restore']))
+{
+    test(`a thread ended inside its page file's ${stall}: gone gives back what it held`,
+        async()=>{
+            const s = await served(4, 4, 0);
+            try
+            {
+                assert.equal(s.space.map(0, 2 * F), 'ok');
+                new Uint8Array(s.memory.buffer)[placeOf(s.table, 7)] = 42;
+                if (stall === 'restore')
+                {
+                    s.space.evictNow(F, F);
+                    assert.equal(s.space.figures().onDisk, 1);
+                }
+                const worker = new Worker(stalling, { eval: true, workerData: { memory: s.memory,
+                    stall, fixture: new URL('./frames.fixture.js', import.meta.url).href } });
+                const said = /** @type {unknown[]} */ ([]);
+                await new Promise((resolve, reject)=>{
+                    worker.on('message', one=>{
+                        said.push(one);
+                        if (one === 'inside')
+                        {
+                            resolve(undefined);
+                        }
+                    });
+                    worker.once('error', reject);
+                });
+                await worker.terminate();
+                const opening = /** @type {number} */ (said[0]);
+                const busy = s.space.figures();
+                assert.equal(stall === 'evict' ? busy.writing : busy.restoring, 1,
+                    'left busy by a thread that ended');
+                const free = s.pages.free();
+                assert.equal(s.space.gone(opening), 1);
+                const after = s.space.figures();
+                assert.deepEqual([after.writing, after.restoring, after.recovered], [0, 0, 1]);
+                if (stall === 'evict')
+                {
+                    assert.equal(after.resident, 2, 'mapped again from its page');
+                    assert.equal(new Uint8Array(s.memory.buffer)[placeOf(s.table, 7)], 42);
+                }
+                else
+                {
+                    assert.equal(after.onDisk, 1, 'on the disk again');
+                    assert.equal(s.pages.free(), free + 1, 'the page it read into given back');
+                    assert.equal(s.space.fault(1), 'ok', 'read back by this thread');
+                }
+            }
+            finally
+            {
+                await s.close();
+            }
+        });
+}
