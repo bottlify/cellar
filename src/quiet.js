@@ -25,6 +25,8 @@
  * inside a section entered at its era or later.
  */
 
+import { sharedOnly } from './bell.js';
+
 /** The era's word, the slots' count, then a word a thread: `era << 1 | inside`, 0 free. */
 const H_ERA = 0;
 const H_SLOTS = 1;
@@ -47,10 +49,11 @@ const before = (a, b)=>((a - b) & ERA_MASK) > ERA_MASK >>> 1;
  * (`quietBytes(slots)`, zero when first opened). Every thread opens it the same
  * way; one that reads mappings and keeps them joins it (`join`).
  *
- * @param {{ memory: WebAssembly.Memory | SharedArrayBuffer, at: number, slots: number }} where
+ * @param {{ memory: WebAssembly.Memory | ArrayBufferLike, at: number, slots: number }} where
  */
 export function openQuiet({ memory, at, slots }){
-    const buffer = memory instanceof WebAssembly.Memory ? memory.buffer : memory;
+    const buffer = sharedOnly(memory instanceof WebAssembly.Memory ? memory.buffer : memory,
+        'quiet');
     if (!(Number.isInteger(slots) && slots > 0 && Number.isInteger(at) && at >= 0 && at % 4 === 0
         && at + quietBytes(slots) <= buffer.byteLength))
     {

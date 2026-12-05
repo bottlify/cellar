@@ -18,7 +18,9 @@ import { FIRST_PAGE, STOPPED, closeTable, keeperFile, layoutOf, memoryFor, openS
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
-import { pageArena } from './pages.js';
+import { openPages, pageArena } from './pages.js';
+import { openFrames } from './frames.js';
+import { openQuiet } from './quiet.js';
 
 const F = FRAME_BYTES;
 
@@ -631,4 +633,14 @@ test('an offer taken and never reclaimed costs room made later nothing: the page
     const offered = await lookedAfter(true);
     assert.ok(offered <= plain + 20, `20 maps looked at ${offered} pages with a lost offer,`
         + ` ${plain} with none`);
+});
+
+test('frames over a memory that is not shared are refused at open', ()=>{
+    const memory = new WebAssembly.Memory({ initial: FIRST_PAGE, maximum: FIRST_PAGE + 4 });
+    const shared = memoryFor(8, 4);
+    const { quietAt, tableAt, stateAt } = layoutOf(8, 4);
+    assert.throws(()=>openFrames({ memory, table: new Uint32Array(memory.buffer, tableAt, 8),
+        at: stateAt, nullFrame: F, pages: openPages({ memory: shared, at: 0, first: FIRST_PAGE,
+            count: 4 }), quiet: openQuiet({ memory: shared, at: quietAt, slots: 8 }) }),
+    /not shared/);
 });

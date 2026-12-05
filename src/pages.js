@@ -35,6 +35,8 @@
  * back, and the hints and counts are made again from the words.
  */
 
+import { sharedOnly } from './bell.js';
+
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
@@ -109,6 +111,7 @@ export function openPages({ memory, at, first = 0, count }){
     {
         throw new RangeError(`pages: ${count} pages from ${first}, their account at ${at}`);
     }
+    sharedOnly(memory.buffer, 'pages');
     const words = Math.ceil(count / 32);
     const accountEnd = at + pagesAccountBytes(count);
     if (accountEnd > memory.buffer.byteLength)

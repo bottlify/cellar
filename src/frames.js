@@ -37,7 +37,7 @@
  * outlived a free, a remap or a cancel do nothing.
  */
 
-import { deadlineOf, mayWait, waitFor, wake } from './bell.js';
+import { deadlineOf, mayWait, sharedOnly, waitFor, wake } from './bell.js';
 import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, deltaOf,
     isUnmapped, mapFrame, markSeams } from './frame-table.js';
 
@@ -169,6 +169,7 @@ export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS
 export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quiet,
     pageFile = null, prefix = 'frames/', debug = false })
 {
+    sharedOnly(memory.buffer, 'frames');
     const count = table.length;
     const ram = pages.count;
     if (!(count > 0 && count <= 0x10000 && Number.isInteger(at) && at >= 0 && at % 4 === 0

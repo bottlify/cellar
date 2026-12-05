@@ -245,6 +245,23 @@ const checkTimes = (deadline, spinMs)=>{
 };
 
 /**
+ * `buffer`, where it is shared between threads; a RangeError naming `what`
+ * where it is not. Words every thread opens over one memory must lie in a
+ * shared one: a memory not shared is a copy per thread, and its buffer is
+ * detached by the first grow, so views kept over it come loose.
+ *
+ * @param {ArrayBufferLike} buffer @param {string} what
+ * @returns {SharedArrayBuffer}
+ */
+export function sharedOnly(buffer, what){
+    if (!(typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer))
+    {
+        throw new RangeError(`${what}: the memory is not shared, and its words are for threads`);
+    }
+    return buffer;
+}
+
+/**
  * Whether this thread may block on a shared word (`waitFor`): a worker may;
  * a page's own thread may not, even cross-origin isolated, where it has
  * `SharedArrayBuffer` but `Atomics.wait` throws. Asked of the thread by a

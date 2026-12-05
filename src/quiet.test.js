@@ -87,3 +87,10 @@ test('a slot a thread left inside is parted by another; the tickets it held back
     assert.deepEqual(quiet.holders(ticket), []);
     assert.equal(quiet.older(ticket, ticket - 1), ticket - 1);
 });
+
+test('words over a memory that is not shared are refused at open', ()=>{
+    assert.throws(()=>openQuiet({ memory: new WebAssembly.Memory({ initial: 1 }), at: 0,
+        slots: 2 }), /not shared/);
+    assert.throws(()=>openQuiet({ memory: new ArrayBuffer(quietBytes(2)), at: 0, slots: 2 }),
+        /not shared/);
+});

@@ -94,6 +94,13 @@ test('the account lies in what the memory holds and never in the pages it hands 
         'opened again with another count');
 });
 
+test('an account over a memory that is not shared is refused at open', ()=>{
+    // Its views would come loose at the first grow (a buffer not shared is
+    // detached by it), and the account is for threads.
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 8 });
+    assert.throws(()=>openPages({ memory, at: 0, first: 1, count: 4 }), /not shared/);
+});
+
 test('two threads taking and giving one page and many race to no page lost: every page free after',
     { timeout: 120_000 }, async()=>{
         // A taker that loses a page's word to another must not leave its hint
