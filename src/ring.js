@@ -694,6 +694,21 @@ export function openByteRing(memory){
             return;
         }
         const first = Math.min(count, (capacity >> shift) - start);
+        // The same loop twice on purpose: a loop's element reads and writes learn
+        // the types they meet, and one that has met floats stays slower for bytes
+        // (polymorphic). Bytes, the stream's own unit, keep a loop of their own.
+        if (from.constructor === Uint8Array)
+        {
+            for (let k = 0; k < first; k++)
+            {
+                view[start + k] = from[k];
+            }
+            for (let k = first; k < count; k++)
+            {
+                view[k - first] = from[k];
+            }
+            return;
+        }
         for (let k = 0; k < first; k++)
         {
             view[start + k] = from[k];
@@ -878,6 +893,19 @@ export function openByteRing(memory){
             const start = offset >> shift;
             const count = length >> shift;
             const first = Math.min(count, (capacity >> shift) - start);
+            // Two loops, as in copyIn: bytes keep their own.
+            if (target.constructor === Uint8Array)
+            {
+                for (let k = 0; k < first; k++)
+                {
+                    target[k] = view[start + k];
+                }
+                for (let k = first; k < count; k++)
+                {
+                    target[k] = view[k - first];
+                }
+                return true;
+            }
             for (let k = 0; k < first; k++)
             {
                 target[k] = view[start + k];
