@@ -164,18 +164,20 @@ grew are made again once it reaches past them. A page given before comes back ma
 bytes are the last holder's, and the taker zeroes it where that matters. A memory just made is
 zero, so a new account needs nothing written.
 
-A thread can end at any point (a worker terminated), so nothing it holds is left nobody's. Each
-opening of the account has an `id`; the grow lock holds its taker's id while it grows the memory,
-and a page taken holds its taker's id (a word a page of the account) until the taker says it
-placed it where it keeps it (`placed(page, length)`). Whoever owns a thread that ended says it
+A thread can end at any point, between any two of its stores (a worker terminated), so nothing it
+holds is left nobody's. Each page has a word that is its truth, changed in one atomic step: 0
+free, its taker's opening id (each opening has an `id`) while taken and not placed, placed once
+its taker says it placed it where it keeps it (`placed(page, length)`). The bit set of pages taken
+is a hint for finding free pages fast, set after the word and mended by whoever finds it stale, and
+the counts are kept beside. The grow lock holds its taker's id while it grows the memory. Whoever owns a thread that ended says it
 gone from its `exit` event: `gone(id, recorded)` breaks the lock it held (a grow is one call, so
 nothing is left half done) and gives back the pages it took that nobody keeps. The rule is that
 whoever owns the account says which pages it keeps: through `placed` as it records each, or
 through `recorded(page)` when `gone` asks - a page the dead thread took that the owner records
 (the frames pass the pages their own words record) is kept, the rest go back. A taker that does
-neither loses its pages to a `gone` of its id. `figures()` says, from counters, who holds the
-lock, how many locks were broken and pages given back, and how many pages are taken and not
-placed now. `pageArena` places each range as it hands it to the keeper.
+neither loses its pages to a `gone` of its id. `gone` makes the hints and the counts again from
+the words. `figures()` says, from counters, who holds the lock, how many locks were broken and
+pages given back, and how many pages are taken and not placed now. `pageArena` places each range as it hands it to the keeper.
 
 `pageArena(memory, pages)` is an arena whose ranges are runs of those pages: a keeper opened on it
 (`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in the pages a

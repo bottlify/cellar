@@ -243,6 +243,8 @@ for (const stall of /** @type {const} */ (['evict', 'restore']))
                 else
                 {
                     assert.equal(after.onDisk, 1, 'on the disk again');
+                    // Given back once quiet: a read cut short may have mapped it already.
+                    s.space.settle();
                     assert.equal(s.pages.free(), free + 1, 'the page it read into given back');
                     assert.equal(s.space.fault(1), 'ok', 'read back by this thread');
                 }
