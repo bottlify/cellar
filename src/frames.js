@@ -1429,12 +1429,14 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 
         /**
          * The bytes of `[from, from + length)` of the space for plain JS: the frames
-         * pinned (read back where paged out) and their bytes answered where they lie
-         * - one view where the frames follow one another in the memory, else one
-         * piece a run, never a copy. Valid until `release(from, length)`; a view kept
-         * after that reads whatever the page holds next (`debug` revokes them, so a
-         * use throws). Or the answer that is not `ok`. A resident range makes only
-         * what it answers.
+         * pinned (read back where paged out) and their bytes answered where they lie:
+         * an array of pieces, each a `Uint8Array` over the memory - one where the
+         * frames follow one another in it, else one a run - never a copy. A host API
+         * that takes a typed array takes a piece, not the array. Valid until
+         * `release(from, length)`; a view kept after that reads whatever the page
+         * holds next (`debug` makes each piece a revocable `Proxy`, so a use throws,
+         * and host APIs refuse it). Or the answer that is not `ok`. A resident range
+         * makes only what it answers.
          *
          * @param {number} from @param {number} length
          * @returns {Uint8Array[] | Exclude<FrameAnswer, 'ok'>}
