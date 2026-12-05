@@ -12,6 +12,13 @@
  * estimate: a test bounds it with room for the sampler's noise, never asks it
  * for an exact zero. Node counts a promise dearer than a browser does (its
  * async hooks): a bound is for node.
+ *
+ * What node's async hooks allocate is left out (every subtree under a frame of
+ * `async_hooks`): its map of the promises it tracks grows by a rehash of half a
+ * megabyte to a megabyte now and then, which falls at random into the body's
+ * sample or the empty loop's and made a body that allocates nothing read 80 to
+ * 115 bytes a call. It is node's bookkeeping a promise, which a browser has
+ * none of; each promise itself is still counted where it is made.
  */
 
 import { Session } from 'node:inspector/promises';
@@ -22,9 +29,12 @@ const INTERVAL = 64;
 /** A promise settled once: what the empty body answers. */
 const SETTLED = Promise.resolve();
 
+/** Whether a profile's node is node's async hooks, left out (the header). @param {any} node */
+const hooks = node=>String(node.callFrame.url).endsWith('async_hooks');
+
 /** @param {any} node @returns {number} the sampled bytes of a profile's tree */
-const total = node=>node.selfSize
-    + node.children.reduce((/** @type {number} */ sum, /** @type {any} */ child)=>sum + total(child), 0);
+const total = node=>(hooks(node) ? 0 : node.selfSize
+    + node.children.reduce((/** @type {number} */ sum, /** @type {any} */ child)=>sum + total(child), 0));
 
 /**
  * Where a profile's bytes were allocated, the most first: function, file
@@ -37,6 +47,10 @@ const sitesOf = (head, calls)=>{
     const bytes = new Map();
     /** @param {any} node */
     const walk = node=>{
+        if (hooks(node))
+        {
+            return;
+        }
         if (node.selfSize > 0)
         {
             const frame = node.callFrame;
