@@ -34,6 +34,10 @@ import { hostCases } from '../src/hosts.cases.fixture.js';
 import { MUTANT_RACE_MS, RACE_MS, cutJournal, mutants, orderingCases } from '../src/ordering.cases.fixture.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+/** Whether Chrome and its helpers are a process group the gate ends whole. */
+const GROUP = process.platform !== 'win32';
+/** The longest any one DevTools call - a case, a worklet - may take: past it, it fails by name. */
+const CALL_LIMIT_MS = 120_000;
 const mustMeasure = process.env.CELLAR_EXPECT_REORDERING === '1';
 const raceMs = Number(process.env.CELLAR_ORDERING_MS ?? RACE_MS);
 
@@ -241,9 +245,13 @@ const browser = spawn(chrome, ['--headless=new', '--remote-debugging-port=0',
     '--no-first-run', '--no-default-browser-check', '--disable-background-timer-throttling',
     '--disable-renderer-backgrounding', ...process.getuid?.() === 0 ? ['--no-sandbox'] : [],
     `${origin}/`],
-{ stdio: ['ignore', 'ignore', 'pipe'] });
+// A group of its own: its helpers, which outlive it and write in its profile,
+// are ended with it.
+{ stdio: ['ignore', 'ignore', 'pipe'], detached: GROUP });
 const started = performance.now();
 let failures = 0;
+/** Seconds since `from`, said in each step's line: a stall names its own step. @param {number} from */
+const took = from=>`${((performance.now() - from) / 1000).toFixed(1)} s`;
 try
 {
     const endpoint = await new Promise((resolve, reject)=>{
@@ -258,14 +266,20 @@ try
         });
         browser.once('exit',
             code=>reject(new Error(`browser gate: ${chrome} exited (${code}): ${said}`)));
+        setTimeout(()=>reject(new Error(`browser gate: ${chrome} did not listen in`
+            + ` ${CALL_LIMIT_MS / 1000} s: ${said}`)), CALL_LIMIT_MS);
     });
+    console.log(`browser gate: Chrome listening in ${took(started)}`);
     const { host } = new URL(endpoint);
+    const opening = performance.now();
     const page = await waitForPage(host);
-    const version = await (await fetch(`http://${host}/json/version`)).json();
+    const version = await (await fetch(`http://${host}/json/version`,
+        { signal: AbortSignal.timeout(CALL_LIMIT_MS) })).json();
     console.log(
         `browser gate: ${version.Browser} on ${os.platform()} ${os.arch()}, ${raceMs} ms a race`);
     const cdp = await connect(page.webSocketDebuggerUrl);
     await cdp('Runtime.enable');
+    console.log(`browser gate: the page open and attached in ${took(opening)}`);
     /**
      * One case's verdict, on the page or in a worker.
      *
@@ -274,6 +288,13 @@ try
      * @returns {Promise<{ said: string[], fail?: string, notMeasured?: string, skip?: string }>}
      */
     const gate = async(task, inWorker)=>{
+        const asked = performance.now();
+        const verdict = await ask(task, inWorker);
+        verdict.said.push(`in ${took(asked)}`);
+        return verdict;
+    };
+    /** @type {typeof gate} */
+    const ask = async(task, inWorker)=>{
         for (let tries = 0; ; tries++)
         {
             const got = await cdp('Runtime.evaluate',
@@ -357,6 +378,7 @@ try
     }
 
     console.log('a ring in an AudioWorklet:');
+    let asked = performance.now();
     const heard = await cdp('Runtime.evaluate',
         { expression: WORKLET_RUN, awaitPromise: true, returnByValue: true });
     const answer = heard.exceptionDetails ? { none: heard.exceptionDetails.exception?.description
@@ -364,7 +386,8 @@ try
     const right = answer.sum === 6 && answer.count === 3;
     failures += right ? 0 : 1;
     console.log(`  worklet: public entry, three records: ${right ? 'pass'
-        : `FAIL: ${answer.none ?? JSON.stringify(answer)}`}`);
+        : `FAIL: ${answer.none ?? JSON.stringify(answer)}`} (in ${took(asked)})`);
+    asked = performance.now();
     const pcm = await cdp('Runtime.evaluate',
         { expression: BYTES_RUN, awaitPromise: true, returnByValue: true });
     const read = pcm.exceptionDetails ? { none: pcm.exceptionDetails.exception?.description
@@ -372,7 +395,8 @@ try
     const whole = read.read === 96000 && read.wrong === 0 && read.waited === 0;
     failures += whole ? 0 : 1;
     console.log(`  worklet: PCM a worker wrote, read from a byte ring in uneven pieces, no`
-        + ` wait: ${whole ? 'pass' : `FAIL: ${read.none ?? JSON.stringify(read)}`}`);
+        + ` wait: ${whole ? 'pass' : `FAIL: ${read.none ?? JSON.stringify(read)}`}`
+        + ` (in ${took(asked)})`);
 }
 catch (e){
     console.error(`browser gate: ${/** @type {Error} */ (e).stack ?? e}`);
@@ -380,23 +404,40 @@ catch (e){
 }
 finally
 {
-    // The profile is removed once Chrome has exited, and again for a while:
-    // its helper processes outlive it and still write there (ENOTEMPTY on
-    // macOS), and Windows holds a file of it open (EPERM, EBUSY). A profile
+    // Chrome and its helpers ended as a group, then the profile removed. The
+    // helpers outlived Chrome and wrote on in its profile (ENOTEMPTY), and the
+    // removal's retries back off linearly: 40 of 500 ms waited 410 s before it
+    // gave up - the gate's stall after a busy run. Now its tries are bounded
+    // to 1.5 s; Windows may still hold a file open (EPERM, EBUSY). A profile
     // left in the temporary folder is said, and is no case failed.
     const exited = browser.exitCode !== null || browser.signalCode !== null ? Promise.resolve()
         : new Promise(resolve=>browser.once('exit', resolve));
-    browser.kill();
+    const closing = performance.now();
+    try
+    {
+        if (GROUP && browser.pid !== undefined)
+        {
+            process.kill(-browser.pid, 'SIGKILL');
+        }
+        else
+        {
+            browser.kill();
+        }
+    }
+    catch {
+        browser.kill();
+    }
     server.close();
     await Promise.race([exited, new Promise(resolve=>setTimeout(resolve, 10_000))]);
     try
     {
-        rmSync(profile, { recursive: true, force: true, maxRetries: 40, retryDelay: 500 });
+        rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
     catch (e){
         console.warn(`browser gate: Chrome's profile left at ${profile}: `
             + `${/** @type {Error} */ (e).message}`);
     }
+    console.log(`browser gate: Chrome closed and its profile removed in ${took(closing)}`);
 }
 console.log(`browser gate: ${failures === 0 ? 'passed' : `${failures} failed`} in `
     + `${((performance.now() - started) / 1000).toFixed(1)} s`);
@@ -411,7 +452,8 @@ process.exit(failures === 0 ? 0 : 1);
 async function waitForPage(host){
     for (let tries = 0; tries < 100; tries++)
     {
-        const targets = await (await fetch(`http://${host}/json/list`)).json();
+        const targets = await (await fetch(`http://${host}/json/list`,
+            { signal: AbortSignal.timeout(CALL_LIMIT_MS) })).json();
         const page = targets.find((/** @type {any} */ target)=>target.type === 'page' && target.url.startsWith(origin));
         if (page)
         {
@@ -434,6 +476,8 @@ async function connect(url){
     await new Promise((resolve, reject)=>{
         socket.onopen = resolve;
         socket.onerror = ()=>reject(new Error(`browser gate: no DevTools session at ${url}`));
+        setTimeout(()=>reject(new Error(`browser gate: no DevTools session at ${url} in`
+            + ` ${CALL_LIMIT_MS / 1000} s`)), CALL_LIMIT_MS);
     });
     /** @type {Map<number, { resolve: (value: any) => void, reject: (error: Error) => void }>} */
     const waiting = new Map();
@@ -450,8 +494,21 @@ async function connect(url){
             : call?.resolve(message.result);
     };
     let id = 0;
+    // Every call bounded: a case that hangs fails by name, never a silent wait.
     return (method, params = {})=>new Promise((resolve, reject)=>{
-        waiting.set(++id, { resolve, reject });
-        socket.send(JSON.stringify({ id, method, params }));
+        const mine = ++id;
+        const timer = setTimeout(()=>{
+            waiting.delete(mine);
+            reject(new Error(`browser gate: ${method} not answered in ${CALL_LIMIT_MS / 1000} s`
+                + ` (${JSON.stringify(params).slice(0, 160)})`));
+        }, CALL_LIMIT_MS);
+        waiting.set(mine, { resolve: value=>{
+            clearTimeout(timer);
+            resolve(value);
+        }, reject: error=>{
+            clearTimeout(timer);
+            reject(error);
+        } });
+        socket.send(JSON.stringify({ id: mine, method, params }));
     });
 }
