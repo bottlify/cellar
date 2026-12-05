@@ -15,7 +15,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { createJournalMemory } from './journal.js';
+import { createJournalMemory, openJournal } from './journal.js';
 
 const WORKER = new URL('./journal-slots.worker.fixture.js', import.meta.url);
 
@@ -31,7 +31,7 @@ const run = data=>new Promise((resolve, reject)=>{
  *     records @param {number} readers
  */
 async function stress(writers, slots, count, readers = 2){
-    const memory = createJournalMemory({ writers: 'many', records: slots, slotBytes: 96 });
+    const memory = createJournalMemory({ writers, records: slots, slotBytes: 96 });
     const done = new SharedArrayBuffer(4);
     const total = writers * count;
     const reading = Array.from({ length: readers }, ()=>run({ role: 'reader', memory, done,
@@ -105,3 +105,36 @@ test('many writers into a ring they never lap: nothing dropped, nothing lost', {
             assert.deepEqual([one.accepted, one.lost], [4000, 0]);
         }
     });
+
+test('a writer terminated mid-run and said gone: the losses stop', { timeout: 120_000 }, async()=>{
+    // Terminated at any point of its commit; where that was at work on its slot,
+    // only gone gives the slot back.
+    let atWork = 0;
+    const rounds = 40;
+    for (let round = 0; round < rounds; round++)
+    {
+        const memory = createJournalMemory({ writers: 2, records: 8, slotBytes: 8 });
+        const worker = new Worker(WORKER, { workerData: { role: 'endless', memory } });
+        const { writer } = /** @type {{ writer: number }} */ (await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        }));
+        await new Promise(resolve=>setTimeout(resolve, 2 + (round % 5)));
+        await worker.terminate();
+        const journal = /** @type {import('./journal.js').SlotJournal} */ (openJournal(memory));
+        atWork += journal.gone(writer) ? 1 : 0;
+        journal.join();
+        const from = journal.written();
+        for (let n = 0; n < 3 * journal.records; n++)
+        {
+            journal.draft(4).setUint32(0, n, true);
+            assert.notEqual(journal.commit(), -1, `round ${round}: record ${n} dropped after gone`);
+        }
+        for (let n = 2 * journal.records; n < 3 * journal.records; n++)
+        {
+            assert.equal(journal.read((from + n) >>> 0, view=>view.getUint32(0, true)), n,
+                `round ${round}: record ${n} read`);
+        }
+    }
+    console.log(`a writer terminated ${rounds} times, ${atWork} of them at work on its slot`);
+});

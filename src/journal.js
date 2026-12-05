@@ -5,7 +5,7 @@
  */
 
 /**
- * Records one thread writes - or many (`writers: 'many'`) - and any number of
+ * Records one thread writes - or many (`writers: n`) - and any number of
  * threads read, the newest kept and the oldest written over: a log, a trace,
  * the times frames were shown, the stores a process made into its code.
  *
@@ -54,18 +54,31 @@
  * same place on either side of a wrap; so is the index's length, for the
  * count of records.
  *
- * Many writers (`writers: 'many'`), any thread each, keep a record a slot of
- * fixed room (`slotBytes`), the slots a power of two; record `i` (its sequence
- * less the first) goes in slot `i & (slots - 1)`. Each slot has a stamp: the
- * index of the record in it in the upper 31 bits, and whether a writer is at
- * work on it. The reader's names and answers are the one writer's.
+ * Many writers (`writers: n`, up to n at once), any thread each, keep a
+ * record a slot of fixed room (`slotBytes`), the slots a power of two; record
+ * `i` (its sequence less the first) goes in slot `i & (slots - 1)`. Each slot
+ * has a stamp: the index of the record in it in the upper 30 bits, and its
+ * state - done, a writer at work on it, or said lost for a writer gone at
+ * work. The reader's names and answers are the one writer's.
  *
- * - A writer claims an index by an atomic add on the count of claims, marks
- *   its slot at work by a compareExchange from the stamp of a record a lap
- *   or more before it, done, loads the stamp again, writes the length and the
- *   bytes by plain stores, and stamps the slot done with its index by an
- *   atomic store: four atomics a record (more only where the compareExchange
- *   finds an older record than the lap before).
+ * Each writer has a word of its own in a table in the journal's memory: it
+ * takes it by `join` and gives it back by `part`, and the word says the stamp
+ * the writer is at work under, or none. Whoever owns a writer whose thread
+ * ended says it `gone` with its number. The identity is the journal's own, a
+ * place in its table, as quiet's slots are: a journal lives in memory of its
+ * own, apart from a page account (whose openings the frames take their ids
+ * from), and its writers are threads that may open no pages at all.
+ *
+ * - A writer claims an index by an atomic add on the count of claims, stores
+ *   the stamp it will mark under in its word (a plain store), marks its slot
+ *   at work by a
+ *   compareExchange from the stamp of a record a lap or more before it, done
+ *   or said lost, loads the stamp again, writes the length and the bytes by
+ *   plain stores, stamps the slot done with its index by an atomic store, and
+ *   clears its word by a plain store: four atomics and two plain stores a
+ *   record (more only where the compareExchange finds an older record than
+ *   the lap before). The words of the table stand 128 bytes apart, a line
+ *   each.
  * - A reader loads the count of claims (and the full word once, as the one
  *   writer's reader does): the record must be claimed and not a lap behind,
  *   or it is not there - not yet, or lost (`oldest`). It loads the stamp: not
@@ -84,23 +97,32 @@
  *    reader that finds a record done finds its bytes.
  * 2. Two writers on one slot - index i and i + slots in flight at once, when
  *    the writers outrun the ring - never both write it: only one
- *    compareExchange takes the stamp from a record done before both. The one
- *    that takes it writes; the other drops its own record and is answered -1
- *    by `commit`. A writer that finds the slot at work drops its record,
- *    whoever is at work: bytes cannot be stopped, so a slot taken under a
- *    writer at work would be handed on torn. One that finds a record a lap
- *    on drops its own: it was that far behind. Writers never wait.
+ *    compareExchange takes the stamp from a record done (or said lost) before
+ *    both. The one that takes it writes; the other drops its own record and
+ *    is answered -1 by `commit`. A writer that finds the slot at work drops
+ *    its record, whoever is at work: bytes cannot be stopped, so a slot taken
+ *    under a writer at work would be handed on torn. One that finds a record
+ *    a lap on drops its own: it was that far behind. Writers never wait.
  * 3. A record claimed and not yet stamped is not skipped: `read` answers
- *    undefined and `oldest` stays at or before it, so a reader stops there and
- *    asks again. Once the record a lap on, in the same slot, is claimed,
- *    `oldest` passes it: lost, never finished in time. A writer that ended
- *    between its claim and its stamp is waited for until then, not for ever;
- *    one that ended with its slot marked at work leaves it so, and every
- *    record that later lands there is dropped and said lost - lost said, not
- *    a slot handed on torn.
- * 4. Lost is said exactly for a record a lap behind the claims: written over,
- *    or never done before the claim that laps it. Every sequence a reader
- *    passes is read or said lost.
+ *    undefined and `lost` false, so a reader stops there and asks again. Once
+ *    the record a lap on, in the same slot, is claimed, `oldest` passes it:
+ *    lost, never finished in time. A writer that ended between its claim and
+ *    its stamp is waited for until then, not for ever.
+ * 4. A writer that ended at work leaves no slot at work for good. Its word
+ *    says the stamp it marked under, stored before the mark (so one that
+ *    ended before storing it marked nothing). `gone` takes the slot from that
+ *    stamp - at work under it only where the writer marked the slot and did
+ *    not stamp it - to the same index said lost, in one compareExchange: a
+ *    writer that ended before its mark, or after its stamp (its word not yet
+ *    cleared, or its clear not yet seen), left the slot under another stamp,
+ *    and nothing is undone. A slot said lost is lost to
+ *    readers at once (`lost`), and the next lap's writer takes it as from a
+ *    record done. `gone` is for a thread that ended only: one still running
+ *    would write on into a slot taken again.
+ * 5. Lost is said exactly for a record a lap behind the claims - written
+ *    over, or never done before the claim that laps it - and for one whose
+ *    writer was said gone at work on it. Every sequence a reader passes is
+ *    read or said lost.
  *
  * Over a `SharedArrayBuffer` the readers are on other threads; over an
  * `ArrayBuffer` (`shared: false`) they are on the writer's, and nothing else
@@ -150,18 +172,36 @@ const LAYOUT = 3;
 const SLOTS_LAYOUT = 0x4a4d5701;
 /** Records ever claimed by many writers: the sequence the next claim gets. */
 const CLAIMED = 9;
+/** How many writers the table of many writers holds. */
+const WRITERS = 10;
 /** A slot's header: its stamp, then the record's length; its bytes after. */
 const SLOT_HEADER = 8;
 
 /**
- * A slot's stamp: the record's index (sequence less the first) in its upper 31
- * bits, and whether its writer is at work on it (1) or done (0). Indexes are
- * told apart by their difference over 31 bits, exact while no writer falls a
- * quarter of 2^31 claims behind.
+ * A slot's stamp: the record's index (sequence less the first) in its upper 30
+ * bits, and its state in the low two: done (0), a writer at work on it
+ * (`AT_WORK`), or said lost (`LOST`) for a writer gone at work. Indexes are
+ * told apart by their difference over 30 bits, exact while no writer falls a
+ * quarter of 2^30 claims behind.
  *
  * @param {number} index
  */
-const doneStamp = index=>(index << 1) | 0;
+const doneStamp = index=>(index << 2) | 0;
+const AT_WORK = 1;
+const LOST = 2;
+/** The index a stamp is of, over 30 bits. @param {number} stamp */
+const indexOf = stamp=>stamp >>> 2;
+/** A writer's word in the table: free, joined with nothing at work, or the stamp it is at work under. */
+const FREE = 0;
+const JOINED = 2;
+/**
+ * A writer's word stands alone in 128 bytes (an Apple core's line, two of
+ * x86's): writers that set and clear theirs every record would otherwise
+ * fight over one line.
+ */
+const WRITER_WORDS = 32;
+/** Where writer `writer`'s word lies. @param {number} writer */
+const writerAt = writer=>CONTROL_WORDS + writer * WRITER_WORDS;
 /** Where the many writers' reader and writer meet the layout's own copy. */
 const COPY_OUT = Symbol('copyOut');
 
@@ -233,9 +273,10 @@ function grown(view, length){
  * @param {number} [options.bytes]  bytes of records, rounded up to a power of two of at
  *     least 64 (1 MiB by default); a record takes its length and 8, rounded up to 8.
  *     One writer only: many writers' records each have a slot (`slotBytes`)
- * @param {'one' | 'many'} [options.writers]  one writer (by default), its records of
- *     any length packed one after another; or any number of writers on any threads,
- *     each record in a slot of its own (`slotBytes`)
+ * @param {'one' | number} [options.writers]  one writer (by default), its records of
+ *     any length packed one after another; or up to this many writers at once on any
+ *     threads (1 to 4096), each record in a slot of its own (`slotBytes`), each writer
+ *     a place in the journal's table of writers (`join`)
  * @param {number} [options.slotBytes]  with many writers: the longest record, the
  *     room each slot keeps, rounded up to 8
  * @param {number} [options.first]  the sequence of the first record (0 by default):
@@ -255,13 +296,13 @@ export function createJournalMemory({ records = 4096, bytes, writers = 'one', sl
     {
         throw new RangeError(`journal: a first sequence of ${first}`);
     }
-    if (writers !== 'one' && writers !== 'many')
+    if (writers !== 'one' && !(Number.isInteger(writers) && writers >= 1 && writers <= 4096))
     {
-        throw new RangeError(`journal: writers '${writers}', not 'one' or 'many'`);
+        throw new RangeError(`journal: writers ${writers}, not 'one' or 1 to 4096`);
     }
     /** @param {number} total */
     const bufferOf = total=>(shared ? new SharedArrayBuffer(total) : new ArrayBuffer(total));
-    if (writers === 'many')
+    if (typeof writers === 'number')
     {
         if (bytes !== undefined)
         {
@@ -274,18 +315,20 @@ export function createJournalMemory({ records = 4096, bytes, writers = 'one', sl
         }
         const slots = powerOfTwo(records);
         const room = alignUp(slotBytes, 8);
-        const buffer = bufferOf(CONTROL_BYTES + slots * (SLOT_HEADER + room));
+        const table = writers * WRITER_WORDS;
+        const buffer = bufferOf(CONTROL_BYTES + table * 4 + slots * (SLOT_HEADER + room));
         const words = new Int32Array(buffer);
         words[VERSION] = SLOTS_LAYOUT;
         words[RECORDS] = slots;
         words[BYTES] = room;
         words[FIRST] = first | 0;
+        words[WRITERS] = writers;
         // Each slot's stamp says the entry a lap before it finished: the first
         // writer on it finds the stamp it expects.
         const stride = (SLOT_HEADER + room) >> 2;
         for (let slot = 0; slot < slots; slot++)
         {
-            words[CONTROL_WORDS + slot * stride] = doneStamp(slot - slots);
+            words[CONTROL_WORDS + table + slot * stride] = doneStamp(slot - slots);
         }
         return { buffer };
     }
@@ -613,6 +656,16 @@ class OneWriter extends Sides {
     }
 
     /**
+     * Whether record `sequence` is lost to a reader: before `oldest`. The same
+     * question as many writers' `lost`, where a record can be lost sooner.
+     *
+     * @param {number} sequence
+     */
+    lost(sequence){
+        return ((this.oldest() - sequence) | 0) > 0;
+    }
+
+    /**
      * Record `sequence` copied into this opening's copy at `depth`: its
      * length, or -1 where it is not there - not committed, another record in
      * its place, or written over before the copy was whole.
@@ -675,7 +728,7 @@ class OneWriter extends Sides {
 }
 
 /**
- * One side of a journal of many writers (`writers: 'many'`): records in slots,
+ * One side of a journal of many writers (`writers: n`): records in slots,
  * one a sequence, any thread writing and any reading. The reader's side and
  * the writer's names are the one writer's (`OneWriter`); see the header for
  * how a record is claimed, marked, written and stamped.
@@ -688,8 +741,12 @@ class SlotJournal extends Sides {
     #mask;
     /** A slot's words: its header and its room. */
     #stride;
+    /** Where the slots begin, in words: past the control words and the table of writers. */
+    #base;
     /** The count of records `#held` read last. */
     #seen = 0;
+    /** This opening's word in the table of writers (`join`), or -1. */
+    #writer = -1;
 
     /** @param {JournalMemory} memory */
     constructor(memory){
@@ -708,8 +765,11 @@ class SlotJournal extends Sides {
         this.#firstSequence = words[FIRST] >>> 0;
         this.#mask = this.records - 1;
         this.#stride = (SLOT_HEADER + this.capacity) >> 2;
+        /** How many writers may be joined at once. */
+        this.writers = words[WRITERS];
+        this.#base = CONTROL_WORDS + this.writers * WRITER_WORDS;
         if ((this.records & this.#mask) !== 0 || (this.capacity & 7) !== 0
-            || words.length < CONTROL_WORDS + this.records * this.#stride)
+            || !(this.writers >= 1) || words.length < this.#base + this.records * this.#stride)
         {
             throw new Error('journal: the memory is not a journal of this layout');
         }
@@ -722,12 +782,17 @@ class SlotJournal extends Sides {
      * record a lap before is still at work on it, or one a lap on took it
      * first (this writer was that far behind). A dropped record is said lost
      * to readers once the slot's next record is claimed. Never waits. Throws
-     * where none is drafted.
+     * where none is drafted, or this opening has not joined (`join`).
      *
      * @returns {number}
      */
     commit(){
         const length = this.taken();
+        const writer = this.#writer;
+        if (writer < 0)
+        {
+            misuse('a writer of many commits once it joined');
+        }
         const words = this.#words;
         const index = Atomics.add(words, CLAIMED, 1);
         if (index + 1 === this.records)
@@ -736,8 +801,13 @@ class SlotJournal extends Sides {
             // again finds it past `records` too, unless it wrapped.
             Atomics.store(words, FULL, 1);
         }
-        const stamp = CONTROL_WORDS + (index & this.#mask) * this.#stride;
-        const mine = doneStamp(index) | 1;
+        const stamp = this.#base + (index & this.#mask) * this.#stride;
+        const mine = doneStamp(index) | AT_WORK;
+        // Said before the slot is marked: a writer that ends from here on is
+        // found by `gone`, its slot not left at work for ever. A plain store:
+        // the compareExchange after it is a release on every processor, and
+        // `gone` runs once the thread ended, so it finds the word with the mark.
+        words[writerAt(writer)] = mine;
         // The slot taken from the record a lap before, done: in one step, so of
         // two writers a lap apart, one has it. A stamp at work, or of a record
         // a lap on, is not taken: the bytes of a writer at work cannot be
@@ -746,12 +816,14 @@ class SlotJournal extends Sides {
         let was = Atomics.compareExchange(words, stamp, expected, mine);
         while (was !== expected)
         {
-            const ahead = (index - (was >>> 1)) & 0x7fffffff;
-            if ((was & 1) !== 0 || ahead === 0 || ahead >= 0x40000000)
+            const ahead = (index - indexOf(was)) & 0x3fffffff;
+            if ((was & AT_WORK) !== 0 || ahead === 0 || ahead >= 0x20000000)
             {
+                words[writerAt(writer)] = JOINED;
                 return -1;
             }
-            // Done, and older still: the writers between dropped theirs.
+            // Done or said lost, and older still: the writers between dropped
+            // theirs, or a writer gone at work left it said lost.
             expected = was;
             was = Atomics.compareExchange(words, stamp, expected, mine);
         }
@@ -771,7 +843,72 @@ class SlotJournal extends Sides {
         // Last, by a store-release at least: a reader that finds it done finds
         // the words it stamps.
         Atomics.store(words, stamp, doneStamp(index));
+        // A plain store: seen late, `gone` finds the slot stamped under another
+        // stamp than the one it would undo, and undoes nothing.
+        words[writerAt(writer)] = JOINED;
         return (this.#firstSequence + index) >>> 0;
+    }
+
+    /**
+     * Takes a place in the journal's table of writers for this opening: its
+     * number, what its owner keeps to say it `gone` if its thread ends. A
+     * writer joins before its first commit. Throws where the table is full.
+     */
+    join(){
+        if (this.#writer >= 0)
+        {
+            return this.#writer;
+        }
+        for (let writer = 0; writer < this.writers; writer++)
+        {
+            if (Atomics.compareExchange(this.#words, writerAt(writer), FREE, JOINED)
+                === FREE)
+            {
+                this.#writer = writer;
+                return writer;
+            }
+        }
+        throw new RangeError(`journal: ${this.writers} writers joined already`);
+    }
+
+    /** Gives this opening's place in the table of writers back. */
+    part(){
+        if (this.#writer >= 0)
+        {
+            Atomics.store(this.#words, writerAt(this.#writer), FREE);
+            this.#writer = -1;
+        }
+    }
+
+    /**
+     * Another writer's thread ended (`writer`, its number from `join`): a slot
+     * it left at work is said lost - its record not handed on, and the next
+     * lap's writer takes the slot as from a record done - and its place in
+     * the table is free. Whether a slot was said lost. Only for a writer whose
+     * thread ended: one still running would write on into a slot taken again.
+     *
+     * @param {number} writer
+     */
+    gone(writer){
+        if (!(Number.isInteger(writer) && writer >= 0 && writer < this.writers)
+            || writer === this.#writer)
+        {
+            throw new RangeError(`journal: writer ${writer} is not another's`);
+        }
+        const words = this.#words;
+        const was = Atomics.load(words, writerAt(writer));
+        let said = false;
+        if ((was & AT_WORK) !== 0)
+        {
+            // At work under `was` only where it marked the slot and did not
+            // stamp it: ended before its mark, or after its stamp, the slot
+            // holds another stamp and nothing is undone.
+            const index = indexOf(was);
+            const stamp = this.#base + (index & this.#mask) * this.#stride;
+            said = Atomics.compareExchange(words, stamp, was, doneStamp(index) | LOST) === was;
+        }
+        Atomics.store(words, writerAt(writer), FREE);
+        return said;
     }
 
     /**
@@ -815,6 +952,20 @@ class SlotJournal extends Sides {
     }
 
     /**
+     * Whether record `sequence` is lost to a reader: before `oldest`, or said
+     * lost in its slot for a writer gone at work. A record not read and not
+     * lost is not done yet: a reader waits for it, never passes it.
+     *
+     * @param {number} sequence
+     */
+    lost(sequence){
+        const index = (sequence - this.#firstSequence) >>> 0;
+        const stamp = this.#base + (index & this.#mask) * this.#stride;
+        return Atomics.load(this.#words, stamp) === (doneStamp(index) | LOST)
+            || (((this.oldest() - sequence) | 0) > 0);
+    }
+
+    /**
      * @param {number} sequence @param {number} depth
      * @returns {number}
      */
@@ -830,7 +981,7 @@ class SlotJournal extends Sides {
         {
             return -1;
         }
-        const stamp = CONTROL_WORDS + (index & this.#mask) * this.#stride;
+        const stamp = this.#base + (index & this.#mask) * this.#stride;
         const done = doneStamp(index);
         // Done, by a load-acquire at least: the words it stamps are seen after.
         // Not done is not there yet, or not any more: `oldest` tells them apart.
@@ -862,7 +1013,7 @@ class SlotJournal extends Sides {
 
 /**
  * One side of a journal, opened from its memory: of one writer (`OneWriter`) or
- * of many (`writers: 'many'`), the same names on either.
+ * of many (`writers: n`), the same names on either.
  *
  * @param {JournalMemory} memory
  * @returns {Journal}
@@ -875,3 +1026,5 @@ export const openJournal = memory=>(new Int32Array(memory.buffer, 0, 1)[0] === S
  *
  * @typedef {OneWriter | SlotJournal} Journal
  */
+
+export { OneWriter, SlotJournal };

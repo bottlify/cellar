@@ -15,12 +15,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createJournalMemory, openJournal } from './journal.js';
 
+/** @typedef {import('./journal.js').SlotJournal} SlotJournal */
+
 const STOPPED = new Error('stopped');
 
-/** @param {number} slots @param {boolean} [shared] */
+/** A journal of 8 writers; `open` answers an opening joined as one of them. @param {number} slots @param {boolean} [shared] */
 const journalOf = (slots, shared = true)=>{
-    const memory = createJournalMemory({ writers: 'many', records: slots, slotBytes: 16, shared });
-    return { memory, open: ()=>openJournal(memory) };
+    const memory = createJournalMemory({ writers: 8, records: slots, slotBytes: 16, shared });
+    const open = ()=>{
+        const journal = /** @type {SlotJournal} */ (openJournal(memory));
+        journal.join();
+        return journal;
+    };
+    return { memory, open };
 };
 
 /** Commits a record of one word, `value`. @param {ReturnType<typeof openJournal>} journal @param {number} value */
@@ -120,8 +127,10 @@ test('records from many openings, in slots: read by sequence until their slots a
                 [undefined, undefined, undefined, undefined],
                 'nothing claimed: no slot\'s first stamp is taken for a record');
         }
-        const later = openJournal(createJournalMemory({ writers: 'many', records: 3,
-            slotBytes: 5, first: 0xfffffffe }));
+        const later = /** @type {SlotJournal} */ (openJournal(createJournalMemory({ writers: 1,
+            records: 3, slotBytes: 5, first: 0xfffffffe })));
+        assert.throws(()=>put(later, 1), /joined/, 'a writer joins before it commits');
+        later.join();
         assert.equal(later.records, 4, 'slots: a power of two');
         assert.equal(later.maxRecord, 8, 'a slot keeps a multiple of 8');
         assert.equal(put(later, 1), 0xfffffffe);
@@ -129,10 +138,21 @@ test('records from many openings, in slots: read by sequence until their slots a
         assert.equal(put(later, 3), 0, 'sequences wrap at 2^32');
         assert.equal(get(later, 0xffffffff), 2);
         assert.equal(later.oldest(), 0xfffffffe);
-        assert.throws(()=>createJournalMemory({ writers: 'many', records: 4, slotBytes: 8,
+        assert.throws(()=>createJournalMemory({ writers: 2, records: 4, slotBytes: 8,
             bytes: 64 }), /slotBytes/);
         assert.throws(()=>createJournalMemory({ slotBytes: 8 }), /many writers/);
-        assert.throws(()=>createJournalMemory({ writers: 'many', records: 4 }), /slots of/);
+        assert.throws(()=>createJournalMemory({ writers: 2, records: 4 }), /slots of/);
+        assert.throws(()=>createJournalMemory({ writers: 0, records: 4, slotBytes: 8 }), /writers/);
+        // The table of writers: a place each, given back by part, freed by gone.
+        const memory = createJournalMemory({ writers: 2, records: 4, slotBytes: 8 });
+        const [a, b, c] = [0, 1, 2].map(()=>/** @type {SlotJournal} */ (openJournal(memory)));
+        assert.deepEqual([a.join(), b.join(), a.join()], [0, 1, 0]);
+        assert.throws(()=>c.join(), /2 writers joined/);
+        a.part();
+        assert.equal(c.join(), 0, 'a place given back is taken again');
+        assert.equal(c.gone(1), false, 'b at work on nothing: nothing said lost');
+        assert.equal(a.join(), 1, 'and its place is free');
+        assert.throws(()=>a.gone(1), /not another's/);
     });
 
 test('a writer lapping a slot while a reader copies it: the reader\'s check fails', ()=>{
@@ -165,7 +185,10 @@ test('a writer lapping a slot while a reader copies it: the reader\'s check fail
 });
 
 test('a writer stopped after each of its steps: a reader hands on only whole records, waits for'
-    + ' one claimed and not done, and says it lost once its slot is claimed again', ()=>{
+    + ' one claimed and not done; said gone, a slot it left at work is said lost and taken by'
+    + ' the next lap, nothing lost after', ()=>{
+    // Its atomic steps: the claim, the mark, the mark loaded again, the stamp.
+    // (Its word in the table is set and cleared by plain stores between.)
     for (let stop = 1; ; stop++)
     {
         const { memory, open } = journalOf(4);
@@ -182,27 +205,45 @@ test('a writer stopped after each of its steps: a reader hands on only whole rec
         {
             // It made every step: done.
             assert.equal(get(reader, 4), 444);
-            assert.ok(stop > 3, 'a claim, a mark, its check and a stamp');
+            assert.equal(stop, 5, 'four atomic steps a record');
             break;
         }
         const claimed = reader.written() === 5;
+        const atWork = stop === 3 || stop === 4;
         assert.equal(get(reader, 0), stop <= 1 ? 0 : undefined,
             `step ${stop}: record 0 handed on until record 4 is claimed`);
-        assert.equal(get(reader, 4), undefined, `step ${stop}: record 4 not done`);
-        if (!claimed)
+        assert.equal(get(reader, 4), undefined, `step ${stop}: record 4 done only once stamped`);
+        if (claimed)
         {
-            continue;
+            assert.equal(reader.lost(4), false, `step ${stop}: record 4 waited for, not passed`);
         }
-        assert.equal(reader.oldest(), 1, `step ${stop}: record 4 waited for, not passed`);
-        // The others go on: record 8, in the same slot, is claimed.
-        for (let n = 5; n < 9; n++)
+        // Its owner says it gone: a slot it left at work is said lost at once.
+        assert.equal(reader.gone(dying.join()), atWork, `step ${stop}: a slot left at work`);
+        assert.equal(reader.lost(4), atWork, `step ${stop}: record 4 said lost where at work`);
+        // The others go on, two laps: nothing dropped, every record read.
+        for (let n = claimed ? 5 : 4; n < 13; n++)
         {
-            const sequence = put(others, n);
-            assert.equal(sequence, n === 8 && stop > 2 ? -1 : n,
-                `step ${stop}: record ${n}: dropped only where the slot is held at work`);
+            assert.equal(put(others, n), n, `step ${stop}: record ${n} not dropped`);
         }
-        assert.equal(reader.oldest(), 5, `step ${stop}: record 4 said lost once 8 is claimed`);
+        for (let sequence = 9; sequence < 13; sequence++)
+        {
+            assert.equal(get(reader, sequence), sequence, `step ${stop}: record ${sequence} read`);
+            assert.equal(reader.lost(sequence), false);
+        }
     }
+});
+
+test('a writer gone after its stamp, its word not yet cleared: nothing undone', ()=>{
+    const { memory, open } = journalOf(4);
+    const writer = open();
+    const reader = open();
+    assert.equal(put(writer, 5), 0);
+    // Its word as it was between the stamp and the clear: the stamp it marked
+    // under (index 0, at work). The table's first word lies past 16 control words.
+    new Int32Array(memory.buffer)[16 + 32 * writer.join()] = 1;
+    assert.equal(reader.gone(writer.join()), false, 'the slot is stamped done');
+    assert.equal(get(reader, 0), 5);
+    assert.equal(reader.lost(0), false);
 });
 
 test('two writers a lap apart on one slot: the one that marks it first has it, the other\'s'

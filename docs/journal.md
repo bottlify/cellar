@@ -46,12 +46,13 @@ Do not retain the scratch view beyond the callback. The next read reuses it; a n
 
 ## Many writers
 
-`createJournalMemory({ writers: 'many', records, slotBytes })` makes a journal any number of threads write: a record a slot, `records` slots (rounded up to a power of two) of `slotBytes` each (rounded up to 8; the longest record, `maxRecord`). It is opened with `openJournal` like the one writer's, and the names are the same: a writer drafts in its own memory (`draft(length)`, `length <= slotBytes`) and `commit()` claims the next sequence by an atomic add, marks its slot at work, copies the record in and stamps it done; a reader asks `read(sequence, take)`, `written()`, `oldest()` and `first()`.
+`createJournalMemory({ writers, records, slotBytes })`, `writers` a number (up to that many at once), makes a journal many threads write: a record a slot, `records` slots (rounded up to a power of two) of `slotBytes` each (rounded up to 8; the longest record, `maxRecord`). It is opened with `openJournal` like the one writer's, and the names are the same, with three more for the writers' table: a writer takes a place in it by `join()` before its first commit and gives it back by `part()`, and whoever owns a writer whose thread ended says it `gone(number)`. A writer drafts in its own memory (`draft(length)`, `length <= slotBytes`) and `commit()` claims the next sequence by an atomic add, marks its slot at work, copies the record in and stamps it done; a reader asks `read(sequence, take)`, `lost(sequence)`, `written()`, `oldest()` and `first()` (`lost` is the one writer's too: before `oldest`).
 
 ```js
-const memory = createJournalMemory({ writers: 'many', records: 1024, slotBytes: 16 });
+const memory = createJournalMemory({ writers: 16, records: 1024, slotBytes: 16 });
 // on any thread
 const journal = openJournal(memory);
+const writer = journal.join();    // its owner keeps it: journal.gone(writer) if the thread ends
 const note = journal.draft(12);
 note.setUint32(0, address, true);
 note.setUint32(4, size, true);
@@ -65,10 +66,10 @@ while (next !== journal.written())
     {
         next = (next + 1) >>> 0;  // read
     }
-    else if (((journal.oldest() - next) | 0) > 0)
+    else if (journal.lost(next))
     {
         dropAll();                // lost: what it held is stale
-        next = journal.oldest();
+        next = (next + 1) >>> 0;
     }
     else
     {
@@ -84,12 +85,12 @@ What differs from one writer:
 | `written()` | The next sequence to be claimed. A record before it may be claimed and not done yet: `read` answers undefined and `oldest()` stays at or before it, so a reader stops there and comes back - it never passes it. |
 | Lost | A record more than a lap behind the claims (`oldest()` past it): written over, or never done before the record a lap on, in its slot, was claimed. `read` never answers one, so every sequence a reader passes is read or said lost. |
 | Two writers on one slot | Index `i` and `i + slots` in flight at once, when writers outrun the ring: one compareExchange takes the slot from a record done before both; the other writer drops its own record, `commit()` answers -1, and readers find it lost once its slot is claimed again. A writer that finds the slot at work drops its record whoever is at work: a writer's bytes cannot be stopped, so a slot taken under them would be handed on torn. |
-| A writer that ends between claim and stamp | Readers wait for its record until a lap later, then say it lost - not for ever. If it ended with its slot marked at work, every later record that lands on that slot is dropped and said lost. |
-| Cost | Four atomics a record on each side: the writer's add, compareExchange, load and store; the reader's load of the claims, load of the stamp, a store of its own and the stamp loaded again. |
+| A writer that ends between claim and stamp | Its owner says it `gone(writer)`: where it left its slot at work, the slot is said lost at once (`lost`) and the next lap's writer takes it as from a record done. Its word in the table says the stamp it marks under, stored before the mark, so `gone` finds the slot or knows there is nothing to undo. Not said gone, readers still wait only until a lap later, but its slot stays at work and every record that lands there is dropped. |
+| Cost | Four atomics a record for a writer: the add, the compareExchange, the load and the stamp, and two plain stores of its word in the table, set before the mark and cleared after the stamp (each writer's word stands in a 128-byte line of its own); four for a reader: the load of the claims, the load of the stamp, a store of its own and the stamp loaded again. |
 
-The proofs, step by step, are in the header of [`src/journal.js`](../src/journal.js). [`src/journal-slots.itest.js`](../src/journal-slots.itest.js) runs 2, 4 and 8 writers and two readers on threads of their own over 1 to 4 096 slots: every record a reader accepts carries a checksum and is the one its writer was answered at that sequence, and accepted plus lost is every sequence passed.
+The proofs, step by step, are in the header of [`src/journal.js`](../src/journal.js). [`src/journal-slots.itest.js`](../src/journal-slots.itest.js) runs 2, 4 and 8 writers and two readers on threads of their own over 1 to 4 096 slots: every record a reader accepts carries a checksum and is the one its writer was answered at that sequence, and accepted plus lost is every sequence passed; and a writer terminated mid-run, said gone, leaves nothing dropped after.
 
-Measured on 4 cores (`scripts/bench-journal-writers.mjs`, 5 runs of 1 000 000 records of 16 bytes a writer, 4 096 slots, medians): one writer's journal 25.4 M records a second; many writers 22.0 M with one writer, 7.6 M with 2, 7.5 M with 4 and 7.7 M with 8 (8 on 4 cores); a bare slot ring (an add, the bytes, a stamp - no mark, no check, a reader that can be handed a torn slot) 42.8 M with one, 10.1 M, 10.3 M and 10.8 M. Contended, the count of claims every writer adds to is the cost. A reader's record: 42 ns many writers, 41 ns one writer, 7 ns bare (no copy, no check).
+Measured on 4 cores (`scripts/bench-journal-writers.mjs`, 5 runs of 1 000 000 records of 16 bytes a writer, 4 096 slots, medians): one writer's journal 25.4 M records a second; many writers 16.5 to 18.1 M with one writer, 9.0 to 9.6 M with 2, 7.9 to 9.9 M with 4 and 7.6 to 8.4 M with 8 (8 on 4 cores; two rounds of 5 runs, the table of writers in); a bare slot ring (an add, the bytes, a stamp - no mark, no check, a reader that can be handed a torn slot) 42.8 M with one, 10.1 M, 10.3 M and 10.8 M. Contended, the count of claims every writer adds to is the cost. A reader's record: 42 ns many writers, 41 ns one writer, 7 ns bare (no copy, no check).
 
 ## Memory ordering
 

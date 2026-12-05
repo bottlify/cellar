@@ -148,7 +148,7 @@ export const orderingCases = {
             : journal.torn > 0 ? `${journal.torn} records handed on torn` : undefined };
     },
     async 'the journal of many writers never hands on a torn record to readers racing them'(ms){
-        const slots = await race('slots', createJournalMemory({ writers: 'many', records: 16,
+        const slots = await race('slots', createJournalMemory({ writers: 2, records: 16,
             slotBytes: 64 }), ms, 2);
         const said = [`journal of many writers: ${slots.torn} torn of ${slots.read} records read,`
             + ` ${slots.written} written`];

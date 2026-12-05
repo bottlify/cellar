@@ -53,6 +53,10 @@ function write(kind, memory, count){
         return;
     }
     const journal = openJournal(memory);
+    if (kind === 'many')
+    {
+        /** @type {import('../src/journal.js').SlotJournal} */ (journal).join();
+    }
     for (let n = 0; n < count; n++)
     {
         journal.draft(RECORD).setUint32(0, n, true);
@@ -82,7 +86,7 @@ else
     /** @param {string} kind */
     const memoryOf = kind=>(kind === 'bare' ? bareMemory()
         : createJournalMemory(kind === 'one' ? { records: SLOTS, bytes: SLOTS * 32 }
-            : { writers: 'many', records: SLOTS, slotBytes: RECORD }));
+            : { writers: 8, records: SLOTS, slotBytes: RECORD }));
     /** @param {number[]} values */
     const spread = values=>{
         const sorted = [...values].sort((a, b)=>a - b);

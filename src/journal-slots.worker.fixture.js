@@ -28,9 +28,16 @@ export const checksumOf = (view, at, length)=>{
     return sum >>> 0;
 };
 
+/** @param {import('./journal.js').JournalMemory} memory */
+const joined = memory=>{
+    const journal = /** @type {import('./journal.js').SlotJournal} */ (openJournal(memory));
+    journal.join();
+    return journal;
+};
+
 /** @param {{ memory: import('./journal.js').JournalMemory, id: number, count: number }} data */
 function writer({ memory, id, count }){
-    const journal = openJournal(memory);
+    const journal = joined(memory);
     const most = journal.maxRecord - HEAD - 4;
     const sequences = new Float64Array(count);
     let seed = id * 7919 + 1;
@@ -49,7 +56,24 @@ function writer({ memory, id, count }){
         view.setUint32(HEAD + length, checksumOf(view, 0, HEAD + length), true);
         sequences[n] = journal.commit();
     }
+    journal.part();
     return { sequences };
+}
+
+/**
+ * A writer that writes until its thread is terminated, having said its number
+ * in the table of writers.
+ *
+ * @param {{ memory: import('./journal.js').JournalMemory }} data
+ */
+function endless({ memory }){
+    const journal = joined(memory);
+    parentPort?.postMessage({ writer: journal.join() });
+    for (let n = 0; ; n++)
+    {
+        journal.draft(8).setUint32(0, n, true);
+        journal.commit();
+    }
 }
 
 /**
@@ -109,5 +133,6 @@ function reader({ memory, done, total }){
     return { start, end: next, accepted, lost, bad, writers, counts };
 }
 
-const roles = /** @type {Record<string, (data: any) => object>} */ ({ writer, reader });
+const roles = /** @type {Record<string, (data: any) => object>} */ (/** @type {unknown} */ (
+    { writer, reader, endless }));
 parentPort?.postMessage(roles[workerData.role](workerData));

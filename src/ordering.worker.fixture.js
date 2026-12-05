@@ -84,7 +84,8 @@ const roles = {
     },
     // Many writers: every word of a record says its writer and its count.
     slotsWriter(memory, stopped, id = 0){
-        const journal = openJournal(memory);
+        const journal = /** @type {import('./journal.js').SlotJournal} */ (openJournal(memory));
+        journal.join();
         let written = 0;
         while (!stopped())
         {
