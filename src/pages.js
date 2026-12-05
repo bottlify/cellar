@@ -23,12 +23,16 @@
  * so a new account needs no writing; one reused is zeroed by whoever reuses it
  * (`pagesAccountBytes` says how much).
  *
- * A thread can end at any point - a worker terminated - so nothing it holds is
- * left nobody's: each opening has an id, the grow lock holds its taker's id,
- * and a page taken holds its taker's id until the taker says it placed it
- * somewhere of its own (`placed`). Whoever owns a thread that ended says it gone
- * (`gone(id)`): the lock it held is broken (a grow is one call, so nothing is
- * left half done) and the pages it took and had not placed are given back.
+ * A thread can end at any point - a worker terminated, between any two of its
+ * stores - so nothing it holds is left nobody's. Each page has a word that is
+ * the truth of it, changed in one atomic step at a time: 0 free, a taker's
+ * opening id while taken and not placed, PLACED once its taker placed it
+ * somewhere of its own (`placed`). The bit set of pages taken is a hint for
+ * finding free ones fast, set after the word and mended by whoever finds it
+ * stale; the counts are kept beside. Whoever owns a thread that ended says it
+ * gone (`gone(id)`): the grow lock it held is broken (a grow is one call, so
+ * nothing is left half done), the pages it took and had not placed are given
+ * back, and the hints and counts are made again from the words.
  */
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
@@ -47,10 +51,12 @@ const H_RECLAIMED = 4;
 /** The pages taken and not placed now, kept as they are: `figures` reads, never counts. */
 const H_UNPLACED = 5;
 const HEAD_WORDS = 6;
+/** A page's word once its taker placed it. */
+const PLACED = -1;
 
 /**
  * The bytes the account of `count` pages takes: its head, two bit sets of whole
- * words, and a word a page for its taker until it is placed.
+ * words, and a word a page (free, its taker's, or placed).
  *
  * @param {number} count
  */
@@ -121,39 +127,42 @@ export function openPages({ memory, at, first = 0, count }){
     }
     const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
     const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
-    /** Each page's taker while it is taken and not placed; 0 otherwise. */
+    /** Each page's word: 0 free, its taker's id while not placed, PLACED. */
     const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, count);
     const id = Atomics.add(head, H_OPENED, 1) + 1;
-    /** Page `index` no longer waits to be placed, where it did. @param {number} index */
-    const unplace = index=>{
-        if (Atomics.exchange(takers, index, 0) !== 0)
-        {
-            Atomics.sub(head, H_UNPLACED, 1);
-        }
+    /** @param {number} index */
+    const setBit = index=>{
+        Atomics.or(used, index >>> 5, 1 << (index & 31));
+    };
+    /** @param {number} index */
+    const clearBit = index=>{
+        Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
     };
     /** @param {Int32Array} set @param {number} index */
     const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
     /**
-     * Takes page `index` (from `first`) where it is free, this opening its taker:
-     * whether it was. The two stores one after the other, with no call or loop
-     * between them where a thread can be stopped.
+     * Takes page `index` (from `first`) where it is free, this opening its taker, in
+     * its word's one step: whether it was. Its bit set after, here or - where the
+     * page was taken already and its bit said free - by this look, which mends it.
      *
      * @param {number} index
      */
     const claim = index=>{
-        const bit = 1 << (index & 31);
-        if ((Atomics.or(used, index >>> 5, bit) & bit) !== 0)
+        const won = Atomics.compareExchange(takers, index, 0, id) === 0;
+        setBit(index);
+        if (won)
         {
-            return false;
+            Atomics.add(head, H_UNPLACED, 1);
         }
-        Atomics.store(takers, index, id);
-        Atomics.add(head, H_UNPLACED, 1);
-        return true;
+        return won;
     };
-    /** @param {number} index */
+    /** A page this opening claimed, free again. @param {number} index */
     const unclaim = index=>{
-        unplace(index);
-        Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+        if (Atomics.compareExchange(takers, index, id, 0) === id)
+        {
+            Atomics.sub(head, H_UNPLACED, 1);
+            clearBit(index);
+        }
     };
     /** Marks `index` given once: whether it was before. @param {number} index */
     const givenOnce = index=>{
@@ -294,22 +303,22 @@ export function openPages({ memory, at, first = 0, count }){
         },
         give(page){
             const index = page - first;
-            const bit = 1 << (index & 31);
-            if (!(index >= 0 && index < count) || !isSet(used, index))
+            const was = index >= 0 && index < count ? Atomics.exchange(takers, index, 0) : 0;
+            if (was === 0)
             {
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
             }
-            unplace(index);
-            if ((Atomics.and(used, index >>> 5, ~bit) & bit) === 0)
+            if (was > 0)
             {
-                throw new Error(`pages: 0x${page.toString(16)} is not taken`);
+                Atomics.sub(head, H_UNPLACED, 1);
             }
+            clearBit(index);
         },
         placed(page, length = 1){
             for (let index = page - first; index < page - first + length; index++)
             {
                 if (!(index >= 0 && index < count)
-                    || Atomics.compareExchange(takers, index, id, 0) !== id)
+                    || Atomics.compareExchange(takers, index, id, PLACED) !== id)
                 {
                     throw new Error(`pages: 0x${(first + index).toString(16)} was not taken`
                         + ` by opening ${id}, or was placed`);
@@ -317,8 +326,11 @@ export function openPages({ memory, at, first = 0, count }){
                 Atomics.sub(head, H_UNPLACED, 1);
             }
         },
-        takerOf: page=>(page >= first && page < first + count
-            ? Atomics.load(takers, page - first) : 0),
+        takerOf: page=>{
+            const word = page >= first && page < first + count
+                ? Atomics.load(takers, page - first) : 0;
+            return word > 0 ? word : 0;
+        },
         gone(opening, recorded = ()=>false){
             if (opening === id || !(Number.isInteger(opening) && opening > 0))
             {
@@ -329,24 +341,32 @@ export function openPages({ memory, at, first = 0, count }){
                 Atomics.add(head, H_BROKEN, 1);
             }
             let reclaimed = 0;
+            let unplaced = 0;
             for (let index = 0; index < count; index++)
             {
-                if (Atomics.load(takers, index) !== opening)
+                const word = Atomics.load(takers, index);
+                if (word === opening)
                 {
-                    continue;
+                    const kept = recorded(first + index);
+                    if (Atomics.compareExchange(takers, index, opening, kept ? PLACED : 0)
+                        === opening && !kept)
+                    {
+                        reclaimed++;
+                    }
                 }
-                const kept = recorded(first + index);
-                if (Atomics.compareExchange(takers, index, opening, 0) !== opening)
+                // The hint and the count made again from the words.
+                const now = Atomics.load(takers, index);
+                if (now === 0)
                 {
-                    continue;
+                    clearBit(index);
                 }
-                Atomics.sub(head, H_UNPLACED, 1);
-                if (!kept)
+                else
                 {
-                    Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
-                    reclaimed++;
+                    setBit(index);
                 }
+                unplaced += now > 0 ? 1 : 0;
             }
+            Atomics.store(head, H_UNPLACED, unplaced);
             Atomics.add(head, H_RECLAIMED, reclaimed);
             return reclaimed;
         },
@@ -354,7 +374,8 @@ export function openPages({ memory, at, first = 0, count }){
             locksBroken: Atomics.load(head, H_BROKEN),
             reclaimed: Atomics.load(head, H_RECLAIMED),
             unplaced: Atomics.load(head, H_UNPLACED) }),
-        taken: page=>page >= first && page < first + count && isSet(used, page - first),
+        taken: page=>page >= first && page < first + count
+            && Atomics.load(takers, page - first) !== 0,
         free(){
             let taken = 0;
             for (let word = 0; word < words; word++)
