@@ -19,6 +19,10 @@
  */
 
 import { createDoorbell, mayWait, openDoorbell } from './bell.js';
+import { FRAME_BYTES, placeOf } from './frame-table.js';
+import { closeTable, keeperFile, memoryFor, openSpace,
+    problemsOf } from './frames-space.fixture.js';
+import { openKeeper } from './keeper.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
@@ -123,6 +127,258 @@ export const hostCases = {
         const want = PAGE ? 'throws TypeError' : 'timed-out';
         return blocked === want ? { said } : { said,
             fail: `a blocking wait here ended "${blocked}", not "${want}"` };
+    },
+    async ['frames over a keeper on OPFS: a space larger than its RAM written, put out, read'
+        + ' back whole beside a second reader, the reader terminated and said gone'](){
+        const storage = typeof navigator === 'object' ? navigator.storage : undefined;
+        if (typeof storage?.getDirectory !== 'function' || typeof Worker !== 'function')
+        {
+            return { said: [], skip: 'no OPFS here' };
+        }
+        if (typeof (/** @type {any} */ (globalThis).FileSystemSyncAccessHandle) !== 'function')
+        {
+            return { said: [],
+                skip: 'no OPFS synchronous handles on this thread (a worker has them)' };
+        }
+        const F = FRAME_BYTES;
+        const FRAMES = 64;
+        const RAM = 8;
+        const root = await storage.getDirectory();
+        const name = `cellar-frames-${Math.random().toString(36).slice(2)}`;
+        const dir = await root.getDirectoryHandle(name, { create: true });
+        let written = 0;
+        let readBytes = 0;
+        let flushMs = 0;
+        const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16, disk: {
+            open: async file=>{
+                const handle = await /** @type {any} */ (await dir.getFileHandle(file,
+                    { create: true })).createSyncAccessHandle();
+                return {
+                    read: (/** @type {Uint8Array} */ view, /** @type {any} */ at)=>{
+                        const got = handle.read(view, at);
+                        readBytes += got;
+                        return got;
+                    },
+                    write: (/** @type {Uint8Array} */ view, /** @type {any} */ at)=>{
+                        const put = handle.write(view, at);
+                        written += put;
+                        return put;
+                    },
+                    flush: ()=>{
+                        const started = performance.now();
+                        handle.flush();
+                        flushMs += performance.now() - started;
+                    },
+                    getSize: ()=>handle.getSize(),
+                    truncate: (/** @type {number} */ size)=>handle.truncate(size),
+                    close: ()=>handle.close(),
+                };
+            },
+            remove: file=>dir.removeEntry(file),
+        } });
+        await keeper.ready();
+        const memory = memoryFor(FRAMES, RAM);
+        const s = { ...openSpace(memory, FRAMES, RAM, keeperFile(keeper)), taken: ()=>0 };
+        s.taken = ()=>RAM - s.pages.free();
+        closeTable(s.table);
+        /** @type {string[]} */
+        const said = [];
+        /** @type {string | undefined} */
+        let fail;
+        const byteOf = (/** @type {number} */ frame, /** @type {number} */ k)=>(frame * 13 + k * 7
+            + (k >> 8)) & 255;
+        let mostTries = 0;
+        /** Frame `frame` made resident through the table: where it lies. @param {number} frame */
+        const reach = frame=>{
+            // Bounded by time, not by tries: a fault answers `later` while room
+            // waits for the second reader to leave its section.
+            const until = performance.now() + 2000;
+            /** @type {Record<string, number>} */
+            const answers = {};
+            for (let tries = 1; ; tries++)
+            {
+                const at = placeOf(s.table, frame * F);
+                if (at >= 0)
+                {
+                    mostTries = Math.max(mostTries, tries);
+                    return at;
+                }
+                const answer = s.space.fault(frame);
+                answers[answer] = (answers[answer] ?? 0) + 1;
+                if (answer === 'real' || answer === 'failed' || performance.now() > until)
+                {
+                    throw new Error(`frame ${frame}: no access in 2 s, ${tries} faults`
+                        + ` (${JSON.stringify(answers)}; ${JSON.stringify(s.space.figures())})`);
+                }
+                s.space.settle();
+            }
+        };
+        /** Frame `frame` checked whole, or the first byte that is not. @param {number} frame @param {boolean} zero */
+        const check = (frame, zero)=>{
+            const bytes = new Uint8Array(memory.buffer, reach(frame), F);
+            for (let k = 0; k < F; k++)
+            {
+                if (bytes[k] !== (zero ? 0 : byteOf(frame, k)))
+                {
+                    return `frame ${frame}, byte ${k}: ${bytes[k]}`;
+                }
+            }
+            return '';
+        };
+        // The second reader: reads resident frames through the table inside its
+        // section, never faults; says its opening and slot, and counts in shared words.
+        const shared = new Int32Array(new SharedArrayBuffer(16));
+        const source = `import { openSpace } from '${location.origin}/src/frames-space.fixture.js';
+            import { placeOf } from '${location.origin}/src/frame-table.js';
+            onmessage = ({ data: { memory, words } })=>{
+                const s = openSpace(memory, ${FRAMES}, ${RAM}, null);
+                const slot = s.quiet.join();
+                Atomics.store(words, 2, s.space.id);
+                Atomics.store(words, 3, slot + 1);
+                for (let n = 0; ; n++)
+                {
+                    s.quiet.enter(slot);
+                    const frame = n % ${FRAMES};
+                    const at = placeOf(s.table, frame * ${F});
+                    if (at >= 0)
+                    {
+                        const bytes = new Uint8Array(memory.buffer, at, ${F});
+                        let wrong = 0;
+                        for (let k = (n * 97) % 256; k < ${F}; k += 251)
+                        {
+                            wrong += bytes[k] === ((frame * 13 + k * 7 + (k >> 8)) & 255) ? 0 : 1;
+                        }
+                        Atomics.add(words, 0, 1);
+                        Atomics.add(words, 1, wrong);
+                    }
+                    s.quiet.leave(slot);
+                }
+            };`;
+        const second = new Worker(URL.createObjectURL(new Blob([source],
+            { type: 'text/javascript' })), { type: 'module' });
+        /** @type {string | undefined} */
+        let secondFailed;
+        second.onerror = event=>{
+            secondFailed ??= event.message;
+            event.preventDefault();
+        };
+        const started = performance.now();
+        try
+        {
+            // Every frame written: a space eight times its RAM, put out as it fills.
+            for (let frame = 0; frame < FRAMES; frame++)
+            {
+                for (let tries = 0; s.space.map(frame * F, F) !== 'ok'; tries++)
+                {
+                    if (tries === 100)
+                    {
+                        throw new Error(`frame ${frame} not mapped`);
+                    }
+                    s.space.settle();
+                }
+                const bytes = new Uint8Array(memory.buffer, reach(frame), F);
+                for (let k = 0; k < F; k++)
+                {
+                    bytes[k] = byteOf(frame, k);
+                }
+            }
+            const wroteMs = performance.now() - started;
+            second.postMessage({ memory, words: shared });
+            for (let waited = 0; Atomics.load(shared, 3) === 0; waited++)
+            {
+                if (waited === 500)
+                {
+                    throw new Error('the second reader did not start in 5 s');
+                }
+                await new Promise(resolve=>setTimeout(resolve, 10));
+            }
+            // Read back twice over, beside the second reader: every frame faulted in.
+            const reading = performance.now();
+            for (let pass = 0; pass < 2 && fail === undefined; pass++)
+            {
+                for (let frame = 0; frame < FRAMES && fail === undefined; frame++)
+                {
+                    fail = check(frame, false) || undefined;
+                    await new Promise(resolve=>setTimeout(resolve, 0));
+                }
+            }
+            const readMs = performance.now() - reading;
+            second.terminate();
+            // A browser says no word when a worker it terminated has ended: it
+            // runs on a while. Ended is when its count of reads stands still.
+            let stood = performance.now();
+            for (let last = -1, now = Atomics.load(shared, 0); ; now = Atomics.load(shared, 0))
+            {
+                if (now !== last)
+                {
+                    last = now;
+                    stood = performance.now();
+                }
+                else if (performance.now() - stood > 100)
+                {
+                    break;
+                }
+                await new Promise(resolve=>setTimeout(resolve, 10));
+            }
+            const [seen, wrong, id, slot] = [0, 1, 2, 3].map(k=>Atomics.load(shared, k));
+            s.quiet.part(slot - 1);
+            s.space.gone(id);
+            const problems = problemsOf(s);
+            said.push(`written in ${wroteMs.toFixed(0)} ms, read back twice in`
+                + ` ${readMs.toFixed(0)} ms; the second reader read ${seen} frames, ${wrong}`
+                + ` bytes wrong, terminated and said gone; at most ${mostTries} faults an access`);
+            fail ??= secondFailed !== undefined ? `the second reader threw: ${secondFailed}`
+                : wrong > 0 ? `the second reader read ${wrong} bytes wrong`
+                    : seen === 0 ? 'the second reader read nothing'
+                        : problems.length > 0 ? `not whole after gone: ${problems.join('; ')}`
+                            : undefined;
+            // Discarded: zeros. Offered, then RAM churned: zeros where it went.
+            s.space.discard(5 * F, F);
+            fail ??= check(5, true) || undefined;
+            check(6, false);
+            s.space.offer(6 * F, F);
+            for (let frame = 7; frame < 7 + RAM + 2; frame++)
+            {
+                check(frame, false);
+            }
+            const kept = s.space.reclaim(6 * F, F);
+            fail ??= check(6, !kept) || undefined;
+            const figures = s.space.figures();
+            said.push(`discarded: zeros; offered: ${kept ? 'kept' : 'taken for room, zeros'};`
+                + ` pagesOut ${figures.pagesOut}, pagesIn ${figures.pagesIn}, looked`
+                + ` ${figures.looked}; OPFS ${written} bytes written, ${readBytes} read,`
+                + ` flushes ${flushMs.toFixed(1)} ms`);
+            fail ??= figures.pagesOut < FRAMES - RAM || figures.pagesIn < FRAMES
+                ? 'fewer frames put out or read back than the space holds past its RAM'
+                : written < (FRAMES - RAM) * F ? `${written} bytes written to OPFS, fewer than`
+                    + ' the frames put out' : undefined;
+            fail ??= problemsOf(s).join('; ') || undefined;
+        }
+        catch (e){
+            fail = String(/** @type {Error} */ (e).stack ?? e);
+        }
+        finally
+        {
+            second.terminate();
+            keeper.close();
+        }
+        for (let tries = 0; ; tries++)
+        {
+            try
+            {
+                await root.removeEntry(name, { recursive: true });
+                break;
+            }
+            catch (e){
+                if (tries === 50)
+                {
+                    said.push(`a file the closed keeper kept open: ${e}`);
+                    break;
+                }
+                await new Promise(resolve=>setTimeout(resolve, 20));
+            }
+        }
+        return fail === undefined ? { said } : { said, fail };
     },
     async ['the keeper\'s disk over OPFS synchronous handles takes the shared'
         + ' views it writes and reads'](){
