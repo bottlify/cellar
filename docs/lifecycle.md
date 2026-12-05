@@ -7,7 +7,7 @@ Ending normally is the same everywhere: stop taking new work, let what was accep
 ## A host's shutdown
 
 1. Stop giving the worker work.
-2. Let what it accepted finish; or terminate it and wait for its `exit` event. A timeout is neither step, and is not proof the thread stopped.
+2. Let what it accepted finish; or terminate it and wait for its `exit` event. A timeout is neither step, and is not proof the thread stopped. A browser's `Worker.terminate()` has no such event: the worker runs on a while after it (measured in Chrome 158, the browser gate's frames case: a reader terminated went on and entered its section once more). There the host waits for the worker's own sign that it stopped - a word it moves that stands still, a last message - before it says it gone.
 3. Tell the keeper `writerGone(writer)` for its writer (`newWriter`, given to `answerKeeper`) and `release(prefix)` for each owner it was. If it handed a reservation's view to other threads, wait for those too.
 4. Close its channel, link or ring; waits end with the closed error, and later calls fail at once.
 5. Only then reuse its memory, its holder number, its names or its segment.
