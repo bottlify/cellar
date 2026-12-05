@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
-    FRAME_TRIMMED, deltaOf, isUnmapped,
+    FRAME_TRIMMED, deltaOf, isUnmapped, readPlace,
     mapFrame, markFrameClosed, markSeams, placeOf } from './frame-table.js';
 
 const NULL = 15 * FRAME_BYTES;
@@ -101,3 +101,44 @@ test('seams marked over a range as the entries say', ()=>{
     markSeams(table, 0, 5);
     assert.deepEqual([...table].map(entry=>entry & 3), [0, 0, 0, 0, 0, FRAME_SEAM]);
 });
+
+test('the reader\'s contract over every state a frame is left in: a place, fault or real',
+    ()=>{
+        const table = new Uint32Array(new SharedArrayBuffer(16));
+        const physical = 9 * FRAME_BYTES;
+        const address = FRAME_BYTES + 0x1234;
+        const open = ()=>true;
+        const shut = ()=>false;
+        for (const reasons of [0, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
+            FRAME_CLOSED | FRAME_OUT, FRAME_CLOSED | FRAME_TRIMMED, FRAME_OUT | FRAME_TRIMMED,
+            FRAME_CLOSED | FRAME_OUT | FRAME_TRIMMED])
+        {
+            // Mapped, with the next frame following it or not (SEAM).
+            for (const next of [physical + FRAME_BYTES, -1])
+            {
+                mapFrame(table, NULL, 2, next);
+                mapFrame(table, NULL, 1, reasons & FRAME_OUT ? -1 : physical, reasons);
+                const entry = table[1];
+                const said = `reasons ${reasons}, next ${next}`;
+                if (reasons === 0)
+                {
+                    assert.equal(readPlace(table, NULL, address, shut), physical + 0x1234, said);
+                    assert.equal((address + (entry & ~3)) >>> 0, physical + 0x1234,
+                        `${said}: the fast path's own sum`);
+                }
+                else if ((reasons & (FRAME_OUT | FRAME_TRIMMED)) !== 0)
+                {
+                    assert.equal(readPlace(table, NULL, address, open), 'fault', said);
+                }
+                else
+                {
+                    assert.equal(readPlace(table, NULL, address, open), physical + 0x1234, said);
+                    assert.equal(readPlace(table, NULL, address, shut), 'real', said);
+                    // What a slow path that masked & ~3 would read: off by the reason's bits.
+                    assert.notEqual((address + (entry & ~3)) >>> 0, physical + 0x1234, said);
+                }
+            }
+        }
+        mapFrame(table, NULL, 1, -1);
+        assert.equal(readPlace(table, NULL, address, open), 'real', 'unmapped');
+    });

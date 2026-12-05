@@ -21,8 +21,8 @@ export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
 export { createArena } from './arena.js';
 export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 export { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
-    FRAME_TRIMMED, deltaOf, isUnmapped, mapFrame, markFrameClosed, markSeams,
-    placeOf } from './frame-table.js';
+    FRAME_TRIMMED, deltaOf, isUnmapped, mapFrame, markFrameClosed, markSeams, placeOf,
+    readPlace } from './frame-table.js';
 export { framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
 export { openKeeper } from './keeper.js';

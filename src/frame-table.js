@@ -14,21 +14,34 @@
  * bytes lie, less its virtual address, mod 2^32 - and, since a delta is a
  * multiple of 64 KiB, bits in its low half:
  *
- * - FRAME_CHECK (bit 0): take the slow path. Never add an entry with FRAME_CHECK to an
- *   address, on any path.
+ * - FRAME_CHECK (bit 0): take the slow path.
  * - FRAME_SEAM (bit 1): the next frame does not follow this one physically: an
  *   access that runs past this frame's end takes the slow path.
- * - FRAME_CLOSED (bit 2), FRAME_OUT (bit 3), FRAME_TRIMMED (bit 4): why FRAME_CHECK is
- *   set - a page of
- *   the frame closed by its owner, the frame paged out, the frame trimmed to
- *   learn whether it is still used. Each comes with FRAME_CHECK, always.
+ * - FRAME_CLOSED (bit 2), FRAME_OUT (bit 3), FRAME_TRIMMED (bit 4): why FRAME_CHECK
+ *   is set - a page of the frame closed by its owner, the frame paged out, the
+ *   frame trimmed to learn whether it is still used. Each comes with FRAME_CHECK,
+ *   always, and they stay in the entry so a slow path tells them apart in place,
+ *   with no call.
  *
- * So a reader tests `entry & 3` and goes straight to `address + entry` where it
- * is 0; one that reads a window of bytes from one frame's entry finds a
- * window crossing into a frame that is not next to it, or not readable, by the
- * same test (FRAME_SEAM). An unmapped frame is FRAME_CHECK pointing at the null frame, one
- * frame of the memory never written, so a slow path that reads anyway reads
- * zeros, never another frame's bytes.
+ * A reader's contract (`readPlace` is it, for one address):
+ *
+ * - Fast path: `(entry & 3) === 0` - then `address + (entry & ~3)` is where the
+ *   bytes are, and so for a window read from this frame's entry into the next
+ *   (SEAM says where that would not hold). An entry without FRAME_CHECK carries no
+ *   bit but FRAME_SEAM, so `& ~3` is its delta.
+ * - Slow path, FRAME_CHECK set: an entry with FRAME_CHECK is never added to an
+ *   address as it is - its delta is `deltaOf(entry)` (`& ~FRAME_ENTRY_BITS`), never
+ *   `& ~3`, which would be 4, 16 or 20 bytes off.
+ *   - `entry & (FRAME_OUT | FRAME_TRIMMED)`: call the owner's `fault` and access
+ *     again.
+ *   - unmapped (`isUnmapped`: FRAME_CHECK at the null frame): a real fault.
+ *   - FRAME_CLOSED alone: the caller's own page check; where the page is open,
+ *     `address + deltaOf(entry)`; where closed, its fault.
+ *
+ * An unmapped frame points at the null frame, one frame of the memory never
+ * written, so a slow path that reads anyway reads zeros, never another frame's
+ * bytes. A zero entry is a mapping (delta 0): a table is made whole, every frame
+ * unmapped (`mapFrame(table, nullFrame, frame, -1)`), before anyone reads it.
  */
 
 /** A frame: 64 KiB of the virtual space, and what an entry's delta is a multiple of. */
@@ -137,6 +150,36 @@ export function markFrameClosed(table, nullFrame, frame, closed){
     Atomics.store(table, frame, (entry & ~(REASONS | FRAME_CHECK)) | reasons
         | (reasons ? FRAME_CHECK : 0));
     markSeams(table, frame - 1, frame);
+}
+
+/**
+ * The reader's contract for one address (the head comment): where the bytes of
+ * virtual `address` lie, in the terms the table's deltas are in; `fault` where
+ * the owner must be asked first (`Frames.fault`) and the access made again;
+ * `real` where it is no address to read - not mapped, or a page closed by its
+ * owner (`isPageOpen` false).
+ *
+ * @param {FrameTable} table @param {number} nullFrame @param {number} address
+ * @param {(address: number) => boolean} isPageOpen  the caller's own page check, asked
+ *     only for a frame whose FRAME_CHECK is FRAME_CLOSED alone
+ * @returns {number | 'fault' | 'real'}
+ */
+export function readPlace(table, nullFrame, address, isPageOpen){
+    const frame = address >>> 16;
+    const entry = Atomics.load(table, frame);
+    if ((entry & FRAME_CHECK) === 0)
+    {
+        return (address + deltaOf(entry)) % 2 ** 32;
+    }
+    if ((entry & (FRAME_OUT | FRAME_TRIMMED)) !== 0)
+    {
+        return 'fault';
+    }
+    if (isUnmapped(entry, frame, nullFrame) || !isPageOpen(address))
+    {
+        return 'real';
+    }
+    return (address + deltaOf(entry)) % 2 ** 32;
 }
 
 /**

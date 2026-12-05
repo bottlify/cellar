@@ -16,6 +16,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 - **A virtual space over one memory.** For a host whose addresses must stay put (an emulator, a translator): `openFrames` maps a space's 64 KiB frames onto the memory's pages through a frame table every reader reads with one test (`entry & 3`), learns which frames are used without an accessed bit (a trim pass, then a soft fault), puts cold frames out to the keeper and reads them back on the access that needs them. Frames are pinned by any thread and released by any other, viewed in place as one piece where they lie in a run, and an eviction writes a frame out only once no thread still holds where it was (`openQuiet`), so a write made through an old mapping is kept; the work that waits for that lies in the shared memory and any thread's `settle` does it. Everything about a frame lies in the shared memory, the same for every thread. A host that names its data needs none of it: it keeps bodies by name.
 
+- **The frame table's reader, said exactly.** An entry keeps why it has `FRAME_CHECK` (`FRAME_CLOSED`, `FRAME_OUT`, `FRAME_TRIMMED`), so a slow path tells them apart in place. A reader that took a delta as `entry & ~3` on its slow path must take `deltaOf(entry)` there (`entry & ~FRAME_ENTRY_BITS`): with a reason in the entry, `& ~3` is 4, 16 or 20 bytes off. `& ~3` stays right on the fast path, where the entry has no `FRAME_CHECK`. `readPlace` is the reader for one address: a place, a fault to ask the owner about, or a real fault.
+
 ## 1.2.0 - 2026-12-01
 
 What is new, in short:

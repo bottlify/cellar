@@ -10,15 +10,23 @@ One 32-bit entry per 64 KiB frame of the space (`FRAME_BYTES`), in a table that 
 
 | Bit | Name | Meaning |
 | --- | --- | --- |
-| 0 | `FRAME_CHECK` | Take the slow path. An entry with it is never added to an address. |
+| 0 | `FRAME_CHECK` | Take the slow path. An entry with it is never added to an address as it is: its delta is `deltaOf(entry)`. |
 | 1 | `FRAME_SEAM` | The next frame does not follow this one physically: an access running past this frame's end takes the slow path. |
 | 2 | `FRAME_CLOSED` | A page of the frame is closed by its owner. Always with `FRAME_CHECK`. |
 | 3 | `FRAME_OUT` | The frame is in the page file. Always with `FRAME_CHECK`. |
 | 4 | `FRAME_TRIMMED` | The frame was trimmed to learn whether it is used. Always with `FRAME_CHECK`. |
 
-A reader tests `entry & 3` and goes straight to `address + entry` where it is 0. A reader that checks a window of bytes once through its first frame's entry finds a window crossing into a frame that is paged out, trimmed, closed or not next to it by the same test, as the frame before such a frame carries `FRAME_SEAM`. An unmapped frame is `FRAME_CHECK` pointing at the null frame, one frame of the memory never written, so a slow path that reads anyway reads zeros, never another frame's bytes (`isUnmapped`).
+The reader's contract, exactly (`readPlace(table, nullFrame, address, isPageOpen)` is it for one address, answering a place, `'fault'` or `'real'`):
 
-`mapFrame(table, nullFrame, frame, physical, bits)` maps a frame (or unmaps it, `physical` -1) in the order readers rely on: the frame before it and the entry itself carry `FRAME_SEAM` while it changes, and the entry is stored last. `markSeams`, `markFrameClosed`, `deltaOf` and `placeOf` (where an address lies, or -1 where its entry has `FRAME_CHECK`) complete the format. Writers of one table are serialized: `openFrames` writes under its lock, and a caller mapping a frame itself (a cached body mapped into the space) does so inside `frames.locked(work)`.
+- **Fast path**: `(entry & 3) === 0` - the bytes are at `address + (entry & ~3)`. An entry without `FRAME_CHECK` carries no bit but `FRAME_SEAM`, so that is its delta. A reader that checks a window of bytes once through its first frame's entry finds a window crossing into a frame that is paged out, trimmed, closed or not next to it by the same test, as the frame before such a frame carries `FRAME_SEAM`.
+- **Slow path**, `FRAME_CHECK` set. The delta is `deltaOf(entry)` (`entry & ~FRAME_ENTRY_BITS`), never `entry & ~3`: with `FRAME_CLOSED` or `FRAME_TRIMMED` in the entry that would be 4, 16 or 20 bytes off.
+  - `entry & (FRAME_OUT | FRAME_TRIMMED)`: call the owner's `fault(frame)` and access again.
+  - Unmapped (`isUnmapped`: `FRAME_CHECK` at the null frame): a real fault.
+  - `FRAME_CLOSED` alone: the caller's own page check; where the page is open, `address + deltaOf(entry)`; where it is closed, the caller's fault.
+
+The reasons stay in the entry so a slow path tells them apart where it is, with no call. An unmapped frame points at the null frame, one frame of the memory never written, so a slow path that reads anyway reads zeros, never another frame's bytes. A zero entry is a mapping (delta 0): a table is made whole, every frame unmapped, before anyone reads it.
+
+`mapFrame(table, nullFrame, frame, physical, bits)` maps a frame (or unmaps it, `physical` -1) in the order readers rely on: the frame before it and the entry itself carry `FRAME_SEAM` while it changes, and the entry is stored last. `markSeams`, `markFrameClosed`, `deltaOf`, `readPlace` and `placeOf` (where an address lies, or -1 where its entry has `FRAME_CHECK`) complete the format. Writers of one table are serialized: `openFrames` writes under its lock, and a caller mapping a frame itself (a cached body mapped into the space) does so inside `frames.locked(work)`.
 
 ## The frames
 
@@ -39,7 +47,7 @@ Every thread that maps, reads or faults opens the frames the same way over the s
 | --- | --- |
 | `map(from, length)` | Backs the frames of the range not backed yet with pages, zeroed; a range lies in one run of pages where it can (after the page of the frame before it, else any run). |
 | `unmap(from, length)` | Unmaps the whole frames at once, gives each page back once no thread holds its old delta (`quiet`), drops a copy in the page file. False, nothing changed, where a frame is pinned. |
-| `fault(frame)` | The slow path's call for a frame whose entry had `FRAME_CHECK`. Trimmed: marked used, no disk. Paged out: read back and mapped. Being written or read by another thread: waited for. Answers `ok` (access again), `real` (not backed here, or only a page its owner closed: the caller's fault), `later`, `failed`. |
+| `fault(frame)` | The slow path's call for a frame whose entry has `FRAME_OUT` or `FRAME_TRIMMED` (`readPlace` answers `'fault'`); a frame with `FRAME_CLOSED` alone is the caller's own page check, and `fault` answers it `real`. Trimmed: marked used, no disk. Paged out: read back and mapped. Being written or read by another thread: waited for. Answers `ok` (access again), `real` (not backed here, or only a page its owner closed: the caller's fault), `later`, `failed`. |
 | `pin(from, length)`, `release(from, length)` | A pin reads a frame back first where it is out, so a pinned frame is always resident; it is never trimmed, evicted or unmapped until released. Any thread releases a pin any other took (a buffer lent to a GPU worker). A release of a frame with no pin is refused and counted (`badReleases`); pins never released show (`pinned`, `pinsNow`). |
 | `view(from, length)` | Pins the frames of the range (reading back those out) and answers its bytes where they lie: one `Uint8Array` where the frames follow one another in the memory, else one piece a run - never a copy. Valid until `release(from, length)`. |
 | `pageIn(from, length)` | The owner's word that a range will be needed: frames out are read back now (in one run where they can be), not pinned. |
