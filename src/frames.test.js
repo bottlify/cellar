@@ -16,6 +16,7 @@ import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './f
 import { FIRST_PAGE, closeTable, keeperFile, memoryFor, openSpace, readByte, writeByte }
     from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { pageArena } from './pages.js';
 
@@ -345,3 +346,88 @@ test('two debug views of one range: a release revokes the oldest only', async()=
     assert.equal(s.space.release(0, 16), true);
     assert.throws(()=>second[0][0], TypeError);
 });
+
+test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s frames; a fault'
+    + ' under pressure looks at a few', async()=>{
+    const frames = 2048;
+    const ram = 16;
+    const s = await spaceOf(frames, ram);
+    const looked = ()=>s.space.figures().looked;
+    for (let k = 0; k < ram; k++)
+    {
+        assert.equal(s.space.map(k * 128 * F, F), 'ok');
+    }
+    let before = looked();
+    assert.equal(s.space.trim(64), ram, 'every resident frame trimmed');
+    assert.equal(looked() - before, ram, 'a trim looks at the RAM at most, whatever its limit');
+    before = looked();
+    s.space.trim(5);
+    assert.equal(looked() - before, 5, 'and at its limit');
+    before = looked();
+    assert.equal(s.space.evictCold(2), 2);
+    assert.equal(looked() - before, ram, 'evictCold looks at each page once');
+    // The RAM full, every frame trimmed: a map evicts the first the clock finds.
+    s.space.map(7 * F, F);
+    s.space.trim(ram);
+    before = looked();
+    assert.equal(s.space.map(9 * F, F), 'ok');
+    assert.ok(looked() - before <= 2, `a map under pressure looked at ${looked() - before}`);
+    s.space.trim(ram);
+    before = looked();
+    assert.equal(s.space.fault(0), 'ok', 'read back, one evicted for it');
+    assert.ok(looked() - before <= 2, `a fault under pressure looked at ${looked() - before}`);
+    const figures = s.space.figures();
+    assert.equal(figures.resident + figures.giving, ram - s.pages.free());
+});
+
+test('a touch, a pin and its release, and a view of a resident run make nothing but the view',
+    async()=>{
+        const s = await spaceOf(8, 1);
+        assert.equal(s.space.map(0, F), 'ok');
+        let around = 0;
+        const empty = ()=>{
+            around++;
+            return undefined;
+        };
+        const touch = await bytesPerCall(()=>{
+            s.space.trim(1);
+            if (s.space.fault(0) !== 'ok')
+            {
+                throw new Error('not touched');
+            }
+            return undefined;
+        }, { calls: 4000, empty });
+        assert.ok(touch < 16, `${touch.toFixed(1)} bytes a trim and touch: ${allocatedWhere()}`);
+        const pinned = await bytesPerCall(()=>{
+            if (s.space.pin(0, F) !== 'ok' || !s.space.release(0, F))
+            {
+                throw new Error('not pinned and released');
+            }
+            return undefined;
+        }, { calls: 4000, empty });
+        assert.ok(pinned < 16, `${pinned.toFixed(1)} bytes a pin and release: ${allocatedWhere()}`);
+        /** @type {unknown} */
+        let shown = null;
+        const viewed = await bytesPerCall(()=>{
+            shown = s.space.view(0, F);
+            if (!Array.isArray(shown) || shown.length !== 1 || !s.space.release(0, F))
+            {
+                throw new Error('not viewed');
+            }
+            return undefined;
+        }, { calls: 4000, empty });
+        assert.ok(shown !== null);
+        // What it answers - the array and the one view it holds - made by hand.
+        // Kept, as a view's answer is: an array that does not escape is never made.
+        /** @type {Uint8Array[]} */
+        let kept = [];
+        const answered = await bytesPerCall(()=>{
+            kept = [new Uint8Array(s.memory.buffer, 2 * F, F)];
+            return undefined;
+        }, { calls: 4000, empty });
+        const held = kept.length;
+        assert.ok(viewed < answered + 16, `${viewed.toFixed(1)} bytes a view,`
+            + ` ${answered.toFixed(1)} its answer: ${allocatedWhere()}`);
+        assert.ok(held > 0);
+        assert.ok(around > 0);
+    });
