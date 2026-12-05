@@ -140,23 +140,41 @@ export function openPages({ memory, at, first = 0, count }){
     const clearBit = index=>{
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
     };
+    /**
+     * The hint of page `index` set by one that did not take it in its word's step
+     * - a taker that lost the page, a rebuild after `gone`: the word looked at
+     * again after, and the bit cleared where it is free. A bit wrongly clear only
+     * costs a look (whoever claims it loses its word's step and mends it); a bit
+     * wrongly set hides a free page for good, so only the winner of a word's step
+     * sets one without looking again.
+     *
+     * @param {number} index
+     */
+    const mend = index=>{
+        setBit(index);
+        if (Atomics.load(takers, index) === 0)
+        {
+            clearBit(index);
+        }
+    };
     /** @param {Int32Array} set @param {number} index */
     const isSet = (set, index)=>(Atomics.load(set, index >>> 5) & (1 << (index & 31))) !== 0;
     /**
      * Takes page `index` (from `first`) where it is free, this opening its taker, in
-     * its word's one step: whether it was. Its bit set after, here or - where the
-     * page was taken already and its bit said free - by this look, which mends it.
+     * its word's one step: whether it was. Its bit set after; where the page was
+     * taken already and its bit said free, mended by this look.
      *
      * @param {number} index
      */
     const claim = index=>{
-        const won = Atomics.compareExchange(takers, index, 0, id) === 0;
-        setBit(index);
-        if (won)
+        if (Atomics.compareExchange(takers, index, 0, id) !== 0)
         {
-            Atomics.add(head, H_UNPLACED, 1);
+            mend(index);
+            return false;
         }
-        return won;
+        setBit(index);
+        Atomics.add(head, H_UNPLACED, 1);
+        return true;
     };
     /** A page this opening claimed, free again. @param {number} index */
     const unclaim = index=>{
@@ -364,7 +382,7 @@ export function openPages({ memory, at, first = 0, count }){
                 }
                 else
                 {
-                    setBit(index);
+                    mend(index);
                 }
                 unplaced += now > 0 ? 1 : 0;
             }

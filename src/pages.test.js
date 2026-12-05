@@ -94,6 +94,49 @@ test('the account lies in what the memory holds and never in the pages it hands 
         'opened again with another count');
 });
 
+test('two threads taking and giving one page and many race to no page lost: every page free after',
+    { timeout: 120_000 }, async()=>{
+        // A taker that loses a page's word to another must not leave its hint
+        // saying taken: once the winner gives it, nothing else would clear it.
+        const source = `
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.url).then(({ openPages })=>{
+                const pages = openPages({ memory: workerData.memory, at: 0, first: 1,
+                    count: workerData.count });
+                for (let k = 0; k < workerData.rounds; k++)
+                {
+                    const run = workerData.count > 1 && k % 3 === 0;
+                    const one = run ? pages.takeRun(3) : pages.take();
+                    if (one === null) continue;
+                    for (let p = 0; p < (run ? 3 : 1); p++) pages.give(one.page + p);
+                }
+                parentPort.postMessage(0);
+            });`;
+        const url = new URL('./pages.js', import.meta.url).href;
+        for (const count of [1, 64])
+        {
+            for (let round = 0; round < 4; round++)
+            {
+                const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+                    shared: true });
+                await Promise.all([0, 1].map(()=>new Promise((resolve, reject)=>{
+                    const worker = new Worker(source, { eval: true,
+                        workerData: { url, memory, count, rounds: 100_000 } });
+                    worker.once('message', resolve);
+                    worker.once('error', reject);
+                })));
+                const pages = openPages({ memory, at: 0, first: 1, count });
+                assert.equal(pages.free(), count, `count ${count}, round ${round}: all free`);
+                for (let k = 0; k < count; k++)
+                {
+                    assert.notEqual(pages.take(), null,
+                        `count ${count}, round ${round}: page ${k}`);
+                }
+                assert.equal(pages.take(), null);
+            }
+        }
+    });
+
 test('two threads over one account never take one page, and grow the memory once for both',
     async()=>{
         const count = 2048;
@@ -249,6 +292,73 @@ test('a thread that ends holding pages it took and had not placed: gone gives th
         unplaced: 0 });
     assert.throws(()=>pages.gone(pages.id), /not another's/);
     assert.throws(()=>pages.placed(said.run), /not taken by opening/);
+});
+
+test('pages given at every step of a gone leave no page hidden', ()=>{
+    // gone makes the hints again from the words while others take and give: a
+    // page given between its word read and its bit written must not stay marked.
+    const count = 8;
+    const names = /** @type {const} */ (['load', 'store', 'or', 'and', 'compareExchange',
+        'exchange', 'add', 'sub']);
+    /** @type {Record<string, Function>} */
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    for (let living = 0; living < count; living++)
+    {
+        // Grown in full first: the views opened over it keep the buffer it had.
+        const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+            shared: true });
+        const pages = openPages({ memory, at: 0, first: 1, count });
+        const other = openPages({ memory, at: 0, first: 1, count });
+        const ended = openPages({ memory, at: 0, first: 1, count });
+        for (let k = 0; k < count; k++)
+        {
+            (k % 2 === 0 ? other : ended).take();
+        }
+        let inside = false;
+        let step = 0;
+        for (const name of names)
+        {
+            /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+                const answer = real[name](...args);
+                if (!inside && args[0].buffer === memory.buffer)
+                {
+                    inside = true;
+                    // The living opening's turn: the page whose word gone just read
+                    // as the living one's, given back - each look at a word in turn,
+                    // the `living`-th on. (A take after would take it again and hide
+                    // a hint left wrong.)
+                    const page = 1 + args[1];
+                    if (name === 'load' && answer === other.id && args[0].length === count
+                        && other.takerOf(page) === other.id && step++ % 2 === living % 2
+                        && step > living)
+                    {
+                        other.give(page);
+                    }
+                    inside = false;
+                }
+                return answer;
+            };
+        }
+        try
+        {
+            pages.gone(ended.id);
+        }
+        finally
+        {
+            Object.assign(Atomics, real);
+        }
+        let taken = 0;
+        for (let page = 1; page <= count; page++)
+        {
+            taken += pages.taken(page) ? 1 : 0;
+        }
+        assert.equal(pages.free(), count - taken, `from ${living}: the hints say the words`);
+        while (pages.take() !== null)
+        {
+            taken++;
+        }
+        assert.equal(taken, count, `from ${living}: every free page takeable`);
+    }
 });
 
 test('a thread that ends holding the grow lock: gone breaks it, its holder named meanwhile',
