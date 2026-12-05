@@ -39,6 +39,8 @@ export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, openJournal } from './journal.js';
 export { createTableMemory, openTable } from './table.js';
+export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
+    openLender } from './lending.js';
 
 /** @typedef {import('./account.js').Account} Account */
 /** @typedef {import('./account.js').AccountMemory} AccountMemory */
@@ -67,6 +69,8 @@ export { createTableMemory, openTable } from './table.js';
 /** @typedef {import('./ring.js').ByteRing} ByteRing */
 /** @typedef {import('./journal.js').JournalMemory} JournalMemory */
 /** @typedef {import('./journal.js').Journal} Journal */
+/** @typedef {import('./lending.js').LendingMemory} LendingMemory */
+/** @typedef {import('./lending.js').LendSource} LendSource */
 /** @typedef {import('./link.js').LinkEnd} LinkEnd */
 /** @typedef {import('./link.js').Link} Link */
 /** @typedef {import('./link.js').Handlers} LinkHandlers */

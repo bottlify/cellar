@@ -86,8 +86,9 @@ const aligned = n=>(n + ALIGN - 1) & ~(ALIGN - 1);
 
 /**
  * @typedef {Object} RingMemory
- * @property {SharedArrayBuffer} control
- * @property {SharedArrayBuffer} data
+ * @property {SharedArrayBuffer | Int32Array} control  its control words: a buffer of its
+ *     own, or a view of a range of one memory (`placeRingMemory`)
+ * @property {SharedArrayBuffer | Uint8Array} data  its bytes, the same
  * @property {import('./bell.js').DoorbellMemory} bell  the doorbell it rings
  * @property {import('./bell.js').DoorbellMemory | null} [roomBell]  the writer's, rung as room
  *     is freed, or none
@@ -105,7 +106,7 @@ const aligned = n=>(n + ALIGN - 1) & ~(ALIGN - 1);
  *     side) waits on one word: none by default
  * @param {'records' | 'bytes'} [mode]  records (`openRing`), or a stream of bytes
  *     (`openByteRing`): what every opening of the memory finds
- * @returns {RingMemory}
+ * @returns {RingMemory & { control: SharedArrayBuffer, data: SharedArrayBuffer }}
  */
 export function createRingMemory(capacity, bell = createDoorbell(), roomBell = null,
     mode = 'records')
@@ -114,6 +115,28 @@ export function createRingMemory(capacity, bell = createDoorbell(), roomBell = n
     {
         throw new RangeError(`ring: a ring of ${mode}`);
     }
+    const size = ringSize(capacity);
+    const control = new SharedArrayBuffer(CONTROL_WORDS * 4);
+    const words = new Int32Array(control);
+    words[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
+    words[CAPACITY] = size;
+    return { control, data: new SharedArrayBuffer(size), bell, roomBell };
+}
+
+/**
+ * The bytes a ring of `capacity` placed in a range takes (`placeRingMemory`):
+ * its control words and its doorbell, then its bytes, the capacity rounded up
+ * as `createRingMemory` rounds it.
+ *
+ * @param {number} capacity
+ */
+export const placedRingBytes = capacity=>PLACED_HEAD + ringSize(capacity);
+
+/** The control words and the doorbell, before a placed ring's bytes: a line. */
+const PLACED_HEAD = 64;
+
+/** @param {number} capacity */
+const ringSize = capacity=>{
     if (typeof capacity !== 'number' || !(capacity > 0))
     {
         throw new RangeError(`ring: a capacity of ${capacity} bytes`);
@@ -127,11 +150,50 @@ export function createRingMemory(capacity, bell = createDoorbell(), roomBell = n
     {
         throw new RangeError('ring: a ring holds at most 1 GiB');
     }
-    const control = new SharedArrayBuffer(CONTROL_WORDS * 4);
-    const words = new Int32Array(control);
-    words[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
-    words[CAPACITY] = size;
-    return { control, data: new SharedArrayBuffer(size), bell, roomBell };
+    return size;
+};
+
+/**
+ * The memory of a new ring in a range of one shared memory - a range an arena
+ * gave, or a keeper's reservation - in place of buffers of its own: its control
+ * words, its doorbell and its bytes at byte `at` (a multiple of 64),
+ * `placedRingBytes(capacity)` long, zero when placed. What a part of a larger
+ * structure in Cellar's one memory is made of.
+ *
+ * @param {SharedArrayBuffer} buffer @param {number} at @param {number} capacity
+ * @param {'records' | 'bytes'} [mode]
+ * @returns {RingMemory}
+ */
+export function placeRingMemory(buffer, at, capacity, mode = 'records'){
+    if (mode !== 'records' && mode !== 'bytes')
+    {
+        throw new RangeError(`ring: a ring of ${mode}`);
+    }
+    const size = ringSize(capacity);
+    whole('ring', 'a place', at, 0, buffer.byteLength - PLACED_HEAD - size);
+    if (at % 64 !== 0)
+    {
+        throw new RangeError(`ring: a place of ${at}, not a multiple of 64`);
+    }
+    const control = new Int32Array(buffer, at, CONTROL_WORDS);
+    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
+    control[CAPACITY] = size;
+    return { control, data: new Uint8Array(buffer, at + PLACED_HEAD, size),
+        bell: { buffer, index: (at >> 2) + CONTROL_WORDS }, roomBell: null };
+}
+
+/**
+ * The memory of a ring placed at byte `at` of `buffer` before
+ * (`placeRingMemory`), to open: what another thread, or a structure that
+ * keeps a ring in its range, opens it from.
+ *
+ * @param {SharedArrayBuffer} buffer @param {number} at
+ * @returns {RingMemory}
+ */
+export function placedRingMemory(buffer, at){
+    const control = new Int32Array(buffer, at, CONTROL_WORDS);
+    return { control, data: new Uint8Array(buffer, at + PLACED_HEAD, control[CAPACITY]),
+        bell: { buffer, index: (at >> 2) + CONTROL_WORDS }, roomBell: null };
 }
 
 /**
@@ -143,8 +205,9 @@ export function createRingMemory(capacity, bell = createDoorbell(), roomBell = n
  * @param {RingMemory} memory @param {number} layout
  */
 function openSides(memory, layout){
-    const control = new Int32Array(memory.control);
-    const bytes = new Uint8Array(memory.data);
+    const control = memory.control instanceof Int32Array ? memory.control
+        : new Int32Array(memory.control);
+    const bytes = memory.data instanceof Uint8Array ? memory.data : new Uint8Array(memory.data);
     const capacity = bytes.length;
     // A control block of another ring, or memory that is none, would be read
     // as counts: a ring that holds nothing, or a wait for room that never ends.
@@ -295,7 +358,7 @@ function openSides(memory, layout){
 export function openRing(memory){
     const sides = openSides(memory, RING_LAYOUT);
     const { control, bytes, capacity, mask, bell, load, roomSpin, freed } = sides;
-    const words = new DataView(memory.data);
+    const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     /** The longest record: one that fits however the ring is positioned. */
     const maxRecord = capacity / 2 - ALIGN;
 
@@ -722,6 +785,10 @@ export function openByteRing(memory){
 
         /** The writer's: bytes free to write now. */
         free,
+        /** Bytes ever written, a count that wraps at 2^32: where the next write begins. */
+        written: ()=>load(WRITTEN),
+        /** Bytes ever consumed, a count that wraps at 2^32. */
+        consumed: ()=>load(READ),
         /**
          * The writer's: room for `length` bytes from `bytes[at]`, the offset it
          * returns, wrapping at the buffer's end (`capacity - at` bytes there, the

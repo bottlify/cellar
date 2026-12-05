@@ -15,6 +15,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
 | [Link](docs/link.md) | Calls both ways with values; a waiting side answers the other's calls meanwhile, and small word calls take turns in place. |
 | [Ring](docs/ring.md) | A bounded one-writer, one-reader byte stream, with backpressure and in-place writing. |
+| [Lending](docs/lending.md) | A range lent to another thread and read there in place later; the lender claims it before writing it again, which stashes, waits or does nothing. |
 | [Journal](docs/journal.md) | One writer, many readers; older records are overwritten, and the writer never waits for readers. |
 | [Table](docs/table.md) | Named integer counters and rows one thread stores and any thread reads, with no request to the writer; or slots any thread claims and releases, named by handles a reuse makes stale. |
 | [Bell](docs/bell.md) | Wait on a shared word; notify only when a wait is registered. |
@@ -114,7 +115,7 @@ For browser isolation, a common starting configuration is `Cross-Origin-Opener-P
 
 ## Documentation and examples
 
-[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 

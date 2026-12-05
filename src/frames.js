@@ -1484,6 +1484,21 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         },
 
         /**
+         * Where byte `address` of the space lies in the memory, for a frame pinned
+         * (`pin`): read without the lock, as a pinned frame's page does not change
+         * until it is released; of a frame not pinned the answer means nothing.
+         * With `runEnd`, a pinned range read piece by piece in place, nothing made.
+         *
+         * @param {number} address
+         */
+        where: address=>get(address >>> 16, F_PAGE) * FRAME_BYTES + (address & 0xffff),
+        /**
+         * Where the run of pages from `address` ends, `end` at most: the frames
+         * after its own whose pages follow one another. For a pinned range.
+         */
+        runEnd,
+
+        /**
          * The owner's word that `[from, from + length)` will be needed: its frames
          * on the disk read back now, not pinned.
          *

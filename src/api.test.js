@@ -34,6 +34,8 @@ const ROOT = [
     'pageArena', 'pagesAccountBytes', 'publish',
     'reserveFlags',
     'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
+    'IN_PLACE', 'LEND', 'LendTimedOut', 'createLendingMemory', 'lendingBytes', 'openBorrower',
+    'openLender',
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT', 'decodeValue',

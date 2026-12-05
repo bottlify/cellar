@@ -1,0 +1,53 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The lending's differential: a lender and a borrower on threads of their
+ * own, seeded. The lender writes a range, lends it, and writes ranges over at
+ * random times, always after a claim; the borrower reads the lends at random
+ * times and in random order. Every byte the borrower is handed is the range
+ * as it was at its lend: a checksum per lend.
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
+import { createArena } from './arena.js';
+import { createLendingMemory, lendingBytes } from './lending.js';
+import { createRingMemory } from './ring.js';
+
+const WORKER = new URL('./lending.worker.fixture.js', import.meta.url);
+
+/** @param {object} data @returns {Promise<any>} */
+const run = data=>new Promise((resolve, reject)=>{
+    const worker = new Worker(WORKER, { workerData: data });
+    worker.once('message', resolve);
+    worker.once('error', reject);
+});
+
+test('every byte a borrower reads is the range as it was lent, the lender writing over ranges'
+    + ' after its claims at random times', { timeout: 120_000 }, async()=>{
+    for (const [seed, slots, stash] of [[1, 64, 1 << 16], [2, 8, 8192], [3, 256, 1 << 20]])
+    {
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
+        const lending = createLendingMemory({ memory: arena.memory,
+            at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
+        const span = 1 << 16;
+        const from = arena.take(span, 64);
+        const ring = createRingMemory(1 << 12);
+        const reading = run({ role: 'borrower', lending, ring, seed });
+        const lent = await run({ role: 'lender', lending, ring, seed, count: 5000, from, span });
+        const read = await reading;
+        const said = `seed ${seed}, ${slots} slots, ${stash} bytes of stash`;
+        assert.equal(read.wrong, 0, `${said}: lends read not as lent`);
+        assert.equal(read.read, lent.lent, `${said}: every lend read`);
+        assert.ok(lent.figures.stashed > 0 && lent.figures.waited >= 0, `${said}: some stashed`);
+        assert.equal(read.figures.outstanding, 0, `${said}: every lend given back`);
+        assert.equal(read.figures.stashFree, stash, `${said}: the whole stash free`);
+        console.log(`${said}: ${lent.lent} lent (${lent.refused} refused), `
+            + `${lent.figures.stashed} stashed, ${lent.figures.waited} claims waited`);
+    }
+});

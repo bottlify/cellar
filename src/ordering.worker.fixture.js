@@ -14,6 +14,8 @@
  */
 
 import { openJournal } from './journal.js';
+import { openBorrower, openLender } from './lending.js';
+import { openRing } from './ring.js';
 
 /** Words a record or block holds; each one says the write it is of. */
 const WORDS = 16;
@@ -130,6 +132,64 @@ const roles = {
                 }
             }
         }
+        return { read, torn };
+    },
+    // A lending: each lend's words say its count; the lender claims it at once
+    // (stashing it where the borrower has not begun) and writes the next over it.
+    lendingWriter({ lending, ring, from }, stopped){
+        const lender = openLender(lending);
+        const out = openRing(ring);
+        const words = ()=>new Int32Array(lending.memory.buffer, from, WORDS);
+        const note = new Int32Array(2);
+        let written = 0;
+        while (!stopped())
+        {
+            for (let k = 0; k < 256; k++)
+            {
+                lender.claim(from, WORDS * 4);
+                words().fill(written);
+                const slot = lender.lend(from, WORDS * 4);
+                if (slot < 0)
+                {
+                    continue;
+                }
+                note[0] = slot;
+                note[1] = written++;
+                if (!out.writeWaiting(new Uint8Array(note.buffer), 10_000))
+                {
+                    throw new Error('ordering: the borrower read no note in 10 s');
+                }
+            }
+        }
+        out.close();
+        return { written };
+    },
+    lendingReader({ lending, ring }, stopped){
+        const borrower = openBorrower(lending);
+        const into = openRing(ring);
+        let read = 0;
+        let torn = 0;
+        let tag = 0;
+        /** @param {Uint8Array} bytes @param {number} offset @param {number} length */
+        const use = (bytes, offset, length)=>{
+            const words = new Int32Array(bytes.buffer, offset, length >> 2);
+            let mixed = false;
+            for (let i = 0; i < words.length; i++)
+            {
+                mixed ||= words[i] !== tag;
+            }
+            torn += mixed ? 1 : 0;
+        };
+        const take = (/** @type {Uint8Array} */ record)=>{
+            const note = new Int32Array(record.buffer, record.byteOffset, 2);
+            tag = note[1];
+            read += borrower.borrow(note[0], use) ? 1 : 0;
+        };
+        while (!stopped() || !into.closed())
+        {
+            into.drain(take, 64);
+        }
+        into.drain(take);
         return { read, torn };
     },
     plainWriter(memory, stopped){

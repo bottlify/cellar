@@ -96,6 +96,7 @@ ring.consume(used);                           // any count, not a record's
 | Side | API | Behaviour |
 | --- | --- | --- |
 | writer | `free()` | Bytes free to write now, less what this writer holds reserved and has not committed or abandoned. |
+| both | `written()`, `consumed()` | Bytes ever written and ever consumed, counts that wrap at 2^32: where a structure built on the ring (a [lending](lending.md)'s stash) says how far a part of it reaches. |
 | writer | `write(data)`, `writeWaiting(data, timeoutMs)`, `writeWaitingAsync` | All of `data` or nothing: false where there is not room now (or by its time). `data` is any typed array of numbers, copied in its own type; a RangeError, nothing held, where the stream is not at a whole element of it. |
 | writer | `reserve(length)`, `commit(length)`, `abandon()` | Room for `length` bytes from `bytes[at]`, the offset `reserve` returns; it wraps at the buffer's end (`capacity - at` bytes there, the rest from `bytes[0]`), and the writer writes the two pieces itself. `commit` publishes the first `length` of them. One reservation at a time. |
 | writer | `room()`, `wantRoom(wanted)`, `roomAsync(seen)` | As a ring of records': `room()` is the count a consume moves, and a consume wakes a writer waiting and rings its room bell where it wants room. |

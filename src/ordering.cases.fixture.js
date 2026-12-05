@@ -27,6 +27,9 @@
  */
 
 import { createJournalMemory } from './journal.js';
+import { createArena } from './arena.js';
+import { createLendingMemory, lendingBytes } from './lending.js';
+import { createRingMemory } from './ring.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict} Verdict */
 
@@ -117,11 +120,12 @@ async function start(data){
  * One writer and the readers of a shape over `memory`, for `ms`.
  *
  * @param {string} shape @param {unknown} memory @param {number} ms @param {number} [writers]
+ * @param {number} [readerCount]
  * @returns {Promise<{ written: number, read: number, torn: number }>}
  */
-async function race(shape, memory, ms, writers = 1){
+async function race(shape, memory, ms, writers = 1, readerCount = READERS){
     const control = new SharedArrayBuffer(4);
-    const readers = Array.from({ length: READERS }, ()=>start({ role: `${shape}Reader`, memory,
+    const readers = Array.from({ length: readerCount }, ()=>start({ role: `${shape}Reader`, memory,
         control }));
     const writing = Array.from({ length: writers }, (_, id)=>start({ role: `${shape}Writer`, memory,
         control, id }));
@@ -154,6 +158,18 @@ export const orderingCases = {
             + ` ${slots.written} written`];
         return { said, fail: slots.read === 0 ? 'the readers read no record'
             : slots.torn > 0 ? `${slots.torn} records handed on torn` : undefined };
+    },
+    async 'a lending never hands on a torn stash to the borrower racing the lender\'s claims'(ms){
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
+        const lending = createLendingMemory({ memory: arena.memory,
+            at: arena.take(lendingBytes({ slots: 64, stash: 1 << 14 }), 64), slots: 64,
+            stash: 1 << 14 });
+        const memory = { lending, ring: createRingMemory(1 << 12), from: arena.take(4096, 64) };
+        const lends = await race('lending', memory, ms, 1, 1);
+        const said = [`lending: ${lends.torn} torn of ${lends.read} lends read,`
+            + ` ${lends.written} lent`];
+        return { said, fail: lends.read === 0 ? 'the borrower read no lend'
+            : lends.torn > 0 ? `${lends.torn} lends handed on torn` : undefined };
     },
     async ['this machine tears unbracketed copies, so the journal\'s 0 above'
         + ' shows its bracket holding'](ms){
