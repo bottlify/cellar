@@ -23,6 +23,7 @@
  */
 
 import { canShare } from './shared.js';
+import { newMemory } from './memory64.js';
 
 /** A wasm page: what a memory grows by. */
 export const WASM_PAGE = 65536;
@@ -61,8 +62,8 @@ export function createArena({ bytes = WASM_PAGE, most }){
     {
         throw new RangeError(`arena: ${bytes} bytes at first, of at most ${most}`);
     }
-    const memory = new WebAssembly.Memory({ initial: Math.ceil(bytes / WASM_PAGE),
-        maximum: Math.ceil(most / WASM_PAGE), shared: canShare() });
+    const { memory } = newMemory({ bytes: roundUp(bytes, WASM_PAGE), most: roundUp(most, WASM_PAGE),
+        shared: canShare() });
     /**
      * The most ranges reach, whole units of `most`: one bound however the
      * memory's pages round it, at its making as when it grows.
@@ -73,34 +74,78 @@ export function createArena({ bytes = WASM_PAGE, most }){
     /**
      * The free ranges, in order of their offsets, as offset and length one
      * after the other: each pair apart from its neighbours, two that touch
-     * made one.
+     * made one. A list walked from the start: the keeper's own workloads keep
+     * 5 to 10 ranges free at most (the cache bench, the concurrency, moving and
+     * pager gates, the workloads bench), so no tree pays.
      *
      * @type {number[]}
      */
     const free = [];
-    /** @param {number} offset @param {number} length */
-    const release = (offset, length)=>{
+    /**
+     * Where a pair starting at `offset` goes in `free`: the first one past it.
+     *
+     * @param {number} offset
+     */
+    const placeOf = offset=>{
         let at = 0;
         while (at < free.length && free[at] < offset)
         {
             at += 2;
         }
-        free.splice(at, 0, offset, length);
-        // With the one after, then with the one before.
-        if (at + 2 < free.length && free[at] + free[at + 1] === free[at + 2])
+        return at;
+    };
+    // The list edited in place: a splice makes the array of what it removed,
+    // and a take or give makes nothing.
+    /** A pair `offset`, `length` put in at `at`. @param {number} at @param {number} offset @param {number} length */
+    const insertPair = (at, offset, length)=>{
+        free.push(0, 0);
+        for (let i = free.length - 1; i >= at + 2; i--)
         {
-            free[at + 1] += free[at + 3];
-            free.splice(at + 2, 2);
+            free[i] = free[i - 2];
         }
-        if (at > 0 && free[at - 2] + free[at - 1] === free[at])
+        free[at] = offset;
+        free[at + 1] = length;
+    };
+    /** The pair at `at` taken out. @param {number} at */
+    const removePair = at=>{
+        for (let i = at; i < free.length - 2; i++)
         {
-            free[at - 1] += free[at + 1];
-            free.splice(at, 2);
+            free[i] = free[i + 2];
+        }
+        free.pop();
+        free.pop();
+    };
+    /**
+     * `length` bytes at `offset` free, put in at `at` (`placeOf`), made one
+     * with a neighbour each touches.
+     *
+     * @param {number} offset @param {number} length @param {number} at
+     */
+    const release = (offset, length, at)=>{
+        const before = at > 0 && free[at - 2] + free[at - 1] === offset;
+        const after = at < free.length && offset + length === free[at];
+        if (before && after)
+        {
+            free[at - 1] += length + free[at + 1];
+            removePair(at);
+        }
+        else if (before)
+        {
+            free[at - 1] += length;
+        }
+        else if (after)
+        {
+            free[at] = offset;
+            free[at + 1] += length;
+        }
+        else
+        {
+            insertPair(at, offset, length);
         }
     };
     if (reach() > 0)
     {
-        release(0, reach());
+        release(0, reach(), 0);
     }
     /**
      * The first free range that holds `length` bytes from a multiple of
@@ -117,17 +162,26 @@ export function createArena({ bytes = WASM_PAGE, most }){
             const start = roundUp(from, align);
             if (start + length <= end)
             {
-                /** @type {number[]} */
-                const left = [];
-                if (start > from)
+                // What is left either side stays free, in the pair's place.
+                const before = start > from;
+                const after = end > start + length;
+                if (before)
                 {
-                    left.push(from, start - from);
+                    free[at + 1] = start - from;
+                    if (after)
+                    {
+                        insertPair(at + 2, start + length, end - start - length);
+                    }
                 }
-                if (end > start + length)
+                else if (after)
                 {
-                    left.push(start + length, end - start - length);
+                    free[at] = start + length;
+                    free[at + 1] = end - start - length;
                 }
-                free.splice(at, 2, ...left);
+                else
+                {
+                    removePair(at);
+                }
                 return start;
             }
         }
@@ -172,7 +226,7 @@ export function createArena({ bytes = WASM_PAGE, most }){
             }
             if (reach() > end)
             {
-                release(end, reach() - end);
+                release(end, reach() - end, free.length);
             }
             found = firstFit(length, align);
             return found;
@@ -184,18 +238,15 @@ export function createArena({ bytes = WASM_PAGE, most }){
             {
                 throw new RangeError(`arena: ${given} bytes at ${offset} given back`);
             }
-            // Free already in part: the list is in order, so its neighbours tell.
-            let at = 0;
-            while (at < free.length && free[at] < offset)
-            {
-                at += 2;
-            }
+            // Free already in part: the list is in order, so its neighbours tell;
+            // where it goes found once, for the check and the release.
+            const at = placeOf(offset);
             if ((at < free.length && free[at] < offset + length)
                 || (at > 0 && free[at - 2] + free[at - 1] > offset))
             {
                 throw new RangeError(`arena: ${given} bytes at ${offset} given back, free already`);
             }
-            release(offset, length);
+            release(offset, length, at);
         },
     };
 }

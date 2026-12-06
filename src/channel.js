@@ -39,14 +39,15 @@
 import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
     publish as publishWord, serveHere, servedHere, timerAt, waitFor as waitWord,
     waitForAsync as waitWordAsync } from './bell.js';
-import { bytesOf } from './bytes.js';
+import { bytesOf, placeIn } from './bytes.js';
+import { openEnd } from './identity.js';
 import { readText, writeText } from './text.js';
 
 /** A client's default bound on queued calls, in the channel's slots' bytes, as a Link side's. */
 const UNSENT_SLOTS = 16;
 
 /** The header, in 32-bit words. */
-const HEADER_WORDS = 16;
+const HEADER_WORDS = 20;
 /** Requests written, answers read, and the asking side's waits asleep on `ANSWERED`
  * (a blocking ask and the pump of calls may both be). */
 const ASKED = 0;
@@ -70,8 +71,17 @@ const SERVER_BELL = 9;
 const CLIENT_BELL = 10;
 /** The layout, checked by both ends at open. */
 const LAYOUT = 11;
+/**
+ * Who holds the asking end and who the serving one, each with the word saying
+ * it is inside a call (`openEnd`), and the
+ * openings with no identity made: one opening an end at a time, as what it
+ * keeps of the answers owed to its requests is its own.
+ */
+const CLIENT_OWNER = 12;
+const SERVER_OWNER = 14;
+const OPENINGS = 16;
 /** A word no zeroed or foreign memory holds: "CHN" and the layout's version. */
-const CHANNEL_LAYOUT = 0x43484e01;
+const CHANNEL_LAYOUT = 0x43484e03;
 /** The four counts, for a test that starts them near their wrap. */
 export const COUNTS = Object.freeze([ASKED, TAKEN, ANSWERED, READ]);
 /** The two bells, for a test of the close. */
@@ -86,16 +96,27 @@ const bellOf = counter=>(counter === ASKED ? SERVER_BELL : CLIENT_BELL);
  * @typedef {Object} ChannelOptions
  * @property {number} [slots]  requests out at once, at most, a power of two (16)
  * @property {number} [slotBytes]  bytes of a request or an answer, at most (4096)
+ * @property {WebAssembly.Memory | SharedArrayBuffer} [memory]  where it is placed
+ * @property {number} [at]  its byte there, a multiple of 64
  */
 
 /**
- * The shared memory of a new channel: handed to both sides, each of which
- * opens its end over it (`openClient`, `openServer`).
+ * A channel's memory: its range of a shared buffer, as a view - handed to both
+ * sides, each of which opens its end over it (`openClient`, `openServer`).
  *
- * @param {ChannelOptions} [options]
- * @returns {SharedArrayBuffer}
+ * @typedef {Uint8Array} ChannelMemory
  */
-export function createChannel({ slots = 16, slotBytes = 4096 } = {}){
+
+/**
+ * The bytes a channel takes where it is placed (`createChannel`'s `memory` and `at`).
+ *
+ * @param {{ slots?: number, slotBytes?: number }} [options]
+ */
+export const channelBytes = ({ slots = 16, slotBytes = 4096 } = {})=>
+    Math.ceil(channelShape(slots, slotBytes) / 64) * 64;
+
+/** @param {number} slots @param {number} slotBytes */
+const channelShape = (slots, slotBytes)=>{
     // A power of two: a request's slot is its count's low bits, which go on
     // in order across the count's wrap at 2^32; three slots would put the
     // requests counted 2^32 - 1 and 0 in one slot.
@@ -105,19 +126,35 @@ export function createChannel({ slots = 16, slotBytes = 4096 } = {}){
         throw new RangeError(
             `channel: ${slots} slots of ${slotBytes} bytes (slots a power of two)`);
     }
-    const stride = slotStride(slotBytes);
-    const bytes = HEADER_WORDS * 4 + 2 * slots * stride;
+    const bytes = HEADER_WORDS * 4 + 2 * slots * slotStride(slotBytes);
     // A slot's place is found by 32-bit arithmetic: the whole within 1 GiB.
     if (bytes > 1 << 30)
     {
         throw new RangeError(`channel: ${slots} slots of ${slotBytes} bytes take more than 1 GiB`);
     }
-    const memory = new SharedArrayBuffer(bytes);
-    const words = new Int32Array(memory);
+    return bytes;
+};
+
+/**
+ * The memory of a new channel: at byte `at` of `memory` (a range of one shared
+ * memory, `channelBytes` long, as every primitive is placed), or in a buffer of
+ * its own.
+ *
+ * @param {ChannelOptions} [options]
+ * @returns {ChannelMemory}
+ */
+export function createChannel({ slots = 16, slotBytes = 4096, memory, at } = {}){
+    // A power of two: a request's slot is its count's low bits, which go on
+    // in order across the count's wrap at 2^32; three slots would put the
+    // requests counted 2^32 - 1 and 0 in one slot.
+    const bytes = channelShape(slots, slotBytes);
+    const place = placeIn('channel', { memory, at },
+        memory === undefined ? bytes : channelBytes({ slots, slotBytes }));
+    const words = new Int32Array(place.buffer, place.at, HEADER_WORDS);
     words[LAYOUT] = CHANNEL_LAYOUT;
     words[SLOTS] = slots;
     words[SLOT_BYTES] = slotBytes;
-    return memory;
+    return new Uint8Array(place.buffer, place.at, bytes);
 }
 
 /** A slot's bytes: its length word and its bytes, to a whole word. @param {number} slotBytes */
@@ -185,10 +222,13 @@ export class ChannelNotAnswered extends Error {
 /**
  * What both ends share: the channel's words and slots, and the waits.
  *
- * @param {SharedArrayBuffer} memory @param {{ spinMs?: number }} options
+ * @param {ChannelMemory} memory
+ * @param {{ spinMs?: number, identity?: import('./identity.js').Identity }} options
+ * @param {number} owner  the word of the end it opens
  */
-function endOver(memory, { spinMs }){
-    const words = new Int32Array(memory);
+function endOver(memory, { spinMs, identity }, owner){
+    const words = new Int32Array(memory.buffer, memory.byteOffset,
+        Math.floor(memory.byteLength / 4));
     const slots = words[SLOTS];
     const slotBytes = words[SLOT_BYTES];
     const stride = slotStride(slotBytes);
@@ -200,9 +240,12 @@ function endOver(memory, { spinMs }){
     {
         throw new Error('channel: the memory is not a channel of this layout');
     }
+    /** This opening's end, once it took it (`take`): its last step at open. */
+    /** @type {ReturnType<typeof openEnd> | null} */
+    let guard = null;
     /** The spin of this end's waits: `spinMs` where asked, else one that learns. */
     const spin = spinMs ?? createSpin();
-    const bytes = new Uint8Array(memory);
+    const bytes = memory;
     const requests = HEADER_WORDS * 4;
     const answers = requests + slots * stride;
 
@@ -311,13 +354,38 @@ function endOver(memory, { spinMs }){
         waitFor, waitForAsync,
         /** What this end's blocking waits learnt of their spin; null for a `spinMs` of its own. */
         spin: typeof spin === 'object' ? spin : null,
+        /** The end taken for this opening, its last step: a refused open holds nothing. */
+        take(){
+            guard = openEnd(words, owner, OPENINGS, identity,
+                `channel: its ${owner === CLIENT_OWNER ? 'asking' : 'serving'} end`);
+        },
+        /**
+         * Inside a call that reads or writes this end's slots: a thread said gone,
+         * or an end taken over, is refused before its first store (`openEnd`).
+         */
+        enter(){
+            guard?.enter();
+        },
+        leave(){
+            guard?.leave();
+        },
+        /** A call's first look: a zombie's call is refused before anything of it is kept. */
+        check(){
+            guard?.check();
+        },
         /**
          * Ends the channel for both sides: every wait on it ends with
          * ChannelClosed. The bells are moved, not only notified: a wait that
          * looked at the closed word just before the close and sleeps just
-         * after finds its bell moved and returns.
+         * after finds its bell moved and returns. An end taken over by another
+         * opening closes nothing: the channel is the new opening's.
          */
         close(){
+            if (guard !== null && !guard.holds())
+            {
+                return;
+            }
+            guard?.release();
             Atomics.store(words, CLOSED, 1);
             for (const bell of BELLS)
             {
@@ -338,8 +406,11 @@ function endOver(memory, { spinMs }){
 /**
  * The asking side of a channel.
  *
- * @param {SharedArrayBuffer} memory
- * @param {{ spinMs?: number, unsentLimit?: number }} [options]  `unsentLimit`:
+ * @param {ChannelMemory} memory
+ * @param {{ spinMs?: number, unsentLimit?: number,
+ *     identity?: import('./identity.js').Identity }} [options]  `identity`: the opening
+ *     thread's; an end is open once at a time, and one held by an identity said gone is taken
+ *     over by the next opening, the answers owed to its requests dropped. `unsentLimit`:
  *     the bytes of calls held unsent - copied into the queue while every slot
  *     is out, each as it will take a slot (its length word and its bytes to a
  *     whole word, so a call of no bytes counts) - past which a new call is
@@ -347,7 +418,7 @@ function endOver(memory, { spinMs }){
  *     default, as a Link side's is sixteen times its ring; `Infinity` for no bound)
  */
 export function openClient(memory, options = {}){
-    const end = endOver(memory, options);
+    const end = endOver(memory, options, CLIENT_OWNER);
     const { words, slots, slotBytes } = end;
     const unsentLimit = options.unsentLimit ?? UNSENT_SLOTS * slots * slotStride(slotBytes);
     /**
@@ -365,6 +436,7 @@ export function openClient(memory, options = {}){
         return bytes;
     };
     checkBound('channel', 'unsentLimit', unsentLimit);
+    end.take();
     /** Requests this side wrote, and answers it read. */
     let asked = Atomics.load(words, ASKED);
     let read = Atomics.load(words, READ);
@@ -403,6 +475,12 @@ export function openClient(memory, options = {}){
         takers++;
         return at;
     };
+    // Requests an asking end opened before this one sent, their answers not
+    // read: theirs, read and dropped, never handed to a call of this one.
+    for (let owed = (asked - read) >>> 0; owed > 0; owed--)
+    {
+        addTaker(null, IGNORED, IGNORED);
+    }
     /** The reader the next call's promise is made for (`parkCall`), and the slot it took.
      * @type {ReadAnswer<any>} */
     let parking = copy;
@@ -425,7 +503,7 @@ export function openClient(memory, options = {}){
      *
      * @template T @param {ReadAnswer<T>} readAnswer @returns {T}
      */
-    const readNext = readAnswer=>{
+    const readNextIn = readAnswer=>{
         reading = true;
         try
         {
@@ -441,6 +519,23 @@ export function openClient(memory, options = {}){
             reading = false;
             read = (read + 1) | 0;
             Atomics.store(words, READ, read);
+        }
+    };
+
+    /**
+     * `readNextIn` inside this end (`end.enter`): a zombie reads no answer.
+     *
+     * @template T @param {ReadAnswer<T>} readAnswer @returns {T}
+     */
+    const readNext = readAnswer=>{
+        end.enter();
+        try
+        {
+            return readNextIn(readAnswer);
+        }
+        finally
+        {
+            end.leave();
         }
     };
 
@@ -507,7 +602,7 @@ export function openClient(memory, options = {}){
     };
 
     /** @param {ArrayLike<number>} message */
-    const send = message=>{
+    const sendIn = message=>{
         // A closed channel takes no request: one published after the close
         // would still be read by the serving side, answered to nobody.
         if (end.closed())
@@ -517,6 +612,18 @@ export function openClient(memory, options = {}){
         end.writeSlot(end.requests, asked, message);
         asked = (asked + 1) | 0;
         end.publish(ASKED, asked, SERVER_SLEEPS);
+    };
+    /** `sendIn` inside this end: a zombie writes no request. @param {ArrayLike<number>} message */
+    const send = message=>{
+        end.enter();
+        try
+        {
+            sendIn(message);
+        }
+        finally
+        {
+            end.leave();
+        }
     };
 
     /**
@@ -667,6 +774,7 @@ export function openClient(memory, options = {}){
          * @returns {T}
          */
         ask(message, { read: readAnswer = /** @type {any} */ (copy), timeoutMs } = {}){
+            end.check();
             notReading();
             const deadline = deadlineOf(timeoutMs);
             // Making room runs readers and a server of this thread, which may
@@ -748,6 +856,7 @@ export function openClient(memory, options = {}){
             // answer's promise and nothing else.
             try
             {
+                end.check();
                 notReading();
                 const readAnswer = /** @type {ReadAnswer<T>} */ (callOptions?.read ?? copy);
                 const timeoutMs = callOptions?.timeoutMs;
@@ -841,12 +950,22 @@ const IGNORED = ()=>{};
 /**
  * The serving side of a channel.
  *
- * @param {SharedArrayBuffer} memory @param {{ spinMs?: number }} [options]
+ * @param {ChannelMemory} memory
+ * @param {{ spinMs?: number, identity?: import('./identity.js').Identity }} [options]
+ *     `identity`: the opening thread's; an end is open once at a time, and one held by an
+ *     identity said gone is taken over by the next opening
  */
 export function openServer(memory, options = {}){
-    const end = endOver(memory, options);
+    const end = endOver(memory, options, SERVER_OWNER);
+    end.take();
     const { words } = end;
     let taken = Atomics.load(words, TAKEN);
+    // A serving end opened anew after one that wrote an answer and did not say
+    // so: said now, or its asker would wait for it for ever.
+    if (Atomics.load(words, ANSWERED) !== taken)
+    {
+        end.publish(ANSWERED, taken, CLIENT_SLEEPS);
+    }
     /** A handler runs: a serve from inside it would answer its request twice. */
     let serving = false;
 
@@ -858,7 +977,7 @@ export function openServer(memory, options = {}){
      *
      * @param {Handler} handler
      */
-    const answerAll = handler=>{
+    const answerAllIn = handler=>{
         if (serving)
         {
             throw new Error('channel: served from inside its own handler');
@@ -890,6 +1009,18 @@ export function openServer(memory, options = {}){
             serving = false;
         }
         return answered;
+    };
+    /** `answerAllIn` inside this end: a zombie answers nothing. @param {Handler} handler */
+    const answerAll = handler=>{
+        end.enter();
+        try
+        {
+            return answerAllIn(handler);
+        }
+        finally
+        {
+            end.leave();
+        }
     };
 
     return {

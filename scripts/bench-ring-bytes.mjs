@@ -33,7 +33,7 @@ const measure = (scratch, chunk)=>{
     const nsPerChunk = [];
     for (let run = 0; run < runs; run++)
     {
-        const ring = openByteRing(createRingMemory(1 << 16, undefined, null, 'bytes'));
+        const ring = openByteRing(createRingMemory({ capacity: 1 << 16, mode: 'bytes' }));
         let step = 0;
         let sum = 0;
         const started = performance.now();

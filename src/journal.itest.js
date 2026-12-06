@@ -10,57 +10,49 @@
  * collector it calls in costs more than the record.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { PerformanceObserver } from 'node:perf_hooks';
+import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createJournalMemory, openJournal } from './journal.js';
 
-/** Records written and read an arm, after as many to warm up. */
-const RECORDS = 500_000;
+/** Records written, and read, a measured round (`bytesPerCall`). */
+const CALLS = 20_000;
 
 /**
- * Collections while `work(n)` runs for each n, after as many runs to warm up.
+ * The bytes `work(n)` makes a call, each call a record (`bytesPerCall`): counted
+ * by the heap profiler, not by collections, which a loop starved by the machine's
+ * load meets by its time, not by what it makes.
  *
  * @param {(n: number) => void} work
  */
-async function collectionsOf(work){
-    for (let n = 0; n < RECORDS; n++)
-    {
-        work(n);
-    }
-    let collections = 0;
-    const observer = new PerformanceObserver(list=>{
-        collections += list.getEntries().length;
-    });
-    observer.observe({ entryTypes: ['gc'] });
-    for (let n = RECORDS; n < 2 * RECORDS; n++)
-    {
-        work(n);
-    }
-    // The observer is told on a later turn.
-    await new Promise(resolve=>setTimeout(resolve, 50));
-    observer.disconnect();
-    return collections;
-}
+const bytesOf = work=>{
+    let n = 0;
+    return bytesPerCall(()=>{
+        work(n++);
+    }, { calls: CALLS, empty: ()=>undefined });
+};
 
-test('writing a record and reading it back make no garbage', { timeout: 40_000 }, async()=>{
-    // A view made for each record would be ~100 bytes on the heap a record:
-    // tens of megabytes over the gate, a collection every few thousand.
-    const journal = openJournal(createJournalMemory({ records: 1024, bytes: 1 << 16 }));
-    let sum = 0;
-    /** What a reader does with a record: its words added up, as an integer. */
-    const take = (/** @type {DataView} */ record)=>
-        (record.getUint32(0, true) + record.getUint32(8, true)) | 0;
-    const written = await collectionsOf(n=>{
-        const view = journal.draft(16);
-        view.setUint32(0, n, true);
-        view.setFloat64(8, n * 0.5, true);
-        journal.commit();
+test('writing a record and reading it back make nothing on the heap', { timeout: 40_000 },
+    async()=>{
+        // A view made for each record would be ~100 bytes on the heap a record.
+        const journal = openJournal(createJournalMemory({ records: 1024, bytes: 1 << 16 }));
+        let sum = 0;
+        /** What a reader does with a record: its words added up, as an integer. */
+        const take = (/** @type {DataView} */ record)=>
+            (record.getUint32(0, true) + record.getUint32(8, true)) | 0;
+        const written = await bytesOf(n=>{
+            const view = journal.draft(16);
+            view.setUint32(0, n, true);
+            view.setFloat64(8, n * 0.5, true);
+            journal.commit();
+        });
+        assert.ok(written < NOISE_BYTES, `${written.toFixed(2)} bytes a record written:`
+            + ` ${allocatedWhere()}`);
+        const read = await bytesOf(n=>{
+            sum = (sum + (journal.read((journal.written() - 1 - (n % 512)) >>> 0, take) ?? 0))
+                | 0;
+        });
+        assert.ok(read < NOISE_BYTES, `${read.toFixed(2)} bytes a record read:`
+            + ` ${allocatedWhere()}`);
+        assert.notEqual(sum, 0, 'the records were read');
     });
-    assert.ok(written <= 2, `${written} collections in ${RECORDS} records written`);
-    const read = await collectionsOf(n=>{
-        sum = (sum + (journal.read((journal.written() - 1 - (n % 512)) >>> 0, take) ?? 0)) | 0;
-    });
-    assert.ok(read <= 2, `${read} collections in ${RECORDS} records read`);
-    assert.notEqual(sum, 0, 'the records were read');
-});

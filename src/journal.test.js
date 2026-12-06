@@ -5,7 +5,7 @@
  */
 
 /* eslint-disable no-unmodified-loop-condition -- `finished` is set by the worker's message handler */
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { EPOCH_WORDS, HEAD_WORD, WRITTEN_WORD, createJournalMemory,

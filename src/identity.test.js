@@ -10,9 +10,10 @@
  * generation; a zombie of the old one refused everywhere.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { Fenced, GONE_BOUND_MS, identitiesBytes, openIdentities, placeOfId } from './identity.js';
+import { Fenced, GONE_BOUND_MS, identitiesBytes, openEnd, openIdentities, placeOfId }
+    from './identity.js';
 import { tableOf } from './identity.fixture.js';
 
 test('a place joined, fenced, repaired, freed and joined again: the old id stays fenced', ()=>{
@@ -43,7 +44,8 @@ test('a place joined, fenced, repaired, freed and joined again: the old id stays
     assert.equal(table.gone(a.id), false);
     assert.deepEqual(repaired, [a.id, a.id]);
     c.check();
-    assert.deepEqual(table.figures(), { live: 2, fenced: 0, fencedEver: 1, boundsReached: 0 });
+    assert.deepEqual(table.figures(), { live: 2, fenced: 0, fencedEver: 1, boundsReached: 0,
+        repairs: 1 });
     b.part();
     assert.equal(table.live(b.id), false);
     assert.throws(()=>openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)),
@@ -99,4 +101,84 @@ test('a thread said gone, or fenced, opens nothing that gives a repair', ()=>{
     const live = table.join();
     table.onGone(live.id, ()=>{});
     assert.equal(table.gone(table.join().id), true, 'a later gone runs no repair of the two');
+});
+
+test('a place joined for another thread is taken up there with its id; a gone one is refused', ()=>{
+    const memory = new SharedArrayBuffer(identitiesBytes(4));
+    const table = openIdentities({ memory, at: 0, count: 4 });
+    const taken = table.join();
+    const other = openIdentities({ memory, at: 0, count: 4 });
+    const adopted = other.adopt(taken.id);
+    assert.equal(adopted.id, taken.id);
+    assert.equal(adopted.place, taken.place);
+    adopted.check();
+    table.gone(taken.id);
+    assert.throws(()=>adopted.check(), Fenced);
+    assert.throws(()=>other.adopt(taken.id), Fenced);
+});
+
+test('a gone that threw part way, said again, runs the repairs it had not run, none twice; a'
+    + ' gone that completed, said again, runs them all', ()=>{
+    const table = tableOf(4);
+    const host = table.join();
+    const dead = table.join();
+    /** @type {string[]} */
+    const ran = [];
+    let refuse = true;
+    table.onGone(host.id, ()=>ran.push('a'));
+    table.onGone(host.id, ()=>{
+        if (refuse)
+        {
+            refuse = false;
+            throw new Error('a lock held');
+        }
+        ran.push('b');
+    });
+    table.onGone(host.id, ()=>ran.push('c'));
+    assert.throws(()=>table.gone(dead.id), /a lock held/);
+    assert.deepEqual(ran, ['a']);
+    table.gone(dead.id);
+    assert.deepEqual(ran, ['a', 'b', 'c'], 'a not run again');
+    table.gone(dead.id);
+    assert.deepEqual(ran, ['a', 'b', 'c', 'a', 'b', 'c'], 'a zombie mended: all again');
+});
+
+test('a repair that takes itself or another off during a gone skips no other repair, and runs'
+    + ' none taken off before its turn', ()=>{
+    const table = tableOf(4);
+    const host = table.join();
+    const dead = table.join();
+    /** @type {string[]} */
+    const ran = [];
+    table.onGone(host.id, ()=>ran.push('a'));
+    // Its opening closed inside the gone: it takes its own repair off, then the next one's.
+    /** @type {() => void} */
+    let offSelf = ()=>{};
+    /** @type {() => void} */
+    let offD = ()=>{};
+    offSelf = table.onGone(host.id, ()=>{
+        ran.push('b');
+        offSelf();
+        offD();
+    });
+    table.onGone(host.id, ()=>ran.push('c'));
+    offD = table.onGone(host.id, ()=>ran.push('d'));
+    table.onGone(host.id, ()=>ran.push('e'));
+    table.gone(dead.id);
+    assert.deepEqual(ran, ['a', 'b', 'c', 'e']);
+});
+
+test('a fenced thread opens no end: neither a free one nor one whose holder was gone', ()=>{
+    const table = tableOf(4);
+    const words = new Int32Array(new SharedArrayBuffer(16));
+    const zombie = table.join();
+    table.fence(zombie.id);
+    assert.throws(()=>openEnd(words, 0, 2, zombie, 'an end'), Fenced);
+    assert.equal(words[0], 0, 'the free end not taken');
+    const dead = table.join();
+    openEnd(words, 0, 2, dead, 'an end');
+    table.gone(dead.id);
+    assert.throws(()=>openEnd(words, 0, 2, zombie, 'an end'), Fenced);
+    assert.equal(words[0], dead.id, 'the dead one\'s end not taken over by a zombie');
+    openEnd(words, 0, 2, table.join(), 'an end');
 });

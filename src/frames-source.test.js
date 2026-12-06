@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_OUT } from './frame-table.js';
 import { closeTable, fileByte, fileSource, memoryFor, openSpace, keeperFile,
     spaceOf } from './frames.fixture.js';
@@ -56,7 +56,7 @@ test('a source\'s frame is filled from it on its first access; clean, it goes wi
     + ' written and comes back filled again', async()=>{
     const { s, writes } = await counting(8, 4);
     const { counts, source } = fileSource();
-    assert.equal(s.space.source(2 * F, 3 * F, source), true);
+    assert.equal(s.space.source(2 * F, 3 * F, source), 'ok');
     assert.equal(s.space.figures().sourced, 3);
     assert.equal(s.taken(), 0, 'mapped with no page');
     assert.notEqual(s.table[3] & FRAME_OUT, 0, 'the first access faults');
@@ -89,7 +89,7 @@ test('a clean frame ages as any: used, it outlives cold frames that are written 
     {
         s.write(frame * F + 5, 60 + frame);
     }
-    assert.equal(s.space.source(4 * F, F, source), true);
+    assert.equal(s.space.source(4 * F, F, source), 'ok');
     assert.ok(isFile(s, 4));
     assert.equal(s.space.figures().takeableNow, 0, 'clean is not offered');
     // Rounds of pressure, the clean frame used between them, as code that runs.
@@ -135,7 +135,7 @@ test('a frame its program may write goes to the page file and comes back from it
     assert.equal(s.space.source(2 * F, 2 * F, { ...source, fill: (frame, bytes)=>{
         fills += frame === 3 ? 1 : 0;
         return source.fill(frame, bytes);
-    } }), true);
+    } }), 'ok');
     assert.equal(s.read(3 * F + 9), fileByte(3, 9), 'filled from the source first');
     assert.equal(s.space.figures().takeableNow, 0, 'dirty from its first fill: not clean');
     s.write(3 * F + 9, 200);
@@ -161,12 +161,12 @@ test('a frame its program may write goes to the page file and comes back from it
 test('discard, offer and unmap of a source\'s frames: what went is the source\'s again', async()=>{
     const { s, writes } = await counting(16, 4);
     const { counts, source } = fileSource(frame=>frame === 3);
-    assert.equal(s.space.source(2 * F, 2 * F, source), true);
-    assert.equal(s.space.source(2 * F, F, source), true, 'backed already: given again');
+    assert.equal(s.space.source(2 * F, 2 * F, source), 'ok');
+    assert.equal(s.space.source(2 * F, F, source), 'ok', 'backed already: given again');
     assert.equal(s.space.figures().sourced, 2, 'and not mapped twice');
     assert.equal(s.space.map(6 * F, F), 'ok');
-    assert.equal(s.space.source(6 * F, F, source), false, 'mapped otherwise: refused');
-    assert.equal(s.space.source(5 * F, 2 * F, source), false, 'part of it mapped: refused');
+    assert.equal(s.space.source(6 * F, F, source), 'failed', 'mapped otherwise: refused');
+    assert.equal(s.space.source(5 * F, 2 * F, source), 'failed', 'part of it mapped: refused');
     assert.equal(s.space.figures().refused, 2);
     // Discard: a clean frame's contents are made again; a written one's go with it.
     assert.ok(isFile(s, 2));
@@ -197,20 +197,20 @@ test('a fill that fails, and a frame touched where no source was given, fail and
     async()=>{
         const s = await spaceOf(8, 4);
         const { source } = fileSource();
-        assert.equal(s.space.source(2 * F, F, { ...source, fill: ()=>false }), true);
+        assert.equal(s.space.source(2 * F, F, { ...source, fill: ()=>false }), 'ok');
         assert.equal(s.space.fault(2), 'failed');
         assert.equal(s.space.figures().fillFailed, 1);
         assert.equal(s.taken(), 0, 'its page given back');
         assert.equal(s.space.source(2 * F, F, { ...source, fill: ()=>{
             throw new Error('the file is gone');
-        } }), true);
+        } }), 'ok');
         assert.equal(s.space.fault(2), 'failed');
         assert.equal(s.space.figures().fillFailed, 2);
         // Another opening, given no source here.
         const other = openSpace(s.memory, 8, 4, keeperFile(s.keeper));
         assert.equal(other.space.fault(2), 'failed');
         assert.equal(s.space.figures().fillFailed, 3);
-        assert.equal(other.space.source(2 * F, F, source), true, 'given it: an opening of its');
+        assert.equal(other.space.source(2 * F, F, source), 'ok', 'given it: an opening of its');
         assert.equal(other.space.fault(2), 'ok');
         assert.equal(s.read(2 * F + 7), fileByte(2, 7), 'filled by the other\'s source');
         assert.equal(s.space.figures().resident, 1);
@@ -312,7 +312,7 @@ const imageRight = (s, image)=>{
 const fillsRight = async(straddling, order)=>{
     const s = await spaceOf(8, 4);
     const image = relocated();
-    assert.equal(s.space.source(IMAGE_FRAME * F, 2 * F, relocating(straddling)), true);
+    assert.equal(s.space.source(IMAGE_FRAME * F, 2 * F, relocating(straddling)), 'ok');
     for (const frame of order)
     {
         s.read((IMAGE_FRAME + frame) * F);
@@ -347,7 +347,7 @@ test('a fault that fills from a source makes no more than one that reads a frame
             drop: ()=>undefined });
         closeTable(opened.table);
         const { space } = opened;
-        assert.equal(space.source(0, F, { fill: ()=>true, writable: ()=>false }), true);
+        assert.equal(space.source(0, F, { fill: ()=>true, writable: ()=>false }), 'ok');
         assert.equal(space.map(F, F), 'ok');
         const empty = ()=>undefined;
         // Each: the frame put out (no write; written to the page file), then faulted in.

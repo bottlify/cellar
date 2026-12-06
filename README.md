@@ -8,6 +8,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 
 | Primitive | What it does |
 | --- | --- |
+| [Memory](docs/memory.md) | The run's one shared memory as one object: `createMemory({ memory: { hot, limit } })` makes it and lays out Cellar's head, `openMemory` hands it to every thread; `hot` up to 16 GiB, `limit` the commit limit up to `3 * hot`, frame spaces up to 64 GiB. |
 | [Cache](docs/cache.md) | Shared bodies by name in one `WebAssembly.Memory`, read in place, one memory budget, optional disk storage. |
 | [Account](docs/account.md) | One budget for every byte: the cache's segments and the memory it does not place (a WebAssembly memory, compiled code), by kind and by holder; a take that does not fit has cold bodies go first. |
 | [Pages](docs/cache.md#pages-of-one-memory) | A shared memory's 64 KiB pages handed out to every thread from one account kept in that memory; a keeper can take its memory from the same pages. |
@@ -29,6 +30,8 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 
 ## A machine's memory and page file
 
+A run's shared memory is one object Cellar makes: `createMemory({ memory: { hot, limit } })` on the run's thread allocates it and lays out Cellar's head, and `openMemory(memory)` gives every other thread the same object, read from the memory itself ([Memory](docs/memory.md)). `hot` is the RAM, up to 16 GiB (a 64-bit memory past 4 GiB); `limit` is the commit limit, `hot` plus the page file's room on the disk, between `hot` and `3 * hot`. A program's address space is a third size: a space of up to 64 GiB maps onto that RAM through frames, its cold frames on the disk, whatever the memory's kind. No host computes an offset in the memory.
+
 The cache's keeper can hold a machine's memory itself. Give it the memory (`openKeeper({ memory })`, an arena or the host's own `{ memory, take, give }`) and everything it holds lies there: its index, every body, its own account. Each thread is handed that memory and the index's root once (`keeper.shared`) and reads every body where it lies, so a guest's pages and the cache's bodies are one store under one budget, with no buffer outside it. The keeper is that machine's page file as well: `evict` writes pages out to the disk from where they lie and frees their memory, `restore` reads them back into place, and `drop` forgets a page freed, its copy on the disk with it ([Cache](docs/cache.md#one-memory)). `segmentAlign` makes every segment start on a frame the host names, so a body can be mapped straight into a program's pages.
 
 The pages themselves can come from one account in the memory (`openPages`, `pageArena`), so a machine's RAM and the cache share them under one budget, and a space larger than that RAM maps onto them through a frame table (`openFrames`): cold frames go out to the keeper and come back on the access that needs them, clean frames of a file leave with no write and are read again from it ([Frames](docs/frames.md)).
@@ -43,44 +46,39 @@ Two entries: `@bottlify/cellar` is the primitives above; `@bottlify/cellar/advan
 
 ## Quick start
 
-A function in a worker, called from the page. The shared memory is handed over once with `postMessage`; requests and answers then travel through the channel.
+A function in a worker, called from the page, and the page called back from the worker. The page makes the run's memory and attaches the worker; the worker joins; from then on they call each other over the link `attach` placed in the memory. No `postMessage` of your own.
 
 **page.js**
 
 ```js
-import { createChannel, openClient } from '@bottlify/cellar';
+import { createMemory } from '@bottlify/cellar';
 
-const memory = createChannel({ slots: 16, slotBytes: 4096 });
+const run = await createMemory({ memory: { hot: 64 << 20 } });
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-worker.postMessage({ memory });
-
-const client = openClient(memory);
-const sum = await client.call(Uint8Array.of(1, 2, 3), {
-    read: answer=>answer[0],
+const { link } = await run.attach(worker, {
+    handlers: { page: { log: text=>console.log(text) } },
 });
-console.log(sum); // 6
-client.close();
+link.serve();
+
+console.log(await link.call('math', 'sum', [[1, 2, 3]])); // 6
+await run.end(worker);
 ```
 
 **worker.js**
 
 ```js
-import { ChannelClosed, openServer } from '@bottlify/cellar';
+import { joined } from '@bottlify/cellar';
 
-self.onmessage = ({ data })=>{
-    const server = openServer(data.memory);
-    try
-    {
-        for (;;) server.serve(request=>[request.reduce((a, b)=>a + b, 0)]);
-    }
-    catch (e)
-    {
-        if (!(e instanceof ChannelClosed)) throw e;
-    }
-};
+const here = await joined({
+    handlers: { math: { sum: async values=>{
+        await here.link.call('page', 'log', [`summing ${values.length}`]);
+        return values.reduce((a, b)=>a + b, 0);
+    } } },
+});
+here.link.serve();
 ```
 
-A worker may also use `client.ask()` to block for an answer, or `server.serveAsync()` to keep its event loop available. See [Channel](docs/channel.md).
+`run.end(worker)` terminates the worker and says it gone: what it held in the memory comes back. Under node a worker's exit does that by itself. See [Memory](docs/memory.md#workers) and [Link](docs/link.md); for one thread asking another many small requests, [Channel](docs/channel.md).
 
 ## Which primitive?
 
@@ -111,8 +109,9 @@ These measurements compare the example workloads, not every use of `postMessage`
 ## Requirements and important contracts
 
 - Cross-origin isolation and `SharedArrayBuffer` for sharing memory between browser threads. Without shared memory, the cache can run within one thread.
-- `WebAssembly.Memory` (shared where memory is shared) for the cache. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 22 or later at runtime; the development tooling (ESLint 10) needs Node 22.13 or later, and CI uses the latest 22.
+- `WebAssembly.Memory` (shared where memory is shared) for the cache. `Atomics.waitAsync` is used where available; otherwise asynchronous waits poll. Node.js 24 or later at runtime and for the development tooling; CI uses the latest 24. In a browser, memory64 only for a `hot` memory past 4 GiB.
 - Never block the browser's main thread. Use the asynchronous APIs there. Views handed out for reading or writing have limited lifetimes; follow each primitive's contract.
+- A thread can see a shared `WebAssembly.Memory` at the length it had before another thread grew it. Build every view over memory another thread may have grown through `viewReaching`, which keeps the caller's view while it reaches far enough, asks the memory again only where it falls short, and never hands a shorter view. See [A memory grown by another thread](docs/cache.md#a-memory-grown-by-another-thread).
 - Journal copies records into private scratch memory. Its cross-thread integrity check relies on how current engines implement sequentially consistent Atomics, not solely on the ECMAScript memory model. See [Journal](docs/journal.md#memory-ordering).
 - Optional disk storage uses a single Keeper per directory. OPFS synchronous handles belong in a worker.
 - The threads that share Cellar's memory are one program's and trust each other: a link's values, the remote keeper's requests and the shared words are read as the other side wrote them, with bounds checked against corruption, not against an adversary. Cellar is not an isolation boundary for untrusted code.
@@ -124,7 +123,7 @@ For browser isolation, a common starting configuration is `Cross-Origin-Opener-P
 
 ## Documentation and examples
 
-[API](docs/api.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Memory](docs/memory.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 

@@ -4,13 +4,14 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { BELLS, CLOSED_WORD, COUNTS, ChannelClosed, ChannelFailed, ChannelNotAnswered,
     ChannelNotSent,
     createChannel, openClient, openServer } from './channel.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { tableOf } from './identity.fixture.js';
 
 /** A handler answering each request with its bytes reversed. @param {Uint8Array} request */
 const reversed = request=>request.slice().reverse();
@@ -23,7 +24,7 @@ test('a call is answered in order, read where the answer lies', async()=>{
     const inPlace = [];
     const answers = [1, 2, 3].map(n=>client.call([n, n + 1, n + 2], {
         read: answer=>{
-            inPlace.push(answer.buffer === memory);
+            inPlace.push(answer.buffer === memory.buffer);
             return [...answer];
         },
     }));
@@ -31,7 +32,7 @@ test('a call is answered in order, read where the answer lies', async()=>{
     /** @type {boolean[]} */
     const requestsInPlace = [];
     assert.equal(server.serve(request=>{
-        requestsInPlace.push(request.buffer === memory);
+        requestsInPlace.push(request.buffer === memory.buffer);
         return reversed(request);
     }, { timeoutMs: 0 }), 3);
     assert.deepEqual(await Promise.all(answers), [[3, 2, 1], [4, 3, 2], [5, 4, 3]]);
@@ -66,7 +67,7 @@ test('no more calls go out than there are slots: the next waits for an answer', 
 test('a slot wraps past its count many times and past 2^32 requests', async()=>{
     const memory = createChannel({ slots: 4, slotBytes: 4 });
     // Both counters near the wrap, as a channel that ran long has them.
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     for (const counter of COUNTS)
     {
         words[counter] = -5;
@@ -168,7 +169,7 @@ test('a close moves the bells both sides sleep on: a wait that looked before the
     for (const closing of ['client', 'server'])
     {
         const memory = createChannel({ slots: 2, slotBytes: 8 });
-        const words = new Int32Array(memory);
+        const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
         const seen = BELLS.map(bell=>Atomics.load(words, bell));
         (closing === 'client' ? openClient(memory) : openServer(memory)).close();
         BELLS.forEach((bell, at)=>{
@@ -185,7 +186,7 @@ test('requests out together across the counts\' wrap each keep their own slot', 
     {
         const memory = createChannel({ slots, slotBytes: 4 });
         // The counts just short of 2^32, so the requests out at once straddle it.
-        const words = new Int32Array(memory);
+        const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
         for (const counter of COUNTS)
         {
             words[counter] = -1 - Math.floor(slots / 2);
@@ -298,7 +299,7 @@ test('a serve from inside its own handler, or an ask or a call from inside the r
     }, { timeoutMs: 0 });
     await assert.rejects(nested, /from inside its own handler/);
     assert.deepEqual(handled, [7], 'handled once');
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     assert.equal(Atomics.load(words, COUNTS[2]), Atomics.load(words, COUNTS[0]),
         'answered as asked');
 
@@ -337,7 +338,7 @@ test('an ask whose wait throws (a thread that may not block) leaves its request 
     {
         Atomics.wait = wait;
     }
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     assert.equal(Atomics.load(words, 2), 0, 'its sleep is not counted any more');
     const next = client.call([2]);
     server.serve(request=>[request[0] + 100], { timeoutMs: 0 });
@@ -364,7 +365,7 @@ test('a call waiting for room goes out as soon as one answer frees a slot', { ti
             });`, { eval: true,
             workerData: { channel: new URL('./channel.js', import.meta.url).href, memory } });
         const client = openClient(memory);
-        const words = new Int32Array(memory);
+        const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
         const calls = [1, 2, 3, 4, 5, 6].map(n=>client.call([n]));
         // How many were answered when the fifth went out: one frees its slot,
         // and the next answer is 300 ms after it.
@@ -470,7 +471,8 @@ test('a serving side\'s blocking waits learn their spin from requests that'
     const asking = new Worker(`
         const { workerData } = require('node:worker_threads');
         import(workerData.channel).then(({ openClient })=>{
-            const words = new Int32Array(workerData.memory);
+            const m = workerData.memory;
+            const words = new Int32Array(m.buffer, m.byteOffset, m.byteLength / 4);
             const client = openClient(workerData.memory, { spinMs: 0 });
             const nap = new Int32Array(new SharedArrayBuffer(4));
             for (let n = 0; n < 3; n++)
@@ -488,7 +490,8 @@ test('a serving side\'s blocking waits learn their spin from requests that'
     await asking.terminate();
     assert.equal(server.spin?.waits, 3, 'each wait for a request took the learning spin');
     assert.equal(server.spin?.looks, 3351, 'an eighth less for each of three waits that slept');
-    assert.equal(openServer(memory, { spinMs: 0.01 }).spin, null,
+    assert.equal(openServer(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0.01 }).spin,
+        null,
         'a spin of its own learns nothing');
 });
 
@@ -501,7 +504,8 @@ test('an asking side\'s blocking waits learn their spin from answers that'
     const serving = new Worker(`
         const { workerData } = require('node:worker_threads');
         import(workerData.channel).then(({ openServer })=>{
-            const words = new Int32Array(workerData.memory);
+            const m = workerData.memory;
+            const words = new Int32Array(m.buffer, m.byteOffset, m.byteLength / 4);
             const server = openServer(workerData.memory, { spinMs: 0 });
             const nap = new Int32Array(new SharedArrayBuffer(4));
             for (let n = 0; n < 3; n++)
@@ -521,7 +525,8 @@ test('an asking side\'s blocking waits learn their spin from answers that'
     await serving.terminate();
     assert.equal(client.spin?.waits, 3, 'each wait for an answer took the learning spin');
     assert.equal(client.spin?.looks, 3351, 'an eighth less for each of three waits that slept');
-    assert.equal(openClient(memory, { spinMs: 0 }).spin, null, 'a spin of its own learns nothing');
+    assert.equal(openClient(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0 }).spin,
+        null, 'a spin of its own learns nothing');
 });
 
 /**
@@ -531,7 +536,7 @@ test('an asking side\'s blocking waits learn their spin from answers that'
  * look at the closed word.
  *
  * @template T
- * @param {SharedArrayBuffer} memory @param {() => boolean} when @param {() => void} run
+ * @param {Uint8Array} memory @param {() => boolean} when @param {() => void} run
  * @param {() => T} work
  * @returns {T}
  */
@@ -539,7 +544,8 @@ function beforeClosedLook(memory, when, run, work){
     const load = Atomics.load;
     let armed = true;
     /** @type {any} */ (Atomics).load = (/** @type {any} */ array, /** @type {number} */ at)=>{
-        if (armed && array.buffer === memory && at === CLOSED_WORD && when())
+        if (armed && array.buffer === memory.buffer && array.byteOffset === memory.byteOffset
+            && at === CLOSED_WORD && when())
         {
             armed = false;
             run();
@@ -560,7 +566,7 @@ test('an answer written before the close is the ask\'s, and a request sent'
     + ' before the close is served', async()=>{
     const [ASKED, , ANSWERED] = COUNTS;
     const memory = createChannel({ slots: 4, slotBytes: 16 });
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     const client = openClient(memory);
     const server = openServer(memory);
     // The serving side answers, then goes (closes), while the ask waits for the answer.
@@ -590,7 +596,7 @@ test('an ask after one a close ended, its slots full with an answer the serving 
     + 'the close, says closed: every request out has a taker', async()=>{
     const [ASKED, , ANSWERED] = COUNTS;
     const memory = createChannel({ slots: 1, slotBytes: 16 });
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     const client = openClient(memory);
     const server = openServer(memory);
     // The serving side closes after the request is out and before it answers (it is going).
@@ -607,13 +613,14 @@ test('an ask after one a close ended, its slots full with an answer the serving 
 });
 
 test('memory that is not a channel of this layout is refused at open, not read as no slots', ()=>{
-    for (const memory of [new SharedArrayBuffer(4096), new SharedArrayBuffer(16)])
+    for (const memory of [new Uint8Array(new SharedArrayBuffer(4096)),
+        new Uint8Array(new SharedArrayBuffer(16))])
     {
         assert.throws(()=>openClient(memory), /not a channel/);
         assert.throws(()=>openServer(memory), /not a channel/);
     }
     const memory = createChannel({ slots: 4, slotBytes: 64 });
-    const words = new Int32Array(memory);
+    const words = new Int32Array(memory.buffer, memory.byteOffset, memory.byteLength / 4);
     words[7] = 3;
     assert.throws(()=>openClient(memory), /not a channel/, 'slots not a power of two');
     words[7] = 1 << 20;
@@ -1089,3 +1096,25 @@ test('a queue bound outside its domain is refused at open, and Infinity is no bo
     client.close();
 });
 
+
+test('an asking end opened anew after its thread was said gone takes no answer of the requests'
+    + ' before it; an end is open once at a time', async()=>{
+    const ids = tableOf(4);
+    const memory = createChannel({ slots: 4, slotBytes: 16 });
+    const server = openServer(memory);
+    const first = ids.join();
+    const before = openClient(memory, { identity: first });
+    const lost = [before.call([1]), before.call([2])];
+    for (const call of lost)
+    {
+        call.catch(()=>{});
+    }
+    assert.throws(()=>openClient(memory, { identity: ids.join() }),
+        /asking end is open already, by identity/);
+    assert.throws(()=>openServer(memory), /serving end is open already/);
+    ids.gone(first.id);
+    const after = openClient(memory, { identity: ids.join() });
+    const mine = after.call([3]);
+    assert.equal(server.serve(request=>[request[0] * 10], { timeoutMs: 0 }), 3);
+    assert.deepEqual([...await mine], [30], 'its own answer, not the first opening\'s');
+});

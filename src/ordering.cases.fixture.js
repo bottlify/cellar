@@ -22,6 +22,13 @@
  *   shows this gate can see what the bracket is for.
  * - the journal itself: it must never hand on a torn record, anywhere.
  *
+ * And the frame table's 8-byte entries (`frame-table.js`): a writer remapping
+ * them while readers race it, each reading every frame in JS (`placeOf`, an
+ * `Atomics.load` of the entry) and by a generated wasm `i64.load`, neither
+ * ever given a place half of one mapping and half of another. Its tear needs
+ * no reordering - a reader between the writer's two stores is enough - so its
+ * matched control tears on any machine.
+ *
  * A case answers `{ said, fail?, notMeasured? }` and each host turns that
  * into its own pass, failure or skip.
  */
@@ -31,6 +38,7 @@ import { identitiesBytes } from './identity.js';
 import { createArena } from './arena.js';
 import { createLendingMemory, lendingBytes } from './lending.js';
 import { createRingMemory } from './ring.js';
+import { FRAME_BYTES, mapFrame } from './frame-table.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict} Verdict */
 
@@ -58,12 +66,40 @@ export const MANY_MUTANT_RACE_MS = 30_000;
 const ONE_WRITER = 'the journal never hands on a torn record to readers racing its writer';
 const MANY_WRITERS = 'the journal of many writers never hands on a torn record to readers'
     + ' racing them';
+const WIDE = 'an 8-byte frame table never gives a reader a place half of one mapping and half of'
+    + ' another, readers in JS and in wasm racing a writer that remaps it';
+/** The wide table's frames, and the null frame its entries were made whole at. */
+export const WIDE_FRAMES = 64;
+export const WIDE_NULL = 15 * FRAME_BYTES;
+/**
+ * The two places the wide case's writer maps frame `frame` to, apart in both
+ * halves of their delta, so a mix of the two is neither.
+ *
+ * @param {number} frame @param {number} which  0 or 1
+ */
+export const widePlace = (frame, which)=>(which === 0 ? 4 * 2 ** 32 + (frame + 1) * FRAME_BYTES
+    : 9 * 2 ** 32 + (frame + 100) * FRAME_BYTES);
+/**
+ * The wide case's memory: a shared wasm memory whose first bytes are a table of
+ * 8-byte entries, each frame mapped to its first place before anyone reads.
+ */
+const wideMemory = ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const table = new BigInt64Array(memory.buffer, 0, WIDE_FRAMES);
+    for (let frame = 0; frame < WIDE_FRAMES; frame++)
+    {
+        mapFrame(table, WIDE_NULL, frame, widePlace(frame, 0));
+    }
+    return memory;
+};
 
 /**
  * The journal with its bracket taken out, on each side and on both: the
- * lines cut from `journal.js`. The journal without its bracket must be
- * killed; one side alone is reported, not required, since which side a
- * machine tears without depends on the machine (docs/journal.md). Each runs
+ * lines cut from `journal.js`; and the wide frame table's writer with its
+ * FRAME_CHECK on the low half taken out, the line cut from `frame-table.js`.
+ * The journal without its bracket must be killed, and the wide table without
+ * its FRAME_CHECK; one journal side alone is reported, not required, since which
+ * side a machine tears without depends on the machine (docs/journal.md). Each runs
  * the one case its lines serve, and is killed only by that case's torn
  * records: a case failing any other way under a mutant is an error of the
  * mutant or the case, not a kill.
@@ -78,6 +114,8 @@ export const mutants = [
         required: false },
     { name: 'many writers: no writer side', case: MANY_WRITERS, cut: ['slotsWriter'],
         required: false },
+    { name: 'wide table: the high half stored before FRAME_CHECK', case: WIDE,
+        cut: ['wideCheck'], required: true },
 ];
 
 /**
@@ -90,28 +128,42 @@ export const mutants = [
  * Windows ARM64 Chrome tore it and bare copies, yet no lapped slot in 162 M
  * reads.
  *
- * @type {Record<string, { ms: number, control: (ms: number) => Promise<Verdict> }>}
+ * `reordering`: its tear needs a machine that moves plain accesses, so off one
+ * (x86) its mutants are not raced at all; the wide table's needs none.
+ *
+ * @type {Record<string, { ms: number, reordering: boolean,
+ *     control: (ms: number) => Promise<Verdict> }>}
  */
 export const mutantCases = {
-    [ONE_WRITER]: { ms: MUTANT_RACE_MS, async control(ms){
+    [ONE_WRITER]: { ms: MUTANT_RACE_MS, reordering: true, async control(ms){
         const bare = await race('bare', new SharedArrayBuffer(4096), ms);
         return { said: [`bare copies: ${bare.torn} torn of ${bare.read} copies kept`],
             torn: bare.torn, read: bare.read };
     } },
-    [MANY_WRITERS]: { ms: MANY_MUTANT_RACE_MS, async control(ms){
+    [MANY_WRITERS]: { ms: MANY_MUTANT_RACE_MS, reordering: true, async control(ms){
         const memory = new SharedArrayBuffer(4 * (128 + 8 * (2 + SLOT_WORDS)));
         const bare = await race('bareSlots', { memory, words: SLOT_WORDS }, ms, 2);
         return { said: [`bare slots: ${bare.torn} torn of ${bare.read} records read,`
             + ` ${bare.missed} lapped as they were read`], torn: bare.torn, read: bare.read };
     } },
+    [WIDE]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
+        const bare = await race('wideBare', wideMemory(), ms);
+        return { said: [`wide entries stored high half first, no FRAME_CHECK: ${bare.torn} torn`
+            + ` of ${bare.read} reads`], torn: bare.torn, read: bare.read };
+    } },
 };
-/** @type {Record<string, string>} */
+/** @type {Record<string, { file: string, line: string }>} */
 const SIDES = {
-    reader: '            Atomics.store(this.ownWord, 0, 0);\n',
-    writer: '            Atomics.load(words, HEAD);\n',
-    slotsReader: '            Atomics.store(this.ownWord, 0, 1);\n',
-    slotsWriter: '            Atomics.load(words, stamp);\n',
+    reader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 0);\n' },
+    writer: { file: 'journal.js', line: '            Atomics.load(words, HEAD);\n' },
+    slotsReader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 1);\n' },
+    slotsWriter: { file: 'journal.js', line: '            Atomics.load(words, stamp);\n' },
+    wideCheck: { file: 'frame-table.js',
+        line: '            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);\n' },
 };
+
+/** The source file a mutant cuts. @param {{ cut: string[] }} mutant */
+export const fileOf = mutant=>SIDES[mutant.cut[0]].file;
 
 /** Each case's matched control by the case's name, as a runner asks for a case. */
 export const mutantControls = Object.fromEntries(Object.entries(mutantCases)
@@ -149,56 +201,58 @@ export function judgeMutant(mutant, verdict, control){
 }
 
 /**
- * `journal.js`'s source with `mutant`'s sides cut. Each side's line must stand
- * in the source exactly once and the cut source must differ from it: else
- * this throws, so a mutant is never the journal as it is, nor a cut of a line
- * the proof does not name.
+ * The source of the file `mutant` cuts (`fileOf`) with its sides cut. Each
+ * side's line must stand in the source exactly once and the cut source must
+ * differ from it: else this throws, so a mutant is never the code as it is,
+ * nor a cut of a line the proof does not name.
  *
  * @param {string} code @param {{ name: string, cut: string[] }} mutant
  */
-export function cutJournal(code, mutant){
+export function cutSource(code, mutant){
     let cut = code;
     for (const side of mutant.cut)
     {
-        const found = cut.split(SIDES[side]).length - 1;
-        if (found !== 1)
+        const { file, line } = SIDES[side];
+        const found = cut.split(line).length - 1;
+        if (found !== 1 || file !== fileOf(mutant))
         {
-            throw new Error(`ordering mutants: ${mutant.name}: "${SIDES[side].trim()}" stands`
-                + ` ${found} times in journal.js, not once - the mutant does not cut what it`
+            throw new Error(`ordering mutants: ${mutant.name}: "${line.trim()}" stands`
+                + ` ${found} times in ${file}, not once - the mutant does not cut what it`
                 + ' names');
         }
-        cut = cut.replace(SIDES[side], '');
+        cut = cut.replace(line, '');
     }
     if (cut === code || mutant.cut.length === 0)
     {
-        throw new Error(`ordering mutants: ${mutant.name}: the cut journal is the journal`);
+        throw new Error(`ordering mutants: ${mutant.name}: the cut source is the source`);
     }
     return cut;
 }
 
 /**
- * Every mutant cut from `code`, or why one does not apply - its lines not
- * standing once, or its case no journal case with a control: a runner proves
- * them all before it races any, on every machine, so a mutant that is the
- * journal as it is fails the run where no race could tell it.
+ * Every mutant cut from its file's source (`read(file)`), or why one does not
+ * apply - its lines not standing once, or its case no case with a control: a
+ * runner proves them all before it races any, on every machine, so a mutant
+ * that is the code as it is fails the run where no race could tell it.
  *
- * @param {string} code
+ * @param {(file: string) => string} read
  */
-export function cutJournals(code){
+export function cutSources(read){
     /** @type {string[]} */
     const errors = [];
     const cuts = mutants.map(mutant=>{
-        // A mutant names a journal case with a matched control: else its run
-        // would meet no control, a configuration error said before any race.
+        const code = read(fileOf(mutant));
+        // A mutant names a case with a matched control: else its run would meet
+        // no control, a configuration error said before any race.
         if (!Object.hasOwn(mutantCases, mutant.case) || !Object.hasOwn(orderingCases, mutant.case))
         {
             errors.push(`ordering mutants: ${mutant.name}: its case "${mutant.case}" is not a`
-                + ' journal case with a matched control');
+                + ' case with a matched control');
             return code;
         }
         try
         {
-            return cutJournal(code, mutant);
+            return cutSource(code, mutant);
         }
         catch (e){
             errors.push(e instanceof Error ? e.message : String(e));
@@ -292,13 +346,23 @@ export const orderingCases = {
         const lending = createLendingMemory({ memory: arena.memory,
             at: arena.take(lendingBytes({ slots: 64, stash: 1 << 14 }), 64), slots: 64,
             stash: 1 << 14 });
-        const memory = { lending, ring: createRingMemory(1 << 12), from: arena.take(4096, 64),
+        const memory = { lending, ring: createRingMemory({ capacity: 1 << 12 }),
+            from: arena.take(4096, 64),
             ids: { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 } };
         const lends = await race('lending', memory, ms, 1, 1);
         const said = [`lending: ${lends.torn} torn of ${lends.read} lends read,`
             + ` ${lends.written} lent`];
         return { said, fail: lends.read === 0 ? 'the borrower read no lend'
             : lends.torn > 0 ? `${lends.torn} lends handed on torn` : undefined };
+    },
+    async [WIDE](ms){
+        const wide = await race('wide', wideMemory(), ms);
+        const said = [`wide table: ${wide.torn} torn of ${wide.read} reads, ${wide.written}`
+            + ' remaps'];
+        return { said, torn: wide.torn, read: wide.read,
+            fail: wide.read === 0 ? 'the readers read no place'
+                : wide.torn > 0 ? `${wide.torn} places half of one mapping and half of another`
+                    : undefined };
     },
     async ['this machine tears unbracketed copies, so the journal\'s 0 above'
         + ' shows its bracket holding'](ms){

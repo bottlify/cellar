@@ -4,9 +4,9 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { alignDown, alignUp, bytesOf, zero } from './bytes.js';
+import { alignDown, alignUp, bytesOf, reaches, viewReaching, zero } from './bytes.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { PAGE_BYTES, openPages, pageArena } from './pages.js';
 import { identity } from './identity.fixture.js';
@@ -121,6 +121,53 @@ test('positions past 2 GiB: aligned as numbers, a range there zeroed and no othe
     // Reserved, not touched: what the test made resident, said with the test.
     const grew = (process.memoryUsage().rss - rss) / 2 ** 20;
     assert.ok(grew < 64, `${grew.toFixed(1)} MiB resident for 4 GiB reserved`);
+});
+
+test('viewReaching: the caller\'s view where it reaches, the memory not read; made again only where'
+    + ' it falls short, of its type; a place past the memory refused; a stale buffer asked again',
+()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+    let reads = 0;
+    let seen = memory.buffer;
+    // As V8 leaves a thread after another grew the memory: its old buffer until
+    // it grows it itself. Every read of the buffer counted.
+    const stale = new Proxy(memory, { get(target, key){
+        if (key === 'buffer')
+        {
+            reads++;
+            return seen;
+        }
+        if (key === 'grow')
+        {
+            return (/** @type {number} */ pages)=>{
+                const was = target.grow(pages);
+                seen = target.buffer;
+                return was;
+            };
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const words = new Int32Array(memory.buffer);
+    reads = 0;
+    assert.equal(viewReaching(words, stale, 65536), words, 'the same view');
+    assert.equal(reads, 0, 'the memory not read where the view reaches');
+    memory.grow(1);
+    const grown = viewReaching(words, stale, 2 * 65536);
+    assert.ok(grown instanceof Int32Array && grown.byteLength === 2 * 65536,
+        'made again as far as the memory truly is, of its type');
+    assert.equal(viewReaching(grown, stale, 2 * 65536), grown);
+    assert.throws(()=>viewReaching(grown, stale, 3 * 65536), RangeError);
+    assert.equal(reaches(stale, 2 * 65536), true);
+    // A memory of one thread: a view the grow detached is made again, and the
+    // memory is never grown by the rule.
+    const own = new WebAssembly.Memory({ initial: 1, maximum: 4 });
+    const old = new Uint8Array(own.buffer);
+    own.grow(1);
+    const fresh = viewReaching(old, own, 100);
+    assert.equal(fresh.byteLength, 2 * 65536);
+    assert.equal(own.buffer.byteLength, 2 * 65536);
+    assert.equal(viewReaching(fresh, own, 2 * 65536), fresh, 'not detached by the rule');
 });
 
 test('a zeroing makes nothing: a small one, of a buffer or a view, and a page taken again from'

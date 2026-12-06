@@ -43,10 +43,12 @@
  */
 
 import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js';
-import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED, deltaOf,
-    isUnmapped, mapFrame, markSeams } from './frame-table.js';
+import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
+    entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
-import { bufferReaching, reaches, zero } from './bytes.js';
+import { memoryKind } from './memory64.js';
+import { lockOwned } from './identity.js';
+import { reaches, viewReaching, zero } from './bytes.js';
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
 const FREE = 0;
@@ -81,7 +83,11 @@ const PIN_SHIFT = 7;
 
 /*
  * The header's words, the frames in each state and the pins kept as they
- * change, the counters (`COUNTERS`); then each frame's words, then each page's.
+ * change, the counters (`COUNTERS`), the state pages' directory; then each
+ * page's words. Each frame's words lie in a state page of the account, one a
+ * chunk of `CHUNK_FRAMES` frames, taken as the chunk's first frame is mapped and
+ * kept until the space ends, so an opening reads its place once: the state is as
+ * large as the chunks used, not the space.
  */
 const H_COUNT = 0;
 const H_LOCK = 1;
@@ -97,50 +103,79 @@ const H_PINS = 7;
 const H_OFFERED = 8;
 /** Of them, those room can be made from now: resident and not pinned. */
 const H_TAKEABLE = 9;
+/**
+ * This space's word on the account (`Pages.joinSpace`), one more than its place,
+ * where the pages its frames hold are counted: the one record of them, against
+ * its share.
+ */
+const H_SPACE = 10;
+/** The pages this space added to the account's demand and has not taken off. */
+const H_WANT = 11;
+/** The most pages this space's frames may hold (`openFrames`'s `most`); 0 for no ceiling. */
+const H_MOST = 12;
 /** The frames in each state, `K_AT + state`. */
-const K_AT = 10;
+const K_AT = 13;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
     'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked', 'recovered',
     'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
-    'sourced', 'filled', 'fillFailed',
+    'sourced', 'filled', 'fillFailed', 'gaveForDemand', 'wantedOfOthers', 'ceilingRefused',
+    'overCommit',
 ]);
 const C_AT = K_AT + 7;
-const HEAD_WORDS = C_AT + COUNTERS.length;
+/** The directory: for each chunk the page its frames' words lie in, 0 for none. */
+const D_AT = C_AT + COUNTERS.length;
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>C_AT + COUNTERS.indexOf(name);
 
 const F_STATE = 0;
 const F_GEN = 1;
-const F_STAMP = 2;
-const F_PAGE = 3;
+const F_PAGE = 2;
 /**
  * The quiet ticket an eviction waits on (`EVICTING`); the id of the opening that
- * writes or reads the frame (`WRITING`, `RESTORING`), for `gone`.
+ * writes or reads the frame (`WRITING`, `RESTORING`), for `gone` - a frame's own
+ * word, so a frame made busy names its owner in that step, page or not.
  */
-const F_TICKET = 4;
-const FRAME_WORDS = 5;
+const F_TICKET = 3;
+const FRAME_WORDS = 4;
+/** The frames whose words one page holds: 4096, 256 MiB of the space. */
+const CHUNK_FRAMES = PAGE_BYTES / 4 / FRAME_WORDS;
+/** A frame's chunk is its number shifted by this: a count's bits, not a position's. */
+const CHUNK_SHIFT = Math.log2(CHUNK_FRAMES);
+/** The chunks of a space of `count` frames. @param {number} count */
+const chunksOf = count=>Math.ceil(count / CHUNK_FRAMES);
 
-/** The frame a page holds, plus one; 0 for none. */
+/**
+ * The frame a page holds, plus one; 0 for none; -(chunk + 1) for a state page,
+ * the words of chunk `chunk`'s frames.
+ */
 const P_OWNER = 0;
 /**
  * The ticket its giving back waits on; 0 for none; the giver's id, negative, while
  * it gives it.
  */
 const P_GIVE = 1;
-const PAGE_WORDS = 2;
+/**
+ * The pass its frame was trimmed at: a page's, as a stamp means something only
+ * while the frame is trimmed, resident on it.
+ */
+const P_STAMP = 2;
+const PAGE_WORDS = 3;
 
 /** How long a thread waits for another's write or read of a frame before it says so. */
 const BUSY_WAIT_MS = 30_000;
 
 /**
- * The bytes the state of `count` frames over an account of `pageCount` pages
- * (`Pages.count`) takes, beside their table.
+ * The bytes the head of the state of `count` frames over an account of
+ * `pageCount` pages (`Pages.count`) takes, beside their table: the counts, the
+ * directory and the pages' words. The frames' own words lie in pages the frames
+ * take from the account as they are used (16 bytes a frame, a page a chunk of
+ * 4096 frames).
  *
  * @param {number} count @param {number} pageCount
  */
-export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS
+export const framesBytes = (count, pageCount)=>(D_AT + chunksOf(count)
     + pageCount * PAGE_WORDS) * 4;
 
 /**
@@ -186,9 +221,11 @@ export const framesBytes = (count, pageCount)=>(HEAD_WORDS + count * FRAME_WORDS
 /**
  * Refuses, before anything is written, frames whose parts would write over
  * each other: the pages' account or quiet's words not of this memory, or the
- * frames' state `[at, at + bytes)` over the table, the pages' account, quiet's
- * words or the pages handed out. A host's mistake here would otherwise
- * corrupt another part's bytes in silence; checked once, at open.
+ * frames' state `[at, at + bytes)` over the table, the pages' account or
+ * quiet's words. The state and the table may lie in pages the account handed
+ * out - each process of a run keeps its own there - checked once the state can
+ * be read (`underFrames`). A host's mistake here would otherwise corrupt
+ * another part's bytes in silence; checked once, at open.
  *
  * @param {WebAssembly.Memory} memory @param {ArrayBufferView} table
  * @param {number} at @param {number} bytes @param {import('./pages.js').Pages} pages
@@ -210,10 +247,9 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
         throw new RangeError('frames: quiet\'s words are not in the memory');
     }
     /** @type {[string, number, number][]} */
-    const parts = [['the pages\' account', pages.at, pagesAccountBytes(pages.count)],
+    const parts = [['the pages\' account', pages.at, pagesAccountBytes(pages.count, pages.spaces)],
         ['quiet\'s words', quiet.at, quiet.bytes],
-        ['the table', table.byteOffset, table.byteLength],
-        ['the pages', pages.first * PAGE_BYTES, pages.count * PAGE_BYTES]];
+        ['the table', table.byteOffset, table.byteLength]];
     for (const [name, from, length] of parts)
     {
         if (at < from + length && from < at + bytes)
@@ -243,29 +279,95 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
  * @param {PageFile | null} [options.pageFile]  this thread's way to the page file; none:
  *     nothing is put out or read back from here (refused, counted)
  * @param {string} [options.prefix]  the page file's names for this space's frames
+ * @param {number} [options.most]  the most pages this space's frames may hold, its
+ *     host's ceiling for a process it keeps small; none by default (the share alone)
  * @param {boolean} [options.debug]  views revoked at `release`, so a use after it throws
  */
 export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quiet,
-    pageFile = null, prefix = 'frames/', debug = false })
+    pageFile = null, prefix = 'frames/', debug = false, most = Infinity })
 {
     sharedOnly(memory.buffer, 'frames');
     const count = table.length;
     const ram = pages.count;
-    if (!(count > 0 && count <= 0x10000 && Number.isInteger(at) && at >= 0 && at % 4 === 0
+    if (!(count > 0 && count <= FRAMES_MOST && Number.isInteger(at) && at >= 0 && at % 4 === 0
         && reaches(memory, at + framesBytes(count, ram))
         && Number.isInteger(base) && base % FRAME_BYTES === 0 && base >= 0
         && Number.isInteger(nullFrame) && nullFrame >= 0 && nullFrame % FRAME_BYTES === 0))
     {
-        throw new RangeError(`frames: ${count} frames, their state at ${at}, base ${base},`
-            + ` the null frame at ${nullFrame}`);
+        throw new RangeError(`frames: ${count} frames (${FRAMES_MOST} at most: 64 GiB), their`
+            + ` state at ${at}, base ${base}, the null frame at ${nullFrame}`);
+    }
+    // The entry's width follows the memory: 8 bytes where a page lies past 4 GiB.
+    const entryBytes = entryBytesFor({ address: memoryKind(memory),
+        pagesEnd: (pages.first + ram) * PAGE_BYTES - base });
+    if (table.BYTES_PER_ELEMENT !== entryBytes)
+    {
+        throw new RangeError(`frames: a table of ${table.BYTES_PER_ELEMENT}-byte entries over`
+            + ` pages reaching ${(pages.first + ram) * PAGE_BYTES - base} bytes, which take`
+            + ` ${entryBytes}-byte ones (entryBytesFor)`);
     }
     apart(memory, table, at, framesBytes(count, ram), pages, quiet);
     const words = new Int32Array(memory.buffer, at, framesBytes(count, ram) / 4);
+    const chunks = chunksOf(count);
+    const DIR = D_AT;
+    const PAGES_AT = D_AT + chunks - pages.first * PAGE_WORDS;
+    /**
+     * The account's pages the frames' state and table lie in: each taken and
+     * placed (the account's PLACED word, not a frame's page), recorded by no
+     * frame of this space - so the clock, a room made, a repair and a discard,
+     * which walk only the pages a frame records, never touch one - or refused,
+     * the page named. Given back only at the space's end (`close({ end })`).
+     */
+    const underFrames = /** @type {number[]} */ ([]);
+    for (const [name, from, length] of /** @type {[string, number, number][]} */ ([
+        ['the frames\' state', at, framesBytes(count, ram)],
+        ['the frame table', table.buffer === memory.buffer || table.buffer === words.buffer
+            ? table.byteOffset : -1, table.byteLength]]))
+    {
+        const first = from < 0 ? 0 : Math.max(pages.first, Math.floor(from / PAGE_BYTES));
+        const end = from < 0 ? 0
+            : Math.min(pages.first + ram, Math.ceil((from + length) / PAGE_BYTES));
+        for (let page = first; page < end; page++)
+        {
+            if (!(pages.taken(page) && pages.takerOf(page) === 0))
+            {
+                throw new RangeError(`frames: page ${page} under ${name} is not taken and placed`);
+            }
+            if (Atomics.load(words, PAGES_AT + page * PAGE_WORDS + P_OWNER) !== 0
+                || Atomics.load(words, PAGES_AT + page * PAGE_WORDS + P_GIVE) !== 0)
+            {
+                throw new RangeError(`frames: page ${page} under ${name} is a frame's of this`
+                    + ' space');
+            }
+            if (!underFrames.includes(page))
+            {
+                underFrames.push(page);
+            }
+        }
+    }
+    if (!(most === Infinity || (Number.isInteger(most) && most > 0)))
+    {
+        throw new RangeError(`frames: a ceiling of ${most} pages`);
+    }
     const said = Atomics.compareExchange(words, H_COUNT, 0, count);
+    if (said === 0)
+    {
+        // The space made now: a word of its own on the account, its share counted.
+        Atomics.store(words, H_MOST, most === Infinity ? 0 : most);
+        Atomics.store(words, H_SPACE, pages.joinSpace() + 1);
+    }
     if (said !== 0 && said !== count)
     {
         throw new RangeError(`frames: the state at ${at} is of ${said} frames, not ${count}`);
     }
+    // Its word on the account, one more than its place: a second opening made as the
+    // first stores it waits the few stores it takes.
+    let spaceWord = Atomics.load(words, H_SPACE);
+    while (spaceWord === 0)
+    {
+        spaceWord = Atomics.load(words, H_SPACE);
+    }
+    const space = spaceWord - 1;
     // A table of another memory: the state's count read through the table's
     // buffer is not the count just said. (One of the same layout holding the
     // same count there passes: a check, not a proof.)
@@ -274,7 +376,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     {
         throw new RangeError('frames: the table is no view of the memory as it is now');
     }
-    const PAGES_AT = HEAD_WORDS + count * FRAME_WORDS - pages.first * PAGE_WORDS;
     const canWait = mayWait();
     /**
      * This opening's id, its pages' opening's (`Pages.id`): what its lock holds, its
@@ -285,19 +386,73 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     // The thread's identity, the pages': every lock taken and every fault
     // checks its fence first (`identity.js`).
     const identity = pages.identity;
-    const check = identity.check;
-    /** @param {number} frame @param {number} word */
-    const fw = (frame, word)=>HEAD_WORDS + frame * FRAME_WORDS + word;
+    let closed = false;
+    /** Its fence, then whether this opening was closed: every call's first. */
+    const check = ()=>{
+        identity.check();
+        if (closed)
+        {
+            throw new Error('frames: this opening is closed');
+        }
+    };
     /** @param {number} page @param {number} word */
     const pw = (page, word)=>PAGES_AT + page * PAGE_WORDS + word;
-    /** @param {number} frame */
-    const stateOf = frame=>Atomics.load(words, fw(frame, F_STATE));
-    /** @param {number} frame @param {number} word @param {number} value */
-    const put = (frame, word, value)=>{
-        Atomics.store(words, fw(frame, word), value);
+    /**
+     * The memory's words, as far as the state pages last read need them: a frame's
+     * words, and the head's as `wake` and `waitFor` meet them there.
+     */
+    let all = new Int32Array(memory.buffer);
+    /** The head's word `word` in `all`. */
+    const HEAD = at / 4;
+    /**
+     * Each chunk's state page, 0 where this opening has not seen it yet: read from
+     * the directory once, as a chunk's page stays its own until the space ends
+     * (`close({ end })`), so a hot path reads no directory.
+     */
+    const chunkPage = new Int32Array(chunks);
+    /**
+     * Chunk `chunk`'s state page as the directory names it now, kept, `all` made to
+     * reach all of it; 0, nothing kept, where it has none yet.
+     *
+     * @param {number} chunk
+     */
+    const seeChunk = chunk=>{
+        const page = Atomics.load(words, DIR + chunk);
+        if (page !== 0)
+        {
+            all = viewReaching(all, memory, (page + 1) * PAGE_BYTES);
+            chunkPage[chunk] = page;
+        }
+        return page;
+    };
+    /**
+     * Where word `word` of frame `frame` lies in `all`; -1 where its chunk has no
+     * state page: every frame of it is FREE.
+     *
+     * @param {number} frame @param {number} word
+     */
+    const fw = (frame, word)=>{
+        const chunk = frame >>> CHUNK_SHIFT;
+        const page = chunkPage[chunk] || seeChunk(chunk);
+        return page === 0 ? -1
+            : page * (PAGE_BYTES / 4) + (frame & (CHUNK_FRAMES - 1)) * FRAME_WORDS + word;
     };
     /** @param {number} frame @param {number} word */
-    const get = (frame, word)=>Atomics.load(words, fw(frame, word));
+    const get = (frame, word)=>{
+        const index = fw(frame, word);
+        return index < 0 ? 0 : Atomics.load(all, index);
+    };
+    /** @param {number} frame */
+    const stateOf = frame=>get(frame, F_STATE);
+    /** @param {number} frame @param {number} word @param {number} value */
+    const put = (frame, word, value)=>{
+        const index = fw(frame, word);
+        if (index < 0)
+        {
+            throw new Error(`frames: frame ${frame} written with no state page`);
+        }
+        Atomics.store(all, index, value);
+    };
     /** Whether state `state` is of a frame made from its source, not written: clean. @param {number} state */
     const clean = state=>(state & (SOURCE | DIRTY)) === SOURCE;
     /**
@@ -334,8 +489,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @param {number} frame @param {number} state
      */
     const setState = (frame, state)=>{
-        const was = stateOf(frame);
-        put(frame, F_STATE, state);
+        const index = fw(frame, F_STATE);
+        if (index < 0)
+        {
+            throw new Error(`frames: frame ${frame} written with no state page`);
+        }
+        const was = Atomics.exchange(all, index, state);
         Atomics.sub(words, K_AT + (was & KIND), 1);
         Atomics.add(words, K_AT + (state & KIND), 1);
         if ((state ^ was) >= PIN)
@@ -352,7 +511,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         {
             Atomics.add(words, H_TAKEABLE, takeable);
         }
-        wake(words, fw(frame, F_STATE), H_SLEEPS);
+        wake(all, index, HEAD + H_SLEEPS);
+        // Its charge given back as it is no longer backed (taken by `backFrames`).
+        if ((state & KIND) === FREE && (was & KIND) !== FREE)
+        {
+            pages.uncommit(space, 1);
+        }
     };
     /**
      * Frame `frame` of kind `kind` from now on, its pins and its offer's flags kept.
@@ -364,24 +528,33 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     };
     /** Page `page` holds frame `frame` from now on, or none (-1). @param {number} page @param {number} frame */
     const own = (page, frame)=>{
-        Atomics.store(words, pw(page, P_OWNER), frame + 1);
+        const was = Atomics.exchange(words, pw(page, P_OWNER), frame + 1);
+        // A state page (negative) is the space's own and no frame's: not held.
+        const held = (frame >= 0 ? 1 : 0) - (was > 0 ? 1 : 0);
+        if (held !== 0)
+        {
+            pages.hold(space, held);
+        }
     };
     /** @param {number} page */
     const physicalOf = page=>page * FRAME_BYTES - base;
+    /** The memory's bytes, as far as the frames last needed them (`viewReaching`). */
+    let memoryBytes = new Uint8Array(memory.buffer);
+    /** The bytes as far as `end`, the view kept. @param {number} end */
+    const bytesTo = end=>(memoryBytes = viewReaching(memoryBytes, memory, end));
     /** @param {number} page */
-    const bytesOfPage = page=>new Uint8Array(bufferReaching(memory, (page + 1) * FRAME_BYTES),
-        page * FRAME_BYTES, FRAME_BYTES);
+    const bytesOfPage = page=>bytesTo((page + 1) * FRAME_BYTES).subarray(page * FRAME_BYTES,
+        (page + 1) * FRAME_BYTES);
     /** @param {number} frame @param {number} generation */
     const nameOf = (frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;
 
     // Held around a few stores of one frame's words and entries: never over a wait,
-    // the disk or a scan. A spin with no pause: the holder only stores words.
+    // the disk or a scan. A spin with no pause: the holder only stores words. A
+    // holder fenced or gone is repaired on the way as its `gone` would (`goneOf`),
+    // a live one past the bound is `LockHeld` (`lockOwned`).
     const lock = ()=>{
         check();
-        while (Atomics.compareExchange(words, H_LOCK, 0, id) !== 0)
-        {
-            // Spun.
-        }
+        lockOwned(words, H_LOCK, identity, goneOf, 'frames');
     };
     const unlock = ()=>{
         Atomics.store(words, H_LOCK, 0);
@@ -411,7 +584,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @param {number} frame @param {number} trimmed  0 or FRAME_TRIMMED
      */
     const remap = (frame, trimmed)=>{
-        mapTo(frame, get(frame, F_PAGE), (Atomics.load(table, frame) & FRAME_CLOSED) | trimmed);
+        mapTo(frame, get(frame, F_PAGE), (frameBits(table, frame) & FRAME_CLOSED) | trimmed);
     };
     /**
      * A page given back once no thread holds a delta that led to it: its ticket kept
@@ -444,14 +617,22 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     };
 
     /**
-     * Pages for the `length` frames from `first`, one run where it can be: after the
+     * Pages for the `wanted` frames from `first`, one run where it can be: after the
      * page of the frame before it, else any run, else page by page. As many as were
-     * there, with whether each was given before.
+     * there and the space's ceiling lets it hold, with whether each was given before.
      *
-     * @param {number} first @param {number} length
+     * @param {number} first @param {number} wanted
      * @returns {{ page: number, given: boolean }[]}
      */
-    const takeFor = (first, length)=>{
+    const takeFor = (first, wanted)=>{
+        // No more than this space's ceiling lets it hold: the rest is room to make.
+        const ceiling = Atomics.load(words, H_MOST);
+        const length = ceiling === 0 ? wanted
+            : Math.max(0, Math.min(wanted, ceiling - pages.heldBy(space)));
+        if (length === 0)
+        {
+            return [];
+        }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
             ? get(first - 1, F_PAGE) : -1;
         const run = (before >= 0 ? pages.takeAt(before + 1, length) : null)
@@ -491,7 +672,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             return false;
         }
         mapFrame(table, nullFrame, frame, -1,
-            FRAME_OUT | (Atomics.load(table, frame) & FRAME_CLOSED));
+            FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
         if (!write)
         {
             put(frame, F_GEN, get(frame, F_GEN) + 1);
@@ -622,6 +803,47 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         }
     };
 
+    /** Set while this thread answers the demand: what it calls does not answer it again. */
+    let answering = false;
+    /**
+     * The account's demand answered from this space, where any is and its frames
+     * hold more than its share: its own coldest frames evicted through its clock -
+     * the normal path - and what it began taken off the demand. One load where
+     * none is: every slow path of every space reads it first. Never another
+     * space's words; a space whose threads all sleep gives nothing.
+     */
+    const answerDemand = ()=>{
+        if (answering || pages.demand() === 0)
+        {
+            return;
+        }
+        const over = pages.heldBy(space) - pages.share();
+        if (over <= 0)
+        {
+            return;
+        }
+        answering = true;
+        try
+        {
+            const begun = clock(Math.min(pages.demand(), over), 2 * ram, true);
+            if (begun > 0)
+            {
+                pages.met(begun);
+                count1('gaveForDemand', begun);
+                settle();
+                // A space waiting for these pages is woken, not spun; one given once
+                // quiet rings it again from the settle that gives it.
+                pages.ringRoom();
+            }
+        }
+        finally
+        {
+            answering = false;
+        }
+    };
+    /** The room bell's count when this space last answered `later` for want of pages. */
+    let roomSeen = 0;
+
     /**
      * Does the work that waited for quiet and may be done now, whichever thread asked
      * for it: pages given back, and - where this thread has a page file - frames
@@ -629,8 +851,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * it still waits, of every thread's.
      */
     const settle = ()=>{
+        answerDemand();
         if (Atomics.load(words, H_GIVING) > 0)
         {
+            let gave = 0;
             for (let page = pages.first; page < pages.first + ram; page++)
             {
                 const ticket = Atomics.load(words, pw(page, P_GIVE));
@@ -644,9 +868,15 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                         pages.give(page);
                         Atomics.store(words, pw(page, P_GIVE), 0);
                         Atomics.sub(words, H_GIVING, 1);
+                        gave++;
                     }
                     unlock();
                 }
+            }
+            // A space that waits for pages another gives is woken, not spun.
+            if (gave > 0 && pages.demand() > 0)
+            {
+                pages.ringRoom();
             }
         }
         if (pageFile !== null && inState(EVICTING) > 0)
@@ -671,29 +901,32 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * `force`: frames used again as fast as they are trimmed), until `wanted`
      * evictions began. How many began.
      *
-     * @param {number} wanted @param {number} most @param {boolean} [force]
+     * @param {number} wanted @param {number} looks @param {boolean} [force]
      */
-    const clock = (wanted, most, force = false)=>{
+    const clock = (wanted, looks, force = false)=>{
         const pass = Atomics.load(words, H_PASS);
         let begun = 0;
         let looked = 0;
         // A trim looks at all it was given; room, until it is begun.
         const enough = wanted === 0 ? Infinity : wanted;
-        for (; looked < most && begun < enough; looked++)
+        for (; looked < looks && begun < enough; looked++)
         {
             const page = pages.first + Atomics.add(words, H_HAND, 1) % ram;
             const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-            if (frame < 0 || flagless(frame) !== RESIDENT)
+            // Its words found once for the look and the look again under the lock.
+            const its = frame < 0 ? -1 : fw(frame, 0);
+            if (its < 0 || (Atomics.load(all, its + F_STATE) & ~FLAGS) !== RESIDENT)
             {
                 continue;
             }
             lock();
-            if (flagless(frame) === RESIDENT && get(frame, F_PAGE) === page)
+            if ((Atomics.load(all, its + F_STATE) & ~FLAGS) === RESIDENT
+                && Atomics.load(all, its + F_PAGE) === page)
             {
-                if ((Atomics.load(table, frame) & FRAME_TRIMMED) === 0 && !force)
+                if ((frameBits(table, frame) & FRAME_TRIMMED) === 0 && !force)
                 {
                     remap(frame, FRAME_TRIMMED);
-                    put(frame, F_STAMP, pass);
+                    Atomics.store(words, pw(page, P_STAMP), pass);
                     count1('trimmed');
                 }
                 else if (wanted > 0)
@@ -718,7 +951,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     const makeRoom = wanted=>{
         // Evictions begun before, quiet now, are room already: none more for it.
         settle();
-        let free = pages.free();
+        // Room is the account's pages free, as far as this space's ceiling.
+        const roomNow = ()=>{
+            const ceiling = Atomics.load(words, H_MOST);
+            return ceiling === 0 ? pages.free()
+                : Math.min(pages.free(), ceiling - pages.heldBy(space));
+        };
+        let free = roomNow();
         let begun = 0;
         // The frames offered first, their contents let go of with nothing written: as
         // many as can be taken looked for, and no further.
@@ -738,7 +977,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             count1('looked', looked);
             settle();
-            free = pages.free();
+            free = roomNow();
         }
         if (free < wanted)
         {
@@ -747,10 +986,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const laps = clock(wanted - free, 2 * ram);
             begun += laps < wanted - free ? laps + clock(wanted - free - laps, ram, true) : laps;
             settle();
-            free = pages.free();
+            free = roomNow();
         }
         if (free >= wanted)
         {
+            // What this space wanted of others, found: off the demand.
+            const want = Atomics.exchange(words, H_WANT, 0);
+            if (want > 0)
+            {
+                pages.met(want);
+            }
             return 'ok';
         }
         // Room made here and taken meanwhile by another thread is room to ask for
@@ -760,6 +1005,31 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             || (pageFile !== null && inState(EVICTING) > 0)
             || inState(WRITING) > 0 || inState(RESTORING) > 0)
         {
+            count1('later');
+            return 'later';
+        }
+        // Its own ceiling is what stops it: no other space gives for a cap its host
+        // chose, so it fails as its own.
+        const ceiling = Atomics.load(words, H_MOST);
+        if (ceiling !== 0 && ceiling - pages.heldBy(space) < wanted)
+        {
+            count1('ceilingRefused');
+            return 'failed';
+        }
+        // None of its own to evict, and pages held by another space's frames: what
+        // the account lacks added to its demand, met at that space's next call. The
+        // bell's count is read before the want is said, so a ring that answers the
+        // want before `waitRoom` is not lost to it.
+        if (pages.heldByOthers(space) > 0)
+        {
+            roomSeen = pages.roomSeen();
+            const need = wanted - Math.max(0, pages.free()) - pages.demand();
+            if (need > 0)
+            {
+                pages.want(need);
+                Atomics.add(words, H_WANT, need);
+                count1('wantedOfOthers', need);
+            }
             count1('later');
             return 'later';
         }
@@ -780,7 +1050,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             count1('later');
             return 'later';
         }
-        if (waitFor(words, fw(frame, F_STATE), state, H_SLEEPS, deadlineOf(BUSY_WAIT_MS))
+        if (waitFor(all, fw(frame, F_STATE), state, HEAD + H_SLEEPS, deadlineOf(BUSY_WAIT_MS))
             === 'timed-out')
         {
             count1('waitTimedOut');
@@ -873,9 +1143,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         const got = takeFor(first, wanted);
         if (got.length < wanted)
         {
-            for (const one of got)
+            for (let i = 0; i < got.length; i++)
             {
-                pages.give(one.page);
+                pages.give(got[i].page);
             }
             // Back where they were, and room made for them.
             locked(()=>generations.forEach((generation, k)=>{
@@ -940,7 +1210,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const stale = get(frame, F_GEN) !== generations[k] || flagless(frame) !== RESTORING;
             if (!stale && read)
             {
-                mapTo(frame, page, Atomics.load(table, frame) & FRAME_CLOSED);
+                mapTo(frame, page, frameBits(table, frame) & FRAME_CLOSED);
                 // A frame its program may write is its own from its first fill: dirty.
                 setState(frame, (stateOf(frame) & ~KIND) | RESIDENT | (dirty ? DIRTY : 0));
                 // A generation of its own: the next eviction's copy is not the one this
@@ -1009,7 +1279,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 for (let frame = first; frame < first + length; frame++)
                 {
-                    if ((Atomics.load(table, frame) & FRAME_TRIMMED) !== 0)
+                    if ((frameBits(table, frame) & FRAME_TRIMMED) !== 0)
                     {
                         remap(frame, 0);
                     }
@@ -1102,15 +1372,22 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     };
 
     /**
+     * The frame virtual `address` lies in: a shift below 4 GiB, as a quotient may be
+     * a double made on the heap, a division past it (an address is a number).
+     *
+     * @param {number} address
+     */
+    const frameOf = address=>(address < 2 ** 32 ? address >>> 16
+        : Math.floor(address / FRAME_BYTES));
+    /**
      * Where the run of pages from virtual `address` ends, `end` at most: the frames
      * after its own whose pages follow one another.
      *
      * @param {number} address @param {number} end
      */
     const runEnd = (address, end)=>{
-        // Shifts, not divisions: a quotient may be a double made on the heap.
-        let reach = ((address >>> 16) + 1) * FRAME_BYTES;
-        while (reach < end && get(reach >>> 16, F_PAGE) === get((reach >>> 16) - 1, F_PAGE) + 1)
+        let reach = (frameOf(address) + 1) * FRAME_BYTES;
+        while (reach < end && get(frameOf(reach), F_PAGE) === get(frameOf(reach) - 1, F_PAGE) + 1)
         {
             reach += FRAME_BYTES;
         }
@@ -1132,7 +1409,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
                 const evicting = frame >= 0 && flagless(frame) === EVICTING
                     ? get(frame, F_TICKET) : 0;
-                for (const ticket of [giving, evicting])
+                // The two tickets a page may wait on, each looked at in turn.
+                for (let n = 0, ticket = giving; n < 2; n++, ticket = evicting)
                 {
                     oldest = ticket === 0 ? oldest : oldest === 0 ? ticket
                         : quiet.older(oldest, ticket);
@@ -1159,6 +1437,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         const taker = pages.takerOf(page);
         return pages.taken(page) && (taker === 0 || taker === dead);
     };
+    /** The frames backed, as the last repair counted them from the words. */
+    let backedAtRepair = 0;
     /**
      * Every frame and page made whole again after opening `dead` died, between any
      * two of its stores: the frames' words and the pages' records are the truth, the
@@ -1176,6 +1456,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const repair = dead=>{
         let changed = 0;
+        backedAtRepair = 0;
         for (let page = pages.first; page < pages.first + ram; page++)
         {
             const giving = Atomics.load(words, pw(page, P_GIVE));
@@ -1210,21 +1491,37 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             own(page, -1);
         };
-        for (let frame = 0; frame < count; frame++)
-        {
+        // Only the chunks with a state page: every frame of another is FREE, never
+        // mapped.
+        const kept = (/** @type {number} */ chunk)=>{
+            const page = Atomics.load(words, DIR + chunk);
+            return page !== 0 && owns(page, -(chunk + 2));
+        };
+        /** Each frame of the chunks with a state page, in order. @param {(frame: number) => void} visit */
+        const everyFrame = visit=>{
+            for (let chunk = 0; chunk < chunks; chunk++)
+            {
+                for (let frame = chunk * CHUNK_FRAMES; kept(chunk)
+                    && frame < Math.min(count, (chunk + 1) * CHUNK_FRAMES); frame++)
+                {
+                    visit(frame);
+                }
+            }
+        };
+        everyFrame(frame=>{
             const state = stateOf(frame);
             const kind = state & KIND;
             const page = get(frame, F_PAGE);
-            const entry = Atomics.load(table, frame);
+            const entry = frameBits(table, frame);
             // Its page still its own: recorded, taken as it was, and not on its way back.
-            const kept = owns(page, frame) && stillOurs(page, dead)
+            const itsOwn = owns(page, frame) && stillOurs(page, dead)
                 && Atomics.load(words, pw(page, P_GIVE)) === 0;
             const deads = (kind === WRITING || kind === RESTORING)
                 && get(frame, F_TICKET) === dead;
             let now = state;
             if (kind === RESIDENT || kind === EVICTING)
             {
-                if (!kept)
+                if (!itsOwn)
                 {
                     // Its unmap or its discard was cut short: finished - unmapped, or
                     // still mapped with its contents gone, as its entry says.
@@ -1232,7 +1529,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     now = (entry & FRAME_OUT) === 0 ? FREE : zeroOf(state);
                 }
                 else if (kind === RESIDENT && ((entry & FRAME_OUT) !== 0
-                    || ((frame * FRAME_BYTES + deltaOf(entry)) >>> 0) !== physicalOf(page)))
+                    || frameAt(table, frame) !== physicalOf(page)))
                 {
                     // An eviction or an unmap cut short before it was one: mapped again.
                     remap(frame, 0);
@@ -1245,7 +1542,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             else if (deads && kind === WRITING)
             {
                 // Its page given (written out) or still its own (not yet).
-                if (kept)
+                if (itsOwn)
                 {
                     remap(frame, 0);
                     now = state - WRITING + RESIDENT;
@@ -1271,45 +1568,58 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 put(frame, F_STATE, now);
                 changed++;
             }
-            const outBits = FRAME_OUT | (Atomics.load(table, frame) & FRAME_CLOSED);
-            if ((now & KIND) === FREE && !isUnmapped(Atomics.load(table, frame), frame, nullFrame))
+            const outBits = FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED);
+            if ((now & KIND) === FREE && !isUnmapped(table, frame, nullFrame))
             {
                 mapFrame(table, nullFrame, frame, -1);
             }
             else if (((now & KIND) === ON_DISK || (now & KIND) === RESTORING
-                || (now & KIND) === ZERO) && (Atomics.load(table, frame) & FRAME_OUT) === 0)
+                || (now & KIND) === ZERO) && (frameBits(table, frame) & FRAME_OUT) === 0)
             {
                 mapFrame(table, nullFrame, frame, -1, outBits);
             }
-            wake(words, fw(frame, F_STATE), H_SLEEPS);
-        }
-        // A page recorded as a frame's that is not that frame's page, or by no frame.
+            wake(all, fw(frame, F_STATE), HEAD + H_SLEEPS);
+        });
+        // A page recorded as a frame's that is not that frame's page, or by no frame;
+        // a state page the directory does not name (its chunk's making cut short).
         for (let page = pages.first; page < pages.first + ram; page++)
         {
             const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-            if (frame >= 0 && get(frame, F_PAGE) !== page)
+            if (frame >= 0 && get(frame, F_PAGE) !== page
+                || frame < -1 && Atomics.load(words, DIR - frame - 2) !== page)
             {
                 letGo(frame, page);
             }
         }
+        // The pages this space holds made again from the words: its word on the account.
+        let mine = 0;
+        for (let page = pages.first; page < pages.first + ram; page++)
+        {
+            mine += Atomics.load(words, pw(page, P_OWNER)) > 0 ? 1 : 0;
+        }
+        pages.holdNow(space, mine);
         // The counts made again from the words.
         const kinds = [0, 0, 0, 0, 0, 0, 0];
         let pinned = 0;
         let pins = 0;
         let offered = 0;
         let takeable = 0;
-        for (let frame = 0; frame < count; frame++)
-        {
+        let walked = 0;
+        everyFrame(frame=>{
             const state = stateOf(frame);
             kinds[state & KIND]++;
             pinned += state >= PIN ? 1 : 0;
             pins += state >>> PIN_SHIFT;
             offered += (state & OFFERED) !== 0 ? 1 : 0;
             takeable += takeableNow(state);
-        }
+            walked++;
+        });
         Atomics.store(words, H_OFFERED, offered);
         Atomics.store(words, H_TAKEABLE, takeable);
-        kinds[FREE] -= count;
+        // Its charge, every frame backed: said to the account by `gone` once the
+        // account's lock, which the dead may hold, is broken.
+        backedAtRepair = walked - kinds[FREE];
+        kinds[FREE] -= walked;
         kinds.forEach((one, kind)=>Atomics.store(words, K_AT + kind, one));
         Atomics.store(words, H_PINNED, pinned);
         Atomics.store(words, H_PINS, pins);
@@ -1319,20 +1629,223 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             giving += Atomics.load(words, pw(page, P_GIVE)) !== 0 ? 1 : 0;
         }
         Atomics.store(words, H_GIVING, giving);
-        markSeams(table, 0, count - 1);
+        // The seams of the chunks walked, and of the frame before each.
+        for (let chunk = 0; chunk < chunks; chunk++)
+        {
+            if (kept(chunk))
+            {
+                markSeams(table, chunk * CHUNK_FRAMES - 1, (chunk + 1) * CHUNK_FRAMES - 1);
+            }
+        }
         return changed;
     };
 
     /**
-     * Whether frame `frame` is one `map` backs: not mapped, or mapped with its
-     * contents let go of (`ZERO`) and no source - the one way a frame comes to a
-     * zeroed page.
+     * Whether frame `frame` is one `map` gives a page: backed with no page and no
+     * source (`ZERO`) - the one way a frame comes to a zeroed page.
      *
      * @param {number} frame
      */
-    const backable = frame=>{
-        const state = stateOf(frame) & ~(OFFERED | LOST);
-        return state === FREE || state === ZERO;
+    const backable = frame=>(stateOf(frame) & ~(OFFERED | LOST)) === ZERO;
+    /**
+     * The frames of `[first, end)` not backed yet backed now, under the lock: the
+     * commit charge taken for all of them at once (`Pages.commit`), then each
+     * mapped with no page, `state` (`ZERO`, a source's `ZERO | SOURCE`), its next
+     * access backing it. `failed` with nothing backed where one is mapped otherwise
+     * (`refused`) or the charge would pass the commit limit (`overCommit`). A
+     * frame on the disk or with no page still counts: the charge is the hot pages
+     * and the page file's together, as a system with a page file keeps it.
+     *
+     * @param {number} first @param {number} end @param {number} state
+     * @returns {FrameAnswer}
+     */
+    const backFrames = (first, end, state)=>{
+        let charge = 0;
+        for (let frame = first; frame < end; frame++)
+        {
+            if (stateOf(frame) !== FREE)
+            {
+                continue;
+            }
+            if (!isUnmapped(table, frame, nullFrame))
+            {
+                count1('refused');
+                return 'failed';
+            }
+            charge++;
+        }
+        if (charge > 0 && !pages.commit(space, charge))
+        {
+            count1('overCommit');
+            return 'failed';
+        }
+        for (let frame = first; frame < end; frame++)
+        {
+            if (stateOf(frame) === FREE)
+            {
+                mapFrame(table, nullFrame, frame, -1, FRAME_OUT);
+                setState(frame, state);
+            }
+        }
+        return 'ok';
+    };
+
+    /**
+     * The state pages of the chunks of frames `[first, end)` there: a page taken
+     * from the account, zeroed and recorded where a chunk has none - its page word,
+     * then the directory (a thread that ends between leaves a page recorded that
+     * the directory does not name, which `repair` gives back), then placed. A
+     * chunk's page stays its own until the space ends, so this takes the lock only
+     * for a chunk never used before. `ok`, or the answer room made for a page came to.
+     *
+     * @param {number} first @param {number} end @returns {FrameAnswer}
+     */
+    const stateFor = (first, end)=>{
+        for (let chunk = first >>> CHUNK_SHIFT; chunk <= (end - 1) >>> CHUNK_SHIFT; chunk++)
+        {
+            if (chunkPage[chunk] !== 0 || seeChunk(chunk) !== 0)
+            {
+                continue;
+            }
+            let got = pages.take();
+            if (got === null)
+            {
+                const room = makeRoom(1);
+                got = room === 'ok' ? pages.take() : null;
+                if (got === null)
+                {
+                    return room === 'ok' ? 'later' : room;
+                }
+            }
+            const page = got.page;
+            zero(bytesTo((page + 1) * PAGE_BYTES), page * PAGE_BYTES, PAGE_BYTES);
+            lock();
+            if (Atomics.load(words, DIR + chunk) === 0)
+            {
+                Atomics.store(words, pw(page, P_OWNER), -(chunk + 1));
+                Atomics.store(words, DIR + chunk, page);
+                pages.placed(page);
+            }
+            else
+            {
+                pages.give(page);
+            }
+            unlock();
+        }
+        return 'ok';
+    };
+
+    /**
+     * Whether frame `frame` is one a `map` gives a page: backable, or, where the map
+     * backs its range still (`backing`), not backed yet.
+     *
+     * @param {number} frame @param {boolean} backing
+     */
+    const toPlace = (frame, backing)=>backable(frame) || backing && stateOf(frame) === FREE;
+    /**
+     * `map`'s work over frames `[first, end)`, their state pages there: run by run,
+     * the pages taken first, then under one lock placed - the first run's lock
+     * backing the whole range first (`backFrames`), so a map of frames not backed
+     * yet takes the frames' lock once. Where the range can not be backed the pages
+     * taken for it go back.
+     *
+     * @param {number} first @param {number} end @returns {FrameAnswer}
+     */
+    const mapRange = (first, end)=>{
+        let backing = true;
+        for (let frame = first; frame < end;)
+        {
+            if (!toPlace(frame, backing))
+            {
+                frame++;
+                continue;
+            }
+            let last = frame + 1;
+            while (last < end && toPlace(last, backing))
+            {
+                last++;
+            }
+            const got = takeFor(frame, last - frame);
+            lock();
+            if (backing)
+            {
+                backing = false;
+                const backed = backFrames(first, end, ZERO);
+                if (backed !== 'ok')
+                {
+                    unlock();
+                    for (const { page } of got)
+                    {
+                        pages.give(page);
+                    }
+                    return backed;
+                }
+            }
+            for (let k = 0; k < got.length; k++)
+            {
+                const placed = frame + k;
+                const { page, given } = got[k];
+                // Another thread mapped it meanwhile: the page is not needed.
+                if (!backable(placed))
+                {
+                    pages.give(page);
+                    continue;
+                }
+                if (given)
+                {
+                    zero(bytesTo((page + 1) * FRAME_BYTES), page * FRAME_BYTES, FRAME_BYTES);
+                }
+                put(placed, F_PAGE, page);
+                own(page, placed);
+                pages.placed(page);
+                put(placed, F_GEN, get(placed, F_GEN) + 1);
+                mapTo(placed, page, 0);
+                kindTo(placed, RESIDENT);
+                count1('mapped');
+            }
+            unlock();
+            if (got.length < last - frame)
+            {
+                const room = makeRoom(last - frame - got.length);
+                if (room !== 'ok')
+                {
+                    return room;
+                }
+            }
+            frame += got.length;
+        }
+        return 'ok';
+    };
+
+    /**
+     * `gone`'s work for opening `opening`: also run by `lock` for a holder of the
+     * lock fenced or gone. How many frames it recovered.
+     *
+     * @param {number} opening
+     */
+    const goneOf = opening=>{
+        // Fenced first: from its next call on it changes nothing; inside one,
+        // it is waited for a bounded time while it holds the lock.
+        identity.identities.fence(opening);
+        identity.identities.left(()=>Atomics.load(words, H_LOCK) === opening);
+        // Died holding the lock: a section of its was cut short somewhere. Died
+        // anywhere, a step of its may be: the repair is the same.
+        if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+        {
+            count1('locksBroken');
+        }
+        const recovered = locked(()=>repair(opening));
+        // Whose a pin is, nothing says: what is left pinned is the host's to let go
+        // of, as it keeps the loans its threads made, and shown here.
+        Atomics.store(words, C('pinsAtGone'), Atomics.load(words, H_PINS));
+        // The frames' records first, then the account: a page the frames record (or
+        // give back once quiet) is theirs, its taker cleared; the rest go back.
+        pages.gone(opening, page=>Atomics.load(words, pw(page, P_OWNER)) !== 0
+            || Atomics.load(words, pw(page, P_GIVE)) !== 0);
+        // The commit charge last, under the account's lock its repair freed.
+        pages.commitNow(space, backedAtRepair);
+        count1('recovered', recovered);
+        return recovered;
     };
 
     const frames = {
@@ -1347,62 +1860,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          */
         map(from, length){
             rangeOf(from, length);
-            const end = rangeFirst + rangeCount;
-            for (let frame = rangeFirst; frame < end;)
-            {
-                if (!backable(frame))
-                {
-                    frame++;
-                    continue;
-                }
-                if (flagless(frame) === FREE
-                    && !isUnmapped(Atomics.load(table, frame), frame, nullFrame))
-                {
-                    count1('refused');
-                    return 'failed';
-                }
-                let last = frame + 1;
-                while (last < end && backable(last))
-                {
-                    last++;
-                }
-                const got = takeFor(frame, last - frame);
-                lock();
-                for (let k = 0; k < got.length; k++)
-                {
-                    const placed = frame + k;
-                    const { page, given } = got[k];
-                    // Another thread mapped it meanwhile: the page is not needed.
-                    if (!backable(placed))
-                    {
-                        pages.give(page);
-                        continue;
-                    }
-                    if (given)
-                    {
-                        zero(bufferReaching(memory, (page + 1) * FRAME_BYTES), page * FRAME_BYTES,
-                            FRAME_BYTES);
-                    }
-                    put(placed, F_PAGE, page);
-                    own(page, placed);
-                    pages.placed(page);
-                    put(placed, F_GEN, get(placed, F_GEN) + 1);
-                    mapTo(placed, page, 0);
-                    kindTo(placed, RESIDENT);
-                    count1('mapped');
-                }
-                unlock();
-                if (got.length < last - frame)
-                {
-                    const room = makeRoom(last - frame - got.length);
-                    if (room !== 'ok')
-                    {
-                        return room;
-                    }
-                }
-                frame += got.length;
-            }
-            return 'ok';
+            const first = rangeFirst;
+            const end = first + rangeCount;
+            const made = stateFor(first, end);
+            return made === 'ok' ? mapRange(first, end) : made;
         },
 
         /**
@@ -1413,15 +1874,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * threads: where every frame of the range is not mapped, the call maps it;
          * where every one is backed by a source already (by another opening), it
          * only gives this opening its source there, which is how every opening but
-         * the first is given it. False, nothing changed and counted (`refused`),
-         * where the range is neither. This opening forgets the source at its own
-         * `unmap` of the range or a later `source` over it; an opening that keeps a
+         * the first is given it. `failed`, nothing changed and counted (`refused`),
+         * where the range is neither; `later` or `failed` where no page could be had
+         * for the range's state, as `map` answers. This opening forgets the source at
+         * its own `unmap` of the range or a later `source` over it; an opening that keeps a
          * range's source after another unmapped it fills from it until its host
          * gives it the new one, so the host gives every opening the range's source
          * before any of them maps it again. A frame no source was given for on the
          * thread that touches it is a fill that failed (`fillFailed`).
          *
          * @param {number} from @param {number} length @param {FrameSource} source
+         * @returns {FrameAnswer}
          */
         source(from, length, source){
             rangeOf(from, length);
@@ -1429,29 +1892,36 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             const end = first + rangeCount;
             let fresh = true;
             let backed = true;
+            const made = stateFor(first, end);
+            if (made !== 'ok')
+            {
+                return made;
+            }
             lock();
+            // The range looked at and backed under one lock.
             for (let frame = first; frame < end; frame++)
             {
                 const state = stateOf(frame);
                 fresh &&= state === FREE
-                    && isUnmapped(Atomics.load(table, frame), frame, nullFrame);
+                    && isUnmapped(table, frame, nullFrame);
                 backed &&= (state & SOURCE) !== 0;
             }
-            for (let frame = fresh ? first : end; frame < end; frame++)
-            {
-                mapFrame(table, nullFrame, frame, -1, FRAME_OUT);
-                setState(frame, ZERO | SOURCE);
-            }
+            /** @type {FrameAnswer} */
+            const answer = fresh ? backFrames(first, end, ZERO | SOURCE) : 'ok';
             unlock();
+            if (answer !== 'ok')
+            {
+                return answer;
+            }
             if (!fresh && !backed)
             {
                 count1('refused');
-                return false;
+                return 'failed';
             }
-            count1('sourced', fresh ? rangeCount : 0);
+            count1('sourced', fresh ? end - first : 0);
             forget(first, end);
             sources.push({ first, end, source });
-            return true;
+            return 'ok';
         },
 
         /**
@@ -1535,6 +2005,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 throw new RangeError(`frames: no frame ${frame}`);
             }
             check();
+            // One load: another space's want of pages is answered here first.
+            if (pages.demand() !== 0)
+            {
+                answerDemand();
+            }
             const state = stateOf(frame);
             const kind = state & KIND;
             if (kind === FREE)
@@ -1556,7 +2031,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             lock();
             const now = stateOf(frame) & KIND;
-            const entry = Atomics.load(table, frame);
+            const entry = frameBits(table, frame);
             /** @type {FrameAnswer} */
             let answer = 'ok';
             if (now === EVICTING)
@@ -1652,9 +2127,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             for (let address = from; address < from + length;)
             {
                 const end = runEnd(address, from + length);
-                const where = get(address >>> 16, F_PAGE) * FRAME_BYTES + (address & 0xffff);
-                const piece = new Uint8Array(bufferReaching(memory, where + end - address), where,
-                    end - address);
+                const where = get(frameOf(address), F_PAGE) * FRAME_BYTES + (address & 0xffff);
+                const piece = bytesTo(where + end - address).subarray(where, where + end - address);
                 // A range in one run, the common case, answered as an array of one made
                 // whole: no array grown for it.
                 if (pieces === null)
@@ -1679,7 +2153,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          *
          * @param {number} address
          */
-        where: address=>get(address >>> 16, F_PAGE) * FRAME_BYTES + (address & 0xffff),
+        where: address=>get(frameOf(address), F_PAGE) * FRAME_BYTES + (address & 0xffff),
         /**
          * Where the run of pages from `address` ends, `end` at most: the frames
          * after its own whose pages follow one another. For a pinned range.
@@ -1730,6 +2204,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             let started = 0;
             for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
             {
+                // A chunk with no state page has no frame in use: passed whole.
+                if (fw(frame, F_STATE) < 0)
+                {
+                    frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
+                    continue;
+                }
                 started += evictOne(frame, write, dropped) ? 1 : 0;
             }
             settle();
@@ -1835,12 +2315,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
                 if (frame < 0 || flagless(frame) !== RESIDENT
-                    || (Atomics.load(table, frame) & FRAME_TRIMMED) === 0
-                    || get(frame, F_STAMP) - pass >= 0)
+                    || (frameBits(table, frame) & FRAME_TRIMMED) === 0
+                    || Atomics.load(words, pw(page, P_STAMP)) - pass >= 0)
                 {
                     continue;
                 }
-                const stamp = get(frame, F_STAMP);
+                const stamp = Atomics.load(words, pw(page, P_STAMP));
                 let k = stamps.length;
                 while (k > 0 && stamps[k - 1] - stamp > 0)
                 {
@@ -1856,9 +2336,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             count1('looked', ram);
             let begun = 0;
-            for (const frame of chosen)
+            for (let i = 0; i < chosen.length; i++)
             {
-                begun += evictOne(frame) ? 1 : 0;
+                begun += evictOne(chosen[i]) ? 1 : 0;
             }
             settle();
             return begun;
@@ -1868,6 +2348,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 
         /** This opening's id: what the host keeps for `gone`, and the lock says (`lockedBy`). */
         id,
+
+        /**
+         * The width of the table's entries, 4 or 8 bytes, chosen by the memory: what a
+         * translator reads to choose the reader it emits (docs/frames.md, the table).
+         */
+        entryBytes,
 
         /**
          * What opening `opening` (another thread's `id`) held, given back once its
@@ -1887,26 +2373,73 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 throw new RangeError(`frames: opening ${opening} is not another's`);
             }
-            // Fenced first: from its next call on it changes nothing; inside one,
-            // it is waited for a bounded time while it holds the lock.
-            identity.identities.fence(opening);
-            identity.identities.left(()=>Atomics.load(words, H_LOCK) === opening);
-            // Died holding the lock: a section of its was cut short somewhere. Died
-            // anywhere, a step of its may be: the repair is the same.
-            if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+            return goneOf(opening);
+        },
+
+        /**
+         * This opening ends of its own: its repair taken off its identity's table.
+         * What it mapped and the pages under it are the space's, as they were;
+         * pins are the host's to let go of, as at `gone` (`pinsAtGone`). Its
+         * pages' opening is the caller's to close after it. Calls after it throw.
+         * With `end`, the space ends with it - the host has closed or said gone
+         * every other opening of it: every frame let go of with nothing written
+         * (its page given back, its copy in the page file dropped), the gives
+         * that wait for quiet waited out, and last the account's pages the
+         * frames' state and table lie in given back. Never refuses.
+         *
+         * @param {{ end?: boolean }} [options]
+         */
+        /**
+         * Waits, `timeoutMs` at most, for the pages this space was answered `later`
+         * for while others' frames held them: until a space gives pages for the
+         * demand (a bell, not a spin), serving meanwhile. Then the call that was
+         * answered `later` is made again.
+         *
+         * @param {number} timeoutMs
+         */
+        waitRoom(timeoutMs){
+            check();
+            pages.waitRoom(roomSeen, timeoutMs);
+        },
+
+        close({ end = false } = {}){
+            check();
+            if (end)
             {
-                count1('locksBroken');
+                // Every frame let go of with nothing written, its page given back and
+                // its copy in the page file dropped; the gives that wait for quiet
+                // waited out, serving meanwhile; then the pages under the state and
+                // the table, after which nothing here is read again.
+                frames.discard(0, count * FRAME_BYTES);
+                while (settle() > 0)
+                {
+                    waitFor(words, H_GIVING, Atomics.load(words, H_GIVING), H_SLEEPS,
+                        deadlineOf(5));
+                }
+                // Its want and its count off the account: the space ends.
+                pages.met(Atomics.exchange(words, H_WANT, 0));
+                pages.endSpace(space);
+                unrepair();
+                closed = true;
+                // The state pages, every frame's words, and those under the head and
+                // the table.
+                for (let chunk = 0; chunk < chunks; chunk++)
+                {
+                    const page = Atomics.exchange(words, DIR + chunk, 0);
+                    if (page !== 0)
+                    {
+                        Atomics.store(words, pw(page, P_OWNER), 0);
+                        pages.give(page);
+                    }
+                }
+                for (const page of underFrames)
+                {
+                    pages.give(page);
+                }
+                return;
             }
-            const recovered = locked(()=>repair(opening));
-            // Whose a pin is, nothing says: what is left pinned is the host's to let go
-            // of, as it keeps the loans its threads made, and shown here.
-            Atomics.store(words, C('pinsAtGone'), Atomics.load(words, H_PINS));
-            // The frames' records first, then the account: a page the frames record (or
-            // give back once quiet) is theirs, its taker cleared; the rest go back.
-            pages.gone(opening, page=>Atomics.load(words, pw(page, P_OWNER)) !== 0
-                || Atomics.load(words, pw(page, P_GIVE)) !== 0);
-            count1('recovered', recovered);
-            return recovered;
+            unrepair();
+            closed = true;
         },
 
         /**
@@ -1925,6 +2458,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * clock and `evictCold` looked at, and the counts since the first open.
          */
         figures(){
+            let statePages = 0;
+            for (let chunk = 0; chunk < chunks; chunk++)
+            {
+                statePages += Atomics.load(words, DIR + chunk) !== 0 ? 1 : 0;
+            }
             const figures = /** @type {Record<(typeof COUNTERS)[number], number>} */ (
                 Object.fromEntries(COUNTERS.map(name=>[name, Atomics.load(words, C(name))])));
             return { ...figures, resident: inState(RESIDENT), evicting: inState(EVICTING),
@@ -1934,12 +2472,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 takeableNow: Atomics.load(words, H_TAKEABLE), pinned: Atomics.load(words, H_PINNED),
                 pinsNow: Atomics.load(words, H_PINS), giving: Atomics.load(words, H_GIVING),
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
-                heldBy: heldBy(), pages: pages.figures() };
+                backed: inState(RESIDENT) + inState(EVICTING) + inState(WRITING) + inState(ON_DISK)
+                    + inState(RESTORING) + inState(ZERO),
+                statePages,
+                heldBy: heldBy(), held: pages.heldBy(space),
+                wanted: Atomics.load(words, H_WANT), most: Atomics.load(words, H_MOST) || Infinity,
+                pages: pages.figures() };
         },
     };
     // Said gone through the thread's table: the frames' repair runs before the
     // account's, as the frames record pages the account would give back.
-    identity.identities.onGone(id, opening=>{
+    const unrepair = identity.identities.onGone(id, opening=>{
         if (opening !== id)
         {
             frames.gone(opening);

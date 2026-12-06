@@ -9,7 +9,7 @@ A bounded SPSC ring with one writer and one reader. Each record is contiguous; a
 ```js
 // page.js
 import { createDoorbell, createRingMemory, openRing } from '@bottlify/cellar';
-const memory = createRingMemory(1 << 16, createDoorbell());
+const memory = createRingMemory({ capacity: 1 << 16, bell: createDoorbell() });
 const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
 worker.postMessage({ memory });
 const ring = openRing(memory);
@@ -48,7 +48,7 @@ The example illustrates the protocol, not a logging benchmark. Close the ring wh
 
 ```js
 // recorder.worker.js - ring and commands already supplied by the application
-const words = new DataView(ring.bytes.buffer);
+const words = new DataView(ring.bytes.buffer, ring.bytes.byteOffset, ring.bytes.byteLength);
 const at = ring.reserveWaiting(commands.length * 8);
 let end = at;
 for (const command of commands)
@@ -60,13 +60,16 @@ for (const command of commands)
 ring.commit(end - at);
 ```
 
-The batch must fit the ring's maximum record size. `reserve(length)` returns an offset or -1 if there is no room. `reserveWaiting` and `reserveWaitingAsync` wait for room; handle timeout before writing if a deadline is supplied. `room()` is the count the reader moves as it frees room, and `roomAsync(seen)` settles once it moved past `seen` (or the ring closed), reserving nothing: a writer on an event loop with records waiting reads `room()` before it tries to write, then waits on it. A writer that waits on one doorbell for everything it is told gives the ring that doorbell as its third argument, `createRingMemory(capacity, bell, roomBell)`: each room freed rings it too, so the writer waits on one word, not on its bell and the room at once. A [Link](link.md) wires its two rings so; a ring made without one costs a release nothing more. Only one reservation is active per writer. `commit(length)` may publish fewer bytes than reserved; `abandon()` cancels the reservation. Do not access reserved space after committing or abandoning it. `write()` performs the same operation with an intermediate copy.
+A ring placed in the run's memory ([Memory](memory.md)) is handed to another thread by its place alone - a number a link call carries: `openRing(ringMemoryAt(memory, at))` reads its capacity and kind from its control words, and refuses a place where no ring lies. Only a ring with its own doorbell is opened so; one given another thread's doorbell is handed whole.
+
+The batch must fit the ring's maximum record size. `reserve(length)` returns an offset or -1 if there is no room. `reserveWaiting` and `reserveWaitingAsync` wait for room; handle timeout before writing if a deadline is supplied. `room()` is the count the reader moves as it frees room, and `roomAsync(seen)` settles once it moved past `seen` (or the ring closed), reserving nothing: a writer on an event loop with records waiting reads `room()` before it tries to write, then waits on it. A writer that waits on one doorbell for everything it is told gives the ring that doorbell as its `roomBell`, `createRingMemory({ capacity, bell, roomBell })`: each room freed rings it too, so the writer waits on one word, not on its bell and the room at once. A [Link](link.md) wires its two rings so; a ring made without one costs a release nothing more. Only one reservation is active per writer. `commit(length)` may publish fewer bytes than reserved; `abandon()` cancels the reservation. Do not access reserved space after committing or abandoning it. `write()` performs the same operation with an intermediate copy.
 
 ## Reading and backpressure
 
 - `write(record)` returns false when full. `writeWaiting` blocks; `writeWaitingAsync` is suitable for the page.
 - `peek()` returns the next record's view, or null. `release()` returns that record's space. The view is valid only until release.
 - `drain(take, most)` reads up to `most` records. Do not invoke `drain`, `peek` or `release` on this ring inside `take`. An illegal release can consume the current record and cause the outer drain to throw rather than free the next one.
+- `drainAt(take, most)` is the same with no view made: `take(bytes, at, length)` is handed the ring's bytes and where the record lies in them, valid until it returns; `drain` is it with a view made for `take`. A reader that reads a record's words in place and makes nothing of it (a link) drains this way.
 - If a bounded drain leaves records (`held()` is nonzero), continue draining before waiting on the doorbell. A previously published record may not ring again.
 - Inputs must be byte views or arrays of integers 0-255; invalid inputs and invalid ring memory layouts are refused.
 - An AudioWorklet reads a ring from its `process()` with `drain` or `peek` and `release`, which never wait: its thread renders in real time and must not block, and its scope has no timers for an asynchronous wait. Cellar loads there; it takes nothing from its host as it loads.
@@ -79,7 +82,7 @@ Read the doorbell generation **before** looking for work, and read the closed fl
 
 ## Bytes: a stream with no records
 
-`createRingMemory(capacity, bell, roomBell, 'bytes')` makes a ring of bytes, opened with `openByteRing(memory)` on both sides (`openRing` refuses it, as `openByteRing` refuses a ring of records). It is the same ring - the same counts, close, doorbell, room bell, `wantRoom` and waits for room - with no records: what an audio thread reads PCM from, or any parser of a stream.
+`createRingMemory({ capacity, bell, roomBell, mode: 'bytes' })` makes a ring of bytes, opened with `openByteRing(memory)` on both sides (`openRing` refuses it, as `openByteRing` refuses a ring of records). It is the same ring - the same counts, close, doorbell, room bell, `wantRoom` and waits for room - with no records: what an audio thread reads PCM from, or any parser of a stream.
 
 ```js
 // writer: a worker producing 10 ms of 48 kHz stereo float at a time

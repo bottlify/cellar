@@ -30,7 +30,7 @@ worker.onmessage = ({ data })=>{
 
 ## API
 
-`createTableMemory({ rows, columns, counting })` makes the memory: `{ buffer, rows, columns }` (and `counting`, the columns that only grow), a `SharedArrayBuffer` and a copy of the names; post it as it is. `openTable(memory)` opens it on any thread; memory not made as a table of that shape (its layout word, rows, columns and slots are in its header) is refused with a `RangeError`.
+`createTableMemory({ rows, columns, counting, slots, memory, at })` makes the memory: `{ buffer, at, rows, columns, slots, counting }` (`counting` the columns that only grow), a `SharedArrayBuffer` of its own or the range at `memory`, `at` (`tableBytes`), and a copy of the names; post it as it is. `openTable(memory)` opens it on any thread; memory not made as a table of that shape (its layout word, rows, columns and slots are in its header) is refused with a `RangeError`.
 
 - Writing: `set(row, column, value)` and `add(row, column, amount)`. `use(count)` publishes how many rows carry something. `advance()` takes the next row of a ring and returns its index; until the ring is full it also counts the row as in use. The ring keeps its place and whether it lapped in words of their own, not in `written()`, so they hold however long it runs: `written()` wraps at 32 bits, the place and the rows in use do not. `use` and `advance` are for two kinds of table (one written by row, one a ring); `advance` after `use` goes on from where the last `advance` left off.
 - Reading: `get(row, column)`, `used()`, `written()` (rows ever taken by `advance`, an unsigned 32-bit count that wraps; a diagnostic, not the ring's place), `row(index)` as an object by column name, `all()` the rows in use, oldest first once a ring has lapped.

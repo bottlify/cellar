@@ -13,7 +13,8 @@
  * times wake the other side only when it sleeps, and lose no wake.
  */
 
-import { afterEach, test } from 'node:test';
+import { afterEach } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { handlersOf, reference, treeOf } from './link-gate.fixture.js';
@@ -103,8 +104,19 @@ test('trees of calls between a blocking thread and one serving on its event loop
 });
 
 /**
+ * How long a round of a hand-over may wait for its answer: past it, its wake
+ * was lost - a round is answered in microseconds, or in tens of milliseconds
+ * on a machine whose load keeps a side off its core (168 ms the longest seen
+ * at a load of 10 on four cores). The test's own time is no bound: a run of
+ * 6000 rounds that each wait for a core takes seconds there.
+ */
+const ROUND_MS = 10_000;
+
+/**
  * Hands `rounds` word calls to a worker and takes their answers, each side
- * looking `…Ms` before it sleeps.
+ * looking `…Ms` before it sleeps. A round not answered in `ROUND_MS` fails
+ * with both bells' words, where the worker is and this side's counts: a wake
+ * rung and not seen, or never rung.
  *
  * @param {number} rounds @param {number} mineMs @param {number} theirsMs
  */
@@ -112,14 +124,27 @@ async function handTurns(rounds, mineMs, theirsMs){
     const { a, b } = createLinkMemory({ capacity: 4096, words: 1 });
     const link = openLink(a, {}, { spinMs: mineMs });
     left.add(link);
-    const other = worker({ role: 'words', end: b, rounds, spinMs: theirsMs });
+    const progress = new Int32Array(new SharedArrayBuffer(8));
+    const other = worker({ role: 'words', end: b, rounds, spinMs: theirsMs, progress });
     const theirs = resultOf(other);
     const began = performance.now();
+    /** A bell's count and its sleepers. @param {import('./bell.js').DoorbellMemory} bell */
+    const words = bell=>[...new Int32Array(bell.buffer, bell.index * 4, 2)];
     for (let round = 0; round < rounds; round++)
     {
         link.request[0] = round;
         link.sendWords();
-        link.waitWords();
+        try
+        {
+            link.waitWords(ROUND_MS);
+        }
+        catch (e){
+            throw new Error(`round ${round} not answered in ${ROUND_MS} ms: ${e}; this side's`
+                + ` bell ${words(a.in.bell)}, the worker's ${words(b.in.bell)} (count,`
+                + ` sleepers); the worker at round ${progress[0]}, in its wait`
+                + ` ${progress[1] === 1}; this side ${JSON.stringify(link.figures())}`,
+            { cause: e });
+        }
         assert.equal(link.answer[0], round + 1, `round ${round}`);
     }
     const counts = await theirs;
@@ -155,7 +180,7 @@ function assertLooksFirst(run, mineMs, theirsMs){
 }
 
 test('a word call answered while the other side looks wakes nothing, and one'
-    + ' it sleeps through wakes it', { timeout: 5_000 }, async()=>{
+    + ' it sleeps through wakes it', async()=>{
     // Both always asleep by the other's turn: every turn wakes the other, or
     // the hand-over would stop for good.
     const asleep = await handTurns(2000, 0, 0);

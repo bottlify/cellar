@@ -11,7 +11,7 @@
  * its fence went through, and every primitive is whole after.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { identitiesBytes, openIdentities } from './identity.js';
@@ -128,7 +128,8 @@ test('a worker said gone while it maps, writes and unmaps frames: refused from t
         // The host's opening, with the bound a live host keeps.
         const s = openSpace(memory, frames, ram, null, { boundMs: 1000 });
         closeTable(s.table);
-        const host = { ...s, taken: ()=>ram - s.pages.free() };
+        const host = { ...s,
+            taken: ()=>s.pages.count - s.pages.free() - s.space.figures().statePages };
         const words = new Int32Array(new SharedArrayBuffer(12));
         const worker = new Worker(WORKER, { workerData: { role: 'frames', memory, frames, ram,
             words } });

@@ -16,7 +16,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { handlersOf, treeOf } from './link-gate.fixture.js';
 import { openLink } from './link.js';
 
-const { role, end, seed, wordsFromB, spinMs, rounds } = workerData;
+const { role, end, seed, wordsFromB, spinMs, rounds, progress } = workerData;
 
 if (role === 'words')
 {
@@ -25,6 +25,9 @@ if (role === 'words')
     let slept = 0;
     for (let round = 0; round < rounds; round++)
     {
+        // Where it is, for a round the other side waits on too long: its round,
+        // and whether it is in its wait.
+        Atomics.store(progress, 0, round);
         let asked = link.takeWords();
         while (asked === null)
         {
@@ -32,7 +35,9 @@ if (role === 'words')
             asked = link.takeWords();
             if (asked === null)
             {
+                Atomics.store(progress, 1, 1);
                 slept += link.bell.wait(seen, Infinity, spinMs) === 'woke' ? 1 : 0;
+                Atomics.store(progress, 1, 0);
             }
         }
         link.reply[0] = asked[0] + 1;

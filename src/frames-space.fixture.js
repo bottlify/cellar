@@ -12,7 +12,8 @@
  * the browser gate runs the frames over OPFS with it (`hosts.cases.fixture.js`).
  */
 
-import { FRAME_BYTES, FRAME_OUT, deltaOf, isUnmapped, mapFrame, placeOf } from './frame-table.js';
+import { FRAME_BYTES, FRAME_OUT, frameAt, frameBits, isUnmapped, mapFrame,
+    placeOf } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
 import { openPages, pagesAccountBytes } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
@@ -22,13 +23,22 @@ export const SLOTS = 8;
 export const NULL_FRAME = FRAME_BYTES;
 export const FIRST_PAGE = 2;
 
+/**
+ * The pages of the account under a space of `frames` frames whose frames hold at
+ * most `ram`: those and a state page for each chunk of 4096 frames, which the
+ * frames take as they map (`framesBytes`).
+ *
+ * @param {number} frames @param {number} ram
+ */
+export const accountOf = (frames, ram)=>ram + Math.ceil(frames / 4096);
+
 /** Where each part lies in the first page, for a space of `frames` and `ram` pages. */
 export const layoutOf = (/** @type {number} */ frames, /** @type {number} */ ram)=>{
-    const identitiesAt = Math.ceil(pagesAccountBytes(ram) / 64) * 64;
+    const identitiesAt = Math.ceil(pagesAccountBytes(accountOf(frames, ram)) / 64) * 64;
     const quietAt = identitiesAt + Math.ceil(identitiesBytes(SLOTS) / 64) * 64;
     const tableAt = quietAt + Math.ceil(quietBytes(SLOTS) / 64) * 64;
     const stateAt = tableAt + frames * 4;
-    if (stateAt + framesBytes(frames, ram) > FRAME_BYTES)
+    if (stateAt + framesBytes(frames, accountOf(frames, ram)) > FRAME_BYTES)
     {
         throw new RangeError('frames fixture: the first page does not hold the space');
     }
@@ -42,14 +52,15 @@ export const layoutOf = (/** @type {number} */ frames, /** @type {number} */ ram
  * @param {number} frames @param {number} ram @param {number} [most]
  */
 export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initial: FIRST_PAGE,
-    maximum: FIRST_PAGE + ram + most, shared: true });
+    maximum: FIRST_PAGE + accountOf(frames, ram) + most, shared: true });
 
 /**
  * The space opened on this thread over `memory`.
  *
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
- * @param {{ debug?: boolean, stop?: { at: string, nth?: number }, boundMs?: number }} [options]
+ * @param {{ debug?: boolean, stop?: { at: string, nth?: number }, boundMs?: number,
+ *     limit?: number }} [options]  `limit`: the account's commit limit, in frames
  *     `boundMs`: the repairs' wait (5 ms: a test's openings stop for good); `stop`: the
  *     call (`pages.placed`, `quiet.ticket`, `file.evict`...) at whose `nth` time (1st by
  *     default) the opening stops for good, as a thread terminated at that call's entry
@@ -64,17 +75,23 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
         boundMs: options.boundMs ?? 5 });
     const identity = identities.join();
     const pages = openPages({ memory, at: 0, first: FIRST_PAGE,
-        count: ram, identity });
+        count: accountOf(frames, ram), identity });
+    if (options.limit !== undefined)
+    {
+        pages.setLimit(options.limit);
+    }
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
     const stop = options.stop;
     let calls = 0;
     /**
-     * `object` with each of its functions stopping where `stop` says.
+     * `object` with each of its functions stopping where `stop` says; itself where
+     * nothing stops, so what a call allocates is the opening's, not this wrapper's
+     * arguments (an engine that does not elide them, Node 26, counted them).
      *
      * @template {object} T @param {T} object @param {string} name @returns {T}
      */
-    const stopping = (object, name)=>/** @type {T} */ (Object.fromEntries(
+    const stopping = (object, name)=>(stop === undefined ? object : /** @type {T} */ (Object.fromEntries(
         Object.entries(object).map(([key, value])=>[key, typeof value !== 'function' ? value
             : (/** @type {unknown[]} */ ...args)=>{
                 if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
@@ -82,7 +99,7 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
                     throw STOPPED;
                 }
                 return value(...args);
-            }])));
+            }]))));
     const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
         pages: stopping(pages, 'pages'), quiet: stopping(quiet, 'quiet'),
         pageFile: pageFile && stopping(pageFile, 'file'), debug: options.debug });
@@ -108,7 +125,7 @@ export function closeTable(table){
  * A byte of the space read as a reader through the table does: straight where the
  * entry has no FRAME_CHECK, through `fault` and again where it has.
  *
- * @param {WebAssembly.Memory} memory @param {Uint32Array} table
+ * @param {WebAssembly.Memory} memory @param {import("./frame-table.js").FrameTable} table
  * @param {import('./frames.js').Frames} space @param {number} address
  * @param {(answer: string) => void} [onAnswer]
  */
@@ -134,7 +151,7 @@ export function readByte(memory, table, space, address, onAnswer = ()=>{}){
 /**
  * A byte of the space written as a writer through the table does.
  *
- * @param {WebAssembly.Memory} memory @param {Uint32Array} table
+ * @param {WebAssembly.Memory} memory @param {import("./frame-table.js").FrameTable} table
  * @param {import('./frames.js').Frames} space @param {number} address @param {number} value
  */
 export function writeByte(memory, table, space, address, value){
@@ -207,12 +224,11 @@ export const problemsOf = s=>{
     const held = new Set();
     for (let frame = 0; frame < s.table.length; frame++)
     {
-        const entry = s.table[frame];
-        if ((entry & FRAME_OUT) !== 0 || isUnmapped(entry, frame, NULL_FRAME))
+        if ((frameBits(s.table, frame) & FRAME_OUT) !== 0 || isUnmapped(s.table, frame, NULL_FRAME))
         {
             continue;
         }
-        const page = ((frame * FRAME_BYTES + deltaOf(entry)) >>> 0) / FRAME_BYTES;
+        const page = frameAt(s.table, frame) / FRAME_BYTES;
         if (held.has(page) || !s.pages.taken(page))
         {
             problems.push(`page ${page} of frame ${frame} held twice, or not taken`);
@@ -226,6 +242,11 @@ export const problemsOf = s=>{
     if (s.taken() !== held.size)
     {
         problems.push(`${s.taken()} pages taken, ${held.size} held by resident frames`);
+    }
+    // The space alone on its account: the commit charge is its frames backed.
+    if (figures.pages.committed !== figures.backed)
+    {
+        problems.push(`${figures.pages.committed} frames charged, ${figures.backed} backed`);
     }
     return problems;
 };
@@ -259,4 +280,51 @@ export const fileSource = (writable = ()=>false)=>{
         writable,
     };
     return { counts, source };
+};
+
+/**
+ * A space of `frames` frames - far past 4 GiB if asked - over `hot` pages of a
+ * plain memory32, `pageFile` its page file: the account, the identities, quiet
+ * and the frames' head in the memory's first page, the null frame in its second,
+ * the table after them, the account's pages (the hot ones and a state page a
+ * chunk of 4096 frames) after that. `open(stop)` is an opening on a thread of its
+ * own; `stop`, the pages' call it stops at for good, as a thread terminated
+ * there.
+ *
+ * @param {{ frames: number, hot: number, pageFile: import('./frames.js').PageFile,
+ *     limit?: number }} options  `limit`: the commit limit, in frames
+ */
+export const farSpaceOf = ({ frames, hot, pageFile, limit = 0 })=>{
+    const account = accountOf(frames, hot);
+    const identitiesAt = Math.ceil(pagesAccountBytes(account) / 64) * 64;
+    const quietAt = identitiesAt + Math.ceil(identitiesBytes(SLOTS) / 64) * 64;
+    const headAt = quietAt + Math.ceil(quietBytes(SLOTS) / 64) * 64;
+    if (headAt + framesBytes(frames, account) > FRAME_BYTES)
+    {
+        throw new RangeError('frames fixture: the first page does not hold the head');
+    }
+    const first = 2 + Math.ceil(frames * 4 / FRAME_BYTES);
+    const memory = new WebAssembly.Memory({ initial: first, maximum: first + account,
+        shared: true });
+    const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
+    const table = new Uint32Array(memory.buffer, 2 * FRAME_BYTES, frames);
+    closeTable(table);
+    /** @param {string} [stop] */
+    const open = stop=>{
+        const identity = identities.join();
+        const pages = openPages({ memory, at: 0, first, count: account, identity });
+        pages.setLimit(limit);
+        const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
+        const stopping = stop === undefined ? pages : { ...pages, [stop]: ()=>{
+            throw STOPPED;
+        } };
+        const space = openFrames({ memory, table, at: headAt, nullFrame: NULL_FRAME,
+            pages: stopping, quiet, pageFile });
+        return { pages, space,
+            /** @param {number} address */
+            read: address=>readByte(memory, table, space, address),
+            /** @param {number} address @param {number} value */
+            write: (address, value)=>writeByte(memory, table, space, address, value) };
+    };
+    return { memory, table, account, open };
 };

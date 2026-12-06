@@ -14,7 +14,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 
 /** What an AudioWorkletGlobalScope does not have, of what node does. */
 const ABSENT = ['TextDecoder', 'TextEncoder', 'setTimeout', 'clearTimeout', 'setInterval',
@@ -29,7 +29,7 @@ const missing = ${JSON.stringify(ABSENT)}.filter(name=>name in globalThis);
 if (missing.length) throw new Error('still here: ' + missing.join(', '));
 const { createDoorbell, createRingMemory, openRing } = await import(${JSON.stringify(entry)});
 await import(${JSON.stringify(advanced)});
-const ring = openRing(createRingMemory(1024, createDoorbell()));
+const ring = openRing(createRingMemory({ capacity: 1024, bell: createDoorbell() }));
 for (const n of [1, 2, 3]) ring.write(Uint8Array.of(n));
 let sum = 0;
 ring.drain(record=>{ sum += record[0]; });

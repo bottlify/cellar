@@ -4,9 +4,9 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { readText, readUnits, textOf, wellFormed, writeText } from './text.js';
+import { readText, readUnits, textOf, writeText } from './text.js';
 
 test('text written as UTF-8 where it goes, shared memory included, and read back where it lies',
     ()=>{
@@ -66,8 +66,13 @@ test('units, one byte each or two, as many as a string is made from at once and 
     assert.equal(readUnits(wide, 1, text.length, true), text, 'a lone surrogate kept as it was');
 });
 
-test('whether text is whole UTF-16', ()=>{
-    assert.equal(wellFormed('a𝄞b'), true);
-    assert.equal(wellFormed('a\uD800'), false);
-    assert.equal(wellFormed('\uDC00a'), false);
+test('written whole, a lone surrogate answers -1; a pair is written', ()=>{
+    const bytes = new Uint8Array(16);
+    assert.equal(writeText(bytes, 0, 'a𝄞b', bytes.length, true), 6);
+    assert.equal(writeText(bytes, 0, 'a\uD800', bytes.length, true), -1);
+    assert.equal(writeText(bytes, 0, '\uDC00a', bytes.length, true), -1);
+    assert.equal(writeText(bytes, 0, 'a\uD800b', bytes.length, true), -1);
+    assert.equal(writeText(bytes, 0, 'a\uD800'), 4, 'U+FFFD where not asked whole');
+    assert.equal(writeText(bytes, 0, 'abcdé', 5, true), -2, 'whole: past the end is said');
+    assert.equal(writeText(bytes, 0, 'abcdé', 5), 4, 'cut where not asked whole');
 });

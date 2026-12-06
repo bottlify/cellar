@@ -42,6 +42,7 @@
  */
 
 import { reaches } from './bytes.js';
+import { newBuffer } from './memory64.js';
 
 /** Records a run holds at most: an id fits in 20 bits. */
 export const MAX_RECORDS = 1 << 20;
@@ -81,8 +82,15 @@ export const H_NAMES_EPOCH = 5;
 export const H_TABLE = 6;
 export const H_TABLE_SLOTS = 7;
 export const H_TABLE_GENERATION = 8;
+/**
+ * Where the readers' entries lie (`entered.js`): the memory's word they begin
+ * at, 0 for none; how many identities' places and how many entries a place.
+ */
+export const H_ENTRIES = 9;
+export const H_ENTRY_PLACES = 10;
+export const H_ENTRY_SLOTS = 11;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430d01;
+export const CACHE_LAYOUT = 0x43430d02;
 /** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
 export const ROOT_RECORDS = HEADER_WORDS;
 /** The root's words, and its bytes. */
@@ -327,7 +335,7 @@ export const readersOf = word=>word & READERS;
 /** @param {number} state @param {number} [readers] */
 export const stateWord = (state, readers = 0)=>((state << 24) | readers) | 0;
 /** A retired record's word with its last reader in it. */
-const RETIRED_LAST = stateWord(RETIRED, 1);
+export const RETIRED_LAST = stateWord(RETIRED, 1);
 
 /**
  * Two 32-bit lanes of FNV-1a over the name's UTF-16 units, each from its own
@@ -390,8 +398,7 @@ export const canShare = ()=>typeof SharedArrayBuffer === 'function';
  *
  * @param {number} bytes @returns {SharedArrayBuffer}
  */
-export const sharedBuffer = bytes=>/** @type {SharedArrayBuffer} */ (canShare()
-    ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes));
+export const sharedBuffer = bytes=>newBuffer(bytes, canShare());
 
 /**
  * Where the index lies: the memory every thread maps and its root's byte

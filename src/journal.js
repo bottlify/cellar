@@ -147,9 +147,9 @@
  * changes.
  */
 
-import { whole } from './bell.js';
-import { alignUp } from './bytes.js';
-import { placeOfId } from './identity.js';
+import { ownWord, whole } from './bell.js';
+import { alignUp, placeIn } from './bytes.js';
+import { newBuffer } from './memory64.js';
 
 /** Control words. */
 const VERSION = 0;
@@ -223,6 +223,13 @@ const IDLE = 0;
 const WRITER_WORDS = 32;
 /** Where writer `writer`'s word lies. @param {number} writer */
 const writerAt = writer=>CONTROL_WORDS + writer * WRITER_WORDS;
+/**
+ * The identity whose place writer `writer` is (`join`ed at its opening), 0 for
+ * none, beside its word.
+ *
+ * @param {number} writer
+ */
+const ownerAt = writer=>writerAt(writer) + 1;
 /** Where the many writers' reader and writer meet the layout's own copy. */
 const COPY_OUT = Symbol('copyOut');
 
@@ -279,13 +286,17 @@ function grown(view, length){
 }
 
 /**
- * Where a journal lies: one buffer, handed over whole.
+ * Where a journal lies: `bytes` at byte `at` of `buffer` - a range of one shared
+ * memory, or a buffer of its own (`at` 0, `bytes` the whole), handed over as it is.
  *
- * @typedef {{ buffer: SharedArrayBuffer | ArrayBuffer }} JournalMemory
+ * @typedef {{ buffer: SharedArrayBuffer | ArrayBuffer, at?: number, bytes?: number }}
+ *     JournalMemory
  */
 
 /**
- * The memory of a new journal.
+ * The memory of a new journal: at byte `at` of `memory` (a range of one shared
+ * memory, `journalBytes` long, as every primitive is placed), or in a buffer
+ * of its own.
  *
  * @param {Object} [options]
  * @param {number} [options.records]  records a reader can still find by sequence
@@ -302,26 +313,74 @@ function grown(view, length){
  * @param {number} [options.first]  the sequence of the first record (0 by default):
  *     a journal that takes over from another goes on counting where it ended
  * @param {boolean} [options.shared]  over shared memory, for readers on other
- *     threads (by default, where there is a `SharedArrayBuffer`)
+ *     threads (by default, where there is a `SharedArrayBuffer`); a journal placed in
+ *     a memory is shared
+ * @param {WebAssembly.Memory | SharedArrayBuffer} [options.memory]  where it is placed
+ * @param {number} [options.at]  its byte there, a multiple of 64
  * @returns {JournalMemory}
  */
 export function createJournalMemory({ records = 4096, bytes, writers = 'one', slotBytes,
-    first = 0, shared = typeof SharedArrayBuffer === 'function' } = {})
+    first = 0, shared = typeof SharedArrayBuffer === 'function', memory, at } = {})
 {
-    if (!Number.isInteger(records) || records < 1 || records > 1 << 24)
-    {
-        throw new RangeError(`journal: ${records} records`);
-    }
     if (!Number.isInteger(first) || first < 0 || first > 0xffffffff)
     {
         throw new RangeError(`journal: a first sequence of ${first}`);
+    }
+    const shape = journalShape({ records, bytes, writers, slotBytes });
+    let buffer;
+    let place = 0;
+    if (memory === undefined && !shared)
+    {
+        buffer = newBuffer(shape.total, false);
+    }
+    else
+    {
+        ({ buffer, at: place } = placeIn('journal', { memory, at },
+            memory === undefined ? shape.total : alignUp(shape.total, 64)));
+    }
+    const words = new Int32Array(buffer, place, shape.total / 4);
+    words[RECORDS] = shape.records;
+    words[BYTES] = shape.room;
+    words[FIRST] = first | 0;
+    if (shape.writers > 0)
+    {
+        words[VERSION] = SLOTS_LAYOUT;
+        words[WRITERS] = shape.writers;
+        // Each slot's stamp says the entry a lap before it finished: the first
+        // writer on it finds the stamp it expects.
+        const stride = (SLOT_HEADER + shape.room) / 4;
+        const table = shape.writers * WRITER_WORDS;
+        for (let slot = 0; slot < shape.records; slot++)
+        {
+            words[CONTROL_WORDS + table + slot * stride] = doneStamp(slot - shape.records);
+        }
+    }
+    else
+    {
+        words[VERSION] = LAYOUT;
+        words[EPOCH] = first | 0;
+        words[PRIOR] = first | 0;
+    }
+    return { buffer, at: place, bytes: shape.total };
+}
+
+/**
+ * A journal's shape: its records (slots, with many writers), the bytes a
+ * record (with many writers) or the records take, its writers (0 for one),
+ * and its bytes in all.
+ *
+ * @param {{ records?: number, bytes?: number, writers?: 'one' | number, slotBytes?: number }}
+ *     options
+ */
+const journalShape = ({ records = 4096, bytes, writers = 'one', slotBytes })=>{
+    if (!Number.isInteger(records) || records < 1 || records > 1 << 24)
+    {
+        throw new RangeError(`journal: ${records} records`);
     }
     if (writers !== 'one' && !(Number.isInteger(writers) && writers >= 1 && writers <= 4096))
     {
         throw new RangeError(`journal: writers ${writers}, not 'one' or 1 to 4096`);
     }
-    /** @param {number} total */
-    const bufferOf = total=>(shared ? new SharedArrayBuffer(total) : new ArrayBuffer(total));
     if (typeof writers === 'number')
     {
         if (bytes !== undefined)
@@ -335,44 +394,39 @@ export function createJournalMemory({ records = 4096, bytes, writers = 'one', sl
         }
         const slots = powerOfTwo(records);
         const room = alignUp(slotBytes, 8);
-        const table = writers * WRITER_WORDS;
-        const buffer = bufferOf(CONTROL_BYTES + table * 4 + slots * (SLOT_HEADER + room));
-        const words = new Int32Array(buffer);
-        words[VERSION] = SLOTS_LAYOUT;
-        words[RECORDS] = slots;
-        words[BYTES] = room;
-        words[FIRST] = first | 0;
-        words[WRITERS] = writers;
-        // Each slot's stamp says the entry a lap before it finished: the first
-        // writer on it finds the stamp it expects.
-        const stride = (SLOT_HEADER + room) / 4;
-        for (let slot = 0; slot < slots; slot++)
-        {
-            words[CONTROL_WORDS + table + slot * stride] = doneStamp(slot - slots);
-        }
-        return { buffer };
+        return { records: slots, room, writers,
+            total: CONTROL_BYTES + writers * WRITER_WORDS * 4 + slots * (SLOT_HEADER + room) };
     }
-    bytes ??= 1 << 20;
-    if (typeof bytes !== 'number' || !(bytes > 0) || bytes > 1 << 30)
+    const size = bytes ?? 1 << 20;
+    if (typeof size !== 'number' || !(size > 0) || size > 1 << 30)
     {
-        throw new RangeError(`journal: ${bytes} bytes; at most 1 GiB`);
+        throw new RangeError(`journal: ${size} bytes; at most 1 GiB`);
     }
     if (slotBytes !== undefined)
     {
         throw new RangeError('journal: slotBytes is for many writers');
     }
-    const size = Math.max(64, powerOfTwo(bytes));
-    const total = CONTROL_BYTES + alignUp(powerOfTwo(records) * 4, 8) + size;
-    const buffer = bufferOf(total);
-    const control = new Int32Array(buffer, 0, CONTROL_WORDS);
-    control[VERSION] = LAYOUT;
-    control[RECORDS] = records;
-    control[BYTES] = size;
-    control[FIRST] = first | 0;
-    control[EPOCH] = first | 0;
-    control[PRIOR] = first | 0;
-    return { buffer };
-}
+    const room = Math.max(64, powerOfTwo(size));
+    return { records, room, writers: 0,
+        total: CONTROL_BYTES + alignUp(powerOfTwo(records) * 4, 8) + room };
+};
+
+/**
+ * The bytes a journal takes where it is placed (`createJournalMemory`'s
+ * `memory` and `at`), its options as `createJournalMemory` takes them.
+ *
+ * @param {{ records?: number, bytes?: number, writers?: 'one' | number, slotBytes?: number }}
+ *     options
+ */
+export const journalBytes = options=>alignUp(journalShape(options).total, 64);
+
+/**
+ * A journal's words, over its range of its buffer.
+ *
+ * @param {JournalMemory} memory
+ */
+const wordsOf = ({ buffer, at = 0, bytes = buffer.byteLength - at })=>new Int32Array(buffer, at,
+    Math.floor(bytes / 4));
 
 /** The fence of an opening with no identity: one writer's journal, read only or of one thread. */
 const noFence = ()=>{};
@@ -392,9 +446,9 @@ class Sides {
     /** @protected */
     draftWords = new Int32Array(0);
     /**
-     * A word of this opening's own that a reader stores to between its copy
-     * and its check; null over memory of one thread, where nothing races and
-     * neither side pairs its accesses.
+     * A word of this thread's own (`ownWord`, one a thread) that a reader stores
+     * to between its copy and its check; null over memory of one thread, where
+     * nothing races and neither side pairs its accesses.
      *
      * @protected @type {Int32Array | null}
      */
@@ -414,13 +468,29 @@ class Sides {
     constructor(buffer, maxRecord, identity){
         this.ownWord = typeof SharedArrayBuffer === 'function'
             && buffer instanceof SharedArrayBuffer
-            ? new Int32Array(new SharedArrayBuffer(4)) : null;
+            ? ownWord() : null;
         /** The longest record. */
         this.maxRecord = maxRecord;
         /** @protected @type {import('./identity.js').Identity | undefined} */
         this.identity = identity;
         /** @protected Throws `Fenced` where the writer's thread was said gone: one load. */
         this.fence = identity?.check ?? noFence;
+        /** @protected The repair this opening gave its identity's table, taken off by `close`. */
+        this.unrepair = ()=>{};
+    }
+
+    /**
+     * This opening ends of its own: its repair taken off its identity's table
+     * (a writer of many's), a record drafted and not committed dropped, and a
+     * commit after it refused. Its memory may go back to its owner once every
+     * opening of it is closed.
+     */
+    close(){
+        this.unrepair();
+        this.#drafted = -1;
+        this.fence = ()=>{
+            throw new Error('journal: this opening is closed');
+        };
     }
 
     /**
@@ -559,8 +629,8 @@ class OneWriter extends Sides {
      * @param {import('./identity.js').Identity} [identity]
      */
     constructor(memory, identity){
-        const { buffer } = memory;
-        const words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+        const words = wordsOf(memory);
+        const buffer = memory.buffer;
         if (words.length < CONTROL_WORDS || words[VERSION] !== LAYOUT)
         {
             throw new Error('journal: the memory is not a journal of this layout');
@@ -790,8 +860,8 @@ class SlotJournal extends Sides {
      * @param {import('./identity.js').Identity} [identity]  a writer's
      */
     constructor(memory, identity){
-        const { buffer } = memory;
-        const words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+        const words = wordsOf(memory);
+        const buffer = memory.buffer;
         if (words.length < CONTROL_WORDS || words[VERSION] !== SLOTS_LAYOUT)
         {
             throw new Error('journal: the memory is not a journal of this layout');
@@ -815,19 +885,68 @@ class SlotJournal extends Sides {
         }
         if (identity !== undefined)
         {
-            if (identity.place > this.writers)
-            {
-                throw new RangeError(`journal: ${this.writers} writers' words, and an identity`
-                    + ` of place ${identity.place}`);
-            }
-            this.#writer = identity.place - 1;
-            identity.identities.onGone(identity.id, id=>{
-                if (placeOfId(id) <= this.writers && placeOfId(id) - 1 !== this.#writer)
+            identity.check();
+            this.#writer = this.#join(identity);
+            this.unrepair = identity.identities.onGone(identity.id, id=>{
+                if (this.#placeOf(id) >= 0)
                 {
                     this.gone(id);
                 }
             });
         }
+    }
+
+    /**
+     * A place in the journal's own table of writers for `identity`'s thread: one
+     * free, or one whose identity was said gone to the end. The table is the
+     * journal's, `writers` long, not a word per place of the identities' table.
+     * Throws where every place is a live writer's.
+     *
+     * @param {import('./identity.js').Identity} identity
+     */
+    #join(identity){
+        const words = this.#words;
+        for (let writer = 0; writer < this.writers; writer++)
+        {
+            const owner = Atomics.load(words, ownerAt(writer));
+            if ((owner === 0 || owner !== identity.id && identity.identities.freed(owner))
+                && Atomics.compareExchange(words, ownerAt(writer), owner, identity.id) === owner)
+            {
+                Atomics.store(words, writerAt(writer), IDLE);
+                return writer;
+            }
+        }
+        throw new RangeError(`journal: all ${this.writers} writers' places are taken`);
+    }
+
+    /**
+     * The place of `id`'s writer in the table, -1 where it has none: walked, as
+     * rare as a thread that ends.
+     *
+     * @param {number} id
+     */
+    #placeOf(id){
+        for (let writer = 0; writer < this.writers; writer++)
+        {
+            if (writer !== this.#writer && Atomics.load(this.#words, ownerAt(writer)) === id)
+            {
+                return writer;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * This writer ends of its own: its place in the table given back, then as
+     * every opening's close (`Sides.close`).
+     */
+    close(){
+        if (this.#writer >= 0)
+        {
+            Atomics.compareExchange(this.#words, ownerAt(this.#writer), this.identity?.id ?? 0, 0);
+            this.#writer = -1;
+        }
+        super.close();
     }
 
     /**
@@ -844,12 +963,12 @@ class SlotJournal extends Sides {
      */
     commit(){
         const length = this.taken();
+        this.fence();
         const writer = this.#writer;
         if (writer < 0)
         {
             misuse('a writer of many commits with an identity');
         }
-        this.fence();
         const words = this.#words;
         const index = Atomics.add(words, CLAIMED, 1);
         if (index + 1 === this.records)
@@ -916,9 +1035,8 @@ class SlotJournal extends Sides {
      * @param {number} id
      */
     gone(id){
-        const writer = placeOfId(id) - 1;
         const identity = this.identity;
-        if (identity === undefined || writer >= this.writers || writer === this.#writer)
+        if (identity === undefined || id === identity.id)
         {
             throw new RangeError(`journal: ${id} is no other writer, or this opening has no`
                 + ' identity');
@@ -926,8 +1044,9 @@ class SlotJournal extends Sides {
         this.fence();
         const words = this.#words;
         identity.identities.fence(id);
-        // A place joined again since is another writer's word: left as it is.
-        if (identity.identities.taken(id))
+        // No place of its own in the table, or one taken by another since: nothing.
+        const writer = this.#placeOf(id);
+        if (writer < 0)
         {
             return false;
         }
@@ -1057,8 +1176,9 @@ class SlotJournal extends Sides {
  * @param {{ identity?: import('./identity.js').Identity }} [options]
  * @returns {Journal}
  */
-export const openJournal = (memory, { identity } = {})=>(new Int32Array(memory.buffer, 0, 1)[0]
-    === SLOTS_LAYOUT ? new SlotJournal(memory, identity) : new OneWriter(memory, identity));
+export const openJournal = (memory, { identity } = {})=>(new Int32Array(memory.buffer,
+    memory.at ?? 0, 1)[0] === SLOTS_LAYOUT ? new SlotJournal(memory, identity)
+    : new OneWriter(memory, identity));
 
 /**
  * One side of a journal: the same names over either layout.

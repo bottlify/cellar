@@ -31,8 +31,8 @@ import os from 'node:os';
 import { dirname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostCases } from '../src/hosts.cases.fixture.js';
-import { RACE_MS, cutJournal, cutJournals, judgeMutant, mutantCases, mutants, orderingCases }
-    from '../src/ordering.cases.fixture.js';
+import { RACE_MS, cutSource, cutSources, fileOf, judgeMutant, mutantCases, mutants,
+    orderingCases } from '../src/ordering.cases.fixture.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Whether Chrome and its helpers are a process group the gate ends whole. */
@@ -152,7 +152,7 @@ registerProcessor('cellar-bytes', class extends AudioWorkletProcessor {
 const BYTES_RUN = `(async()=>{
     const { createDoorbell, createRingMemory } = await import('/src/index.js');
     const total = 96000;
-    const memory = createRingMemory(1 << 17, createDoorbell(), null, 'bytes');
+    const memory = createRingMemory({ capacity: 1 << 17, bell: createDoorbell(), mode: 'bytes' });
     const source = 'import { openByteRing } from "' + location.origin + '/src/index.js";'
         + 'onmessage = ({ data })=>{ const ring = openByteRing(data.memory);'
         + 'const chunk = new Uint8Array(3840); let written = 0;'
@@ -180,7 +180,7 @@ const BYTES_RUN = `(async()=>{
 /** The page's side: the ring written, the worklet loaded and run offline. */
 const WORKLET_RUN = `(async()=>{
     const { createDoorbell, createRingMemory, openRing } = await import('/src/index.js');
-    const memory = createRingMemory(1024, createDoorbell());
+    const memory = createRingMemory({ capacity: 1024, bell: createDoorbell() });
     const ring = openRing(memory);
     for (const n of [1, 2, 3]) ring.write(Uint8Array.of(n));
     const context = new OfflineAudioContext(1, 128 * 64, 48000);
@@ -200,7 +200,7 @@ self.onmessage = async ({ data })=>{
 };`;
 
 const TYPES = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.html': 'text/html' };
-/** `/src/<file>`, or `/mutant/<n>/<file>`: `src/` with the journal of mutant n. */
+/** `/src/<file>`, or `/mutant/<n>/<file>`: `src/` with the file mutant n cuts, cut. */
 const server = createServer((request, response)=>{
     const path = new URL(request.url ?? '/', 'http://here').pathname;
     const mutant = /^\/mutant\/(\d+)\//.exec(path);
@@ -226,8 +226,8 @@ const server = createServer((request, response)=>{
     else if ((mutant || path.startsWith('/src/')) && !file.startsWith('..') && existsSync(join(root, 'src', file)))
     {
         body = readFileSync(join(root, 'src', file), 'utf8');
-        body = mutant && file === 'journal.js' ? cutJournal(body, mutants[Number(mutant[1])])
-            : body;
+        body = mutant && file === fileOf(mutants[Number(mutant[1])])
+            ? cutSource(body, mutants[Number(mutant[1])]) : body;
     }
     response.writeHead(body === undefined ? 404 : 200, {
         'content-type': path === '/' ? TYPES['.html'] : TYPES['.js'],
@@ -347,7 +347,7 @@ try
     console.log('ordering mutants:');
     // Every mutant proved to cut what it names before any races, here as well
     // where the control does not tear.
-    const { errors: cutWrong } = cutJournals(readFileSync(join(root, 'src', 'journal.js'), 'utf8'));
+    const { errors: cutWrong } = cutSources(file=>readFileSync(join(root, 'src', file), 'utf8'));
     for (const wrong of cutWrong)
     {
         console.log(`  ${wrong}: ERROR`);
@@ -357,19 +357,27 @@ try
     {
         console.log('  not raced: a mutant does not apply');
     }
-    else if (control.notMeasured !== undefined)
-    {
-        console.log('  not measured - this machine does not tear unbracketed copies here');
-    }
     else
     {
+        // Off a machine that moves plain accesses, only the cases that tear by
+        // interleaving alone (the wide table's) are raced.
+        const reorders = control.notMeasured === undefined;
+        if (!reorders)
+        {
+            console.log('  the cases that need reordering not measured - this machine does not'
+                + ' tear unbracketed copies here');
+        }
         // Each case's matched control first: its mutants are judged only where
         // it tears here (`judgeMutant`).
         /** @type {Record<string, any>} */
         const controls = {};
         let measured = 0;
-        for (const [name, { ms }] of Object.entries(mutantCases))
+        for (const [name, { ms, reordering }] of Object.entries(mutantCases))
         {
+            if (reordering && !reorders)
+            {
+                continue;
+            }
             controls[name] = await gate({ ...ordering, cases: 'mutantControls', name, arg: ms },
                 false);
             const wrong = controls[name].fail ?? (controls[name].torn === undefined
@@ -380,7 +388,7 @@ try
         }
         for (const [n, mutant] of mutants.entries())
         {
-            if (controls[mutant.case].fail !== undefined)
+            if (controls[mutant.case] === undefined || controls[mutant.case].fail !== undefined)
             {
                 continue;
             }
@@ -394,7 +402,7 @@ try
         }
         // A machine said to move plain accesses that measures no case's
         // mutants is a gate failing to see what it is for.
-        if (mustMeasure && measured === 0)
+        if (mustMeasure && (!reorders || measured === 0))
         {
             console.log('  no case measured on a machine expected to reorder');
             failures++;

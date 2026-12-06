@@ -10,7 +10,7 @@
  * into another place.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createRingMemory, openByteRing, openRing } from './ring.js';
 import { createJournalMemory, openJournal } from './journal.js';
@@ -21,9 +21,9 @@ import { identity } from './identity.fixture.js';
 const BAD = [0.5, -1, NaN, Infinity, '1'];
 
 test('a fraction, a negative, NaN or a string as a position or a length is a RangeError', async()=>{
-    const bytes = openByteRing(createRingMemory(64, undefined, null, 'bytes'));
+    const bytes = openByteRing(createRingMemory({ capacity: 64, mode: 'bytes' }));
     bytes.write(new Uint8Array(8));
-    const records = openRing(createRingMemory(256));
+    const records = openRing(createRingMemory({ capacity: 256 }));
     const journal = openJournal(createJournalMemory({ records: 4, bytes: 64 }));
     journal.draft(4);
     journal.commit();
@@ -75,7 +75,7 @@ test('a fraction, a negative, NaN or a string as a position or a length is a Ran
 });
 
 test('a byte ring\'s free bytes leave out what is reserved and not committed', ()=>{
-    const ring = openByteRing(createRingMemory(64, undefined, null, 'bytes'));
+    const ring = openByteRing(createRingMemory({ capacity: 64, mode: 'bytes' }));
     assert.equal(ring.free(), 64);
     ring.reserve(10);
     assert.equal(ring.free(), 54, 'reserved: not free');

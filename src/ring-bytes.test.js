@@ -10,7 +10,7 @@
  * thread reading PCM does, and any parser of a stream.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
@@ -19,7 +19,7 @@ import { createDoorbell } from './bell.js';
 
 /** A byte ring and its memory. @param {number} [capacity] */
 const ringOf = (capacity = 64)=>{
-    const memory = createRingMemory(capacity, createDoorbell(), null, 'bytes');
+    const memory = createRingMemory({ capacity, bell: createDoorbell(), mode: 'bytes' });
     return { memory, writer: openByteRing(memory), reader: openByteRing(memory) };
 };
 
@@ -132,7 +132,7 @@ test('elements of any width go in and out in their own type, across the end, in 
 
 test('the counts wrap at 2^32', ()=>{
     const { memory, writer, reader } = ringOf(64);
-    const control = new Int32Array(memory.control);
+    const control = /** @type {Int32Array} */ (memory.control);
     // Both counts 20 bytes short of 2^32.
     control[0] = -20;
     control[2] = -20;
@@ -160,7 +160,8 @@ test('closed: the reader still reads what was written before; the writer is refu
 test('a writer waiting for room is woken by a consume, through its room bell as records are',
     async()=>{
         const roomBell = createDoorbell();
-        const memory = createRingMemory(64, createDoorbell(), roomBell, 'bytes');
+        const memory = createRingMemory({ capacity: 64, bell: createDoorbell(), roomBell,
+            mode: 'bytes' });
         const reader = openByteRing(memory);
         const writer = openByteRing(memory);
         writer.write(new Uint8Array(60));

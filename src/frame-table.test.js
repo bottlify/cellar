@@ -10,10 +10,10 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
-import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
-    FRAME_TRIMMED, deltaOf, isUnmapped, readPlace,
-    mapFrame, markFrameClosed, markSeams, placeOf } from './frame-table.js';
+import { test } from './test.fixture.js';
+import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
+    FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta,
+    isUnmapped, readPlace, mapFrame, markFrameClosed, markSeams, placeOf } from './frame-table.js';
 
 const NULL = 15 * FRAME_BYTES;
 
@@ -65,9 +65,9 @@ test('paged out and trimmed come with FRAME_CHECK, and the frame before gets a s
         assert.equal(placeOf(table, FRAME_BYTES), -1);
     }
     mapFrame(table, NULL, 1, -1, FRAME_OUT);
-    assert.equal(isUnmapped(table[1], 1, NULL), false, 'paged out is not unmapped');
+    assert.equal(isUnmapped(table, 1, NULL), false, 'paged out is not unmapped');
     mapFrame(table, NULL, 1, -1);
-    assert.equal(isUnmapped(table[1], 1, NULL), true);
+    assert.equal(isUnmapped(table, 1, NULL), true);
     assert.throws(()=>mapFrame(table, NULL, 1, -1, FRAME_SEAM), /bits/);
     assert.throws(()=>mapFrame(table, NULL, 1, 100), /frame 1/);
 });
@@ -145,3 +145,124 @@ test('the reader\'s contract over every state a frame is left in: a place, fault
         mapFrame(table, NULL, 1, -1);
         assert.equal(readPlace(table, NULL, address, open), 'real', 'unmapped');
     });
+
+const G4 = 2 ** 32;
+
+/** A table of 8-byte entries of `count` frames, every one unmapped. @param {number} count */
+const wideOf = count=>{
+    const table = new BigInt64Array(new SharedArrayBuffer(count * 8));
+    for (let frame = 0; frame < count; frame++)
+    {
+        mapFrame(table, NULL, frame, -1);
+    }
+    return table;
+};
+
+test('an entry is 4 bytes where every place lies below 4 GiB, 8 where one may lie past it', ()=>{
+    assert.deepEqual([G4 - FRAME_BYTES, G4, G4 + 1, 16 * G4].map(pagesEnd=>entryBytesFor(
+        { address: 'i64', pagesEnd })), [4, 4, 8, 8]);
+    assert.equal(entryBytesFor({ address: 'i32', pagesEnd: G4 }), 4);
+});
+
+test('8-byte entries: a frame mapped past 4 GiB, below its address and above it, read as the'
+    + ' fast path reads it and by readPlace; seams and bits in the low half', ()=>{
+    const table = wideOf(8);
+    const far = 5 * G4 + 3 * FRAME_BYTES;
+    mapFrame(table, NULL, 2, far);
+    mapFrame(table, NULL, 3, far + FRAME_BYTES);
+    mapFrame(table, NULL, 5, 4 * FRAME_BYTES);
+    assert.equal(placeOf(table, 2 * FRAME_BYTES + 9), far + 9);
+    assert.equal(placeOf(table, 3 * FRAME_BYTES + 9), far + FRAME_BYTES + 9);
+    assert.equal(placeOf(table, 5 * FRAME_BYTES + 9), 4 * FRAME_BYTES + 9);
+    assert.equal(frameDelta(table, 5), -FRAME_BYTES, 'a delta below the address: signed');
+    // The fast path as generated code makes it: the entry whole, its low two bits, an add.
+    const entry = table[2];
+    assert.equal(Number(entry & 3n), 0, 'frame 3 follows frame 2: no bit');
+    assert.equal(BigInt(2 * FRAME_BYTES + 9) + (entry & ~3n), BigInt(far + 9));
+    assert.equal(Number(table[3] & 3n), FRAME_SEAM, 'frame 4 not mapped: a seam');
+    assert.equal(frameBits(table, 1) & 3, FRAME_CHECK | FRAME_SEAM);
+    assert.equal(isUnmapped(table, 1, NULL), true);
+    assert.equal(isUnmapped(table, 2, NULL), false);
+    mapFrame(table, NULL, 2, -1, FRAME_OUT);
+    assert.equal(readPlace(table, NULL, 2 * FRAME_BYTES, ()=>true), 'fault');
+    assert.equal(isUnmapped(table, 2, NULL), false, 'paged out is not unmapped');
+    mapFrame(table, NULL, 2, far, FRAME_CLOSED);
+    assert.equal(readPlace(table, NULL, 2 * FRAME_BYTES + 1, ()=>true), far + 1);
+    assert.equal(readPlace(table, NULL, 2 * FRAME_BYTES + 1, ()=>false), 'real');
+    markFrameClosed(table, NULL, 2, false);
+    assert.equal(placeOf(table, 2 * FRAME_BYTES + 1), far + 1, 'opened: the fast path again');
+    assert.equal(frameAt(table, 2), far);
+});
+
+test('a space past 4 GiB: frames up to 2^20, addresses numbers past 2^32, at either width', ()=>{
+    const last = FRAMES_MOST - 1;
+    const far = last * FRAME_BYTES;
+    for (const table of [new Uint32Array(new SharedArrayBuffer(FRAMES_MOST * 4)),
+        new BigInt64Array(new SharedArrayBuffer(FRAMES_MOST * 8))])
+    {
+        const width = table.BYTES_PER_ELEMENT;
+        mapFrame(table, NULL, last, 7 * FRAME_BYTES);
+        mapFrame(table, NULL, 0x10003, 8 * FRAME_BYTES);
+        assert.equal(placeOf(table, far + 5), 7 * FRAME_BYTES + 5, `${width}: the last frame`);
+        assert.equal(placeOf(table, 0x10003 * FRAME_BYTES + 5), 8 * FRAME_BYTES + 5,
+            `${width}: a frame just past 4 GiB`);
+        assert.equal(frameAt(table, last), 7 * FRAME_BYTES);
+        assert.equal(frameBits(table, last) & FRAME_SEAM, FRAME_SEAM, 'the space\'s last');
+        if (width === 4)
+        {
+            // The fast path as generated code makes it: the address's low 32 bits plus
+            // the entry mod 2^32.
+            assert.equal((0x10003 * FRAME_BYTES % G4 + deltaOf(Number(table[0x10003]))) % G4,
+                8 * FRAME_BYTES);
+        }
+    }
+});
+
+test('an 8-byte entry whose high half changes gets FRAME_CHECK on its low half before the high'
+    + ' half is stored, and its low half last', ()=>{
+    const table = wideOf(4);
+    mapFrame(table, NULL, 1, 2 * FRAME_BYTES);
+    const halves = new Int32Array(table.buffer);
+    /** @type {string[]} */
+    const seen = [];
+    const { store, or } = Atomics;
+    /** What each store to frame 1's halves left the entry saying. */
+    const note = ()=>{
+        seen.push(`${halves[2] & FRAME_CHECK ? 'check' : 'fast'} ${halves[3]}`);
+    };
+    try
+    {
+        /** Whether a store is to frame 1's halves. @param {any} view @param {number} at */
+        const ours = (view, at)=>view.buffer === table.buffer && view.BYTES_PER_ELEMENT === 4
+            && (at === 2 || at === 3);
+        /** @type {any} */ (Atomics).store = (/** @type {any} */ view, /** @type {any} */ at,
+            /** @type {any} */ value)=>
+        {
+            const done = store(view, at, value);
+            if (ours(view, at))
+            {
+                note();
+            }
+            return done;
+        };
+        /** @type {any} */ (Atomics).or = (/** @type {any} */ view, /** @type {any} */ at,
+            /** @type {any} */ value)=>
+        {
+            const done = or(view, at, value);
+            if (ours(view, at))
+            {
+                note();
+            }
+            return done;
+        };
+        mapFrame(table, NULL, 1, 6 * G4);
+    }
+    finally
+    {
+        Object.assign(Atomics, { store, or });
+    }
+    // Every state between: whole (the old, the new) or saying take the slow path.
+    // The delta, 6 * 2^32 less the frame's address, has 5 in its high half.
+    assert.deepEqual(seen, ['check 0', 'check 5', 'fast 5']);
+    assert.equal(placeOf(table, FRAME_BYTES + 2), 6 * G4 + 2);
+});

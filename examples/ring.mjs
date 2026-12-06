@@ -155,7 +155,7 @@ else
 
     // The ring.
     {
-        const memory = createRingMemory(1 << 16, createDoorbell());
+        const memory = createRingMemory({ capacity: 1 << 16, bell: createDoorbell() });
         const back = createDoorbell();
         const worker = new Worker(new URL(import.meta.url),
             { workerData: { arm: 'ring', ring: memory, back } });

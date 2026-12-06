@@ -5,11 +5,15 @@
  */
 
 /**
- * A lending's own costs, one thread, no wait: a lend, its begin and done
- * (borrowed in place) and a claim that finds it done; a claim that overlaps
- * nothing, with 0, 1 and 64 lends out (what it walks); and a claim's stash
- * path, a range of 64 KiB and 1 MiB copied into the stash. Prints ns a
- * call, the median and range over the runs, as JSON.
+ * A lending's cycle as bottlify's core measures its own (one thread, no wait),
+ * so the two compare: N = 200 000 cycles after one warm-up pass of each mode,
+ * each lending 64 KiB at (i & 31) * 64 KiB over 4 MiB - one lend out at a time,
+ * 32 addresses round robin, the stash never full.
+ * - in place: lend, borrow reading byte 0, then a claim of the range once it
+ *   is done (core's old lending: 106-108 ns a cycle);
+ * - stash: lend, a claim before it is read (a stash copy of 64 KiB), then the
+ *   borrow (core's old lending: about 2410 ns).
+ * Prints ns a cycle, the median and range over the runs, as JSON.
  *
  *   node scripts/bench-lending.mjs [--runs N]
  */
@@ -21,58 +25,71 @@ import { createLendingMemory, lendingBytes, openBorrower, openLender } from '../
 const args = process.argv.slice(2);
 const runsAt = args.indexOf('--runs');
 const runs = runsAt >= 0 ? Number(args[runsAt + 1]) : 3;
+const N = 200_000;
+const PIECE = 1 << 16;
 
 const arena = createArena({ bytes: 1 << 20, most: 1 << 26 });
-const stash = 1 << 22;
+const stash = 1 << 20;
 const lending = createLendingMemory({ memory: arena.memory,
-    at: arena.take(lendingBytes({ slots: 256, stash }), 64), slots: 256, stash });
-const from = arena.take(1 << 21, 64);
+    at: arena.take(lendingBytes({ slots: 64, stash }), 64), slots: 64, stash });
+const from = arena.take(32 * PIECE, 64);
 const ids = tableOf(2);
 const lender = openLender(lending, {}, { identity: ids.join() });
 const borrower = openBorrower(lending, {}, { identity: ids.join() });
-const use = ()=>{};
+let sum = 0;
+/** @param {Uint8Array} bytes @param {number} offset */
+const use = (bytes, offset)=>{
+    sum += bytes[offset];
+};
 
-/** @param {() => void} call @param {number} calls */
-const timed = (call, calls)=>{
+const modes = {
+    'in place: lend, borrow reading byte 0, claim': (/** @type {number} */ i)=>{
+        const address = from + (i & 31) * PIECE;
+        const slot = lender.lend(address, PIECE);
+        borrower.borrow(slot, use);
+        lender.claim(address, PIECE);
+    },
+    'stash: lend, claim before the read (a 64 KiB copy), borrow': (/** @type {number} */ i)=>{
+        const address = from + (i & 31) * PIECE;
+        const slot = lender.lend(address, PIECE);
+        lender.claim(address, PIECE);
+        borrower.borrow(slot, use);
+    },
+};
+
+/** @param {(i: number) => void} cycle */
+const timed = cycle=>{
     /** @type {number[]} */
     const ns = [];
     for (let run = 0; run < runs; run++)
     {
         const started = performance.now();
-        for (let n = 0; n < calls; n++)
+        for (let i = 0; i < N; i++)
         {
-            call();
+            cycle(i);
         }
-        ns.push((performance.now() - started) * 1e6 / calls);
+        ns.push((performance.now() - started) * 1e6 / N);
     }
     ns.sort((a, b)=>a - b);
     return { median: Math.round(ns[ns.length >>> 1]), min: Math.round(ns[0]),
         max: Math.round(ns[ns.length - 1]) };
 };
 
-/** @type {Record<string, unknown>} */
-const result = { runs };
-result['lend, begin, done and a claim that finds it done'] = timed(()=>{
-    const slot = lender.lend(from, 256);
-    borrower.borrow(slot, use);
-    lender.claim(from, 256);
-}, 200_000);
-// Lends out stay out here: a lend held holds every one after it (lend order).
-for (const out of [0, 1, 64])
+for (const cycle of Object.values(modes))
 {
-    const held = Array.from({ length: out }, (_, n)=>lender.lend(from + (1 << 20) + n * 64, 64));
-    result[`a claim of nothing lent, ${out} out`] = timed(()=>lender.claim(from, 64), 200_000);
-    for (const slot of held)
+    for (let i = 0; i < N; i++)
     {
-        borrower.borrow(slot, use);
+        cycle(i);
     }
 }
-for (const length of [1 << 16, 1 << 20])
+/** @type {Record<string, unknown>} */
+const result = { runs, cycles: N };
+for (const [name, cycle] of Object.entries(modes))
 {
-    result[`a claim that stashes ${length >>> 10} KiB`] = timed(()=>{
-        const slot = lender.lend(from, length);
-        lender.claim(from, 1);
-        borrower.borrow(slot, use);
-    }, length === 1 << 16 ? 20_000 : 2000);
+    result[name] = timed(cycle);
+}
+if (sum < 0)
+{
+    throw new Error('unreachable: keeps the reads');
 }
 console.log(JSON.stringify(result, null, 1));

@@ -16,30 +16,34 @@
  * beside it, any thread taking from it and giving back.
  */
 
-export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
+export { ACCOUNT_UNIT, RUN_HOLDER, accountBytes, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
+export { reaches, viewReaching } from './bytes.js';
 export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
-export { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
-    FRAME_TRIMMED, deltaOf, isUnmapped, mapFrame, markFrameClosed, markSeams, placeOf,
-    readPlace } from './frame-table.js';
+export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
+    FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
+    mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
 export { framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
-export { Fenced, GONE_BOUND_MS, identitiesBytes, openIdentities } from './identity.js';
+export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';
 export { memoryBytes, reserveFlags } from './shared.js';
-export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, createChannel,
-    openClient, openServer } from './channel.js';
-export { SPIN_MS, createDoorbell, createSpin, deadlineOf, mayWait, openDoorbell, publish, ring,
-    wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
-export { RingClosed, createRingMemory, openByteRing, openRing } from './ring.js';
-export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
+export { RunBroken, createMemory, joined, openMemory } from './memory.js';
+export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,
+    createChannel, openClient, openServer } from './channel.js';
+export { SPIN_MS, createDoorbell, createSpin, deadlineOf, doorbellBytes, mayWait, openDoorbell,
+    publish, ring, wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
+export { RingClosed, createRingMemory, openByteRing, openRing, ringBytes, ringMemoryAt }
+    from './ring.js';
+export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, linkBytes,
+    openLink } from './link.js';
 export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
-export { createJournalMemory, openJournal } from './journal.js';
-export { createTableMemory, openTable } from './table.js';
+export { createJournalMemory, journalBytes, openJournal } from './journal.js';
+export { createTableMemory, openTable, tableBytes } from './table.js';
 export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
     openLender } from './lending.js';
 
@@ -69,6 +73,8 @@ export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBo
 /** @typedef {import('./bell.js').DoorbellMemory} DoorbellMemory */
 /** @typedef {import('./bell.js').Doorbell} Doorbell */
 /** @typedef {import('./ring.js').RingMemory} RingMemory */
+/** @typedef {import('./memory.js').MemoryHandle} MemoryHandle */
+/** @typedef {import('./memory.js').MemoryOptions} MemoryOptions */
 /** @typedef {import('./ring.js').Ring} Ring */
 /** @typedef {import('./ring.js').ByteRing} ByteRing */
 /** @typedef {import('./journal.js').JournalMemory} JournalMemory */

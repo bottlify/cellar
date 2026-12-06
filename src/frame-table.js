@@ -9,10 +9,15 @@
  * shared memory and whoever reads through the map: generated code, an
  * interpreter, a host in any thread.
  *
- * A virtual space is cut into 64 KiB frames, one 32-bit entry each in a table
- * that lies in the shared memory. An entry is the frame's delta - where its
- * bytes lie, less its virtual address, mod 2^32 - and, since a delta is a
- * multiple of 64 KiB, bits in its low half:
+ * A virtual space is cut into 64 KiB frames (2^20 at most: 64 GiB), one entry
+ * each in a table that lies in the shared memory. An entry is the frame's delta
+ * - where its bytes lie, less its virtual address, mod 2^(8 * width) - and,
+ * since a delta is a multiple of 64 KiB, bits in its low half. Its width is the
+ * one modifier of the contract, chosen by the memory, not the space: 4 bytes
+ * (`Int32Array`, `Uint32Array`) where every place of the memory lies below 4
+ * GiB, 8 (`BigInt64Array`) where a place may lie past it (a memory64 longer
+ * than 4 GiB; `entryBytesFor`). A space of 4-byte entries larger than 4 GiB is
+ * read the same way: its delta is mod 2^32 of the address's low 32 bits.
  *
  * - FRAME_CHECK (bit 0): take the slow path.
  * - FRAME_SEAM (bit 1): the next frame does not follow this one physically: an
@@ -23,12 +28,13 @@
  *   always, and they stay in the entry so a slow path tells them apart in place,
  *   with no call.
  *
- * A reader's contract (`readPlace` is it, for one address):
+ * A reader's contract (`readPlace` is it, for one address), the same at either
+ * width, a 4-byte entry's arithmetic mod 2^32 and an 8-byte one's mod 2^64:
  *
- * - Fast path: `(entry & 3) === 0` - then `address + (entry & ~3)` is where the
- *   bytes are, and so for a window read from this frame's entry into the next
- *   (SEAM says where that would not hold). An entry without FRAME_CHECK carries no
- *   bit but FRAME_SEAM, so `& ~3` is its delta.
+ * - Fast path: `(entry & 3) === 0` (of the low 32 bits) - then `address + (entry
+ *   & ~3)` is where the bytes are, and so for a window read from this frame's
+ *   entry into the next (SEAM says where that would not hold). An entry without
+ *   FRAME_CHECK carries no bit but FRAME_SEAM, so `& ~3` is its delta.
  * - Slow path, FRAME_CHECK set: an entry with FRAME_CHECK is never added to an
  *   address as it is - its delta is `deltaOf(entry)` (`& ~FRAME_ENTRY_BITS`), never
  *   `& ~3`, which would be 4, 16 or 20 bytes off.
@@ -37,6 +43,18 @@
  *   - unmapped (`isUnmapped`: FRAME_CHECK at the null frame): a real fault.
  *   - FRAME_CLOSED alone: the caller's own page check; where the page is open,
  *     `address + deltaOf(entry)`; where closed, its fault.
+ *
+ * An 8-byte entry is read whole, by one aligned 8-byte load: generated code's
+ * `i64.load`, which x64 and arm64 make in one access, and JS's `Atomics.load` of
+ * the BigInt64Array (a BigInt made on the heap, so JS reads a delta only where it
+ * needs one; its bits come from the low half alone, `frameBits`). Never by halves:
+ * a reader whose two loads straddle two remaps of a frame takes the high half of
+ * one and the low of another even where it reads the low twice (the ordering
+ * gate tore 847 such places in 3 s). A writer that changes the high half sets
+ * FRAME_CHECK on the low half first, then stores the high, then the low last
+ * (`mapFrame`): at every moment the entry is either whole or says take the slow
+ * path. The ordering gate (`ordering.cases.fixture.js`, the wide table's case)
+ * is what holds this, on the processors CI has.
  *
  * An unmapped frame points at the null frame, one frame of the memory never
  * written, so a slow path that reads anyway reads zeros, never another frame's
@@ -61,24 +79,111 @@ export const FRAME_ENTRY_BITS = 0xffff;
 /** The bits that say why FRAME_CHECK is set. */
 const REASONS = FRAME_CLOSED | FRAME_OUT | FRAME_TRIMMED;
 
+/** The most frames a space has: 2^20, 64 GiB. A table is flat, its reader one load. */
+export const FRAMES_MOST = 2 ** 20;
+const LOW = 2 ** 32;
+
 /**
- * @typedef {Int32Array | Uint32Array} FrameTable  one entry per frame, frame 0's
- *     first, a view of the shared memory every reader reads
+ * @typedef {Int32Array | Uint32Array | BigInt64Array} FrameTable  one entry per frame,
+ *     frame 0's first, a view of the shared memory every reader reads: 4 bytes an entry
+ *     where every place of the memory lies below 4 GiB, 8 where one may lie past it
  */
 
-/** An entry's delta: the entry less its bits. @param {number} entry */
+/**
+ * The width of a table's entries, the one rule for it: 4 bytes where every
+ * place the frames' pages lie at is below 4 GiB - a memory32 (`address` 'i32'),
+ * or a memory64 whose pages end there (`pagesEnd`, exclusive, in the table's
+ * terms) - else 8. What a translator reads to choose the reader it emits, and
+ * what `openFrames` holds a table to.
+ *
+ * @param {{ address: 'i32' | 'i64', pagesEnd: number }} memory
+ */
+export const entryBytesFor = ({ address, pagesEnd })=>(address === 'i64' && pagesEnd > LOW
+    ? 8 : 4);
+
+/**
+ * Each 8-byte table's view of its words: an entry is two, its low half first (the
+ * memory is little-endian, as wasm's is). Kept so a read makes nothing.
+ *
+ * @type {WeakMap<BigInt64Array, Int32Array>}
+ */
+const halvesOf = new WeakMap();
+
+/**
+ * The words a table is read and written by, and where frame `frame`'s low half
+ * is: the table itself at 4 bytes, its halves at 8.
+ *
+ * @param {FrameTable} table
+ * @returns {Int32Array | Uint32Array}
+ */
+const wordsOf = table=>{
+    // The element's size, not `instanceof`: one load on the narrow reader's path.
+    if (table.BYTES_PER_ELEMENT === 4)
+    {
+        return /** @type {Int32Array | Uint32Array} */ (table);
+    }
+    const wideTable = /** @type {BigInt64Array} */ (table);
+    let words = halvesOf.get(wideTable);
+    if (words === undefined)
+    {
+        words = new Int32Array(wideTable.buffer, wideTable.byteOffset, wideTable.length * 2);
+        halvesOf.set(wideTable, words);
+    }
+    return words;
+};
+
+/** Whether `table`'s entries are 8 bytes. @param {FrameTable} table */
+const wide = table=>table.BYTES_PER_ELEMENT === 8;
+
+/** An entry's delta: the entry less its bits (a 4-byte entry, or an 8-byte one's low half). @param {number} entry */
 export const deltaOf = entry=>(entry & ~FRAME_ENTRY_BITS) >>> 0;
 
 /**
- * Whether `entry`, frame `frame`'s, is no mapping: FRAME_CHECK at the null frame and
- * not paged out.
+ * The low 32 bits of frame `frame`'s entry: its bits and its delta's low half.
  *
- * @param {number} entry @param {number} frame
+ * @param {FrameTable} table @param {number} frame
+ */
+export const frameBits = (table, frame)=>Atomics.load(wordsOf(table), wide(table) ? frame * 2
+    : frame);
+
+/** The bits of an 8-byte entry. */
+const BITS = BigInt(FRAME_ENTRY_BITS);
+
+/**
+ * An 8-byte entry's delta, signed: the entry less its bits.
+ *
+ * @param {bigint} entry
+ */
+const wideDelta = entry=>Number(entry - (entry & BITS));
+
+/**
+ * Frame `frame`'s delta, whole: mod 2^32 at 4 bytes (0 to 2^32), signed at 8, an
+ * 8-byte entry read whole (the head comment).
+ *
+ * @param {FrameTable} table @param {number} frame
+ */
+export const frameDelta = (table, frame)=>(table.BYTES_PER_ELEMENT === 8
+    ? wideDelta(Atomics.load(/** @type {BigInt64Array} */ (table), frame))
+    : deltaOf(Atomics.load(/** @type {Int32Array | Uint32Array} */ (table), frame)));
+
+/**
+ * Where frame `frame`'s first byte lies by its entry, whatever its bits: in the
+ * terms of the table's deltas.
+ *
+ * @param {FrameTable} table @param {number} frame
+ */
+export const frameAt = (table, frame)=>(wide(table) ? frame * FRAME_BYTES + frameDelta(table, frame)
+    : (frame * FRAME_BYTES % LOW + frameDelta(table, frame)) % LOW);
+
+/**
+ * Whether frame `frame` is no mapping: FRAME_CHECK at the null frame and not paged
+ * out.
+ *
+ * @param {FrameTable} table @param {number} frame
  * @param {number} nullFrame  the null frame's place, as a mapped frame's is
  */
-export const isUnmapped = (entry, frame, nullFrame)=>(entry & (FRAME_CHECK | FRAME_OUT))
-    === FRAME_CHECK
-    && deltaOf(entry) === ((nullFrame - frame * FRAME_BYTES) & ~FRAME_ENTRY_BITS) >>> 0;
+export const isUnmapped = (table, frame, nullFrame)=>(frameBits(table, frame)
+    & (FRAME_CHECK | FRAME_OUT)) === FRAME_CHECK && frameAt(table, frame) === nullFrame;
 
 /**
  * Each frame of `[first, last]` marked FRAME_SEAM where the next frame does not follow
@@ -88,16 +193,23 @@ export const isUnmapped = (entry, frame, nullFrame)=>(entry & (FRAME_CHECK | FRA
  * @param {FrameTable} table @param {number} first @param {number} last
  */
 export function markSeams(table, first, last){
+    const words = wordsOf(table);
+    const step = wide(table) ? 2 : 1;
     for (let frame = Math.max(0, first); frame <= Math.min(last, table.length - 1); frame++)
     {
-        const entry = Atomics.load(table, frame);
+        const entry = Atomics.load(words, frame * step);
         // The space's last frame is followed by nothing.
-        const next = frame + 1 < table.length ? Atomics.load(table, frame + 1) : FRAME_CHECK;
-        const apart = (next & FRAME_CHECK) !== 0 || deltaOf(next) !== deltaOf(entry);
+        const next = frame + 1 < table.length ? Atomics.load(words, (frame + 1) * step)
+            : FRAME_CHECK;
+        // By halves: the writers are serialized, so the one marking reads no entry
+        // another changes meanwhile.
+        const apart = (next & FRAME_CHECK) !== 0 || ((next ^ entry) & ~FRAME_ENTRY_BITS) !== 0
+            || step === 2
+                && Atomics.load(words, frame * 2 + 3) !== Atomics.load(words, frame * 2 + 1);
         const marked = apart ? entry | FRAME_SEAM : entry & ~FRAME_SEAM;
         if (marked !== entry)
         {
-            Atomics.store(table, frame, marked);
+            Atomics.store(words, frame * step, marked);
         }
     }
 }
@@ -109,25 +221,38 @@ export function markSeams(table, first, last){
  * with no mapping).
  * The frame before it and the entry itself carry FRAME_SEAM while it changes and the
  * entry is stored last, so no access runs across a frame's end into a place not
- * yet its. The caller serializes writers of one table.
+ * yet its; an 8-byte entry gets FRAME_CHECK on its low half before its high half
+ * changes (the head comment). The caller serializes writers of one table.
  *
  * @param {FrameTable} table @param {number} nullFrame @param {number} frame
  * @param {number} physical @param {number} [bits]
  */
 export function mapFrame(table, nullFrame, frame, physical, bits = 0){
     if ((bits & ~REASONS) !== 0 || (physical >= 0 && physical % FRAME_BYTES !== 0)
-        || !(frame >= 0 && frame < table.length))
+        || !(Number.isInteger(frame) && frame >= 0 && frame < table.length))
     {
         throw new RangeError(`frame-table: frame ${frame} to ${physical} with bits ${bits}`);
     }
-    const address = frame * FRAME_BYTES;
+    const words = wordsOf(table);
+    const step = wide(table) ? 2 : 1;
     if (frame > 0)
     {
-        Atomics.or(table, frame - 1, FRAME_SEAM);
+        Atomics.or(words, (frame - 1) * step, FRAME_SEAM);
     }
-    const delta = ((physical < 0 ? nullFrame : physical) - address) & ~FRAME_ENTRY_BITS;
+    const delta = (physical < 0 ? nullFrame : physical) - frame * FRAME_BYTES;
     const check = physical < 0 || bits !== 0 ? FRAME_CHECK : 0;
-    Atomics.store(table, frame, delta | bits | check | FRAME_SEAM);
+    // The delta's low half mod 2^32 (ToInt32), its bits in the low 16 (a delta has none).
+    const low = delta | bits | check | FRAME_SEAM;
+    if (step === 2)
+    {
+        const high = Math.floor(delta / LOW);
+        if (Atomics.load(words, frame * 2 + 1) !== high)
+        {
+            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);
+            Atomics.store(words, frame * 2 + 1, high);
+        }
+    }
+    Atomics.store(words, frame * step, low);
     markSeams(table, frame - 1, frame);
 }
 
@@ -135,29 +260,54 @@ export function mapFrame(table, nullFrame, frame, physical, bits = 0){
  * Raises or drops FRAME_CLOSED (and FRAME_CHECK with it) on a mapped frame as a page of it
  * is closed or none is: an entry without FRAME_CHECK says every page of its frame is
  * readable. An unmapped frame keeps its FRAME_CHECK; FRAME_CHECK stays while another
- * reason holds it (paged out, trimmed). The seams about it follow.
+ * reason holds it (paged out, trimmed). The seams about it follow. Only the low half
+ * of an entry changes.
  *
  * @param {FrameTable} table @param {number} nullFrame @param {number} frame
  * @param {boolean} closed
  */
 export function markFrameClosed(table, nullFrame, frame, closed){
-    const entry = Atomics.load(table, frame);
-    if (isUnmapped(entry, frame, nullFrame) || ((entry & FRAME_CLOSED) !== 0) === closed)
+    const entry = frameBits(table, frame);
+    if (isUnmapped(table, frame, nullFrame) || ((entry & FRAME_CLOSED) !== 0) === closed)
     {
         return;
     }
     const reasons = closed ? (entry & REASONS) | FRAME_CLOSED : entry & REASONS & ~FRAME_CLOSED;
-    Atomics.store(table, frame, (entry & ~(REASONS | FRAME_CHECK)) | reasons
-        | (reasons ? FRAME_CHECK : 0));
+    Atomics.store(wordsOf(table), wide(table) ? frame * 2 : frame,
+        (entry & ~(REASONS | FRAME_CHECK)) | reasons | (reasons ? FRAME_CHECK : 0));
     markSeams(table, frame - 1, frame);
 }
+
+/**
+ * Frame `frame`'s entry read once: its low 32 bits and the place of virtual
+ * `address` by its delta, at the table's width (mod 2^32 of the address's low 32
+ * bits at 4 bytes) - both of one entry, as an 8-byte one is read whole.
+ *
+ * @param {FrameTable} table @param {number} frame @param {number} address
+ */
+const readEntry = (table, frame, address)=>{
+    if (table instanceof BigInt64Array)
+    {
+        const entry = Atomics.load(table, frame);
+        seen.bits = Number(entry & BITS);
+        seen.place = address + wideDelta(entry);
+        return seen;
+    }
+    const entry = Atomics.load(table, frame);
+    seen.bits = entry & FRAME_ENTRY_BITS;
+    seen.place = (address % LOW + deltaOf(entry)) % LOW;
+    return seen;
+};
+/** What `readEntry` read last: one object, so a read makes none. */
+const seen = { bits: 0, place: 0 };
 
 /**
  * The reader's contract for one address (the head comment): where the bytes of
  * virtual `address` lie, in the terms the table's deltas are in; `fault` where
  * the owner must be asked first (`Frames.fault`) and the access made again;
  * `real` where it is no address to read - not mapped, or a page closed by its
- * owner (`isPageOpen` false).
+ * owner (`isPageOpen` false). `address` is a number, past 2^32 for a space
+ * larger than 4 GiB.
  *
  * @param {FrameTable} table @param {number} nullFrame @param {number} address
  * @param {(address: number) => boolean} isPageOpen  the caller's own page check, asked
@@ -165,21 +315,18 @@ export function markFrameClosed(table, nullFrame, frame, closed){
  * @returns {number | 'fault' | 'real'}
  */
 export function readPlace(table, nullFrame, address, isPageOpen){
-    const frame = address >>> 16;
-    const entry = Atomics.load(table, frame);
-    if ((entry & FRAME_CHECK) === 0)
+    const frame = Math.floor(address / FRAME_BYTES);
+    const { bits, place } = readEntry(table, frame, address);
+    if ((bits & FRAME_CHECK) === 0)
     {
-        return (address + deltaOf(entry)) % 2 ** 32;
+        return place;
     }
-    if ((entry & (FRAME_OUT | FRAME_TRIMMED)) !== 0)
+    if ((bits & (FRAME_OUT | FRAME_TRIMMED)) !== 0)
     {
         return 'fault';
     }
-    if (isUnmapped(entry, frame, nullFrame) || !isPageOpen(address))
-    {
-        return 'real';
-    }
-    return (address + deltaOf(entry)) % 2 ** 32;
+    // Unmapped: at the null frame, its place less the address's offset in it.
+    return place - address % FRAME_BYTES === nullFrame || !isPageOpen(address) ? 'real' : place;
 }
 
 /**
@@ -189,6 +336,6 @@ export function readPlace(table, nullFrame, address, isPageOpen){
  * @param {FrameTable} table @param {number} address
  */
 export function placeOf(table, address){
-    const entry = Atomics.load(table, address >>> 16);
-    return (entry & FRAME_CHECK) !== 0 ? -1 : (address + deltaOf(entry)) % 2 ** 32;
+    const { bits, place } = readEntry(table, Math.floor(address / FRAME_BYTES), address);
+    return (bits & FRAME_CHECK) !== 0 ? -1 : place;
 }

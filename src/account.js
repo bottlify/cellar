@@ -27,8 +27,8 @@
  * Counted in units of 4 KiB, the keeper's page: 32-bit words reach 8 TiB.
  */
 
-import { canShare, sharedBuffer } from './shared.js';
-import { reaches, zero } from './bytes.js';
+import { sharedBuffer } from './shared.js';
+import { alignUp, placeIn, reaches } from './bytes.js';
 
 /** The bytes of a unit. */
 export const ACCOUNT_UNIT = 4096;
@@ -110,20 +110,24 @@ const boundOf = (bytes, what)=>{
     return Math.floor(bytes / ACCOUNT_UNIT);
 };
 
+/** The bytes an account's words take where it is placed: the same for any limit and kinds. */
+export const accountBytes = ()=>alignUp(WORDS * 4, 64);
+
 /**
  * A fresh account of `limit` bytes (none: `Infinity`), rounded down to whole
  * units, its kinds named once with each one's ceiling (`Infinity`: the limit).
  *
- * Where memory cannot be shared, it is one thread's. Given an arena
- * (`memory`), its words are a range of that memory, no buffer made for them;
- * a memory of one thread's is no place for them, as its buffer is a new one
- * when it grows.
+ * Placed as every primitive is (`placeIn`): at byte `at` of a shared
+ * `memory` (`accountBytes()` long, zeroed), no buffer made for it, as a
+ * machine's or a tab's account lies in a range of the memory it counts.
+ * With no place, a buffer of its own; where memory cannot be shared, one
+ * thread's.
  *
  * @param {{ limit: number, kinds: Record<string, number>,
- *     memory?: import('./arena.js').Arena }} shape
+ *     memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} shape
  * @returns {AccountMemory}
  */
-export function createAccountMemory({ limit, kinds, memory }){
+export function createAccountMemory({ limit, kinds, memory, at }){
     const names = Object.keys(kinds);
     if (names.length === 0 || names.length > MAX_KINDS)
     {
@@ -136,22 +140,15 @@ export function createAccountMemory({ limit, kinds, memory }){
             throw new RangeError(`account: a kind named "${name}", 1 to ${NAME_UNITS} units`);
         }
     }
-    const inMemory = memory !== undefined && canShare()
-        && memory.memory.buffer instanceof SharedArrayBuffer;
-    const base = inMemory ? memory.take(WORDS * 4) : 0;
-    if (base < 0)
-    {
-        throw new RangeError('account: the memory has no room for its words');
-    }
-    const buffer = inMemory ? memory.memory.buffer : sharedBuffer(WORDS * 4);
+    const { buffer, at: base } = memory === undefined
+        ? { buffer: sharedBuffer(WORDS * 4), at: 0 }
+        : placeIn('account', { memory, at }, accountBytes());
     const words = new Int32Array(buffer, base, WORDS);
-    // A range given back may hold anything.
-    zero(buffer, base, WORDS * 4);
     words[LAYOUT] = ACCOUNT_LAYOUT;
     words[LIMIT] = boundOf(limit, 'a limit');
     words[KINDS] = names.length;
-    names.forEach((name, at)=>{
-        words[KINDS_AT + at * KIND_WORDS + K_CEILING] = boundOf(kinds[name], `the ${name} ceiling`);
+    names.forEach((name, n)=>{
+        words[KINDS_AT + n * KIND_WORDS + K_CEILING] = boundOf(kinds[name], `the ${name} ceiling`);
     });
     // The run's holder is always out.
     words[HOLDERS_AT] = 1;
@@ -318,6 +315,15 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
     /** @param {number} kind @param {number} units */
     const tryTake = (kind, units)=>{
         const kindHeld = KINDS_AT + kind * KIND_WORDS;
+        // The limit looked at first: a take it refuses - the common refusal -
+        // never holds the kind meanwhile, which would refuse another taker of
+        // the kind that has room for nothing. Two words cannot be taken as one,
+        // so the window stays for a take the limit refuses only after its kind
+        // was reserved (another thread took the last room between the two).
+        if (load(USED) + units > load(LIMIT))
+        {
+            return false;
+        }
         if (!within(kindHeld + K_HELD, units, load(kindHeld + K_CEILING)))
         {
             return false;
@@ -365,11 +371,17 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
             }
         }
     };
-    /** An observer's throw is counted, not the caller's: the outcome stands. @param {() => void} tell */
-    const notice = tell=>{
+    /**
+     * Tells `observer` what happened; its throw is counted, not the caller's:
+     * the outcome stands. A function of its own, so a take or an overdraw that
+     * tells nobody makes no closure of its words.
+     *
+     * @template T @param {(what: T) => void} observer @param {T} what
+     */
+    const notice = (observer, what)=>{
         try
         {
-            tell();
+            observer(what);
         }
         catch {
             add(NOTICE_FAILURES, 1);
@@ -406,8 +418,8 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
             }
             add(REFUSED, 1);
             add(ceilingAt + K_REFUSED, 1);
-            notice(()=>onRefused({ kind, bytes, used: load(USED) * ACCOUNT_UNIT,
-                limit: bytesOrNone(load(LIMIT)) }));
+            notice(onRefused, { kind, bytes, used: load(USED) * ACCOUNT_UNIT,
+                limit: bytesOrNone(load(LIMIT)) });
             return false;
         },
         overdraw(bytes, kind){
@@ -437,10 +449,10 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
             // both, and the figure `overdrawn` stays the limit's count.
             if (overLimit || overCeiling)
             {
-                notice(()=>onOverdrawn({ kind, bytes, used: load(USED) * ACCOUNT_UNIT,
+                notice(onOverdrawn, { kind, bytes, used: load(USED) * ACCOUNT_UNIT,
                     limit: bytesOrNone(load(LIMIT)),
                     ceiling: bytesOrNone(load(KINDS_AT + at * KIND_WORDS + K_CEILING)),
-                    overLimit, overCeiling }));
+                    overLimit, overCeiling });
             }
         },
         give(bytes, kind){

@@ -11,7 +11,8 @@
  * giving a page back, a discard (of a frame resident and of one on the disk), an
  * offer, an offer taken for room, a reclaim, a range given a source, a fill from
  * it (of a clean frame, of a run, of one its program may write), a clean frame put
- * out and one taken for room, and a `gone` itself - the opening is stopped after its
+ * out and one taken for room, a chunk's state page made and given back, and a
+ * `gone` itself - the opening is stopped after its
  * N-th change of the space's memory, for every N up to all it makes: every
  * Atomics store, add, sub, and, or, xor, exchange and compareExchange on that
  * memory counts, and from the stop on none goes through, nor a notify or a wait.
@@ -20,12 +21,21 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { FRAME_BYTES } from './frame-table.js';
 import { STOPPED, fileByte, fileSource, keeperFile, openSpace, spaceOf,
     whole } from './frames.fixture.js';
 
 const F = FRAME_BYTES;
+/**
+ * The space: 8 frames, one chunk of state; two chunks for the cases that make and
+ * give back a chunk's state page (`frames` in `WORKS`). A space's size costs every
+ * stop of a repair a walk of its chunks.
+ */
+const FRAMES = 8;
+const TWO_CHUNKS = 4104;
+/** A frame of the second chunk. */
+const FAR = 4100;
 
 const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor', 'exchange',
     'compareExchange']);
@@ -124,8 +134,8 @@ const { source } = fileSource(frame=>frame === 6);
  * @param {Space} s @param {Opening} dead @param {number[]} [filled]
  */
 const sourced = (s, dead, filled = [])=>{
-    assert.equal(s.space.source(5 * F, 2 * F, source), true);
-    assert.equal(dead.space.source(5 * F, 2 * F, source), true);
+    assert.equal(s.space.source(5 * F, 2 * F, source), 'ok');
+    assert.equal(dead.space.source(5 * F, 2 * F, source), 'ok');
     for (const frame of filled)
     {
         s.read(frame * F);
@@ -143,7 +153,7 @@ const sourced = (s, dead, filled = [])=>{
  *
  * @type {Record<string, { before?: (s: Space, dead: Opening) => (() => void) | void,
  *     work: (s: Space, dead: Opening) => void, pinned?: [number, number],
- *     source?: boolean }>}
+ *     source?: boolean, frames?: number }>}
  */
 const WORKS = {
     map: { work: (s, dead)=>{
@@ -244,11 +254,20 @@ const WORKS = {
     }, work: (s, dead)=>{
         dead.space.map(3 * F, 2 * F);
     } },
-    // The one recovering dies too: an opening stopped half way through a map, and the
-    // one saying it gone stopped in turn; the living one says both gone.
+    // The first frame of a chunk mapped: its state page made.
+    stateMade: { frames: TWO_CHUNKS, work: (s, dead)=>{
+        dead.space.map(FAR * F, F);
+    } },
+    // The one recovering dies too: an opening stopped half way through a map holding
+    // the lock, and the one saying it gone stopped in turn; the living one says both
+    // gone, the one that died first last - its lock met on the way is repaired there,
+    // as the host fenced it when it learnt it ended.
     gone: { before: s=>{
-        const first = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
-        stoppedAfter(buffersOf(s, first), 9, ()=>first.space.map(4 * F, 2 * F));
+        const first = openSpace(s.memory, s.table.length, 6, keeperFile(s.keeper),
+            { stop: { at: 'pages.placed' } });
+        assert.throws(()=>first.space.map(4 * F, 2 * F), STOPPED);
+        assert.equal(s.space.figures().lockedBy, first.space.id);
+        s.identities.fence(first.space.id);
         firstGone = first.space.id;
         return ()=>{
             s.space.gone(first.space.id);
@@ -258,7 +277,8 @@ const WORKS = {
     } },
 };
 
-for (const [name, { before, work, pinned = [F, F], source: sourcing }] of Object.entries(WORKS))
+for (const [name, { before, work, pinned = [F, F], source: sourcing, frames = FRAMES }]
+    of Object.entries(WORKS))
 {
     test(`an opening stopped after every change it makes in ${name}: gone leaves the space`
         + ' whole', async()=>{
@@ -267,10 +287,10 @@ for (const [name, { before, work, pinned = [F, F], source: sourcing }] of Object
         let stop = 0;
         for (;; stop++)
         {
-            const s = await spaceOf(8, 6);
+            const s = await spaceOf(frames, 6);
             assert.equal(s.space.map(0, 3 * F), 'ok');
             s.write(F + 5, 9);
-            const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+            const dead = openSpace(s.memory, frames, 6, keeperFile(s.keeper));
             const after = before?.(s, dead);
             if (!stoppedAfter(buffersOf(s, dead), stop, ()=>work(s, dead)))
             {
@@ -299,11 +319,11 @@ for (const [name, { before, work, pinned = [F, F], source: sourcing }] of Object
                     assert.equal(s.space.figures().onDisk, 0, `${name}@${stop}: on the disk`);
                     // A range half given its source by the one that died is the host's
                     // to unmap and give again.
-                    if (!s.space.source(5 * F, 2 * F, source))
+                    if (s.space.source(5 * F, 2 * F, source) !== 'ok')
                     {
                         assert.equal(name, 'source', `${name}@${stop}: the source kept`);
                         assert.equal(s.space.unmap(5 * F, 2 * F), true);
-                        assert.equal(s.space.source(5 * F, 2 * F, source), true);
+                        assert.equal(s.space.source(5 * F, 2 * F, source), 'ok');
                     }
                     for (const at of [0, 0x7fff, F - 1])
                     {
@@ -318,8 +338,12 @@ for (const [name, { before, work, pinned = [F, F], source: sourcing }] of Object
                 }
                 assert.equal(s.space.map(6 * F, F), 'ok');
                 s.space.evictNow(0, F);
-                assert.equal(s.space.unmap(0, 8 * F), true, `${name}@${stop}: all unmapped`);
+                assert.equal(s.space.unmap(0, frames * F), true, `${name}@${stop}: all unmapped`);
                 whole(s, `${name}@${stop}, then all given back`);
+                // A chunk's state page is kept until the space ends: one per chunk used.
+                const statePages = s.space.figures().statePages;
+                assert.ok(statePages >= 1 && statePages <= Math.ceil(frames / 4096),
+                    `${name}@${stop}: ${statePages} state pages`);
                 assert.equal(s.taken(), 0, `${name}@${stop}: every page given back`);
             }
             catch (e){

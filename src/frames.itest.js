@@ -13,10 +13,10 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';
-import { FRAME_BYTES, deltaOf, isUnmapped, placeOf } from './frame-table.js';
+import { FRAME_BYTES, frameAt, frameBits, isUnmapped, placeOf } from './frame-table.js';
 import { NULL_FRAME, closeTable, fileByte, fileSource, keeperFile, memoryFor, openSpace,
     readByte } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
@@ -97,11 +97,13 @@ for (const seed of [1, 2, 3, 4, 5, 6])
             // Nothing left: every frame given back, every page, every name.
             assert.deepEqual([figures.resident, figures.evicting, figures.writing, figures.onDisk,
                 figures.restoring, figures.pinsNow, figures.giving], [0, 0, 0, 0, 0, 0, 0]);
-            assert.equal(s.pages.free(), ram);
+            // The state page kept until the space ends.
+            assert.equal(s.space.figures().statePages, 1, 'the state page kept');
+            assert.equal(s.pages.free(), s.pages.count - 1);
             assert.equal(s.keeper.under('frames/').bodies, 0);
             for (let frame = 0; frame < frames; frame++)
             {
-                assert.ok(isUnmapped(s.table[frame], frame, NULL_FRAME), `frame ${frame}`);
+                assert.ok(isUnmapped(s.table, frame, NULL_FRAME), `frame ${frame}`);
             }
         }
         finally
@@ -136,10 +138,9 @@ test('mid-run, the table, the pages and the keeper tell the same: no page held t
         const held = new Set();
         for (let frame = 0; frame < frames; frame++)
         {
-            const entry = s.table[frame];
-            if ((entry & 1) === 0)
+            if ((frameBits(s.table, frame) & 1) === 0)
             {
-                const page = ((frame * F + deltaOf(entry)) >>> 0) / F;
+                const page = frameAt(s.table, frame) / F;
                 assert.ok(!held.has(page), `page ${page} mapped twice`);
                 assert.ok(s.pages.taken(page), `page ${page} mapped, not taken`);
                 held.add(page);
@@ -180,7 +181,7 @@ test('two threads read one source\'s range at once, each opening with its own so
         const first = 2;
         const length = 12;
         const { counts, source } = fileSource();
-        assert.equal(s.space.source(first * F, length * F, source), true);
+        assert.equal(s.space.source(first * F, length * F, source), 'ok');
         const barrier = new SharedArrayBuffer(4);
         const worker = s.run({ role: 'source', first, length, barrier });
         // This opening's own frame, the first, before the line, as the worker
@@ -327,10 +328,10 @@ test('a thread ended between taking a page and placing it: the frames\' gone giv
                 worker.once('error', reject);
             }));
             await worker.terminate();
-            assert.equal(s.pages.free(), 3);
+            assert.equal(s.pages.free(), s.pages.count - 1);
             assert.equal(s.space.figures().pages.unplaced, 1);
             s.space.gone(opening);
-            assert.equal(s.pages.free(), 4, 'one call reaches the pages too');
+            assert.equal(s.pages.free(), s.pages.count, 'one call reaches the pages too');
             assert.equal(s.space.figures().pages.reclaimed, 1);
         }
         finally

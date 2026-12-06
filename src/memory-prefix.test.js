@@ -1,0 +1,165 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * A thread that ends between any two changes it makes to the run's memory while it
+ * places or gives a range, small or a run of pages, its own or another's: its gone
+ * leaves every page and block whole - free, or still placed and recorded under an
+ * owner whose give or gone frees it - never lost and never given twice. Every
+ * Atomics change to the memory is counted, and the thread stops after each count
+ * in turn, as a worker terminated there would.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { createMemory, openMemory } from './memory.js';
+
+const STOPPED = new Error('memory probe: stopped here, as a thread terminated');
+const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor', 'exchange',
+    'compareExchange']);
+/** @type {Record<string, Function>} */
+const real = Object.fromEntries([...CHANGES].map(name=>[name,
+    /** @type {any} */ (Atomics)[name]]));
+/**
+ * The memory's buffers watched - each the memory had when a view of it was made, as
+ * it grows - how many changes are left before the stop, whether it came.
+ */
+const probe = { buffers: /** @type {Set<ArrayBufferLike>} */ (new Set()), left: -1,
+    dead: false };
+test.before(()=>{
+    for (const name of CHANGES)
+    {
+        /** @type {any} */ (Atomics)[name] = (/** @type {any} */ view, /** @type {any[]} */ ...rest)=>{
+            if (probe.buffers.has(view.buffer))
+            {
+                // Dead, it changes nothing more: what a `finally` would do after a
+                // throw, a thread terminated never does.
+                if (probe.dead)
+                {
+                    return Atomics.load(view, rest[0]);
+                }
+                if (probe.left-- === 0)
+                {
+                    probe.dead = true;
+                    throw STOPPED;
+                }
+            }
+            return real[name](view, ...rest);
+        };
+    }
+});
+test.after(()=>{
+    for (const [name, value] of Object.entries(real))
+    {
+        /** @type {any} */ (Atomics)[name] = value;
+    }
+});
+
+/**
+ * `work` run with `buffers` watched, stopped after `changes` changes: whether it was.
+ *
+ * @param {ArrayBufferLike[]} buffers @param {number} changes @param {() => void} work
+ */
+const stoppedAfter = (buffers, changes, work)=>{
+    Object.assign(probe, { buffers: new Set(buffers), left: changes, dead: false });
+    try
+    {
+        work();
+    }
+    catch (e){
+        if (e !== STOPPED)
+        {
+            throw e;
+        }
+    }
+    finally
+    {
+        probe.buffers = new Set();
+    }
+    return probe.dead;
+};
+
+/** @typedef {Awaited<ReturnType<typeof createMemory>>} Run */
+/** @typedef {ReturnType<typeof openMemory>} Opening */
+
+/**
+ * What each case does before (`before`, unwatched: what is placed already) and what the
+ * thread that dies does (`work`), given the run, the dying opening and the range placed.
+ *
+ * @type {Record<string, { before?: (run: Run, owner: Opening) => number,
+ *     work: (dying: Opening, at: number) => void }>}
+ */
+const CASES = {
+    placeRun: { work: dying=>{
+        dying.place(600_000);
+    } },
+    placeSmall: { work: dying=>{
+        dying.place(256);
+    } },
+    giveOwnRun: { before: (run, owner)=>owner.place(600_000), work: (dying, at)=>{
+        dying.give(at);
+    } },
+    giveOwnSmall: { before: (run, owner)=>owner.place(256), work: (dying, at)=>{
+        dying.give(at);
+    } },
+    // Another's: any live thread gives any range.
+    giveOthersRun: { before: run=>run.place(600_000), work: (dying, at)=>{
+        dying.give(at);
+    } },
+};
+
+for (const [name, { before, work }] of Object.entries(CASES))
+{
+    test(`a thread stopped after every change it makes in ${name}: its gone leaves every page`
+        + ' and block whole', async()=>{
+        /** @type {string[]} */
+        const broken = [];
+        let stop = 0;
+        for (;; stop++)
+        {
+            const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4 });
+            const opened = run.memory.buffer;
+            const free = run.figures().pages.free;
+            const small = run.figures().places.small.used;
+            const dying = openMemory(run.memory);
+            const at = before?.(run, dying) ?? -1;
+            if (!stoppedAfter([opened, run.memory.buffer], stop, ()=>work(dying, at)))
+            {
+                run.close();
+                break;
+            }
+            try
+            {
+                run.identities.gone(dying.identity.id);
+                // A range of the host's that the dead was giving: given now, or still
+                // its own to give.
+                if (name === 'giveOthersRun')
+                {
+                    try
+                    {
+                        run.give(at);
+                    }
+                    catch (e){
+                        assert.match(String(e), /no range placed/, `${name}@${stop}`);
+                    }
+                }
+                const after = run.figures();
+                assert.deepEqual([after.pages.free, after.places.small.used, after.places.runs],
+                    [free, small, 0], `${name}@${stop}: every page and block free`);
+                // And the memory goes on: a run and a block placed and given again.
+                run.give(run.place(600_000));
+                run.give(run.place(256));
+                assert.equal(run.figures().pages.free, free, `${name}@${stop}: again`);
+            }
+            catch (e){
+                broken.push(`${stop}: ${String(/** @type {Error} */ (e).message).split('\n')[0]}`);
+            }
+            run.close();
+        }
+        assert.ok(stop > 0, `${name} made no change to stop after`);
+        assert.deepEqual(broken, [], `${name}: ${stop} changes`);
+    });
+}

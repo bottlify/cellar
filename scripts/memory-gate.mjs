@@ -14,16 +14,17 @@
  *   node scripts/memory-gate.mjs
  */
 
-import { spawnSync } from 'node:child_process';
+import { named, runTests, sayFailed } from './run-tests.mjs';
 
 const env = { ...process.env, CELLAR_MEMORY: 'host' };
-for (const [timeout, files] of [['40000', 'src/**/*.test.js'], ['40000', 'src/**/*.itest.js']])
+// Each test has its own limit (`src/test.fixture.js`); a runner's would cap a file's too.
+for (const files of ['src/**/*.test.js', 'src/**/*.itest.js'])
 {
-    const run = spawnSync(process.execPath, ['--test', `--test-timeout=${timeout}`, files],
-        { env, stdio: 'inherit' });
-    if (run.status !== 0)
+    const { ok, failed } = await runTests(files, env);
+    if (!ok)
     {
-        console.error(`memory gate: ${files} failed over a host's memory`);
+        // What failed, by name, last: a summary alone says nothing to find.
+        sayFailed(`memory gate: ${files} failed over a host's memory`, named(failed));
         process.exit(1);
     }
 }

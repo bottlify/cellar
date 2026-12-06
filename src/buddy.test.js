@@ -4,9 +4,9 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { createBuddy, GRAIN, UNIT } from './buddy.js';
+import { buddyBytes, createBuddy, GRAIN, UNIT } from './buddy.js';
 
 /**
  * The buddy allocator written plainly, free blocks as sets of offsets by
@@ -211,3 +211,44 @@ test('a body is placed below a bound where a block there holds it, and refused w
         assert.equal(buddy.place(8192, 20 * 1024), -1, 'its rest runs past the bound');
         assert.equal(buddy.place(8192), 24 * 1024, 'unbounded, the smallest block that holds it');
     });
+
+test('lists kept in a store: a second opening of it sees and changes the same blocks', ()=>{
+    const bytes = 64 * GRAIN;
+    const buffer = new SharedArrayBuffer(64 + buddyBytes(bytes) + 64);
+    const guard = new Uint8Array(buffer);
+    guard.fill(0xee);
+    const one = createBuddy(bytes, { buffer, at: 64, fresh: true });
+    const two = createBuddy(bytes, { buffer, at: 64, fresh: false });
+    const a = one.place(3 * GRAIN);
+    one.own(a, 7);
+    const b = two.place(8 * GRAIN);
+    two.own(b, 9);
+    assert.ok(two.holds(a) && one.holds(b));
+    assert.equal(two.lengthOf(a), 3 * GRAIN, 'the length it was placed with');
+    /** @type {[number, number][]} */
+    const seen = [];
+    one.bodies((offset, owner)=>seen.push([offset, owner]));
+    assert.deepEqual(seen.sort((x, y)=>x[0] - y[0]), [[a, 7], [b, 9]].sort((x, y)=>x[0] - y[0]));
+    two.give(a, two.lengthOf(a));
+    assert.equal(one.holds(a), false);
+    assert.equal(one.used(), two.used());
+    one.give(b, one.lengthOf(b));
+    assert.equal(two.used(), 0);
+    assert.equal(guard[63], 0xee, 'nothing written before the store');
+    assert.equal(guard[64 + buddyBytes(bytes)], 0xee, 'nor after it');
+});
+
+test('a body placed with its owner names it from the store that makes it a body: no instant has'
+    + ' a body with none', ()=>{
+    const buffer = new SharedArrayBuffer(buddyBytes(UNIT));
+    const buddy = createBuddy(UNIT, { buffer, at: 0, fresh: true });
+    // A copy of the store taken at each change would show it; the body's own word is
+    // written before its order, so the first copy that sees a body sees its owner.
+    const offset = buddy.place(256, UNIT, 7);
+    /** @type {[number, number][]} */
+    const seen = [];
+    buddy.bodies((at, owner)=>seen.push([at, owner]));
+    assert.deepEqual(seen, [[offset, 7]]);
+    assert.deepEqual(createBuddy(UNIT, { buffer, at: 0, fresh: false }).ownersWithin(offset, 256),
+        [7], 'another opening of the store sees it');
+});

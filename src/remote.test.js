@@ -11,7 +11,7 @@
  * done for it.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { cacheOf, placeOf } from './cache.fixture.js';
 import { createChannel, openClient } from './channel.js';

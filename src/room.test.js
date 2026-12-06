@@ -12,7 +12,7 @@
  * the room.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { cacheOf, controlOf } from './cache.fixture.js';
 import { fixedViewsDisk, memoryDisk } from './disk.fixture.js';
@@ -293,7 +293,8 @@ test('the room lists of the shared segments are counted beside their memory, nin
     // A shared segment is taken with its first body, and its lists with it.
         const { keeper, reader } = await cacheOf({ budget: 256 * KIB, segmentBytes: 64 * KIB });
         const grains = 64 * KIB / 512;
-        const each = grains * 9 + 2 * 4 * (Math.log2(grains) + 1);
+        // Nine bytes a grain, a head and a tail an order, and the three counts.
+        const each = grains * 9 + 2 * 4 * (Math.log2(grains) + 1) + 3 * 4;
         assert.equal(keeper.figures().metadataBytes, 0, 'no segment yet');
         reader.put('b/0', bytes(8192, 0));
         assert.equal(keeper.figures().metadataBytes, each);

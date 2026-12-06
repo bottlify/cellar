@@ -181,7 +181,7 @@ const workloads = {
     },
     // A record written and drained in one thread: the ring's own work, no wait.
     'ring write and drain 64 B': ()=>{
-        const ring = lib.openRing(lib.createRingMemory(1 << 16));
+        const ring = lib.openRing(lib.createRingMemory({ capacity: 1 << 16 }));
         const record = new Uint8Array(64);
         let sum = 0;
         const take = (/** @type {Uint8Array} */ bytes)=>{

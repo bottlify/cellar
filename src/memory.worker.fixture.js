@@ -1,0 +1,74 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * A worker of a run (`memory.itest.js`): it takes its part with `joined()` and
+ * from then on talks over the link alone - places a ring and fills it, asks the
+ * run back - while the host's own messages go on around it: those it is sent it
+ * keeps, in order, and answers them when asked. In a browser or under node;
+ * under node, `workerData` may say `role: 'throws'`, a worker that ends before
+ * it joins, or give `timeoutMs`, for a worker no run attaches.
+ */
+
+import { joined } from './memory.js';
+import { createRingMemory, openRing, ringBytes } from './ring.js';
+
+// Asked for at once, not awaited: the host's listener is added in the same turn
+// as joined()'s, before any message is dispatched.
+const node = /** @type {any} */ (globalThis).process?.getBuiltinModule?.('node:worker_threads');
+/** This thread's messages: node's port, or a browser worker's own. */
+const port = node === undefined
+    ? { send: (/** @type {any} */ data)=>self.postMessage(data),
+        on: (/** @type {(data: any) => void} */ take)=>self.addEventListener('message',
+            event=>take(event.data)) }
+    : { send: (/** @type {any} */ data)=>node.parentPort.postMessage(data),
+        on: (/** @type {(data: any) => void} */ take)=>node.parentPort.on('message', take) };
+const { role, timeoutMs } = node?.workerData ?? {};
+if (role === 'throws')
+{
+    throw new Error('a worker that ends before it joins');
+}
+/** @type {Awaited<ReturnType<typeof joined>>} */
+let here;
+// `role: 'badLink'`: a side of the link it cannot open, after the memory it did.
+const calls = role === 'badLink' ? { unsentLimit: -1 } : undefined;
+const joining = joined({ timeoutMs, calls, handlers: { worker: {
+    /** A ring placed here, `count` records written to it: its place. @param {number} count */
+    ring(count){
+        const at = here.place(ringBytes({ capacity: 4096 }));
+        const ring = openRing(createRingMemory({ capacity: 4096, memory: here.memory, at }));
+        for (let n = 0; n < count; n++)
+        {
+            ring.write(Uint8Array.of(n, here.identity.place));
+        }
+        return at;
+    },
+    /** The run asked back, at depth: its answer plus one. @param {number} value */
+    async askBack(value){
+        return await here.link.call('run', 'twice', [value]) + 1;
+    },
+    extra: ()=>here.extra,
+} } });
+// The host's own messages: added after joined(), as a worker does.
+/** @type {unknown[]} */
+const seen = [];
+port.on(message=>{
+    seen.push(message);
+    if (message === 'report')
+    {
+        port.send({ seen });
+    }
+});
+port.send('worker before');
+try
+{
+    here = await joining;
+    port.send('worker after');
+    await here.link.serve();
+}
+catch (e){
+    port.send({ failed: /** @type {Error} */ (e).message });
+}

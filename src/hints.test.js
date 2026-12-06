@@ -6,13 +6,14 @@
 
 /**
  * What a body's owner tells the cache of it: cold now (`coolNow`: to the disk,
- * or away, at once, not after `coldAfterMs`), and page in and keep (`keep`,
- * `keepLater`: brought back and kept hot until `unkeep`), on the keeper's
- * thread and through the remote keeper.
+ * or away, at once, not after `coldAfterMs`), page in and keep (`keep`,
+ * `keepLater`: brought back and kept hot until `unkeep`), a read that holds it
+ * until a promise settles, and every body under a prefix gone (`dropPrefix`),
+ * on the keeper's thread and through the remote keeper.
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { createChannel, openClient } from './channel.js';
 import { memoryDisk } from './disk.fixture.js';
@@ -21,8 +22,9 @@ import { answerKeeper, openKeeperClient, serveKeeperChannel } from './remote.js'
 import { reserveFlags } from './shared.js';
 
 /** A cache with a disk, its reader's calls the keeper's own, async ones too. */
-const cacheWithDisk = async()=>{
-    const cache = await cacheOf({ disk: memoryDisk(), coldAfterMs: 100 });
+/** @param {import('./keeper.js').Disk} [disk] */
+const cacheWithDisk = async(disk = memoryDisk())=>{
+    const cache = await cacheOf({ disk, coldAfterMs: 100 });
     const { keeper } = cache;
     const reader = createReader({ shared: keeper.shared, keeper: {
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
@@ -33,7 +35,7 @@ const cacheWithDisk = async()=>{
         drop: name=>{
             keeper.drop(name);
         },
-        coolNow: name=>keeper.coolNow(name) } });
+        coolNow: name=>keeper.coolNow(name), release: prefix=>keeper.release(prefix) } });
     return { ...cache, reader };
 };
 
@@ -140,4 +142,136 @@ test('cold now of a name with no body is no refusal', async()=>{
     assert.equal(reader.coolNow('gone'), false);
     assert.equal(reader.coolNow('never'), false);
     assert.equal(keeper.figures().coolNowRefused, 0);
+});
+
+test('a read that returns a promise holds its body until the promise settles, with no limit in'
+    + ' time, counted with the oldest hold\'s age', async()=>{
+    const { keeper, reader, step } = await cacheWithDisk();
+    const body = bodyOf(3000, 4);
+    assert.equal(reader.put('h', body), true);
+    /** @type {(value?: any) => void} */
+    let settle = ()=>{};
+    /** @type {Uint8Array | undefined} */
+    let held;
+    const answer = reader.with('h', view=>{
+        held = view;
+        return new Promise(resolve=>{
+            settle = resolve;
+        });
+    });
+    assert.ok(answer instanceof Promise, 'with answers a promise of what the read settled to');
+    assert.equal(reader.figures().holding, 1);
+    assert.equal(keeper.figures().entered, 1, 'the body has a reader in it while held');
+    // Idle long past coldAfterMs, asked cold, and written anew: it stays where it lies.
+    step(5000);
+    assert.equal(reader.coolNow('h'), false, 'a held body is not cooled');
+    assert.equal(reader.look('h'), 'hot');
+    assert.equal(reader.put('h', bodyOf(3000, 5)), true, 'the name written anew while held');
+    assert.deepEqual(held?.slice(), body, 'the held view still reads the body it was given');
+    assert.ok(/** @type {number} */ (reader.figures().oldestHoldMs) >= 0);
+    settle(held?.[0]);
+    assert.equal(await answer, body[0]);
+    assert.equal(reader.figures().holding, 0);
+    assert.equal(reader.figures().oldestHoldMs, null, 'none held: no age');
+    assert.equal(reader.figures().held, 1);
+    assert.equal(keeper.figures().entered, 0, 'settled: the retired body let go of');
+
+    // A promise that rejects lets go as well, and the rejection is the answer.
+    const failed = reader.with('h', ()=>Promise.reject(new Error('read failed')));
+    assert.equal(keeper.figures().entered, 1);
+    await assert.rejects(/** @type {Promise<any>} */ (failed), /read failed/);
+    assert.equal(keeper.figures().entered, 0);
+    assert.equal(reader.figures().holding, 0);
+});
+
+test('drop by a prefix from a reader: every body under it goes, in memory and on the disk,'
+    + ' one read found by no one and freed as its last reader leaves', async()=>{
+    const disk = memoryDisk();
+    const { keeper, reader, step } = await cacheWithDisk(disk);
+    for (const name of ['texels/1/a', 'texels/1/b', 'texels/1/c', 'texels/10/a', 'reads/x'])
+    {
+        assert.equal(reader.put(name, bodyOf(1000, name.length), reserveFlags({ onlyCopy: true })),
+            true, name);
+    }
+    assert.equal(reader.coolNow('texels/1/c'), true, 'one on the disk only');
+    assert.equal(keeper.save(), true);
+    /** @type {(value?: any) => void} */
+    let settle = ()=>{};
+    const held = reader.with('texels/1/a', ()=>new Promise(resolve=>{
+        settle = resolve;
+    }));
+    /** @type {any} */
+    let dropped;
+    reader.with('texels/1/b', view=>{
+        dropped = reader.dropPrefix('texels/1/');
+        assert.equal(view[0], bodyOf(1000, 10)[0], 'the reader inside reads on');
+    });
+    assert.deepEqual(dropped, { bodies: 3, bytes: 3000, waiting: 2 },
+        'the two read wait for their readers');
+    for (const name of ['texels/1/a', 'texels/1/b', 'texels/1/c'])
+    {
+        assert.equal(reader.look(name), null, `${name}: no reader finds it`);
+    }
+    assert.equal(keeper.figures().droppedRead, 2);
+    assert.equal(keeper.figures().entered, 1, 'the held read is still in its body');
+    // The one its reader left is let go of; its room is the keeper's at its next placement.
+    assert.equal(reader.put('other', bodyOf(100, 1)), true);
+    assert.equal(keeper.under('texels/1/').hotBytes, 1000, 'the one left by its reader went');
+    settle();
+    await held;
+    assert.equal(keeper.figures().entered, 0);
+    step(1);
+    assert.deepEqual(keeper.under('texels/1/'), { bodies: 0, bytes: 0, hotBytes: 0,
+        placedBytes: 0 }, 'freed as the last reader left');
+    for (const name of ['texels/10/a', 'reads/x'])
+    {
+        assert.equal(reader.look(name), 'hot', `${name} is not under the prefix`);
+    }
+    // The disk forgets them too: the next run finds none of them.
+    assert.equal(keeper.save(), true);
+    keeper.close();
+    const next = await cacheWithDisk(disk);
+    for (const name of ['texels/1/a', 'texels/1/b', 'texels/1/c'])
+    {
+        assert.equal(next.reader.look(name), null, `${name}: not the next run's`);
+    }
+    assert.equal(next.reader.look('reads/x'), 'cold', 'what was not dropped is');
+    assert.throws(()=>reader.dropPrefix(/** @type {any} */ (7)), TypeError);
+});
+
+test('drop by a prefix through the remote keeper', async()=>{
+    const cache = await cacheWithDisk();
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const { close } = serveKeeperChannel(memory, answerKeeper({ keeper: cache.keeper }));
+    const client = openKeeperClient(openClient(memory));
+    const reader = createReader({ shared: cache.keeper.shared, keeper: client.keeper });
+    try
+    {
+        assert.equal(reader.put('fonts/1/a', bodyOf(5000, 1)), true);
+        assert.equal(reader.put('fonts/1/b', bodyOf(3000, 2)), true);
+        assert.equal(reader.put('fonts/2/a', bodyOf(100, 3)), true);
+        const dropped = reader.with('fonts/1/a', ()=>reader.dropPrefix('fonts/1/'));
+        assert.deepEqual(dropped, { bodies: 2, bytes: 8000, waiting: 1 });
+        assert.equal(reader.look('fonts/1/a'), null);
+        assert.equal(reader.look('fonts/2/a'), 'hot');
+        assert.deepEqual(reader.dropPrefix('none/'), { bodies: 0, bytes: 0, waiting: 0 });
+    }
+    finally
+    {
+        close();
+    }
+    // A keeper's side that does not give `release` refuses the op, said where it was asked.
+    const bareMemory = createChannel({ slots: 4, slotBytes: 512 });
+    const bare = serveKeeperChannel(bareMemory, answerKeeper({ keeper: { ...cache.keeper,
+        release: undefined } }));
+    try
+    {
+        const bareReader = createReader({ shared: cache.keeper.shared,
+            keeper: openKeeperClient(openClient(bareMemory)).keeper });
+        assert.throws(()=>bareReader.dropPrefix('fonts/'), /no bodies are dropped by a prefix/);
+    }
+    finally
+    {
+        bare.close();
+    }
 });

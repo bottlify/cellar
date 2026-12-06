@@ -11,7 +11,7 @@
  * one slot - who has it, and how the other's record is said lost.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createJournalMemory, openJournal } from './journal.js';
 import { Fenced } from './identity.js';
@@ -161,17 +161,29 @@ test('records from many openings, in slots: read by sequence until their slots a
         assert.throws(()=>createJournalMemory({ slotBytes: 8 }), /many writers/);
         assert.throws(()=>createJournalMemory({ writers: 2, records: 4 }), /slots of/);
         assert.throws(()=>createJournalMemory({ writers: 0, records: 4, slotBytes: 8 }), /writers/);
-        // A writer's word is its identity's place: one past the words is refused.
+        // The journal's own table of writers: `writers` places, each joined by a
+        // writer's identity, whatever its place in the identities' table.
         const memory = createJournalMemory({ writers: 2, records: 4, slotBytes: 8 });
-        const table = tableOf(3);
-        const [one, two] = [table.join(), table.join()];
+        const table = tableOf(64);
+        for (let n = 0; n < 40; n++)
+        {
+            table.join();
+        }
+        const [one, two, three] = [table.join(), table.join(), table.join()];
         const a = /** @type {SlotJournal} */ (openJournal(memory, { identity: one }));
         const b = /** @type {SlotJournal} */ (openJournal(memory, { identity: two }));
-        assert.throws(()=>openJournal(memory, { identity: table.join() }), /2 writers' words/);
+        assert.throws(()=>openJournal(memory, { identity: three }), /all 2 writers' places/);
         put(b, 1);
         assert.equal(a.gone(two.id), false, 'b at work on nothing: nothing said lost');
         assert.throws(()=>put(b, 2), Fenced, 'b, said gone, commits no more');
         assert.throws(()=>a.gone(one.id), /no other writer/);
+        // b's place, its identity said gone to the end, is the next writer's.
+        table.gone(two.id);
+        const c = /** @type {SlotJournal} */ (openJournal(memory, { identity: three }));
+        put(c, 3);
+        // A writer closed gives its place back at once.
+        c.close();
+        put(/** @type {SlotJournal} */ (openJournal(memory, { identity: table.join() })), 4);
     });
 
 test('a writer lapping a slot while a reader copies it: the reader\'s check fails', ()=>{

@@ -15,9 +15,12 @@
  * again and can be let go whole. `wasted` counts what the rounding to a grain
  * costs.
  *
- * Only the keeper places and frees; nothing here is shared between threads.
- * Each body placed says whose it is, so the keeper can tell what would have
- * to leave for a larger block to form (`ownersWithin`).
+ * A keeper's lists are its own; a memory's small ranges (`memory.js`) keep
+ * theirs in the shared memory (`buddyBytes`, `createBuddy`'s `store`), every
+ * thread placing and giving under the memory's lock. Each body placed says
+ * whose it is, so the keeper can tell what would have to leave for a larger
+ * block to form (`ownersWithin`), and a memory gives back a thread's bodies
+ * when it is said gone (`bodies`).
  */
 
 /** A page: a segment's size is whole pages. */
@@ -65,13 +68,33 @@ export const checkSegmentBytes = bytes=>{
     }
 };
 
+/** The words of a buddy's lists (`store`) before its marks, of a segment of `bytes`. @param {number} bytes */
+const wordsOf = bytes=>2 * (log2(bytes / GRAIN) + 1) + 2 * (bytes / GRAIN) + 3;
+
+/**
+ * The bytes a buddy's lists take where they are kept in a memory (`store`):
+ * its words, then a byte a grain.
+ *
+ * @param {number} bytes  the segment's size
+ */
+export const buddyBytes = bytes=>{
+    checkSegmentBytes(bytes);
+    return wordsOf(bytes) * 4 + bytes / GRAIN;
+};
+
 /**
  * @param {number} bytes  the segment's size (`checkSegmentBytes`)
+ * @param {{ buffer: ArrayBufferLike, at: number, fresh: boolean }} [store]  where its lists
+ *     lie (`buddyBytes` long, `at` a multiple of 4), made there where `fresh`, else read as
+ *     another thread left them; none, arrays of its own
  */
-export function createBuddy(bytes){
+export function createBuddy(bytes, store){
     checkSegmentBytes(bytes);
     const top = log2(bytes / GRAIN);
     const grains = bytes / GRAIN;
+    const words = store === undefined ? new Int32Array(wordsOf(bytes))
+        : new Int32Array(store.buffer, store.at, wordsOf(bytes));
+    const fresh = store === undefined || store.fresh;
     /*
      * Free blocks by order (block = GRAIN << order), each order a list linked
      * through the grain its blocks start at, taken from the front and added at
@@ -79,23 +102,26 @@ export function createBuddy(bytes){
      * made, where a set of offsets made garbage on most of those changes.
      */
     /** By order: the grain the first free block starts at, -1 where none is free. */
-    const heads = new Int32Array(top + 1).fill(-1);
+    const heads = words.subarray(0, top + 1);
     /** By order: the grain the last free block starts at. */
-    const tails = new Int32Array(top + 1).fill(-1);
+    const tails = words.subarray(top + 1, 2 * (top + 1));
     /**
      * By the grain a free block starts at: the next and previous free block
      * of its order, -1 for none. By the grain a body starts at, as it is on
      * no list: whose it is (`own`) and its length in grains.
      */
-    const next = new Int32Array(grains);
+    const next = words.subarray(2 * (top + 1), 2 * (top + 1) + grains);
     const owners = next;
-    const previous = new Int32Array(grains);
+    const previous = words.subarray(2 * (top + 1) + grains, 2 * (top + 1) + 2 * grains);
     const lengths = previous;
+    /** Bodies placed, the bytes they take and the bytes they were asked for. */
+    const counts = words.subarray(2 * (top + 1) + 2 * grains);
+    const GIVEN = 0;
+    const USED = 1;
+    const ASKED = 2;
     /** By the grain a block starts at: `FREE` and its order, `BODY`, or -1 where none starts. */
-    const orders = new Int8Array(grains).fill(-1);
-    let given = 0;
-    let used = 0;
-    let asked = 0;
+    const orders = store === undefined ? new Int8Array(grains)
+        : new Int8Array(store.buffer, store.at + words.byteLength, grains);
 
     /** @param {number} order @param {number} start  a block not free, added free */
     const addFree = (order, start)=>{
@@ -151,18 +177,26 @@ export function createBuddy(bytes){
         addFree(order, start);
     };
 
-    addFree(top, 0);
+    if (fresh)
+    {
+        heads.fill(-1);
+        tails.fill(-1);
+        orders.fill(-1);
+        counts.fill(0);
+        addFree(top, 0);
+    }
 
     const self = {
         bytes,
         /**
          * Room for `length` bytes ending at `below` at most: its offset, or
          * -1 where no block holds it. A segment that holds memory only up to
-         * `below` is placed in within that.
+         * `below` is placed in within that. `owner` (`own`) is written before the
+         * block says it is a body, so no body is ever seen with none.
          *
-         * @param {number} length @param {number} [below]
+         * @param {number} length @param {number} [below] @param {number} [owner]
          */
-        place(length, below = bytes){
+        place(length, below = bytes, owner = -1){
             if (!(length > 0) || length > bytes)
             {
                 return -1;
@@ -177,7 +211,11 @@ export function createBuddy(bytes){
             {
                 // The body lies at its block's start: a block running past
                 // `below` holds it where that start is low enough. Below the
-                // whole segment, the first block of a list is.
+                // whole segment, the first block of a list is. A list is walked
+                // from its head: the keeper places below a segment's reach on
+                // every reserve in a segment not grown whole, and walks 1.0 to
+                // 1.2 blocks a call, 10 at most (the cache bench, the workloads
+                // bench, the concurrency gate), so no heap of starts pays.
                 for (let block = heads[at]; block >= 0 && start < 0; block = next[block])
                 {
                     start = block <= last ? block : -1;
@@ -208,12 +246,12 @@ export function createBuddy(bytes){
                     addFree(piece, start + end);
                 }
             }
-            orders[start] = BODY;
-            owners[start] = -1;
+            owners[start] = owner;
             lengths[start] = count;
-            given++;
-            used += count * GRAIN;
-            asked += length;
+            orders[start] = BODY;
+            counts[GIVEN]++;
+            counts[USED] += count * GRAIN;
+            counts[ASKED] += length;
             return start * GRAIN;
         },
         /**
@@ -229,9 +267,9 @@ export function createBuddy(bytes){
             }
             const count = lengths[at];
             orders[at] = -1;
-            given--;
-            used -= count * GRAIN;
-            asked -= length;
+            counts[GIVEN]--;
+            counts[USED] -= count * GRAIN;
+            counts[ASKED] -= length;
             // Its grains as the blocks that make them up, the block it was
             // placed in starting with it: largest first.
             for (let piece = orderOf(count); piece >= 0; piece--)
@@ -308,16 +346,40 @@ export function createBuddy(bytes){
             }
             return count;
         },
+        /**
+         * Each body placed, its offset and its owner (`own`), handed to `visit`
+         * in order: a memory gives back those of a thread said gone.
+         *
+         * @param {(offset: number, owner: number) => void} visit
+         */
+        bodies(visit){
+            for (let at = 0; at < grains;)
+            {
+                if (orders[at] === BODY)
+                {
+                    const length = lengths[at];
+                    visit(at * GRAIN, owners[at]);
+                    at += length;
+                }
+                else
+                {
+                    at += orders[at] === -1 ? 1 : 1 << (orders[at] & ~FREE);
+                }
+            }
+        },
+        /** Whether a body starts at `offset`. @param {number} offset */
+        holds: (/** @type {number} */ offset)=>offset >= 0 && offset < bytes
+            && offset % GRAIN === 0 && orders[offset / GRAIN] === BODY,
+        /** The length a body was placed with: its grains' bytes. @param {number} offset */
+        lengthOf: (/** @type {number} */ offset)=>lengths[offset / GRAIN] * GRAIN,
         /** The bytes its lists take beside the segment: heads, tails, links and marks. */
-        metadataBytes: ()=>heads.byteLength + tails.byteLength + next.byteLength
-            + previous.byteLength
-            + orders.byteLength,
+        metadataBytes: ()=>words.byteLength + orders.byteLength,
         /** No body placed: the segment can be let go whole. */
-        empty: ()=>given === 0,
+        empty: ()=>counts[GIVEN] === 0,
         /** Bytes the bodies placed take. */
-        used: ()=>used,
+        used: ()=>counts[USED],
         /** Bytes of those the bodies do not fill. */
-        wasted: ()=>used - asked,
+        wasted: ()=>counts[USED] - counts[ASKED],
         /** The largest block free now. */
         largest(){
             for (let order = top; order >= 0; order--)

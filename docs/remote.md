@@ -45,6 +45,7 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | evict | 7 | the page's offset in the pages shared | its length | flags: 0, or 8 for this run only | the page's |
 | restore | 8 | the offset it is read to | its length | | the body's |
 | cool | 9 | | | | the body's: cold now (`coolNow`) |
+| drop under | 10 | | | | a prefix: every body under it goes, whoever put it (`Keeper.release`, a reader's `dropPrefix`) |
 
 Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`). Any other bit, or 8 and 16 together, is malformed.
 
@@ -52,11 +53,11 @@ An answer is five words, the first its status:
 
 | Status | | Words after |
 | ---: | --- | --- |
-| 0 | ok | reserve: id, segment, offset (in the memory, as an unsigned word), mark; own: the prefix's byte count, then its bytes; release: bodies, bytes (low, high), waiting |
+| 0 | ok | reserve: id, segment, offset (in the memory, as an unsigned word), mark; own: the prefix's byte count, then its bytes; release and drop under: bodies, bytes (low, high), waiting |
 | 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
 | -1 | unknown op | the byte count of what is said, then its text |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |
-| -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, or a page where no pages are shared |
+| -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, a page where no pages are shared, or a drop under a prefix where the Keeper's side gives no `release` |
 
 A page is a range of memory both sides share, not bytes carried: `answerKeeper({ keeper, pages })` names that memory on the keeper's side (a `Uint8Array` over it, or the `WebAssembly.Memory` itself, read as long as it is at each request, so a page past where it was when the keeper was served is reached once it grew), and the client's `evict(name, offset, length, flags)`, `restore(name, offset, length)` and their `evictLater` and `restoreLater` name a range of it by offset, in a word each (the memory up to 4 GiB). A range past the memory shared is malformed. The keeper's thread writes the page to the disk from where it lies and reads it back there ([Pages](cache.md#pages-put-out-and-read-back)).
 

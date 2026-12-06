@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,

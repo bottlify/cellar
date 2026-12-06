@@ -38,34 +38,61 @@
  * the hints and counts made again from the words.
  */
 
-import { sharedOnly, whole } from './bell.js';
-import { bufferReaching, lengthOf, reaches, zero } from './bytes.js';
+import { deadlineOf, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { lengthOf, reaches, viewReaching, zero } from './bytes.js';
+import { growMemory } from './memory64.js';
+import { lockOwned } from './identity.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
 /**
  * The account's words before its bit sets and its takers: the lock its growing is
- * taken under (its taker's id), its count, a word not used, the locks broken, the
- * pages given back for takers gone and the pages taken and not placed.
+ * taken under (its taker's id), its count, how many spaces of frames it has words
+ * for, the locks broken, the pages given back for takers gone and the pages taken
+ * and not placed.
  */
 const H_LOCK = 0;
 const H_COUNT = 1;
+const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
 /** The pages taken and not placed now, kept as they are: `figures` reads, never counts. */
 const H_UNPLACED = 5;
-const HEAD_WORDS = 6;
+/**
+ * The spaces of frames on the account (`openFrames`): the pages they want and
+ * did not find, summed; the bell rung as a space gives pages for the demand,
+ * with its sleepers; then a word a space (as many as the account was made for), 0 where none, else
+ * one more than the pages its frames hold - the one record of them, which only
+ * that space moves (and its repair makes again), so no two words disagree.
+ */
+const H_DEMAND = 6;
+const H_ROOM = 7;
+const H_ROOM_SLEEPS = 8;
+/**
+ * The commit charge, as a system with a page file keeps it: the frames backed in
+ * every space - mapped or given a source, resident or on the disk - each one page
+ * of the hot memory or of the page file; and the limit it may not pass (the hot
+ * memory and the page file's room), 0 for none. A space's own charge lies after
+ * the spaces' words, the one record of it, which its repair makes again.
+ */
+const H_COMMITTED = 9;
+const H_COMMIT_LIMIT = 10;
+const H_SPACE_AT = 11;
+/** The spaces of frames an account has words for unless it is told: a process each. */
+const SPACES = 64;
 /** A page's word once its taker placed it. */
 const PLACED = -1;
 
 /**
- * The bytes the account of `count` pages takes: its head, two bit sets of whole
+ * The bytes the account of `count` pages takes: its head with a word for each of
+ * `spaces` spaces of frames (a process each; 64 by default), two bit sets of whole
  * words, and a word a page (free, its taker's, or placed).
  *
- * @param {number} count
+ * @param {number} count @param {number} [spaces]
  */
-export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) + count) * 4;
+export const pagesAccountBytes = (count, spaces = SPACES)=>(H_SPACE_AT + 2 * spaces
+    + 2 * Math.ceil(count / 32) + count) * 4;
 
 /**
  * @typedef {Object} Pages
@@ -78,22 +105,66 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) 
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
  * @property {(page: number) => void} give  a page taken, back; throws for one not taken
- * @property {(page: number, length?: number) => void} placed  the `length` pages from
- *     `page`, taken by this opening, placed where its owner keeps them: no longer given
- *     back if this opening is said gone; throws for one this opening did not take
+ * @property {(page: number, length?: number, mark?: number) => void} placed  the `length`
+ *     pages from `page`, taken by this opening, placed where its owner keeps them: no
+ *     longer given back if this opening is said gone; throws for one this opening did not
+ *     take. `mark` (-2 or less) names whose placed pages they are, where an owner gives
+ *     them back by it (`retake`): a memory's run its slot's; the rest -1, placed
+ * @property {(page: number, mark: number) => boolean} retake  page `page`, placed with
+ *     `mark`, taken again by this opening, as its giving back begins: a thread that ends
+ *     before it gives it leaves it its own, which its `gone` gives back; false, nothing
+ *     changed, for one not placed with that mark - another owner's
  * @property {(id: number, recorded?: (page: number) => boolean) => number} gone  another
  *     opening's thread ended: the grow lock it held broken, and the pages it took and had
  *     not placed given back (how many) - but those `recorded` says the account's owner
  *     keeps somewhere of its own, placed now
+ * @property {() => void} close  this opening ends of its own: the pages it took and never
+ *     placed given back, its repair taken off its identity's table; calls after it throw
+ * @property {() => number} demand  the pages spaces of frames want and did not find: one
+ *     load, every space's slow path reads it
+ * @property {(pages: number) => void} want  a space adds the pages it did not find
+ * @property {(pages: number) => number} met  pages taken off the demand, never past 0:
+ *     how many
+ * @property {() => number} joinSpace  a space made: its word, or throws where every space the
+ *     account has words for (`openPages`'s `spaces`) is open
+ * @property {number} spaces  how many spaces of frames the account has words for
+ * @property {(space: number) => void} endSpace  a space ended: its word free again
+ * @property {(space: number, delta: number) => void} hold  the pages space `space`'s frames
+ *     hold moved by `delta`
+ * @property {(space: number, held: number) => void} holdNow  the pages space `space`'s frames
+ *     hold, said again (its repair, from its words)
+ * @property {(space: number, frames: number) => boolean} commit  `frames` frames of space
+ *     `space` charged, where the charge stays within the limit; false, nothing charged,
+ *     where it would pass it or the space has ended
+ * @property {(space: number, frames: number) => void} uncommit  `frames` frames' charge
+ *     given back
+ * @property {(space: number, frames: number) => void} commitNow  space `space`'s charge,
+ *     said again (its repair, from its words), the account's moved with it
+ * @property {number} limit  the most frames every space may back at once, the hot pages
+ *     and the page file's room, in pages; 0 for none
+ * @property {(limit: number) => void} setLimit  the commit limit set, in pages (its maker's,
+ *     `createMemory`); 0 for none
+ * @property {(space: number) => number} heldBy  the pages space `space`'s frames hold
+ * @property {(space: number) => number} heldByOthers  the pages every other space's frames
+ *     hold: a walk of the spaces' words, on a slow path only
+ * @property {() => number} share  the account's pages over the spaces open now, rounded down
+ * @property {() => number} roomSeen  the room bell's count, before a wait on it
+ * @property {(seen: number, timeoutMs: number) => void} waitRoom  waits until the room bell
+ *     moves from `seen` (a space gave pages for the demand) or `timeoutMs` passed; serves
+ *     meanwhile, as every wait of Cellar does
+ * @property {() => void} ringRoom  pages were given for the demand: its sleepers woken
  * @property {(page: number) => number} takerOf  the opening that took `page` and has not
  *     placed it; 0 for a page placed or free
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free
  * @property {() => { lockedBy: number, locksBroken: number, reclaimed: number,
- *     unplaced: number }} figures  the grow lock's holder (0 for none), the locks broken
- *     and pages given back for openings gone, and the pages taken and not placed now -
- *     a count `gone` makes again while others may take pages, so off by the takes made
- *     meanwhile until the next `gone`
+ *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
+ *     limit: number }} figures  the grow
+ *     lock's holder (0 for none), the locks broken and pages given back for openings gone,
+ *     and the pages taken and not placed now - a count `gone` makes again while others may
+ *     take pages, so off by the takes made meanwhile until the next `gone`; the spaces'
+ *     demand, how many are open and the pages their frames hold; the frames charged and
+ *     the limit
  * @property {number} id  this opening's id, its thread's identity's: what the host says gone
  * @property {import('./identity.js').Identity} identity  its thread's identity, which the
  *     primitives built on the pages (the frames) check and say gone through
@@ -110,23 +181,74 @@ export const pagesAccountBytes = count=>(HEAD_WORDS + 2 * Math.ceil(count / 32) 
  * past it are given, up to its maximum.
  *
  * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number,
- *     identity: import('./identity.js').Identity }} where  `identity`: this thread's, whose
- *     fence every change checks
+ *     identity: import('./identity.js').Identity, spaces?: number }} where  `identity`: this
+ *     thread's, whose fence every change checks; `spaces`: the spaces of frames (a process
+ *     each) it keeps a word for, 64 by default, chosen when it is made - every opening of
+ *     it says the same
  * @returns {Pages}
  */
-export function openPages({ memory, at, first = 0, count, identity }){
+export function openPages({ memory, at, first = 0, count, identity, spaces = SPACES }){
     if (typeof identity?.check !== 'function')
     {
         throw new TypeError('pages: opened with no identity (identity.js\'s join)');
     }
     if (!(Number.isInteger(count) && count > 0 && Number.isInteger(first) && first >= 0
-        && Number.isInteger(at) && at >= 0 && at % 4 === 0))
+        && Number.isInteger(at) && at >= 0 && at % 4 === 0
+        && Number.isInteger(spaces) && spaces >= 1 && spaces <= 1 << 16))
     {
-        throw new RangeError(`pages: ${count} pages from ${first}, their account at ${at}`);
+        throw new RangeError(`pages: ${count} pages from ${first}, their account at ${at},`
+            + ` ${spaces} spaces`);
     }
     sharedOnly(memory.buffer, 'pages');
     const words = Math.ceil(count / 32);
-    const accountEnd = at + pagesAccountBytes(count);
+    const accountEnd = at + pagesAccountBytes(count, spaces);
+    const HEAD_WORDS = H_SPACE_AT + 2 * spaces;
+    /** Space `space`'s charge, after the spaces' words. @param {number} space */
+    const chargeOf = space=>spaceWord(space) + spaces;
+    /**
+     * Whether space `space` has ended (`endSpace`): the one guard of every call that
+     * charges or holds it, so none opens it again with a charge or a count.
+     *
+     * @param {number} space
+     */
+    const ended = space=>Atomics.load(head, spaceWord(space)) === 0;
+    /**
+     * Space `space`'s count of pages held moved by `value` (or, `absolute`, its word
+     * made `value`), unless it has ended: one compare-exchange against an end.
+     *
+     * @param {number} space @param {number} value @param {boolean} absolute
+     */
+    const holdSpace = (space, value, absolute)=>{
+        const word = spaceWord(space);
+        for (let was = Atomics.load(head, word); !ended(space); was = Atomics.load(head, word))
+        {
+            const next = absolute ? value : was + value;
+            // Only endSpace ends a space: a word of 1 is one that holds nothing.
+            if (!(next >= 1))
+            {
+                throw new RangeError(`pages: space ${space} holds ${was - 1} pages, not`
+                    + ` ${next - 1}: more let go of than it held`);
+            }
+            if (Atomics.compareExchange(head, word, was, next) === was)
+            {
+                return;
+            }
+        }
+    };
+    /**
+     * `mark`, a placed page's word for whose it is (`placed`, `retake`), checked an
+     * int32 of -2 or less: past that it would wrap to a taker's id in the word.
+     *
+     * @param {number} mark
+     */
+    const markWord = mark=>-whole('pages', 'a mark\'s size', -mark, 2, 2 ** 31);
+    /**
+     * Space `space`'s word, the space checked whole and one of this account's: one
+     * past them would write into the bit sets and the takers.
+     *
+     * @param {number} space
+     */
+    const spaceWord = space=>H_SPACE_AT + whole('pages', 'a space', space, 0, spaces - 1);
     if (!reaches(memory, accountEnd))
     {
         throw new RangeError('pages: the memory does not hold the account');
@@ -139,16 +261,33 @@ export function openPages({ memory, at, first = 0, count, identity }){
     // The account says how many pages it is of: one opened by another thread with
     // another count would read the bits of other pages.
     const said = Atomics.compareExchange(head, H_COUNT, 0, count);
+    const saidSpaces = Atomics.compareExchange(head, H_SPACES, 0, spaces);
+    if (saidSpaces !== 0 && saidSpaces !== spaces)
+    {
+        throw new RangeError(`pages: the account at ${at} has words for ${saidSpaces} spaces,`
+            + ` not ${spaces}`);
+    }
     if (said !== 0 && said !== count)
     {
         throw new RangeError(`pages: the account at ${at} is of ${said} pages, not ${count}`);
     }
     const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
     const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
-    /** Each page's word: 0 free, its taker's id while not placed, PLACED. */
+    /**
+     * Each page's word: 0 free, its taker's id while not placed, PLACED (-1) or an
+     * owner's mark (-2 or less: whose placed page it is) once placed.
+     */
     const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, count);
     const id = identity.id;
-    const check = identity.check;
+    let closed = false;
+    /** Its fence, then whether this opening was closed: every call's first. */
+    const check = ()=>{
+        identity.check();
+        if (closed)
+        {
+            throw new Error('pages: this opening is closed');
+        }
+    };
     /** @param {number} index */
     const setBit = index=>{
         Atomics.or(used, index >>> 5, 1 << (index & 31));
@@ -205,6 +344,34 @@ export function openPages({ memory, at, first = 0, count, identity }){
         return (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
     };
     /**
+     * The account's lock, where `opening` holds it, broken: fenced first, and waited
+     * for while inside (a grow). The commit charge it may leave half moved is made
+     * again by its frames' `gone` (`commitNow`), which alone knows the pages they
+     * record: so no page is reclaimed here.
+     *
+     * @param {number} opening
+     */
+    const breakLock = opening=>{
+        identity.identities.fence(opening);
+        identity.identities.left(()=>Atomics.load(head, H_LOCK) === opening);
+        if (Atomics.compareExchange(head, H_LOCK, opening, 0) === opening)
+        {
+            Atomics.add(head, H_BROKEN, 1);
+        }
+    };
+    /**
+     * The account's lock taken, its holder's id in it: around a grow, or a change of
+     * the commit charge, whose two words (the account's and a space's) move together.
+     * A holder fenced or gone is broken free on the way (`breakLock`); no closure,
+     * so a take makes nothing.
+     */
+    const lockAccount = ()=>{
+        lockOwned(head, H_LOCK, identity, breakLock, 'pages');
+    };
+    const unlockAccount = ()=>{
+        Atomics.store(head, H_LOCK, 0);
+    };
+    /**
      * The memory made to hold pages up to index `end` (exclusive), grown under the
      * account's lock so two threads growing at once grow it once: whether it holds them.
      *
@@ -216,19 +383,14 @@ export function openPages({ memory, at, first = 0, count, identity }){
         {
             return true;
         }
-        // Held around one grow, by its taker's id: a taker gone holding it is broken
-        // free by `gone`.
-        while (Atomics.compareExchange(head, H_LOCK, 0, id) !== 0)
-        {
-            // Spun: the holder only grows the memory.
-        }
+        lockAccount();
         try
         {
             // Its length asked anew: a stale one would grow it more than it needs.
             const short = bytes - lengthOf(memory);
             if (short > 0)
             {
-                memory.grow(Math.ceil(short / PAGE_BYTES));
+                growMemory(memory, Math.ceil(short / PAGE_BYTES));
             }
             return true;
         }
@@ -237,7 +399,7 @@ export function openPages({ memory, at, first = 0, count, identity }){
         }
         finally
         {
-            Atomics.store(head, H_LOCK, 0);
+            unlockAccount();
         }
     };
     /**
@@ -272,6 +434,44 @@ export function openPages({ memory, at, first = 0, count, identity }){
         }
         return claimed === length ? false : null;
     };
+    /**
+     * The pages `opening` took and never placed given back, but those
+     * `recorded` keeps (placed for it); the hints and the count made again from
+     * the words. How many went back.
+     *
+     * @param {number} opening @param {(page: number) => boolean} recorded
+     */
+    const reclaim = (opening, recorded)=>{
+        let reclaimed = 0;
+        let unplaced = 0;
+        for (let index = 0; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            if (word === opening)
+            {
+                const kept = recorded(first + index);
+                if (Atomics.compareExchange(takers, index, opening, kept ? PLACED : 0)
+                    === opening && !kept)
+                {
+                    reclaimed++;
+                }
+            }
+            // The hint and the count made again from the words.
+            const now = Atomics.load(takers, index);
+            if (now === 0)
+            {
+                clearBit(index);
+            }
+            else
+            {
+                mend(index);
+            }
+            unplaced += now > 0 ? 1 : 0;
+        }
+        Atomics.store(head, H_UNPLACED, unplaced);
+        Atomics.add(head, H_RECLAIMED, reclaimed);
+        return reclaimed;
+    };
     /** @type {Pages} */
     const self = {
         id,
@@ -280,6 +480,7 @@ export function openPages({ memory, at, first = 0, count, identity }){
         at,
         first,
         count,
+        spaces,
         take(){
             check();
             for (let word = 0; word < words; word++)
@@ -382,14 +583,18 @@ export function openPages({ memory, at, first = 0, count, identity }){
             }
             clearBit(index);
         },
-        placed(page, length = 1){
+        placed(page, length = 1, mark = PLACED){
             check();
             whole('pages', 'a page', page);
             whole('pages', 'a run of', length, 1);
+            if (mark !== PLACED)
+            {
+                markWord(mark);
+            }
             for (let index = page - first; index < page - first + length; index++)
             {
                 if (!(index >= 0 && index < count)
-                    || Atomics.compareExchange(takers, index, id, PLACED) !== id)
+                    || Atomics.compareExchange(takers, index, id, mark) !== id)
                 {
                     check();
                     throw new Error(`pages: 0x${(first + index).toString(16)} was not taken`
@@ -397,6 +602,18 @@ export function openPages({ memory, at, first = 0, count, identity }){
                 }
                 Atomics.sub(head, H_UNPLACED, 1);
             }
+        },
+        retake(page, mark){
+            check();
+            markWord(mark);
+            const index = whole('pages', 'a page', page) - first;
+            if (!(index >= 0 && index < count)
+                || Atomics.compareExchange(takers, index, mark, id) !== mark)
+            {
+                return false;
+            }
+            Atomics.add(head, H_UNPLACED, 1);
+            return true;
         },
         takerOf: page=>{
             const word = page >= first && page < first + count
@@ -409,48 +626,159 @@ export function openPages({ memory, at, first = 0, count, identity }){
             {
                 throw new RangeError(`pages: opening ${opening} is not another's`);
             }
-            // Fenced first: from its next call on it changes nothing; inside one,
-            // it is waited for while it holds the grow lock (a grow).
-            identity.identities.fence(opening);
-            identity.identities.left(()=>Atomics.load(head, H_LOCK) === opening);
-            if (Atomics.compareExchange(head, H_LOCK, opening, 0) === opening)
-            {
-                Atomics.add(head, H_BROKEN, 1);
-            }
-            let reclaimed = 0;
-            let unplaced = 0;
-            for (let index = 0; index < count; index++)
-            {
-                const word = Atomics.load(takers, index);
-                if (word === opening)
-                {
-                    const kept = recorded(first + index);
-                    if (Atomics.compareExchange(takers, index, opening, kept ? PLACED : 0)
-                        === opening && !kept)
-                    {
-                        reclaimed++;
-                    }
-                }
-                // The hint and the count made again from the words.
-                const now = Atomics.load(takers, index);
-                if (now === 0)
-                {
-                    clearBit(index);
-                }
-                else
-                {
-                    mend(index);
-                }
-                unplaced += now > 0 ? 1 : 0;
-            }
-            Atomics.store(head, H_UNPLACED, unplaced);
-            Atomics.add(head, H_RECLAIMED, reclaimed);
-            return reclaimed;
+            breakLock(opening);
+            return reclaim(opening, recorded);
         },
-        figures: ()=>({ lockedBy: Atomics.load(head, H_LOCK),
-            locksBroken: Atomics.load(head, H_BROKEN),
-            reclaimed: Atomics.load(head, H_RECLAIMED),
-            unplaced: Atomics.load(head, H_UNPLACED) }),
+        /**
+         * This opening ends of its own: the pages it took and never placed given
+         * back, as for one said gone, and its repair taken off the identity's
+         * table. Pages placed are the memory's, as they were. Calls after it throw.
+         * Never refuses: a thread fenced changes nothing (its gone gave its pages
+         * back), and a second close does nothing.
+         */
+        close(){
+            if (closed)
+            {
+                return;
+            }
+            if (!identity.fenced())
+            {
+                reclaim(id, ()=>false);
+            }
+            unrepair();
+            closed = true;
+        },
+        demand: ()=>Atomics.load(head, H_DEMAND),
+        want: wanted=>{
+            Atomics.add(head, H_DEMAND, wanted);
+        },
+        met: given=>{
+            for (let was = Atomics.load(head, H_DEMAND); was > 0;
+                was = Atomics.load(head, H_DEMAND))
+            {
+                const taken = Math.min(was, given);
+                if (Atomics.compareExchange(head, H_DEMAND, was, was - taken) === was)
+                {
+                    return taken;
+                }
+            }
+            return 0;
+        },
+        joinSpace: ()=>{
+            for (let space = 0; space < spaces; space++)
+            {
+                if (Atomics.compareExchange(head, H_SPACE_AT + space, 0, 1) === 0)
+                {
+                    return space;
+                }
+            }
+            throw new RangeError(`pages: all ${spaces} spaces of frames the account has words`
+                + ' for are open');
+        },
+        endSpace: space=>{
+            const charge = chargeOf(space);
+            // Under the lock, the charge off before the word is freed: a commit sees
+            // the space open with its charge or ended with none, and a space that
+            // joins the word next finds no charge of the last.
+            lockAccount();
+            Atomics.sub(head, H_COMMITTED, Atomics.exchange(head, charge, 0));
+            Atomics.store(head, spaceWord(space), 0);
+            unlockAccount();
+        },
+        commit: (space, frames)=>{
+            // The space checked before the lock is taken: a throw inside would keep it.
+            const charge = chargeOf(space);
+            lockAccount();
+            const most = Atomics.load(head, H_COMMIT_LIMIT);
+            const was = Atomics.load(head, H_COMMITTED);
+            // A space ended is charged nothing: refused as past the limit is, under
+            // the lock its frames may hold too (no throw inside it).
+            const within = (most === 0 || was + frames <= most) && !ended(space);
+            if (within)
+            {
+                Atomics.store(head, H_COMMITTED, was + frames);
+                Atomics.add(head, charge, frames);
+            }
+            unlockAccount();
+            return within;
+        },
+        uncommit: (space, frames)=>{
+            const charge = chargeOf(space);
+            lockAccount();
+            Atomics.sub(head, H_COMMITTED, frames);
+            Atomics.sub(head, charge, frames);
+            unlockAccount();
+        },
+        commitNow: (space, frames)=>{
+            const charge = chargeOf(space);
+            lockAccount();
+            // The space's charge from its words, the account's the spaces' summed: one
+            // that ended between its two stores left them apart, which this mends. An
+            // ended space keeps none.
+            Atomics.store(head, charge, ended(space) ? 0 : frames);
+            let sum = 0;
+            for (let other = 0; other < spaces; other++)
+            {
+                sum += Atomics.load(head, H_SPACE_AT + spaces + other);
+            }
+            Atomics.store(head, H_COMMITTED, sum);
+            unlockAccount();
+        },
+        get limit(){
+            return Atomics.load(head, H_COMMIT_LIMIT);
+        },
+        setLimit: limitNow=>{
+            whole('pages', 'a commit limit', limitNow, 0, 2 ** 31 - 1);
+            Atomics.store(head, H_COMMIT_LIMIT, limitNow);
+        },
+        hold: (space, delta)=>{
+            holdSpace(space, delta, false);
+        },
+        holdNow: (space, held)=>{
+            holdSpace(space, held + 1, true);
+        },
+        heldBy: space=>Math.max(0, Atomics.load(head, spaceWord(space)) - 1),
+        heldByOthers: space=>{
+            let held = 0;
+            for (let other = 0; other < spaces; other++)
+            {
+                const word = Atomics.load(head, H_SPACE_AT + other);
+                held += other !== space && word > 0 ? word - 1 : 0;
+            }
+            return held;
+        },
+        share: ()=>{
+            let open = 0;
+            for (let space = 0; space < spaces; space++)
+            {
+                open += Atomics.load(head, spaceWord(space)) > 0 ? 1 : 0;
+            }
+            return Math.floor(count / Math.max(1, open));
+        },
+        roomSeen: ()=>Atomics.load(head, H_ROOM),
+        waitRoom: (seen, timeoutMs)=>{
+            waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, deadlineOf(timeoutMs));
+        },
+        ringRoom: ()=>{
+            Atomics.add(head, H_ROOM, 1);
+            wake(head, H_ROOM, H_ROOM_SLEEPS);
+        },
+        figures: ()=>{
+            let open = 0;
+            let held = 0;
+            for (let space = 0; space < spaces; space++)
+            {
+                const word = Atomics.load(head, H_SPACE_AT + space);
+                open += word > 0 ? 1 : 0;
+                held += word > 0 ? word - 1 : 0;
+            }
+            return { lockedBy: Atomics.load(head, H_LOCK),
+                locksBroken: Atomics.load(head, H_BROKEN),
+                reclaimed: Atomics.load(head, H_RECLAIMED),
+                unplaced: Atomics.load(head, H_UNPLACED), demand: Atomics.load(head, H_DEMAND),
+                spaces: open, held, committed: Atomics.load(head, H_COMMITTED),
+                limit: Atomics.load(head, H_COMMIT_LIMIT) };
+        },
         taken: page=>page >= first && page < first + count
             && Atomics.load(takers, page - first) !== 0,
         free(){
@@ -468,7 +796,7 @@ export function openPages({ memory, at, first = 0, count, identity }){
         },
     };
     // Said gone through this thread's table, the pages' repair runs too.
-    identity.identities.onGone(id, opening=>{
+    const unrepair = identity.identities.onGone(id, opening=>{
         if (opening !== id)
         {
             self.gone(opening);
@@ -485,11 +813,15 @@ export function openPages({ memory, at, first = 0, count, identity }){
  *
  * @param {WebAssembly.Memory} memory  the memory the pages are of
  * @param {Pages} pages
- * @returns {import('./arena.js').Arena}
+ * @param {number} [mark]  what its pages are placed with (`placed`): -2 or less, an
+ *     owner's own, where `end` is to find them; -1 (placed, no one's) by default
+ * @returns {import('./arena.js').Arena & { end: () => void }}
  */
 // ponytail: a range smaller than a page takes a whole one; a placer inside pages if a
 // keeper's small ranges are found to weigh.
-export function pageArena(memory, pages){
+export function pageArena(memory, pages, mark = PLACED){
+    /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
+    let memoryBytes = new Uint8Array(memory.buffer);
     return {
         memory,
         // Its pages are the account's from the take: a range holds them all.
@@ -515,23 +847,48 @@ export function pageArena(memory, pages){
                     pages.give(page);
                 }
             }
-            for (const page of run.given)
+            // Indexed: an iterator of the array is an object a take makes where the
+            // engine does not elide it (Node 26).
+            const given = run.given;
+            for (let i = 0; i < given.length; i++)
             {
+                const page = given[i];
                 if (page >= start && page < start + length)
                 {
-                    zero(bufferReaching(memory, (page + 1) * PAGE_BYTES), page * PAGE_BYTES,
-                        PAGE_BYTES);
+                    memoryBytes = viewReaching(memoryBytes, memory, (page + 1) * PAGE_BYTES);
+                    zero(memoryBytes, page * PAGE_BYTES, PAGE_BYTES);
                 }
             }
             // The keeper records the range as this answers, on the thread that took it:
             // a thread gone there is the keeper gone, and its cache with it.
-            pages.placed(start, length);
+            pages.placed(start, length, mark);
             return start * PAGE_BYTES;
         },
         give(offset, bytes){
             for (let page = offset / PAGE_BYTES; page < (offset + bytes) / PAGE_BYTES; page++)
             {
                 pages.give(page);
+            }
+        },
+        /**
+         * Gives back every page placed with this arena's mark: what its user held,
+         * once it is closed and nothing reaches its memory any more (a keeper's
+         * index, its tables and segments). The page words say whose a page is, so
+         * a take keeps no list: one walk of the account at the end. Each page taken
+         * again first (`retake`), so a thread that ends inside leaves it its own.
+         */
+        end(){
+            if (!(mark < PLACED))
+            {
+                throw new RangeError('pages: an arena with no mark of its own has no pages'
+                    + ' to find at its end');
+            }
+            for (let page = pages.first; page < pages.first + pages.count; page++)
+            {
+                if (pages.retake(page, mark))
+                {
+                    pages.give(page);
+                }
             }
         },
     };

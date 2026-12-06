@@ -42,6 +42,8 @@
  * held and the claims ever made, where the next claim starts looking.
  */
 
+import { alignUp, placeIn } from './bytes.js';
+
 const USED = 0;
 const WRITTEN = 1;
 /** What the words mean (`TABLE_LAYOUT`), then the shape made: memory of another is refused. */
@@ -79,8 +81,9 @@ const MAX_SLOTS = 1 << 24;
 /**
  * What a reader on another thread is handed: post it, then open it there.
  *
- * @typedef {{ buffer: SharedArrayBuffer, rows: number, columns: string[], slots?: boolean,
- *     counting?: string[] }} TableMemory
+ * @typedef {{ buffer: SharedArrayBuffer, at?: number, rows: number, columns: string[],
+ *     slots?: boolean, counting?: string[] }} TableMemory  `at`: its byte in `buffer`, 0 for
+ *     a buffer of its own
  */
 
 /**
@@ -108,13 +111,32 @@ const MAX_SLOTS = 1 << 24;
  * @property {(owner: number) => number} releaseOwner   Releases every row of an owner: how many.
  */
 
+/** @param {{ rows: number, columns: string[], slots?: boolean }} shape */
+const shapeBytes = ({ rows, columns, slots = false })=>{
+    const width = columns.length + (slots ? 2 : 0);
+    return HEADER_BYTES + rows * width * 8 + (slots ? rows * 4 : 0);
+};
+
 /**
- * @param {{ rows: number, columns: string[], slots?: boolean, counting?: string[] }} shape
+ * The bytes a table of `rows` of `columns` takes where it is placed
+ * (`createTableMemory`'s `memory` and `at`).
+ *
+ * @param {{ rows: number, columns: string[], slots?: boolean }} shape
+ */
+export const tableBytes = shape=>alignUp(shapeBytes(shape), 64);
+
+/**
+ * The memory of a new table: at byte `at` of `memory` (a range of one shared
+ * memory, `tableBytes` long, as every primitive is placed), or in a buffer of
+ * its own.
+ *
+ * @param {{ rows: number, columns: string[], slots?: boolean, counting?: string[],
+ *     memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} shape
  *     `slots`: rows claimed by any thread, `type` and `owner` columns before `columns`;
  *     `counting`: the columns that only grow, by `add` of an amount not below zero
  * @returns {TableMemory}
  */
-export function createTableMemory({ rows, columns, slots = false, counting = [] }){
+export function createTableMemory({ rows, columns, slots = false, counting = [], memory, at }){
     const named = slots ? ['type', 'owner', ...columns] : columns.slice();
     if (!Number.isInteger(rows) || rows < 1 || named.length < 1 || (slots && rows > MAX_SLOTS))
     {
@@ -125,12 +147,14 @@ export function createTableMemory({ rows, columns, slots = false, counting = [] 
     {
         throw new RangeError(`table: no column ${unknown} to count`);
     }
-    const cells = HEADER_BYTES + rows * named.length * 8;
-    const buffer = new SharedArrayBuffer(cells + (slots ? rows * 4 : 0));
-    new Int32Array(buffer, 0, 6).set([0, 0, TABLE_LAYOUT, rows, named.length, slots ? 1 : 0]);
-    return { buffer, rows, columns: named,
-        ...(slots ? { slots } : {}), ...(counting.length > 0 ? { counting: counting.slice() }
-            : {}) };
+    const shape = { rows, columns, slots };
+    const place = placeIn('table', { memory, at },
+        memory === undefined ? shapeBytes(shape) : tableBytes(shape));
+    new Int32Array(place.buffer, place.at, 6).set([0, 0, TABLE_LAYOUT, rows, named.length,
+        slots ? 1 : 0]);
+    return { buffer: place.buffer, ...(place.at !== 0 ? { at: place.at } : {}), rows,
+        columns: named, ...(slots ? { slots } : {}),
+        ...(counting.length > 0 ? { counting: counting.slice() } : {}) };
 }
 
 /**
@@ -138,23 +162,24 @@ export function createTableMemory({ rows, columns, slots = false, counting = [] 
  * @returns {Table}
  */
 export function openTable(memory){
-    const { buffer, rows, columns, slots = false, counting = [] } = memory;
+    const { buffer, at: base = 0, rows, columns, slots = false, counting = [] } = memory;
     const width = columns.length;
-    const head = new Int32Array(buffer, 0, HEADER_BYTES / 4);
+    const head = new Int32Array(buffer, base, HEADER_BYTES / 4);
     if (head[LAYOUT] !== TABLE_LAYOUT || head[ROWS] !== rows || head[WIDTH] !== width
         || head[SHAPE] !== (slots ? 1 : 0))
     {
         throw new RangeError(`table: memory not of a table of ${rows} rows of ${width} columns`
             + `${slots ? ' of slots' : ''}`);
     }
-    const counts = new Int32Array(buffer, 0, HEADER_BYTES / 4);
-    const cells = new BigInt64Array(buffer, HEADER_BYTES, rows * width);
+    const counts = new Int32Array(buffer, base, HEADER_BYTES / 4);
+    const cells = new BigInt64Array(buffer, base + HEADER_BYTES, rows * width);
     /** The same cells as low and high words, for the counting columns. */
-    const words = new Uint32Array(buffer, HEADER_BYTES, rows * width * 2);
+    const words = new Uint32Array(buffer, base + HEADER_BYTES, rows * width * 2);
     /** By column: whether it only grows. */
     const grows = Uint8Array.from(columns, name=>(counting.includes(name) ? 1 : 0));
     /** A slot table's words, a row each: generation and state. */
-    const states = new Int32Array(buffer, HEADER_BYTES + cells.byteLength, slots ? rows : 0);
+    const states = new Int32Array(buffer, base + HEADER_BYTES + cells.byteLength,
+        slots ? rows : 0);
     /** A cell outside the table would be a neighbour's. @param {number} at @param {number} column */
     const cellOf = (at, column)=>{
         if ((at >>> 0) !== at || at >= rows || (column >>> 0) !== column || column >= width)

@@ -82,5 +82,10 @@ else
         }
     }
     await Promise.all(calls);
+    // The asking end is this thread's: it closes the channel where told to.
+    if (workerData.closeAfter)
+    {
+        client.close();
+    }
     parentPort?.postMessage({ failures });
 }

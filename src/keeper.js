@@ -48,14 +48,16 @@
  * body the disk lacks and the index, and answer once the disk has taken them.
  */
 
-import { createAccountMemory, openAccount, openCharge } from './account.js';
+import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
-import { bufferReaching, zero } from './bytes.js';
+import { viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
+import { enteredBytes, openEntries } from './entered.js';
 import {
     COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
-    HOT, CACHE_LAYOUT, H_COUNT, H_LAYOUT, H_LET_GO, H_NAMES, H_NAMES_EPOCH, H_TABLE,
+    HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
+    H_NAMES, H_NAMES_EPOCH, H_TABLE,
     H_TABLE_GENERATION, H_TABLE_SLOTS, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
     RECORD_CHUNK, RECORD_CHUNK_WORDS, ROOT_BYTES, ROOT_RECORDS,
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B, R_LENGTH, R_NAME,
@@ -225,6 +227,9 @@ const IO_PIECE = 1 << 20;
  *     host mapping bodies into a program's pages names its frame, and every
  *     body of a frame or more then starts on one
  * @property {Disk | null} [disk]
+ * @property {number} [diskBytes]  the packs' bytes on the disk at most: a write past it is
+ *     refused as one the disk refused (`diskFull`). A memory's keeper has its commit limit's
+ *     room past its RAM (`memory.js`); none, no bound but the disk's own
  * @property {number} [packBytes]
  * @property {number} [coldAfterMs]  idle so long, a hot body goes to the disk
  * @property {number} [goneAfterMs]  idle so long, a cold body that can be made again goes
@@ -234,6 +239,10 @@ const IO_PIECE = 1 << 20;
  *     Never by default: a writer slow past the span would write on into the next body's
  *     room, so a reservation is taken back when its writer is said gone (`writerGone`)
  * @property {() => number} [now]
+ * @property {{ places: number, slots: number }} [readers]  entries for readers opened with an
+ *     identity (`createReader({ identity })`): `places` as many as the identities' table has,
+ *     `slots` the records a reader is inside at most at once; a thread said gone is taken out
+ *     of the records it read (`entered.js`). None: no reader takes an identity
  * @property {import('./arena.js').Arena} [memory]  the memory everything the keeper holds lies
  *     in, a range of it taken and given back by the host's own `take` and `give` (a
  *     machine's RAM); without one, a memory of the keeper's own of the budget and the
@@ -248,8 +257,12 @@ export async function openKeeper(options){
         segmentBytes = 16 * MIB, segmentAlign = RANGE_UNIT, packBytes = 64 * MIB, kind = 'cache',
         controlKind = 'control',
         coldAfterMs = 30_000, goneAfterMs = 7 * 24 * 3600_000, releaseAfterMs = 10_000,
-        abandonAfterMs = Infinity, now = ()=>performance.now(),
+        abandonAfterMs = Infinity, now = ()=>performance.now(), diskBytes = Infinity,
     } = options;
+    if (!(diskBytes >= 0))
+    {
+        throw new RangeError(`cache: a disk of ${diskBytes} bytes at most`);
+    }
     /** The disk, null once closed: from then on the keeper is memory's only. */
     let disk = options.disk ?? null;
     // Ages are told on a 32-bit clock that wraps (`age`): a span past half of
@@ -314,18 +327,35 @@ export async function openKeeper(options){
      * it cools for it. One of its own lies in its memory, its range counted as the
      * keeper's others are.
      */
-    const account = openAccount(options.account ?? createAccountMemory({ limit: Infinity,
-        kinds: { [kind]: budget, [controlKind]: Infinity }, memory: { ...arena,
-            take(bytes, align){
-                const at = arena.take(bytes, align);
-                controlTaken += at < 0 ? 0 : heldOf(bytes);
-                return at;
-            } } }));
+    const account = openAccount(options.account ?? ownAccount());
+    /**
+     * The keeper's own account, where none is given: placed in a range of its
+     * memory, counted as its other ranges, where that memory is shared; else a
+     * buffer of its own (a memory of one thread's gives a new buffer as it
+     * grows, no place for words other views hold).
+     */
+    function ownAccount(){
+        const shape = { limit: Infinity, kinds: { [kind]: budget, [controlKind]: Infinity } };
+        if (!(typeof SharedArrayBuffer === 'function'
+            && arena.memory.buffer instanceof SharedArrayBuffer))
+        {
+            return createAccountMemory(shape);
+        }
+        const at = arena.take(accountBytes());
+        if (at < 0)
+        {
+            throw new RangeError('cache: the memory has no room for the account\'s words');
+        }
+        controlTaken += heldOf(accountBytes());
+        return createAccountMemory({ ...shape, memory: arena.memory, at });
+    }
     /**
      * The keeper's views made again after a range is taken, once there are
      * views: a memory of one thread's detaches them as it grows.
      */
     let afterTake = ()=>{};
+    /** The memory's bytes, as far as the keeper last needed them (`viewReaching`). */
+    let memoryBytes = new Uint8Array(arena.memory.buffer);
     /**
      * A range of `bytes` of the memory for the keeper's own words, zeroed, as
      * a range given back may hold anything: its offset, or -1 where the
@@ -339,7 +369,8 @@ export async function openKeeper(options){
         {
             return -1;
         }
-        zero(bufferReaching(arena.memory, at + bytes), at, bytes);
+        memoryBytes = viewReaching(memoryBytes, arena.memory, at + bytes);
+        zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
         afterTake();
         return at;
@@ -352,7 +383,10 @@ export async function openKeeper(options){
     const root = takeRange(ROOT_BYTES);
     const firstTable = takeRange(FIRST_TABLE * 4);
     const firstNames = takeRange(FIRST_NAMES * 2);
-    if (root < 0 || firstTable < 0 || firstNames < 0)
+    const readers = options.readers;
+    const entriesAt = readers === undefined ? 0
+        : takeRange(enteredBytes(readers.places, readers.slots));
+    if (root < 0 || firstTable < 0 || firstNames < 0 || entriesAt < 0)
     {
         throw new RangeError('cache: the memory has no room for the index');
     }
@@ -361,10 +395,19 @@ export async function openKeeper(options){
         rootWords[H_LAYOUT] = CACHE_LAYOUT;
         rootWords[H_TABLE] = firstTable / 4;
         rootWords[H_TABLE_SLOTS] = FIRST_TABLE;
+        if (readers !== undefined)
+        {
+            rootWords[H_ENTRIES] = entriesAt / 4;
+            rootWords[H_ENTRY_PLACES] = readers.places;
+            rootWords[H_ENTRY_SLOTS] = readers.slots;
+        }
     }
     /** Where the index lies: what a thread is handed to open the cache. */
     const shared = { memory: arena.memory, root };
     const index = viewIndex(shared);
+    /** The readers' entries, read for the figures. */
+    const entries = readers === undefined ? null : openEntries(index, { at: entriesAt / 4,
+        places: readers.places, slots: readers.slots });
     /** The root's words: the header, then the chunks' places. */
     let header = index.header;
     /**
@@ -389,8 +432,6 @@ export async function openKeeper(options){
     const chunks = [];
     /** Where the names lie, as the memory's unit they begin at, and the units they have room for. */
     let namesAt = firstNames / 2;
-    /** The memory's bytes, as long as it was when last made (`memoryAt`). */
-    let memoryBytes = new Uint8Array(arena.memory.buffer);
     let namesRoom = FIRST_NAMES;
     /** Where the table lies, and its slots. */
     let tableAt = firstTable;
@@ -451,6 +492,21 @@ export async function openKeeper(options){
     const filled = new Map();
     /** @type {Map<number, number>} */
     const live = new Map();
+    /**
+     * The sum of `filled`, kept as it changes (`fill`, `unfill`) so a pack chosen
+     * under a disk bound adds nothing up; `figures` checks it against the sum.
+     */
+    let onDiskBytes = 0;
+    /** Pack `number`'s file holds `bytes`. @param {number} number @param {number} bytes */
+    const fill = (number, bytes)=>{
+        onDiskBytes += bytes - (filled.get(number) ?? 0);
+        filled.set(number, bytes);
+    };
+    /** Pack `number` is no more. @param {number} number */
+    const unfill = number=>{
+        onDiskBytes -= filled.get(number) ?? 0;
+        filled.delete(number);
+    };
     /** The number the next pack opened takes. */
     let nextPackNumber = 0;
     /** The pack bodies are appended to, and where. */
@@ -502,7 +558,7 @@ export async function openKeeper(options){
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
-        roomFreedBytes: 0, sweepRecords: 0,
+        roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
     };
 
     /**
@@ -731,7 +787,6 @@ export async function openKeeper(options){
         // The name leads to the new record: its entry is said by that one.
         changed.delete(old);
         owe(id);
-        counts.replaced++;
         return id;
     };
 
@@ -1071,10 +1126,7 @@ export async function openKeeper(options){
      * @param {number} offset @param {number} length
      */
     const memoryAt = (offset, length)=>{
-        if (memoryBytes.buffer !== arena.memory.buffer || offset + length > memoryBytes.length)
-        {
-            memoryBytes = new Uint8Array(bufferReaching(arena.memory, offset + length));
-        }
+        memoryBytes = viewReaching(memoryBytes, arena.memory, offset + length);
         return memoryBytes.subarray(offset, offset + length);
     };
     /** Where record `id`'s body lies in the memory. @param {number} id */
@@ -2353,6 +2405,14 @@ export async function openKeeper(options){
      * @param {number} length
      */
     const packFor = length=>{
+        if (diskBytes !== Infinity)
+        {
+            if (onDiskBytes + length > diskBytes)
+            {
+                counts.diskFull++;
+                return false;
+            }
+        }
         if (pack >= 0 && packTop + length <= packBytes)
         {
             return true;
@@ -2366,7 +2426,7 @@ export async function openKeeper(options){
         }
         pack = readyPack.number;
         packs.set(pack, readyPack.file);
-        filled.set(pack, 0);
+        fill(pack, 0);
         durable.set(pack, 0);
         live.set(pack, 0);
         packTop = 0;
@@ -2426,8 +2486,8 @@ export async function openKeeper(options){
         let outgoingNow = outgoing.get(id);
         // One rule to begin a way and to go on with it: the body still wants
         // the disk, and is the one the way began with.
-        if (outgoingNow !== undefined && (!wantsDisk(id) || stateOf(stateWordOf(id)) !== state
-            || outgoingNow.segment !== segment
+        const wanted = wantsDisk(id) && stateOf(stateWordOf(id)) === state;
+        if (outgoingNow !== undefined && (!wanted || outgoingNow.segment !== segment
             || outgoingNow.offset !== offset || outgoingNow.length !== length))
         {
             giveUpOutgoing(id);
@@ -2435,13 +2495,13 @@ export async function openKeeper(options){
         }
         if (outgoingNow === undefined)
         {
-            if (!wantsDisk(id) || !packFor(length))
+            if (!wanted || !packFor(length))
             {
                 return 0;
             }
             outgoingNow = { pack, at: packTop, done: 0, segment, offset, length };
             packTop += length;
-            filled.set(pack, Math.max(packTop, filled.get(pack) ?? 0));
+            fill(pack, Math.max(packTop, filled.get(pack) ?? 0));
             addLive(pack, length);
             outgoing.set(id, outgoingNow);
         }
@@ -2517,7 +2577,7 @@ export async function openKeeper(options){
         }
         const at = packTop;
         packTop += length;
-        filled.set(pack, Math.max(packTop, filled.get(pack) ?? 0));
+        fill(pack, Math.max(packTop, filled.get(pack) ?? 0));
         if (flush && !flushPack(pack))
         {
             refused = true;
@@ -2596,7 +2656,7 @@ export async function openKeeper(options){
         const bytes = filled.get(number) ?? 0;
         packs.delete(number);
         live.delete(number);
-        filled.delete(number);
+        unfill(number);
         durable.delete(number);
         setAside.delete(number);
         if (number === pack)
@@ -2750,8 +2810,9 @@ export async function openKeeper(options){
     };
 
     /**
-     * Takes record `id`'s body away: false where it is read or written now,
-     * and is marked to go once committed and no one reads it (`F_DROP`).
+     * Takes record `id`'s body away: false where it is written now, marked to
+     * go once committed (`F_DROP`), or read now, its name leading to no body
+     * from now on and its room going when its last reader leaves.
      *
      * @param {number} id
      */
@@ -2769,8 +2830,7 @@ export async function openKeeper(options){
             if (Atomics.compareExchange(words, recordAt(id) + R_STATE, stateWord(HOT),
                 stateWord(MOVING)) !== stateWord(HOT))
             {
-                set(id, R_FLAGS, get(id, R_FLAGS) | F_DROP);
-                return false;
+                return dropRead(id);
             }
             giveBack(id);
         }
@@ -2783,6 +2843,35 @@ export async function openKeeper(options){
         store(id, GONE);
         counts.gone++;
         return true;
+    };
+
+    /**
+     * Takes away record `id`'s body, which is read now: its name leads to a
+     * record of no body from now on, as a name written anew leads to its new
+     * one, so no reader finds the body again, the next save says the name
+     * gone, and its copy on the disk is dead now. The readers inside finish;
+     * the last to leave lets its room go (`RETIRED`). Where the records are
+     * full the body is only marked (`F_DROP`), and goes at the sweep after
+     * its readers leave. False where its readers are still in it.
+     *
+     * @param {number} id
+     */
+    const dropRead = id=>{
+        giveUpOutgoing(id);
+        forgetDisk(id, false);
+        if (replaceRecord(id) < 0)
+        {
+            set(id, R_FLAGS, get(id, R_FLAGS) | F_DROP);
+            counts.dropMarked++;
+            return false;
+        }
+        counts.gone++;
+        if (stateWordOf(id) === stateWord(GONE))
+        {
+            return true;
+        }
+        counts.droppedRead++;
+        return false;
     };
 
     /**
@@ -2894,6 +2983,7 @@ export async function openKeeper(options){
             {
                 return -1;
             }
+            counts.replaced++;
             id = fresh;
         }
         forgetDisk(id);
@@ -3379,7 +3469,7 @@ export async function openKeeper(options){
             }
             const file = await disk.open(packFile(number));
             packs.set(number, file);
-            filled.set(number, file.getSize());
+            fill(number, file.getSize());
             durable.set(number, file.getSize());
             live.set(number, 0);
             if (number > pack)
@@ -3590,6 +3680,7 @@ export async function openKeeper(options){
                     counts.refusedRoom++;
                     return false;
                 }
+                counts.replaced++;
                 id = fresh;
             }
             forgetDisk(id);
@@ -3732,8 +3823,9 @@ export async function openKeeper(options){
         },
 
         /**
-         * Takes `name`'s body away: true where it is gone now, false where it
-         * is read or written, and goes once committed and no one reads it.
+         * Takes `name`'s body away: true where it is gone now; false where it
+         * is written, and goes once committed, or read, found by no reader
+         * from now on and gone once its last reader leaves.
          *
          * @param {string} name
          */
@@ -3786,9 +3878,10 @@ export async function openKeeper(options){
 
         /**
          * Lets go of every body under the names that begin with `prefix`, as
-         * an owner that goes takes what it held with it: what was there, and
-         * how many of those are still read (they go once no one reads them,
-         * as a `drop` of each would leave them). What it reserved and never
+         * an owner that goes takes what it held with it, or a reader asks
+         * (`Reader.dropPrefix`): what was there, and how many of those are
+         * still read (found by no one, they go once no one reads them, as a
+         * `drop` of each leaves them). What it reserved and never
          * committed, or holds, is taken back at once.
          *
          * @param {string} prefix
@@ -4211,6 +4304,7 @@ export async function openKeeper(options){
             packs.clear();
             live.clear();
             filled.clear();
+            onDiskBytes = 0;
             // A way to the disk begun leads to a pack closed: no way now.
             outgoing.clear();
             durable.clear();
@@ -4235,6 +4329,14 @@ export async function openKeeper(options){
          * and `segmentsLetGo` every one taken and given back.
          */
         figures(){
+            // The disk's count kept as it changed, checked against its sum: a site that
+            // changed a pack's bytes past `fill` breaks the disk bound unseen otherwise.
+            const summed = [...filled.values()].reduce((sum, bytes)=>sum + bytes, 0);
+            if (summed !== onDiskBytes)
+            {
+                throw new Error(`cache: ${onDiskBytes} bytes counted on the disk, its packs`
+                    + ` hold ${summed}`);
+            }
             let hotBytes = 0;
             let coldBytes = 0;
             let hot = 0;
@@ -4292,9 +4394,12 @@ export async function openKeeper(options){
                 // left to the next run.
                 going: going.size,
                 packsSetAside: setAside.size,
-                diskBytes: [...filled.values()].reduce((sum, bytes)=>sum + bytes, 0),
+                diskBytes: onDiskBytes,
                 liveDiskBytes: [...live.values()].reduce((sum, bytes)=>sum + bytes, 0),
                 ...counts,
+                // Entries of threads said gone: taken out of their records, or left
+                // half made (`entered.js`).
+                ...entries?.figures() ?? { entriesTakenOut: 0, entriesUndecided: 0 },
                 account: account.figures(),
             };
         },

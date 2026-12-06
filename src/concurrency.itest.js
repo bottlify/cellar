@@ -18,7 +18,7 @@
  * reservation the keeper lost track of.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createChannel } from './channel.js';

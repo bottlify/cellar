@@ -79,7 +79,15 @@ export function openQuiet({ memory, at, slots, identity }){
     }
     // Era 0 is never one a slot says: a slot taken never reads 0.
     Atomics.compareExchange(words, H_ERA, 0, 1);
-    const check = identity.check;
+    let closed = false;
+    /** Its fence, then whether this opening was closed: every call's first. */
+    const check = ()=>{
+        identity.check();
+        if (closed)
+        {
+            throw new Error('quiet: this opening is closed');
+        }
+    };
     const own = identity.place - 1;
     if (own >= slots)
     {
@@ -111,6 +119,18 @@ export function openQuiet({ memory, at, slots, identity }){
             check();
             Atomics.compareExchange(words, HEAD_WORDS + own, 0, Atomics.load(words, H_ERA) << 1);
             return own;
+        },
+        /**
+         * This opening ends of its own, and never refuses: its slot parted, so no
+         * ticket waits on it - a section it is inside left with it, as the thread
+         * that closes says it holds nothing it read there any more - and its
+         * repair taken off the identity's table. Calls after it throw.
+         */
+        close(){
+            check();
+            Atomics.store(words, wordOf(own), 0);
+            unrepair();
+            closed = true;
         },
         /**
          * This thread's slot given back, as it ends of its own: it holds nothing
@@ -250,7 +270,7 @@ export function openQuiet({ memory, at, slots, identity }){
             Atomics.store(words, word, 0);
         },
     };
-    identity.identities.onGone(identity.id, id=>{
+    const unrepair = identity.identities.onGone(identity.id, id=>{
         if (placeOfId(id) - 1 !== own && placeOfId(id) <= slots)
         {
             self.gone(id);

@@ -122,4 +122,15 @@ export default [
             'style/error-names': 'warn',
         },
     },
+    {
+        // A test's time limit is its own: `test` comes from the fixture that
+        // gives each one, so the rule cannot lapse with a test that has none.
+        files: ['src/**/*.test.js', 'src/**/*.itest.js'],
+        rules: {
+            'no-restricted-imports': ['error', { paths: [{ name: 'node:test',
+                importNames: ['default', 'test', 'it'],
+                message: 'take `test` from ./test.fixture.js: it gives each test its own'
+                    + ' time limit' }] }],
+        },
+    },
 ];

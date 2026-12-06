@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
@@ -103,16 +103,26 @@ test('without a disk a body that can be made again goes away, the only copy stay
     assert.ok(keeper.figures().gone > 0);
 });
 
-test('a body being read is not taken: its drop waits for the reader to leave', async()=>{
-    const { reader, keeper, step } = await cacheOf();
-    reader.put('a', bodyOf(100, 3));
-    reader.with('a', ()=>{
-        assert.equal(keeper.drop('a'), false);
-        assert.equal(reader.look('a'), 'hot');
+test('a body dropped while read is found by no reader at once, and goes as its reader leaves',
+    async()=>{
+        const { reader, keeper } = await cacheOf();
+        const body = bodyOf(100, 3);
+        reader.put('a', body);
+        reader.with('a', view=>{
+            assert.equal(keeper.drop('a'), false, 'read: not gone yet');
+            assert.equal(reader.look('a'), null, 'the name leads to no body');
+            assert.equal(reader.with('a', ()=>true), undefined, 'no new reader finds it');
+            assert.deepEqual(view, body, 'the reader inside reads it whole');
+            assert.equal(keeper.figures().entered, 1);
+        });
+        assert.equal(keeper.figures().droppedRead, 1);
+        assert.equal(keeper.figures().entered, 0);
+        // Let go of by its reader: its room is the keeper's before it places anything.
+        assert.equal(reader.put('b', bodyOf(100, 4)), true);
+        assert.equal(keeper.figures().hotBytes, 100, 'the dropped body\'s room went');
+        assert.equal(reader.put('a', bodyOf(100, 5)), true, 'the name written anew');
+        assert.equal(reader.with('a', view=>view[1]), bodyOf(100, 5)[1]);
     });
-    step(1);
-    assert.equal(reader.look('a'), null);
-});
 
 test('a name written anew while read: the reader finishes the old body, the next one reads the new',
     async()=>{
@@ -976,6 +986,33 @@ test('names are not spent once the records are full', { timeout: 40_000 }, async
     assert.equal(Atomics.load(words, 2), names);
 });
 
+test('a body dropped while read with no record left for its name is marked: found until its'
+    + ' reader leaves, gone at the sweep after, and counted', { timeout: 40_000 }, async()=>{
+    const { reader, keeper, step } = await cacheOf({ budget: 4096 * KIB,
+        segmentBytes: 1024 * KIB });
+    const body = bodyOf(100, 7);
+    assert.equal(reader.put('x', body), true);
+    const small = bodyOf(8, 1);
+    for (let n = 0; reader.put(`${n}`, small); n++)
+    {
+        keeper.drop(`${n}`);
+    }
+    assert.equal(keeper.figures().records, 1 << 20, 'no record left');
+    reader.with('x', view=>{
+        assert.equal(keeper.drop('x'), false, 'read: not gone yet');
+        assert.equal(keeper.figures().dropMarked, 1, 'marked, and counted');
+        assert.equal(keeper.figures().droppedRead, 0, 'not led away: no record to lead it to');
+        assert.equal(reader.look('x'), 'hot', 'found until its reader leaves');
+        assert.deepEqual(view, body);
+    });
+    assert.equal(reader.look('x'), 'hot', 'left, and not swept yet');
+    const gone = keeper.figures().gone;
+    step(1);
+    assert.equal(reader.look('x'), null, 'gone at the sweep after');
+    assert.equal(keeper.figures().gone, gone + 1);
+    assert.equal(keeper.under('x').hotBytes, 0, 'its room given back');
+});
+
 test('an index of Cellar 0.9.0 of a generation past what a save counts to is not read', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk });
@@ -1380,6 +1417,45 @@ test('a pack its bodies fill less than a quarter of is compacted: what is left m
         assert.deepEqual(again.reader.with('a3', body=>[...body], { wait: true }),
             [...bodyOf(10 * KIB, 23)]);
     }
+});
+
+test('the bytes counted on the disk as packs fill, lose bodies, are compacted and let go are'
+    + ' what the packs hold, under a disk bound', async()=>{
+    const disk = memoryDisk();
+    const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB,
+        diskBytes: 4 * MIB });
+    /** What the packs hold, checked by `figures` against its own count. */
+    const onDisk = (/** @type {string} */ said)=>{
+        const counted = keeper.figures().diskBytes;
+        const files = Object.values(packFiles(disk.files)).reduce((sum, bytes)=>sum + bytes, 0);
+        assert.equal(counted, files, `${said}: ${counted} counted, the files ${files}`);
+        return counted;
+    };
+    for (const from of [0, 6])
+    {
+        for (let i = from; i < from + 6; i++)
+        {
+            reader.put(`a${i}`, bodyOf(10 * KIB, i));
+        }
+        step(100);
+        await settle();
+        step(100);
+    }
+    assert.ok(onDisk('cooled') >= 120 * KIB, 'two packs of bodies');
+    // Pack 0 left with one body of six: compacted at the next sweep.
+    for (let i = 0; i < 5; i++)
+    {
+        reader.drop(`a${i}`);
+    }
+    onDisk('dropped');
+    step(1);
+    assert.ok(keeper.figures().compactedBytes > 0, 'a pack compacted');
+    onDisk('compacted');
+    keeper.save();
+    await settle();
+    assert.ok(keeper.figures().packsRemoved > 0, 'a pack let go');
+    onDisk('let go');
+    keeper.close();
 });
 
 test('a pass compacts a mebibyte at most past its first body; the next sweep moves on, and every'
@@ -2740,7 +2816,7 @@ test('a body dropped while it is read, on its way to the disk, is no more of it 
     assert.equal(reader.put('big', bodyOf(WAY.length, 3)), true);
     step(200);
     reader.with('big', ()=>{
-        // Read: dropped once it is left (F_DROP), and on its way meanwhile.
+        // Read: dropped now, its room going once it is left; on its way meanwhile.
         reader.drop('big');
         const dead = keeper.figures().deadDiskBytes;
         for (let sweeps = 0; sweeps < 4; sweeps++)

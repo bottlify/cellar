@@ -11,8 +11,9 @@
  * itself.
  *
  * A body is read only inside `with`: the record counts the reader while the
- * callback runs, and the keeper takes no body a reader is in. A view kept past
- * the callback would see whatever the keeper put there next. The count is one
+ * callback runs, or until the promise it returned settles, and the keeper
+ * takes no body a reader is in. A view kept past that would see whatever the
+ * keeper put there next. The count is one
  * word of the record, no thread's in particular: a thread terminated inside
  * `with` stays counted, and the body stays hot and its room held for the run.
  * Only the host knows a thread died, and a count taken back by time would
@@ -23,12 +24,14 @@
  */
 
 import {
-    COLD, F_HELD, F_NO_DISK, GONE, HOT, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
+    COLD, F_HELD, F_NO_DISK, GONE, HOT, H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT,
-    RETIRED, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, WRITING, checkName,
+    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, R_TICK, WRITING,
+    checkName,
     checkReserve, stateWord, viewIndex,
 } from './shared.js';
-import { bufferReaching, bytesOf } from './bytes.js';
+import { bytesOf, viewReaching } from './bytes.js';
+import { readerEntries } from './entered.js';
 
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
@@ -45,6 +48,8 @@ import { bufferReaching, bytesOf } from './bytes.js';
  * @property {(name: string) => Promise<boolean>} [raiseAsync]  `raise` not blocking, for
  *     `keepLater`
  * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
+ * @property {(prefix: string) => { bodies: number, bytes: number, waiting: number }} [release]
+ *     `Keeper.release`, for `dropPrefix`
  */
 
 /** How many times `keep` brings a body back that left again before it was entered. */
@@ -81,12 +86,18 @@ const ENDED = 1;
 const LEFT = 2;
 
 /**
- * @param {Object} options
- * @param {import('./shared.js').SharedIndex} options.shared
- * @param {KeeperCalls} options.keeper
+ * `identity`: this thread's. Each record it holds past a call (a read held until
+ * its promise settles, a keep) is written into its entries (`openKeeper({ readers })`),
+ * so that when the thread is said gone (`identities.gone`) another takes it out of
+ * them; none, a thread that ends holding a record keeps it hot for the run.
+ *
+ * @param {{ shared: import('./shared.js').SharedIndex, keeper: KeeperCalls,
+ *     identity?: import('./identity.js').Identity }} options
  */
-export function createReader({ shared, keeper }){
+export function createReader({ shared, keeper, identity }){
     const index = viewIndex(shared);
+    /** The long holds' entries: reads held until a promise settles, and keeps. */
+    const entries = readerEntries(index, identity);
     const memory = shared.memory;
     /** The memory's bytes, as long as it was when last made (`bytesAt`). */
     let memoryBytes = new Uint8Array(memory.buffer);
@@ -101,12 +112,9 @@ export function createReader({ shared, keeper }){
     const bytesAt = (offset, length)=>reach(offset + length).subarray(offset, offset + length);
     /** The view of the memory as far as `end` at least. @param {number} end */
     const reach = end=>{
-        if (end > memoryBytes.length)
-        {
-            // Never the buffer this thread saw before another grew it: its views
-            // would be cut at the old end (`bufferReaching`).
-            memoryBytes = new Uint8Array(bufferReaching(memory, end));
-        }
+        // Never the view this thread made before another grew the memory, nor
+        // its buffer: its views would be cut at the old end (`viewReaching`).
+        memoryBytes = viewReaching(memoryBytes, memory, end);
         return memoryBytes;
     };
     /**
@@ -145,9 +153,10 @@ export function createReader({ shared, keeper }){
     const counts = {
         hits: 0, misses: 0, cold: 0, moving: 0, raisedWaiting: 0, reserved: 0,
         refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
+        held: 0,
     };
     /**
-     * The records kept here (`keep`) by name, one id a keep, the oldest first: a
+     * The records kept here (`keep`) by name, an entry and an id a keep, the oldest first: a
      * reader in each, which keeps it hot until `unkeep`. A name written anew while
      * kept leads to a new record; the old one, retired, stays kept until let go of.
      *
@@ -233,7 +242,7 @@ export function createReader({ shared, keeper }){
      * @returns {number} DONE, NOT_HERE_COLD, MOVED_NOW, NOT_HOT or STALE
      */
     const readHot = (found, length, read)=>{
-        const id = found.id;
+        let id = found.id;
         if (!index.enter(id))
         {
             // The state first, then whose it is: a record taken for another
@@ -255,11 +264,60 @@ export function createReader({ shared, keeper }){
             const base = index.at(id);
             readValue = read(viewOf(id, words[base + R_OFFSET] >>> 0, words[base + R_LENGTH]));
             index.stamp(id);
+            if (typeof readValue?.then === 'function')
+            {
+                readValue = holdUntil(id, readValue);
+                id = -1;
+            }
             return DONE;
         }
         finally {
-            index.leave(id);
+            if (id >= 0)
+            {
+                index.leave(id);
+            }
         }
+    };
+
+    /**
+     * The reads that returned a promise and have not settled: when each
+     * began, by a token of its own, the oldest first (a map keeps the order
+     * entries came in).
+     *
+     * @type {Map<object, number>}
+     */
+    const holds = new Map();
+
+    /**
+     * Record `id`, entered by a read that answered a promise, left once the
+     * promise settles, however long that is: a read that awaits (a check of
+     * a signature, a build) up to an object that reads its body for its
+     * whole life. A limit in time would take a body from a reader that was
+     * only slow; one never settled shows instead, in `figures().holding` and
+     * `oldestHoldMs`, as a pin never let go of does.
+     *
+     * Its entry is taken first (`entered.js`), so a thread said gone while
+     * it holds is taken out of it; one refused throws, and the read's caller
+     * leaves the record.
+     *
+     * @param {number} id @param {PromiseLike<any>} pending
+     */
+    const holdUntil = (id, pending)=>{
+        const entry = entries.adopt(id);
+        const hold = {};
+        holds.set(hold, performance.now());
+        counts.held++;
+        const done = ()=>{
+            holds.delete(hold);
+            entries.leave(entry, id);
+        };
+        return Promise.resolve(pending).then(value=>{
+            done();
+            return value;
+        }, error=>{
+            done();
+            throw error;
+        });
     };
 
     /**
@@ -351,11 +409,21 @@ export function createReader({ shared, keeper }){
      * @param {number} slot @returns {boolean}
      */
     const publish = slot=>{
+        const id = places[slot + P_ID];
+        const words = index.cover(id);
+        const base = index.at(id);
+        const header = index.header;
         const ended = finish(slot, stateWord(HOT, 1));
         if (ended === ENDED)
         {
-            index.stamp(places[slot + P_ID]);
-            index.leave(places[slot + P_ID]);
+            // Stamped and left with no call between them and the publish: a
+            // worker terminated stops at a call, so none ends inside it for
+            // good (only one starved there), as a synchronous read's is bounded.
+            words[base + R_TICK] = Atomics.load(header, H_TICK);
+            if (Atomics.sub(words, base + R_STATE, 1) === RETIRED_LAST)
+            {
+                index.letGoOf(id);
+            }
         }
         return ended !== LATE;
     };
@@ -450,22 +518,23 @@ export function createReader({ shared, keeper }){
         {
             return GONE;
         }
-        if (index.enter(found.id))
+        const entry = entries.enter(found.id);
+        if (entry >= 0)
         {
             if (index.holds(found.id, found.nameAt, name.length, found.epoch))
             {
-                const ids = keeping.get(name);
-                if (ids === undefined)
+                const kept = keeping.get(name);
+                if (kept === undefined)
                 {
-                    keeping.set(name, [found.id]);
+                    keeping.set(name, [entry, found.id]);
                 }
                 else
                 {
-                    ids.push(found.id);
+                    kept.push(entry, found.id);
                 }
                 return HOT;
             }
-            index.leave(found.id);
+            entries.leave(entry, found.id);
             return COLD;
         }
         const state = index.state(found.id);
@@ -501,7 +570,10 @@ export function createReader({ shared, keeper }){
         },
 
         /**
-         * Calls `read` with `name`'s body and answers what it returned; with
+         * Calls `read` with `name`'s body and answers what it returned. A
+         * `read` that returns a promise holds the body where it lies until the
+         * promise settles, with no limit in time (`figures().holding`), and
+         * `with` answers a promise of what it settled to. With
          * `wait`, a cold body, or one the keeper is moving, is brought back or
          * waited for first. A miss answers `undefined` and, for a cold or
          * moving body without `wait`, asks for it to be brought back for later.
@@ -670,10 +742,36 @@ export function createReader({ shared, keeper }){
             return publish(GRANTED);
         },
 
-        /** @param {string} name */
+        /**
+         * Takes `name`'s body away, on the disk too. One being read now is
+         * found by no reader from now on, and its room goes when its last
+         * reader leaves.
+         *
+         * @param {string} name
+         */
         drop(name){
             checkName(name);
             keeper.drop(name);
+        },
+
+        /**
+         * Takes away every body whose name begins with `prefix`, whoever put
+         * it, in memory and on the disk (`Keeper.release`): each goes as a
+         * `drop` of it would, and a reservation under it not committed is
+         * taken back, its commit failing. Answers how many bodies there were
+         * and their bytes, and of them how many are still read (`waiting`):
+         * found by no reader, they go when their last reader leaves.
+         *
+         * @param {string} prefix
+         * @returns {{ bodies: number, bytes: number, waiting: number }}
+         */
+        dropPrefix(prefix){
+            checkName(prefix);
+            if (keeper.release === undefined)
+            {
+                throw new Error('cache: these keeper calls cannot drop by a prefix (`release`)');
+            }
+            return keeper.release(prefix);
         },
 
         /**
@@ -749,22 +847,49 @@ export function createReader({ shared, keeper }){
          * @param {string} name
          */
         unkeep(name){
-            const ids = keeping.get(name);
-            if (ids === undefined)
+            const kept = keeping.get(name);
+            if (kept === undefined)
             {
                 return false;
             }
-            const id = /** @type {number} */ (ids.shift());
-            if (ids.length === 0)
+            const entry = /** @type {number} */ (kept.shift());
+            const id = /** @type {number} */ (kept.shift());
+            if (kept.length === 0)
             {
                 keeping.delete(name);
             }
-            index.leave(id);
+            entries.leave(entry, id);
             counts.unkept++;
             return true;
         },
 
-        figures: ()=>({ ...counts, keeping: counts.kept - counts.unkept }),
+        /**
+         * What this reader did, counted: `keeping`, the keeps not let go of;
+         * `holding`, the reads that returned a promise not settled yet, and
+         * `oldestHoldMs`, how long the oldest of them has held its body (null
+         * where none holds).
+         */
+        /**
+         * Done with: every record this reader is still inside is left - reads
+         * held until a promise settles, keeps - and it enters none again; its
+         * thread's repair taken off its identities. A close never refuses.
+         */
+        close(){
+            holds.clear();
+            keeping.clear();
+            entries.close();
+        },
+
+        figures(){
+            let oldestHoldMs = null;
+            for (const since of holds.values())
+            {
+                oldestHoldMs = performance.now() - since;
+                break;
+            }
+            return { ...counts, keeping: counts.kept - counts.unkept, holding: holds.size,
+                oldestHoldMs, leavesRefused: entries.refused() };
+        },
     };
     return self;
 }

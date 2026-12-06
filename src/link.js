@@ -39,34 +39,99 @@
  * of this thread serves that side in place, which only it can do then.
  */
 
-import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, mayWait, serveHere,
-    servedHere } from './bell.js';
-import { decodeValue, encodeValue } from './codec.js';
-import { bytesOf } from './bytes.js';
-import { RingClosed, createRingMemory, openRing } from './ring.js';
+import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayWait,
+    serveHere, servedHere } from './bell.js';
+import { decodeValue, encodeInto, encodeValue, setOwn } from './codec.js';
+import { bytesOf, placeIn } from './bytes.js';
+import { Fenced, openEnd } from './identity.js';
+import { RingClosed, createRingMemory, openRing, ringBytes } from './ring.js';
+
+/** What a settler is before the first promise. */
+function noSettle(){}
+
+/**
+ * The settlers of the promise made last, taken by an executor made once: a
+ * promise made per call makes no executor of its own. Read, and let go, at
+ * once after the `new Promise(takeSettlers)` that set them.
+ */
+const settlers = { resolve: /** @type {(value: any) => void} */ (noSettle),
+    reject: /** @type {(error: any) => void} */ (noSettle) };
+/** @param {(value: any) => void} resolve @param {(error: any) => void} reject */
+function takeSettlers(resolve, reject){
+    settlers.resolve = resolve;
+    settlers.reject = reject;
+}
 
 /** How a word call's answer is read: in `answer`, by whoever asked. */
 const NO_READ = ()=>undefined;
 
-/** The records on a link's rings: a call, an answer, a word call's failure. */
+/**
+ * The records on a link's rings: a call, an answer, a word call's failure, a
+ * name. Each is its kind's byte, two words read where they lie, then one
+ * value (`codec.js`): a call's id, its name's number and its arguments; an
+ * answer's id, whether it is a value (1) or a failure (0), and that; a word
+ * call's number, 0 and its failure; a name's number, 0 and its target and
+ * method. A call names its target and method by number, the name sent once
+ * before the first call of it.
+ */
 const CALL = 0;
 const ANSWER = 1;
 const WORDS_FAILED = 2;
+const NAME = 3;
 /**
- * A part of a record too long for the ring: no value's first byte (`codec.js`),
+ * A side opened anew: the first record of each opening. The other side forgets
+ * the names it was sent and the names it sent, and a record half in, all of
+ * which were the opening's before.
+ */
+const RESET = 4;
+const RECORD_HEAD = 9;
+/** A record that did not read, kept with its error where it is taken. */
+const UNREADABLE = -1;
+/** The arguments of no call. */
+const NO_ARGS = /** @type {any[]} */ ([]);
+/** What a record written in place answers for the record a call may take back: none. */
+const IN_PLACE = new Uint8Array(0);
+/** The room a record is first tried in, in place; it grows to the longest one sent. */
+const FIRST_GUESS = 256;
+
+/** `value`'s 32 bits at `at` of `bytes`, little-endian. @param {Uint8Array} bytes @param {number} at @param {number} value */
+const putWord = (bytes, at, value)=>{
+    bytes[at] = value;
+    bytes[at + 1] = value >>> 8;
+    bytes[at + 2] = value >>> 16;
+    bytes[at + 3] = value >>> 24;
+};
+/** The unsigned 32 bits at `at` of `bytes`. @param {Uint8Array} bytes @param {number} at */
+const wordAt = (bytes, at)=>(bytes[at] | bytes[at + 1] << 8 | bytes[at + 2] << 16
+    | bytes[at + 3] << 24) >>> 0;
+/** A record's head. @param {Uint8Array} bytes @param {number} at @param {number} kind @param {number} first @param {number} second */
+const putHead = (bytes, at, kind, first, second)=>{
+    bytes[at] = kind;
+    putWord(bytes, at + 1, first);
+    putWord(bytes, at + 5, second);
+};
+/**
+ * A part of a record too long for the ring: no record's kind,
  * the whole record's length in the word after, then its bytes; the whole is in
  * once that many have come.
  */
 const PART = 0xff;
 const PART_HEAD = 8;
 
-/** The words of a link's calls in place: its layout, the words of a slot's request, its slots. */
+/**
+ * The words of a link's calls in place: its layout, the words of a slot's
+ * request, its slots; who holds each side and whether it is inside a call, two
+ * words a side (`openEnd`), and the openings made,
+ * each the epoch its names and ids are of.
+ */
 const LAYOUT = 0;
 const WORDS = 1;
 const SLOTS = 2;
-const HEAD_WORDS = 3;
+const OWNERS_AT = 3;
+const OPENINGS = 7;
+const HEAD_WORDS = 8;
 /** A word that no zeroed or foreign memory holds: "LNK" and the layout's version. */
-const LINK_LAYOUT = 0x4c4e4b02;
+const LINK_LAYOUT = 0x4c4e4b04;
 /**
  * A side's calls in place: the calls it made and those the other side
  * answered, counts that wrap at 2^32, then its slots, call `n` in slot `n`
@@ -167,7 +232,7 @@ const failureOf = e=>{
         try
         {
             encodeValue(value);
-            told[name] = value;
+            setOwn(told, name, value);
         }
         catch {
             // What cannot cross is left behind: the message still does.
@@ -176,8 +241,25 @@ const failureOf = e=>{
     return told;
 };
 
+/** What a value call is called in an error. @param {string} target @param {string} method */
+const callName = (target, method)=>`${target}.${method}`;
+/**
+ * What a wait says it waited for: `what`, or with `method` the value call
+ * `what.method`, its name made only here.
+ *
+ * @param {string} what @param {string | undefined} method
+ */
+const saidOf = (what, method)=>(method === undefined ? what : callName(what, method));
+
 /** The failure `failureOf` made, an Error again. @param {any} failure */
-const errorOf = ({ message, ...said })=>Object.assign(new Error(message), said);
+const errorOf = ({ message, ...said })=>{
+    const error = new Error(message);
+    for (const [name, value] of Object.entries(said))
+    {
+        setOwn(/** @type {any} */ (error), name, value);
+    }
+    return error;
+};
 
 /**
  * One side of a link's memory: the ring it writes, the ring it reads (its
@@ -187,23 +269,21 @@ const errorOf = ({ message, ...said })=>Object.assign(new Error(message), said);
  * @typedef {Object} LinkEnd
  * @property {import('./ring.js').RingMemory} out
  * @property {import('./ring.js').RingMemory} in
- * @property {SharedArrayBuffer} words
+ * @property {Int32Array} words  the words of calls in place, in the link's range
  * @property {0 | 1} side
  */
 
 /**
- * The memory of a new link, as each of its two sides opens it. A side's
- * doorbell is what it waits on; one handed in may be shared with whatever else
- * the same thread waits for, so one wait serves them all.
- *
- * @param {{ capacity?: number, words?: number, slots?: number,
- *     bellA?: import('./bell.js').DoorbellMemory, bellB?: import('./bell.js').DoorbellMemory }} [options]
+ * @typedef {{ capacity?: number, words?: number, slots?: number,
+ *     bellA?: import('./bell.js').DoorbellMemory, bellB?: import('./bell.js').DoorbellMemory,
+ *     memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} LinkOptions
  *     capacity: each ring's bytes (`LINK_BYTES`); words: of a call in place's request, and of
- *     its answer (4); slots: such calls a side has out at once, a power of two (1)
- * @returns {{ a: LinkEnd, b: LinkEnd }}
+ *     its answer (4); slots: such calls a side has out at once, a power of two (1); memory
+ *     and at: where it is placed
  */
-export function createLinkMemory(options = {}){
-    const { capacity = LINK_BYTES, words = 4, slots = 1, bellA, bellB } = options;
+
+/** @param {number} words @param {number} slots */
+const checkCalls = (words, slots)=>{
     if (!Number.isInteger(words) || words < 0 || words > 256)
     {
         throw new RangeError(`link: calls in place of ${words} words`);
@@ -212,14 +292,47 @@ export function createLinkMemory(options = {}){
     {
         throw new RangeError(`link: ${slots} slots of calls in place`);
     }
+    return (HEAD_WORDS + 2 * sideWords(words, slots)) * 4;
+};
+
+/**
+ * The bytes a link takes where it is placed (`createLinkMemory`'s `memory` and
+ * `at`): its two rings, its two bells and its words of calls in place.
+ *
+ * @param {LinkOptions} [options]
+ */
+export const linkBytes = ({ capacity = LINK_BYTES, words = 4, slots = 1 } = {})=>
+    2 * ringBytes({ capacity }) + 2 * doorbellBytes()
+    + Math.ceil(checkCalls(words, slots) / 64) * 64;
+
+/**
+ * The memory of a new link, as each of its two sides opens it: at byte `at` of
+ * `memory` (a range of one shared memory, `linkBytes` long, as every primitive
+ * is placed - its rings, its bells and its words one after another), or of its
+ * own. A side's doorbell is what it waits on; one handed in may be shared with
+ * whatever else the same thread waits for, so one wait serves them all.
+ *
+ * @param {LinkOptions} [options]
+ * @returns {{ a: LinkEnd, b: LinkEnd }}
+ */
+export function createLinkMemory(options = {}){
+    const { capacity = LINK_BYTES, words = 4, slots = 1, bellA, bellB, memory, at = 0 } = options;
+    const wordBytes = checkCalls(words, slots);
+    // Placed: each part at its own place in the range, one after another.
+    const ring = ringBytes({ capacity });
+    const placed = memory !== undefined;
+    /** @param {number} offset */
+    const there = offset=>(placed ? { memory, at: at + offset } : {});
     // Each side waits on one word, its bell: the other side's records ring
     // it, and so does room the other side frees in the ring this side writes.
-    const forA = bellA ?? createDoorbell();
-    const forB = bellB ?? createDoorbell();
-    const toA = createRingMemory(capacity, forA, forB);
-    const toB = createRingMemory(capacity, forB, forA);
-    const shared = new SharedArrayBuffer((HEAD_WORDS + 2 * sideWords(words, slots)) * 4);
-    const head = new Int32Array(shared);
+    const forA = bellA ?? createDoorbell(there(2 * ring));
+    const forB = bellB ?? createDoorbell(there(2 * ring + doorbellBytes()));
+    const toA = createRingMemory({ capacity, bell: forA, roomBell: forB, ...there(0) });
+    const toB = createRingMemory({ capacity, bell: forB, roomBell: forA, ...there(ring) });
+    const block = placeIn('link', there(2 * ring + 2 * doorbellBytes()),
+        placed ? Math.ceil(wordBytes / 64) * 64 : wordBytes);
+    const shared = new Int32Array(block.buffer, block.at, wordBytes / 4);
+    const head = shared;
     head[LAYOUT] = LINK_LAYOUT;
     head[WORDS] = words;
     head[SLOTS] = slots;
@@ -257,9 +370,12 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  * @param {Handlers} [handlers]
  * @param {{ words?: WordsHandler, spinMs?: number | (() => number), afterSend?: () => void,
  *     onAfterSendFailure?: (error: unknown) => void, unsentLimit?: number,
- *     waitingLimit?: number }}
- *     [options]  spinMs: how long a blocking wait looks before it sleeps, or what says so as
- *     each wait begins; by default as long as this side's waits learnt to (`createSpin`).
+ *     waitingLimit?: number, identity?: import('./identity.js').Identity }}
+ *     [options]  identity: the opening thread's; a side is open once at a time, and one held
+ *     by an identity said gone is taken over by the next opening (`openEnd`); with none, the
+ *     side is held by this opening until the link ends. spinMs: how long a blocking wait
+ *     looks before it sleeps, or what says so as each wait begins; by default as long as
+ *     this side's waits learnt to (`createSpin`).
  *     afterSend: run after each send has rung the other side, where the other side must also
  *     be told another way (a word its running loop polls). The send is made by then: a
  *     throw from it fails no call, and is counted (`afterSendFailures`) and handed to
@@ -274,14 +390,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     onAfterSendFailure = e=>{
         throw e;
     }, unsentLimit = UNSENT_RINGS * end.out.data.byteLength,
-    waitingLimit = WAITING_LIMIT } = {})
+    waitingLimit = WAITING_LIMIT, identity } = {})
 {
     checkBound('link', 'unsentLimit', unsentLimit);
     checkBound('link', 'waitingLimit', waitingLimit);
     const outbound = openRing(end.out);
     const inbound = openRing(end.in);
     const bell = inbound.bell;
-    const words = new Int32Array(end.words);
+    const words = end.words;
     const size = words[WORDS];
     const slots = words[SLOTS];
     if (words.length < HEAD_WORDS || words[LAYOUT] !== LINK_LAYOUT || !(size >= 0) || !(slots >= 1)
@@ -290,6 +406,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     {
         throw new Error('link: the memory is not a link of this layout');
     }
+    if (inbound.closed())
+    {
+        throw new LinkClosed('opening a side');
+    }
+    // One opening a side at a time: what it was sent and what it sends is its own.
+    const guard = openEnd(words, OWNERS_AT + 2 * end.side, OPENINGS, identity,
+        `link: side ${end.side === 0 ? 'a' : 'b'}`);
+    const opening = Atomics.add(words, OPENINGS, 1) + 1;
     const stride = sideWords(size, slots);
     const mine = HEAD_WORDS + end.side * stride;
     const theirs = HEAD_WORDS + (1 - end.side) * stride;
@@ -320,6 +444,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         told();
     };
 
+    /**
+     * This opening's ids: its epoch in the high bits, so an answer the other
+     * side wrote for an opening before, read by this one, finds no call of its.
+     */
+    const idBase = ((opening & 0xfff) << 20) >>> 0;
     let nextId = 1;
     /**
      * The calls not answered yet, by id, whether a promise or a wait is
@@ -327,7 +456,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * the answers come.
      *
      * @type {Map<number, { resolve: (value: any) => void, reject: (error: Error) => void,
-     *     what: string }>}
+     *     target: string, method: string }>}
      */
     const waiting = new Map();
     /** The deadline of each timed value call, by id: cleared when it settles. */
@@ -352,7 +481,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let wantingRoom = false;
     /** Whether a flush is writing: one called from inside it, by what it handles while it waits, leaves the rest to it. */
     let flushing = false;
-    const partWords = new DataView(outbound.bytes.buffer);
+    const partWords = new DataView(outbound.bytes.buffer, outbound.bytes.byteOffset,
+        outbound.bytes.byteLength);
     /**
      * Room for `length` bytes in the ring this side writes, waited for where
      * the thread may block: the other side may itself be waiting for room in
@@ -430,7 +560,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {boolean} block
      */
-    const flush = block=>{
+    const flushIn = block=>{
         if (flushing)
         {
             return;
@@ -481,7 +611,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                         outbound.bytes[at] = PART;
                         partWords.setUint32(at + 4, record.length, true);
                     }
-                    outbound.bytes.set(record.subarray(unsentAt, unsentAt + length), at + head);
+                    // A record that goes whole is copied as it is, with no view of a part.
+                    outbound.bytes.set(length === record.length ? record
+                        : record.subarray(unsentAt, unsentAt + length), at + head);
                     outbound.commit();
                     counts.sent++;
                     unsentAt += length;
@@ -539,11 +671,129 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         told();
     };
-    /** Writes what goes to nobody once the other side closed the link. @param {() => void} write */
-    const unlessClosed = write=>{
+    /** The room a record is tried in, in place: as long as the longest sent since, rounded up. */
+    let guess = FIRST_GUESS;
+    /**
+     * Sends a record of `kind`, its words `first` and `second` and `value`.
+     * Where nothing waits to go before it, it is written in the ring's room
+     * as it is encoded, with no copy: the room tried is as long as the
+     * longest record sent since, and one that runs past it is given up and
+     * goes as a record of its own, through `send`, as one past the ring's
+     * room or longer than it does. A value the codec does not carry throws,
+     * nothing sent. The record a call may take back before it goes, or
+     * `IN_PLACE` where it went.
+     *
+     * @param {number} kind @param {number} first @param {number} second @param {unknown} value
+     * @param {number} [until] @param {(() => void) | null} [expire]
+     * @returns {Uint8Array}
+     */
+    const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null)=>{
+        if (unsent.length === 0 && !flushing)
+        {
+            const room = Math.min(guess, outbound.maxRecord);
+            const at = outbound.reserve(room);
+            if (at >= 0)
+            {
+                const bytes = outbound.bytes;
+                let written;
+                // A getter of the value that sends meanwhile waits behind this
+                // record, as the room is this one's until it is committed.
+                flushing = true;
+                try
+                {
+                    try
+                    {
+                        written = encodeInto(value, bytes, at + RECORD_HEAD, at + room);
+                    }
+                    catch (e){
+                        outbound.abandon();
+                        throw e;
+                    }
+                    if (written >= 0)
+                    {
+                        putHead(bytes, at, kind, first, second);
+                        outbound.commit(RECORD_HEAD + written);
+                    }
+                    else
+                    {
+                        outbound.abandon();
+                    }
+                }
+                finally
+                {
+                    flushing = false;
+                    if (unsent.length > 0)
+                    {
+                        flushUnlessClosed();
+                    }
+                }
+                if (written >= 0)
+                {
+                    // An opening's reset is the link's own, not a send its owner made.
+                    if (kind !== RESET)
+                    {
+                        counts.sent++;
+                        told();
+                    }
+                    return IN_PLACE;
+                }
+            }
+        }
+        const record = encodeValue(value, RECORD_HEAD);
+        putHead(record, 0, kind, first, second);
+        while (guess < record.length && guess < outbound.maxRecord)
+        {
+            guess *= 2;
+        }
+        send(record, until, expire);
+        return record;
+    };
+    /**
+     * The calls' names this side sent, by target and method: their numbers.
+     *
+     * @type {Map<string, Map<string, number>>}
+     */
+    const nameNumbers = new Map();
+    let namesSent = 0;
+    /** Moved by each reset the other side sends. */
+    let nameEpoch = 0;
+    /**
+     * The number `target` and `method` go by, sent as a name the first time:
+     * a call carries a word for them, not their text.
+     *
+     * @param {string} target @param {string} method
+     */
+    const nameOf = (target, method)=>{
+        let methods = nameNumbers.get(target);
+        const known = methods?.get(method);
+        if (known !== undefined)
+        {
+            return known;
+        }
+        const number = namesSent;
+        const epoch = nameEpoch;
+        sendRecord(NAME, number, 0, [target, method]);
+        // A reset taken while the name went (a send that waited for room pumps)
+        // started the numbers again: this one is not kept, so no two names
+        // ever share a number here.
+        if (epoch !== nameEpoch)
+        {
+            return number;
+        }
+        namesSent++;
+        if (methods === undefined)
+        {
+            methods = new Map();
+            nameNumbers.set(target, methods);
+        }
+        methods.set(method, number);
+        return number;
+    };
+    /** Writes what waits, which goes to nobody once the other side closed the link. */
+    const flushUnlessClosed = ()=>{
         try
         {
-            write();
+            flush(false);
         }
         catch (e){
             if (!(e instanceof RingClosed))
@@ -562,22 +812,41 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} id @param {boolean} ok @param {any} value
      */
     const answer = (id, ok, value)=>{
-        let record;
         try
         {
-            record = encodeValue([ANSWER, id, ok, ok ? value : failureOf(value)]);
+            try
+            {
+                sendRecord(ANSWER, id, ok ? 1 : 0, ok ? value : failureOf(value));
+            }
+            catch (e){
+                if (e instanceof RingClosed)
+                {
+                    throw e;
+                }
+                sendRecord(ANSWER, id, 0, failureOf(e));
+            }
         }
         catch (e){
-            record = encodeValue([ANSWER, id, false, failureOf(e)]);
+            // What goes to nobody once the other side closed the link.
+            if (!(e instanceof RingClosed))
+            {
+                throw e;
+            }
         }
-        unlessClosed(()=>send(record));
     };
 
-    /** @param {number} id @param {string} target @param {string} method @param {any[]} args */
-    const dispatch = (id, target, method, args)=>{
+    /** @param {number} id @param {number} name @param {any[]} args */
+    const dispatch = (id, name, args)=>{
         let result;
         try
         {
+            const named = names[name];
+            if (named === undefined)
+            {
+                throw new Error(`link: a call names ${name}, a name never sent`);
+            }
+            const target = named[0];
+            const method = named[1];
             const handler = handlers[target]?.[method];
             if (!handler)
             {
@@ -609,55 +878,117 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * again from inside its record, and goes on from here, where the ring's
      * head would hand it that record a second time. A record that does not
      * decode is kept as its error, thrown where it would have been handled.
+     * Four entries a record, no object of its own: its kind, its two words and
+     * its value; `takenAt` the next to handle and `takenEnd` past the last. The
+     * list keeps its length, written over from the start once all is handled,
+     * so a record makes no room of it.
      *
      * @type {any[]}
      */
     const taken = [];
-    /** @param {Uint8Array} bytes */
-    const take = bytes=>{
+    let takenAt = 0;
+    let takenEnd = 0;
+    /** @param {number} kind @param {number} first @param {number} second @param {any} value */
+    const keep = (kind, first, second, value)=>{
+        taken[takenEnd] = kind;
+        taken[takenEnd + 1] = first;
+        taken[takenEnd + 2] = second;
+        taken[takenEnd + 3] = value;
+        takenEnd += 4;
+    };
+    /** The names the other side sent, by number: each a target and a method. @type {[string, string][]} */
+    const names = [];
+    /**
+     * A record read where it lies: its head's words, and its value decoded;
+     * a name kept at once, as the calls after it in the ring name it.
+     *
+     * @param {Uint8Array} bytes @param {number} at @param {number} length  where it lies
+     */
+    const takeRecord = (bytes, at, length)=>{
+        if (length < RECORD_HEAD)
+        {
+            throw new Error(`link: a record of ${length} bytes, shorter than its head`);
+        }
+        const kind = bytes[at];
+        if (kind > RESET)
+        {
+            throw new Error(`link: no record is of kind ${kind} (the other side not 1.4?)`);
+        }
+        const first = wordAt(bytes, at + 1);
+        const second = wordAt(bytes, at + 5);
+        const value = decodeValue(bytes, at + RECORD_HEAD, at + length);
+        if (kind === NAME)
+        {
+            names[first] = value;
+            return;
+        }
+        if (kind === RESET)
+        {
+            names.length = 0;
+            nameNumbers.clear();
+            namesSent = 0;
+            nameEpoch++;
+            return;
+        }
+        keep(kind, first, second, value);
+    };
+    /**
+     * A record where it lies in the ring, no view made of it (`drainAt`).
+     *
+     * @param {Uint8Array} bytes @param {number} at @param {number} length
+     */
+    const take = (bytes, at, length)=>{
         try
         {
-            if (bytes[0] !== PART)
+            if (bytes[at] !== PART)
             {
-                taken.push(decodeValue(bytes));
+                // A whole record where a part was due: the side that sent the
+                // parts was opened anew, and its first record is its reset.
+                whole = null;
+                takeRecord(bytes, at, length);
                 return;
             }
             if (whole === null)
             {
-                whole = new Uint8Array(new DataView(bytes.buffer, bytes.byteOffset).getUint32(4,
-                    true));
+                whole = new Uint8Array(wordAt(bytes, at + 4));
                 wholeAt = 0;
             }
-            whole.set(bytes.subarray(PART_HEAD), wholeAt);
-            wholeAt += bytes.length - PART_HEAD;
+            whole.set(bytes.subarray(at + PART_HEAD, at + length), wholeAt);
+            wholeAt += length - PART_HEAD;
             if (wholeAt === whole.length)
             {
                 const record = whole;
                 whole = null;
-                taken.push(decodeValue(record));
+                takeRecord(record, 0, record.length);
             }
         }
         catch (e){
-            taken.push({ unreadable: e });
+            keep(UNREADABLE, 0, 0, e);
         }
     };
-    /** @param {any} record */
-    const handle = record=>{
-        if (record.unreadable)
+    /**
+     * A record taken: `first` a call's or an answer's id, or a word call's
+     * number; `second` a call's name, or whether an answer is a value.
+     *
+     * @param {number} kind @param {number} first @param {number} second @param {any} value
+     */
+    const handle = (kind, first, second, value)=>{
+        if (kind === UNREADABLE)
         {
-            throw record.unreadable;
+            throw value;
         }
-        if (record[0] === CALL)
+        if (kind === CALL)
         {
-            dispatch(record[1], record[2], record[3], record[4]);
+            dispatch(first, second, value);
             return;
         }
-        if (record[0] === WORDS_FAILED)
+        if (kind === WORDS_FAILED)
         {
-            failures.set(record[1], record[2]);
+            failures.set(first, value);
             return;
         }
-        const [, id, ok, value] = record;
+        const id = first;
+        const ok = second === 1;
         const call = waiting.get(id);
         if (call)
         {
@@ -684,8 +1015,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const at = side + CALLS_HEAD + slot * (SLOT_HEAD + 2 * size);
         return { at, request: words.subarray(at + SLOT_HEAD, at + SLOT_HEAD + size),
             answer: words.subarray(at + SLOT_HEAD + size, at + SLOT_HEAD + 2 * size),
-            requestBytes: new Uint8Array(end.words, (at + SLOT_HEAD) * 4, size * 4),
-            answerBytes: new Uint8Array(end.words, (at + SLOT_HEAD + size) * 4, size * 4),
+            requestBytes: new Uint8Array(words.buffer, words.byteOffset + (at + SLOT_HEAD) * 4,
+                size * 4),
+            answerBytes: new Uint8Array(words.buffer,
+                words.byteOffset + (at + SLOT_HEAD + size) * 4, size * 4),
             /** The answer's bytes as last read, made again only when their length changes. */
             answered: /** @type {Uint8Array} */ (new Uint8Array(0)) };
     });
@@ -705,14 +1038,23 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {unknown} [failure] @param {number} [length]
      */
-    const answerWords = (failure, length = size * 4)=>{
+    const answerWordsIn = (failure, length = size * 4)=>{
         if (!holding)
         {
             throw new Error('link: an answer with no call taken');
         }
         if (failure !== undefined)
         {
-            unlessClosed(()=>send(encodeValue([WORDS_FAILED, callsTaken, failureOf(failure)])));
+            try
+            {
+                sendRecord(WORDS_FAILED, callsTaken, 0, failureOf(failure));
+            }
+            catch (e){
+                if (!(e instanceof RingClosed))
+                {
+                    throw e;
+                }
+            }
         }
         const at = theirSlots[slotOf(callsTaken)].at;
         holding = false;
@@ -741,7 +1083,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         sent(outbound.bell.ring());
     };
     /** The other side's next call, once one waits and is not taken yet: its request. */
-    const takeWords = ()=>{
+    const takeWordsIn = ()=>{
         if (holding || Atomics.load(words, theirs + ASKED) === callsTaken)
         {
             return null;
@@ -790,6 +1132,26 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const laterRejects = /** @type {((reason: any) => void)[]} */ (new Array(slots).fill(null));
     /** The deadline of each timed call in place, by slot: cleared when it settles. */
     const laterTimers = createTimers();
+    /**
+     * A call in place's time: where it runs out first, its answer goes to nobody
+     * and the call fails as not answered; the slot keeps its place in the order
+     * of answers. Out of `callBytes`, so that a call with no time makes no closure.
+     *
+     * @param {number} slot @param {number} until @param {number} timeoutMs
+     * @param {(error: Error) => void} own  this call's reject: the slot's may be the
+     *     next call's by the time its time ends
+     */
+    const armLater = (slot, until, timeoutMs, own)=>{
+        laterTimers.arm(slot, until, ()=>{
+            if (laterRejects[slot] !== own)
+            {
+                return;
+            }
+            laterReads[slot] = ()=>undefined;
+            laterResolves[slot] = laterRejects[slot] = ()=>{};
+            own(new LinkNotAnswered('a call in place', timeoutMs));
+        });
+    };
     let later = 0;
     /** Whether the word call is out, or being sent, and its number. */
     let wordsOut = false;
@@ -880,16 +1242,29 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * this side has a handler for them, and the answers to this side's calls.
      * How many there were.
      */
-    const pump = ()=>{
-        unlessClosed(()=>flush(false));
+    const pumpIn = ()=>{
+        flushUnlessClosed();
         // Closed looked at before the drain: a close seen first has every record
         // written before it in the drain after it. Looked at after, a last record
         // and the close could both land between the two, and go unread.
         const wasClosed = inbound.closed();
-        let count = inbound.drain(take);
-        while (taken.length > 0)
+        let count = inbound.drainAt(take);
+        while (takenAt < takenEnd)
         {
-            handle(taken.shift());
+            const at = takenAt;
+            takenAt += 4;
+            const value = taken[at + 3];
+            taken[at + 3] = undefined;
+            const kind = taken[at];
+            const first = taken[at + 1];
+            const second = taken[at + 2];
+            // All handled: the list starts again, for what a handler's own pump takes.
+            if (takenAt === takenEnd)
+            {
+                takenAt = 0;
+                takenEnd = 0;
+            }
+            handle(kind, first, second, value);
         }
         if (wordsHandler !== undefined)
         {
@@ -910,19 +1285,29 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * What this side asked of the other with values, by target and method:
-     * how often, and how long it was blocked for an answer.
+     * What this side asked of the other with values, by target, then method:
+     * how often, and how long it was blocked for an answer. Keyed by the two
+     * strings the call is given, so a call makes no name; `figures` makes them.
      *
-     * @type {Map<string, { count: number, waitedMs: number }>}
+     * @type {Map<string, Map<string, { count: number, waitedMs: number }>>}
      */
     const askedOf = new Map();
     /** @param {string} target @param {string} method @param {number} waitedMs */
     const note = (target, method, waitedMs)=>{
-        const key = `${target}.${method}`;
-        const entry = askedOf.get(key) ?? { count: 0, waitedMs: 0 };
+        let methods = askedOf.get(target);
+        if (methods === undefined)
+        {
+            methods = new Map();
+            askedOf.set(target, methods);
+        }
+        let entry = methods.get(method);
+        if (entry === undefined)
+        {
+            entry = { count: 0, waitedMs: 0 };
+            methods.set(method, entry);
+        }
         entry.count++;
         entry.waitedMs += waitedMs;
-        askedOf.set(key, entry);
     };
 
     /**
@@ -941,8 +1326,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         state.serving = false;
         state.closed = true;
         withdraw();
-        outbound.close();
-        inbound.close();
+        // A side taken over by another opening ends here alone: the link is the
+        // new opening's, and a zombie's end or failure closes nothing of it.
+        if (guard.holds())
+        {
+            outbound.close();
+            inbound.close();
+        }
     };
     /** The side's end, once: after `stop`, and after a serve's last read. */
     const endOnce = ()=>{
@@ -961,8 +1351,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {number} id @param {number} until @param {string} what @param {number} timeoutMs
      * @param {number} [n] @param {boolean} [beforeSend]  a wait for a slot, before the call went
+     * @param {string} [method]  with `what` its target: a value call's name, made only
+     *     where a failure says it (`saidOf`)
      */
-    const waitFor = (id, until, what, timeoutMs, n = 0, beforeSend = false)=>{
+    const waitFor = (id, until, what, timeoutMs, n = 0, beforeSend = false, method = undefined)=>{
         for (;;)
         {
             const seen = bell.seen();
@@ -975,7 +1367,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // the other side, which will answer nothing now.
             if (closed())
             {
-                throw new LinkClosed(what);
+                throw new LinkClosed(saidOf(what, method));
             }
             // The other side is in this thread, which this wait holds: it
             // answers here, or never.
@@ -986,14 +1378,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             if (served === 0)
             {
-                throw new Error(`link: ${what}: the other side is in this thread and answered`
-                    + ' nothing in place');
+                throw new Error(`link: ${saidOf(what, method)}: the other side is in this thread`
+                    + ' and answered nothing in place');
             }
             const left = until - performance.now();
             if (left <= 0)
             {
-                throw beforeSend ? notSent(what, timeoutMs)
-                    : new LinkNotAnswered(what, timeoutMs);
+                throw beforeSend ? notSent(saidOf(what, method), timeoutMs)
+                    : new LinkNotAnswered(saidOf(what, method), timeoutMs);
             }
             if (bell.wait(seen, left, look()) === 'woke')
             {
@@ -1011,11 +1403,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * keeps a closed side keeps none of it.
      */
     const ended = ()=>{
+        guard.release();
         for (const [id, call] of [...waiting])
         {
             waiting.delete(id);
             timers.clear(id);
-            call.reject(new LinkClosed(call.what));
+            call.reject(new LinkClosed(callName(call.target, call.method)));
         }
         for (let slot = 0; slot < slots; slot++)
         {
@@ -1032,6 +1425,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         unsentAt = 0;
         unsentBytes = 0;
         taken.length = 0;
+        takenAt = 0;
+        takenEnd = 0;
         whole = null;
         wholeAt = 0;
     };
@@ -1080,18 +1475,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
+    /** Throws where `slot` is not the next call's, free. @param {number} slot */
+    const ownSlot = slot=>{
+        if (slot !== slotOf(callsSent) || owners[slot] !== FREE)
+        {
+            throw new Error(`link: call ${callsSent} sent from slot ${slot}, not its own free one`);
+        }
+    };
     /**
      * Sends the request written into `slot`, `length` bytes, its answer taken
      * by `owner`: the call's number.
      *
      * @param {number} slot @param {number} length @param {number} owner
      */
-    const sendInPlace = (slot, length, owner)=>{
+    const sendInPlaceIn = (slot, length, owner)=>{
+        ownSlot(slot);
         const n = callsSent;
-        if (slot !== slotOf(n) || owners[slot] !== FREE)
-        {
-            throw new Error(`link: call ${n} sent from slot ${slot}, not its own free one`);
-        }
         words[mySlots[slot].at + REQUEST_BYTES] = length;
         owners[slot] = owner;
         numbers[slot] = n;
@@ -1101,13 +1500,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         return n;
     };
 
+    /** The bytes the last `writeRequest` wrote: read straight after it. */
+    let requestLength = 0;
     /**
-     * Writes `request` into the next slot, once it is free: the slot.
+     * Writes `request` into the next slot, once it is free: the slot, its
+     * length in `requestLength`.
      *
      * @param {ArrayLike<number>} request @param {string} what
      * @param {number} [until] @param {number} [timeoutMs]  a blocking call's, as `claim` takes them
      */
-    const writeRequest = (request, what, until = Infinity, timeoutMs = Infinity)=>{
+    const writeRequestIn = (request, what, until = Infinity, timeoutMs = Infinity)=>{
         let bytes = bytesOf(request, 'link');
         if (bytes.length > size * 4)
         {
@@ -1123,7 +1525,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         const slot = claim(what, until, timeoutMs);
         mySlots[slot].requestBytes.set(bytes);
-        return { slot, length: bytes.length };
+        requestLength = bytes.length;
+        return slot;
     };
 
     /**
@@ -1155,7 +1558,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @returns {Uint8Array}  the call's record
      */
     const sendCall = (id, target, method, args, resolve, reject, until, timeoutMs)=>{
-        const what = `${target}.${method}`;
+        // Its name made only for an error: not a string a call.
         /** @type {Uint8Array | null} */
         let record = null;
         try
@@ -1167,8 +1570,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             if (waiting.size >= waitingLimit)
             {
                 counts.refused++;
-                throw new LinkNotSent(what, `${waiting.size} calls wait for their answers already,`
-                    + ` the most this side admits`);
+                throw new LinkNotSent(callName(target, method), `${waiting.size} calls wait`
+                    + ' for their answers already, the most this side admits');
             }
             // What waits already, not this record: one call, however long, is
             // always admitted, and a side holds at most its bound and one record.
@@ -1176,13 +1579,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             if (unsentBytes >= unsentLimit)
             {
                 counts.refused++;
-                throw new LinkNotSent(what, `${unsentBytes} bytes wait for room to go already,`
-                    + ` the ${unsentLimit} this side admits`);
+                throw new LinkNotSent(callName(target, method), `${unsentBytes} bytes wait`
+                    + ` for room to go already, the ${unsentLimit} this side admits`);
             }
-            record = encodeValue([CALL, id, target, method, args]);
-            waiting.set(id, { resolve, reject, what });
+            waiting.set(id, { resolve, reject, target, method });
             counts.waitingPeak = Math.max(counts.waitingPeak, waiting.size);
-            send(record, until, until === Infinity ? null : expiring(id, what, reject, timeoutMs));
+            record = sendRecord(CALL, id, nameOf(target, method), args, until,
+                until === Infinity ? null : expiring(id, callName(target, method), reject,
+                    timeoutMs));
             return record;
         }
         catch (e){
@@ -1195,10 +1599,29 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             if (e === NOT_SENT)
             {
-                throw notSent(what, timeoutMs);
+                throw notSent(callName(target, method), timeoutMs);
             }
-            throw e instanceof RingClosed ? new LinkClosed(what) : e;
+            throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
         }
+    };
+
+    /** The call `sendNow` sends, set just before its promise is made. */
+    let callId = 0;
+    let callTarget = '';
+    let callMethod = '';
+    /** @type {any[]} */
+    let callArgs = NO_ARGS;
+    /**
+     * The executor of every call with no deadline: one function, not a closure
+     * a call. A throw in it rejects the promise.
+     *
+     * @param {(value: any) => void} resolve @param {(error: Error) => void} reject
+     */
+    const sendNow = (resolve, reject)=>{
+        const args = callArgs;
+        // Not kept past the send: the arguments are the caller's.
+        callArgs = NO_ARGS;
+        sendCall(callId, callTarget, callMethod, args, resolve, reject, Infinity, Infinity);
     };
 
     /**
@@ -1290,8 +1713,113 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // all ring this side's bell, so no wait is left behind for another.
             await bell.waitAsync(seen);
         }
-        // What the other side wrote before it was closed is still its word.
+        // What the other side wrote before it was closed is still its word - for
+        // an opening that may still read it: a thread that closed its side and then
+        // parted, or was said gone, has no call left to answer.
+        try
+        {
+            guard.check();
+        }
+        catch (e){
+            if (e instanceof Fenced)
+            {
+                return;
+            }
+            throw e;
+        }
         pump();
+    };
+
+    // Every call that reads or writes this side's rings and slots, inside its
+    // end (`openEnd`): a thread said gone, or a side taken over, is refused
+    // before its first store, and a takeover waits for a call under way.
+    /** @param {boolean} block */
+    const flush = block=>{
+        guard.enter();
+        try
+        {
+            flushIn(block);
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    /**
+     * @param {number} kind @param {number} first @param {number} second @param {unknown} value
+     * @param {number} [until] @param {(() => void) | null} [expire]
+     */
+    const sendRecord = (kind, first, second, value, until, expire)=>{
+        guard.enter();
+        try
+        {
+            return sendRecordIn(kind, first, second, value, until, expire);
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    /** @param {unknown} [failure] @param {number} [length] */
+    const answerWords = (failure, length)=>{
+        guard.enter();
+        try
+        {
+            answerWordsIn(failure, length);
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    const takeWords = ()=>{
+        guard.enter();
+        try
+        {
+            return takeWordsIn();
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    const pump = ()=>{
+        guard.enter();
+        try
+        {
+            return pumpIn();
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    /** @param {number} slot @param {number} length @param {number} owner */
+    const sendInPlace = (slot, length, owner)=>{
+        guard.enter();
+        try
+        {
+            return sendInPlaceIn(slot, length, owner);
+        }
+        finally
+        {
+            guard.leave();
+        }
+    };
+    /**
+     * @param {ArrayLike<number>} request @param {string} what
+     * @param {number} [until] @param {number} [timeoutMs]
+     */
+    const writeRequest = (request, what, until, timeoutMs)=>{
+        guard.enter();
+        try
+        {
+            return writeRequestIn(request, what, until, timeoutMs);
+        }
+        finally
+        {
+            guard.leave();
+        }
     };
 
     const self = {
@@ -1311,14 +1839,27 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {Promise<any>}
          */
         call(target, method, args = [], timeoutMs = Infinity){
+            // A zombie's call refused before anything of it is kept or counted.
+            try
+            {
+                guard.check();
+            }
+            catch (e){
+                return Promise.reject(e);
+            }
             note(target, method, 0);
-            const id = nextId++;
+            const id = (idBase | nextId) >>> 0;
+            // Ids are a word on the wire, an opening's 20 bits of it: past them they start again.
+            nextId = nextId === 0xfffff ? 1 : nextId + 1;
             // A call with no deadline makes no timer, nor what one needs: a
             // throw in the executor rejects the promise.
             if (timeoutMs === Infinity)
             {
-                return new Promise((resolve, reject)=>
-                    void sendCall(id, target, method, args, resolve, reject, Infinity, Infinity));
+                callId = id;
+                callTarget = target;
+                callMethod = method;
+                callArgs = args;
+                return new Promise(sendNow);
             }
             return timedCall(id, target, method, args, timeoutMs);
         },
@@ -1333,6 +1874,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {any}
          */
         ask(target, method, args = [], timeoutMs = Infinity){
+            guard.check();
             // Made by what this side handles while it waits for room to send
             // a record: this one would go out only after that one, which is
             // after this wait. Refused before it is sent, so the other side
@@ -1342,7 +1884,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw new Error(`link: ${target}.${method}: asked while this side waits to send`
                     + ' a record before it, which it cannot send until this is answered');
             }
-            const id = nextId++;
+            const id = (idBase | nextId) >>> 0;
+            // Ids are a word on the wire, an opening's 20 bits of it: past them they start again.
+            nextId = nextId === 0xfffff ? 1 : nextId + 1;
             const started = performance.now();
             const until = deadlineOf(timeoutMs);
             /** @type {{ value?: any, error?: Error }} */
@@ -1354,7 +1898,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }, until, timeoutMs);
             try
             {
-                waitFor(id, until, `${target}.${method}`, timeoutMs);
+                waitFor(id, until, target, timeoutMs, 0, false, method);
             }
             catch (e){
                 // Its time ran out with the record still waiting behind others: not sent.
@@ -1420,8 +1964,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         askBytes(request, read, timeoutMs = Infinity){
             // Its time is the call's in all: the wait for a slot, then for the answer.
             const until = deadlineOf(timeoutMs);
-            const { slot, length } = writeRequest(request, 'a call in place', until, timeoutMs);
-            const n = sendInPlace(slot, length, WAITED);
+            const slot = writeRequest(request, 'a call in place', until, timeoutMs);
+            const n = sendInPlace(slot, requestLength, WAITED);
             if (!callIn(n))
             {
                 try
@@ -1463,36 +2007,39 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             try
             {
                 const until = deadlineOf(timeoutMs);
-                const { slot, length } = writeRequest(request, 'a call in place', until, timeoutMs);
-                /** This call's own reject: the slot's may be the next call's by the time its time ends. */
-                let own = /** @type {(error: Error) => void} */ (()=>{});
-                const answered = new Promise((resolve, reject)=>{
-                    own = reject;
+                const slot = writeRequest(request, 'a call in place', until, timeoutMs);
+                const length = requestLength;
+                // What may refuse the send - the fence (a read run while the slot was
+                // waited for may have said this thread gone), the slot not its own -
+                // refuses before the call holds anything on the slot.
+                guard.enter();
+                try
+                {
+                    ownSlot(slot);
+                    // No closure of its own: the promise and its two settlers are all
+                    // a call in place makes (`takeSettlers`).
+                    const answered = new Promise(takeSettlers);
+                    const { resolve, reject } = settlers;
+                    settlers.resolve = settlers.reject = noSettle;
                     laterReads[slot] = read;
                     laterResolves[slot] = resolve;
                     laterRejects[slot] = reject;
-                });
-                later++;
-                // Its time is armed before it is sent: the send runs afterSend,
-                // which may end the side or have the answer read and the slot
-                // taken by the next call - each of which clears this timer
-                // (`ended`, `settleLater`) rather than leave it on the slot.
-                if (timeoutMs !== Infinity)
-                {
-                    laterTimers.arm(slot, until, ()=>{
-                        if (laterRejects[slot] !== own)
-                        {
-                            return;
-                        }
-                        // Its answer, when it comes, goes to nobody; the
-                        // slot keeps its place in the order of answers.
-                        laterReads[slot] = ()=>undefined;
-                        laterResolves[slot] = laterRejects[slot] = ()=>{};
-                        own(new LinkNotAnswered('a call in place', timeoutMs));
-                    });
+                    later++;
+                    // Its time is armed before it is sent: the send runs afterSend,
+                    // which may end the side or have the answer read and the slot
+                    // taken by the next call - each of which clears this timer
+                    // (`ended`, `settleLater`) rather than leave it on the slot.
+                    if (timeoutMs !== Infinity)
+                    {
+                        armLater(slot, until, timeoutMs, reject);
+                    }
+                    sendInPlaceIn(slot, length, LATER);
+                    return answered;
                 }
-                sendInPlace(slot, length, LATER);
-                return answered;
+                finally
+                {
+                    guard.leave();
+                }
             }
             catch (e){
                 return Promise.reject(e);
@@ -1518,6 +2065,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error('link: a word call while another is out');
             }
+            guard.enter();
             sendingWords.set(requestWords);
             wordsSending = true;
             try
@@ -1530,6 +2078,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             finally
             {
                 wordsSending = false;
+                guard.leave();
             }
         },
 
@@ -1594,7 +2143,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          *     asked: { name: string, count: number, waitedMs: number }[] }}
          */
         figures(){
-            const rows = [...askedOf].map(([name, entry])=>({ name, ...entry }))
+            const rows = [...askedOf].flatMap(([target, methods])=>[...methods]
+                .map(([method, entry])=>({ name: callName(target, method), ...entry })))
                 .sort((x, y)=>y.waitedMs - x.waitedMs || y.count - x.count);
             return {
                 ...counts,
@@ -1625,6 +2175,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         },
     };
     const withdraw = serveHere(end.in.control, pump);
+    // Its first record: the other side forgets what was its opening's before. Refused
+    // (the fence, the link closed), the opening holds neither its end nor the server.
+    try
+    {
+        sendRecord(RESET, opening, 0, undefined);
+    }
+    catch (e){
+        withdraw();
+        guard.release();
+        throw e;
+    }
     return self;
 }
 

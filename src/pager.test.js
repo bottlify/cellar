@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { createArena } from './arena.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { createChannel, openClient } from './channel.js';

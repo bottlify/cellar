@@ -36,6 +36,9 @@
  * hottest paths, and makes no garbage.
  */
 
+import { placeIn } from './bytes.js';
+import { newBuffer } from './memory64.js';
+
 /**
  * About how long a wait looks before it sleeps, in ms (`LOOKS_PER_MS`): the
  * other side often moves the word sooner.
@@ -281,6 +284,18 @@ export function sharedOnly(buffer, what){
     return buffer;
 }
 
+/** @type {Int32Array | null} */
+let own = null;
+/**
+ * A shared word of this thread's own, made once: a pause waits on it, a journal's
+ * reader stores to it between its copy and its check. Nobody else writes it.
+ */
+export const ownWord = ()=>(own ??= new Int32Array(newBuffer(4)));
+/** This thread asleep `ms` on its own word, where it may block. @param {number} ms */
+export const pause = ms=>{
+    Atomics.wait(ownWord(), 0, Atomics.load(ownWord(), 0), ms);
+};
+
 /**
  * Whether this thread may block on a shared word (`waitFor`): a worker may;
  * a page's own thread may not, even cross-origin isolated, where it has
@@ -296,7 +311,7 @@ export function mayWait(){
     }
     try
     {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0);
+        pause(0);
         return true;
     }
     catch {
@@ -695,13 +710,23 @@ export function ring(words, index, sleeps){
  * @typedef {{ buffer: SharedArrayBuffer, index: number }} DoorbellMemory
  */
 
+/** The bytes a doorbell takes where it is placed: its two words, on a line of their own. */
+export const doorbellBytes = ()=>64;
+
 /**
- * A doorbell of its own: two words.
+ * A doorbell: two words at byte `at` of `memory` (a range of one shared memory,
+ * `doorbellBytes()` long, as every primitive is placed), or of its own.
  *
+ * @param {{ memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} [place]
  * @returns {DoorbellMemory}
  */
-export function createDoorbell(){
-    return { buffer: new SharedArrayBuffer(8), index: 0 };
+export function createDoorbell({ memory, at } = {}){
+    if (memory === undefined)
+    {
+        return { buffer: newBuffer(8), index: 0 };
+    }
+    const place = placeIn('doorbell', { memory, at }, doorbellBytes());
+    return { buffer: place.buffer, index: place.at / 4 };
 }
 
 /**

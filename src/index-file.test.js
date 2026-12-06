@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { BASE, DELTA, chunkWriter, readChunk, readIndexFile } from './index-file.js';
 
@@ -167,3 +167,22 @@ test(
         assert.deepEqual([...(old?.entries.keys() ?? [])], ['a']);
         assert.equal(old?.skipped, 3);
     });
+
+test('a chunk is handed where it was written, its head before its entries: with few packs'
+    + ' and with more than the room kept for them', ()=>{
+    for (const count of [0, 3, 64, 65, 500])
+    {
+        const packs = Array.from({ length: count }, (_, i)=>i * 2);
+        const bytes = chunk(BASE, 9, [['a', 0, 0, 10, 0], ['b'.repeat(70_000), 1, 10, 5, ONLY]],
+            { nextPack: count * 2, packs });
+        const read = readChunk(bytes, 0, 2 * count + 2);
+        assert.ok(read !== null, `${count} packs`);
+        assert.deepEqual(read.packs, packs);
+        assert.equal(read.end, bytes.length);
+        assert.deepEqual(read.entries.map(([name, entry])=>[name.length, entry.pack]),
+            [[1, 0], [70_000, 1]]);
+    }
+    const small = chunk(BASE, 1, [['a', 0, 0, 10, 0]]);
+    assert.equal(small.buffer.byteLength, 64 * 1024, 'a view of the writer\'s buffer, not a copy');
+    assert.ok(small.length < 200);
+});

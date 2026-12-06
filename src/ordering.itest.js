@@ -10,7 +10,7 @@
  * `CELLAR_ORDERING_MS` sets how long each shape races.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import { RACE_MS, orderingCases } from './ordering.cases.fixture.js';
 import { judge } from './verdict.fixture.js';
 

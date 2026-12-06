@@ -98,7 +98,7 @@ if (isMainThread)
         }
         else
         {
-            serving = serveKeeperChannel(/** @type {SharedArrayBuffer} */ (memory), answer);
+            serving = serveKeeperChannel(/** @type {Uint8Array} */ (memory), answer);
         }
         const worker = new Worker(new URL(import.meta.url), { workerData: { carrier,
             memory: carrier === 'link'

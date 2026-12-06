@@ -4,7 +4,8 @@
  * See LICENSE for details
  */
 
-import { whole } from './bell.js';
+import { sharedOnly, whole } from './bell.js';
+import { growMemory, newBuffer } from './memory64.js';
 
 /** Why something is not bytes. @param {string} what @returns {never} */
 const notBytes = what=>{
@@ -85,26 +86,39 @@ export function reaches(memory, end){
     if (typeof WebAssembly === 'object' && memory instanceof WebAssembly.Memory
         && typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer)
     {
-        memory.grow(0);
+        growMemory(memory, 0);
     }
     return memory.buffer.byteLength >= end;
 }
 
 /**
- * `memory`'s buffer as far as `end` at least (`reaches`): never one shorter,
- * whose views would be cut short. A place past the memory throws.
+ * The view to use over `memory` as far as `end` at least: `view` itself where
+ * it reaches `end` - one length compare, nothing read of the memory - and only
+ * where it falls short a view of the same type made again over the memory as
+ * it is now, asked again where that looks short too (`reaches`). The caller
+ * keeps the answer for its next call. Never a view shorter than `end`, whose
+ * reads and copies would be cut at the end its thread saw before another grew
+ * the memory: a place past the memory as it truly is is a `RangeError`. A view
+ * of a memory of one thread that grew (detached, of no length) is made again
+ * the same way.
  *
- * @template {ArrayBufferLike} B
- * @param {{ buffer: B }} memory @param {number} end
- * @returns {B}
+ * @template {Uint8Array | Uint16Array | Int32Array | Float64Array} V
+ * @param {V} view  over the memory from its first byte
+ * @param {{ buffer: ArrayBufferLike }} memory @param {number} end
+ * @returns {V}
  */
-export function bufferReaching(memory, end){
+export function viewReaching(view, memory, end){
+    if (view.byteLength >= end)
+    {
+        return view;
+    }
     if (!reaches(memory, end))
     {
         throw new RangeError(`memory: ${end} bytes asked of a memory of`
             + ` ${memory.buffer.byteLength}`);
     }
-    return memory.buffer;
+    const Type = /** @type {new (buffer: ArrayBufferLike) => V} */ (view.constructor);
+    return new Type(memory.buffer);
 }
 
 /**
@@ -113,6 +127,45 @@ export function bufferReaching(memory, end){
  * @param {{ buffer: ArrayBufferLike }} memory
  */
 export const lengthOf = memory=>(reaches(memory, Infinity), memory.buffer.byteLength);
+
+/**
+ * Where a primitive's memory lies - the one placement rule of every primitive
+ * (a ring, a table, a journal, a channel, a link, a doorbell, a lending):
+ * `bytes` at byte `at` (a multiple of 64) of `memory` - a range of one shared
+ * memory, a `WebAssembly.Memory` or a `SharedArrayBuffer`, an arena's or a
+ * keeper's reservation - zeroed as it may hold anything; or, with no
+ * `memory`, a `SharedArrayBuffer` of its own. `what` names the primitive in a
+ * refusal.
+ *
+ * @param {string} what @param {{ memory?: { buffer: ArrayBufferLike } | SharedArrayBuffer,
+ *     at?: number }} place @param {number} bytes
+ * @returns {{ buffer: SharedArrayBuffer, at: number }}
+ */
+export function placeIn(what, { memory, at = 0 }, bytes){
+    if (memory === undefined)
+    {
+        if (at !== 0)
+        {
+            throw new RangeError(`${what}: a place of ${at} with no memory to place it in`);
+        }
+        return { buffer: newBuffer(bytes), at: 0 };
+    }
+    const shared = typeof SharedArrayBuffer === 'function' && memory instanceof SharedArrayBuffer;
+    whole(what, 'a place', at, 0, Number.MAX_SAFE_INTEGER);
+    if (at % 64 !== 0)
+    {
+        throw new RangeError(`${what}: a place of ${at}, not a multiple of 64`);
+    }
+    if (!shared && !reaches(/** @type {{ buffer: ArrayBufferLike }} */ (memory), at + bytes)
+        || shared && memory.byteLength < at + bytes)
+    {
+        throw new RangeError(`${what}: ${bytes} bytes at ${at} lie past the memory`);
+    }
+    const buffer = sharedOnly(shared ? memory
+        : /** @type {{ buffer: ArrayBufferLike }} */ (memory).buffer, what);
+    zero(buffer, at, bytes);
+    return { buffer, at };
+}
 
 /**
  * Each buffer's views for `zero`, made at its first zeroing and again only

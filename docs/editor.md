@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Cache](cache.md) · [Remote keeper](remote.md) · [Ring](ring.md) · [Bell](bell.md) · [Table](table.md) · [Journal](journal.md) · [Account](account.md)
 
-This page walks a multi-threaded video editor's scenario on the declared API only, as audit item CL14 asks, and states what the API lacks for it. The editor itself is not built, and belongs to another project: [`src/editor.test.js`](../src/editor.test.js) is the same scenario as a Cellar test, with decoder threads simulated by two readers in one thread (the remote path is [`remote.itest.js`](../src/remote.itest.js)) and the effect threads real workers. The codecs and the GPU are the host's; Cellar supplies the shared memory, the keeper, the threads and the ordering. The browser gate checks the one platform call the decoder path depends on, `VideoFrame.copyTo` into a shared view, and reports the host's codecs and GPU where they are absent.
+This page walks a multi-threaded video editor's scenario on the declared API only, and states what the API lacks for it. The editor itself is not built, and belongs to another project: [`src/editor.test.js`](../src/editor.test.js) is the same scenario as a Cellar test, with decoder threads simulated by two readers in one thread (the remote path is [`remote.itest.js`](../src/remote.itest.js)) and the effect threads real workers. The codecs and the GPU are the host's; Cellar supplies the shared memory, the keeper, the threads and the ordering. The browser gate checks the one platform call the decoder path depends on, `VideoFrame.copyTo` into a shared view, and reports the host's codecs and GPU where they are absent.
 
 ## The scenario
 
@@ -18,7 +18,7 @@ This page walks a multi-threaded video editor's scenario on the declared API onl
 
 ## What is missing
 
-Three things the scenario needs are not primitives; the test shows the patterns and the docs state them. One is a missing sentence, added with this page.
+Three things the scenario needs are not primitives; the test shows the patterns and the docs state them.
 
 - **A body many threads write.** A reservation is its writer's: one thread reserves, and other threads it hands the view to write their stripes; only the reserver commits. The commit is a compare-and-swap on the reservation's mark, not a barrier for the stripe writers: the reserver waits for every stripe's completion and checks the epoch before it commits, and it does not abandon, release or reuse the buffer until all have stopped. This was not stated; [Cache](cache.md#writing-and-ownership) now says it. Nothing new is needed for the pattern, and the test uses it, including a seek in the middle of a stripe.
 - **Cancellation.** There is no `Ring.cancel` or epoch in the Ring: a seek is a `Table` word every worker reads, and stale descriptors write nothing. That is the general solution: a word any thread reads, not a second protocol. The test covers it.

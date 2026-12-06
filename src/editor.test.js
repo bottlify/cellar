@@ -15,7 +15,7 @@
  * separate benchmark `scripts/bench-editor.mjs`.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import {
@@ -126,7 +126,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
     await keeper.ready();
     const queues = openAccount(account);
     // The queues' own memory, charged to their kind as a host charges it.
-    const ringMemory = createRingMemory(1 << 16);
+    const ringMemory = createRingMemory({ capacity: 1 << 16 });
     const tableMemory = createTableMemory({ rows: 1, columns: ['epoch', 'progress'],
         counting: ['progress'] });
     const journalMemory = createJournalMemory({ records: 64, bytes: 1 << 12 });

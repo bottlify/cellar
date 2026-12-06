@@ -9,7 +9,8 @@
  * frames) over 256 pages (16 MiB), every page resident. Times a trim pass, a
  * map that must evict one frame and a fault that must read one back (the page
  * file a Map in memory: no disk), `figures()` (and over a RAM of 8192 pages), a
- * soft fault (a touch) and a view of a resident frame. Then one frame faulted in
+ * soft fault (a touch), `evictCold(8)` (the RAM's pages walked by their trim
+ * stamps) and a view of a resident frame. Then one frame faulted in
  * each of the three ways a page is made, the fault alone timed: zeroed
  * (`faultZero`, after a discard), read back from the page file (`faultRestore`,
  * after an eviction) and filled from a source (`faultFill`, after a clean drop;
@@ -45,16 +46,28 @@ const F = 65536;
 const FRAMES = 32768;
 const RAM = 256;
 
-/** One space laid out: account, quiet, table, state; the null frame; then the RAM. */
+/**
+ * The pages the frames' state takes from the account at most: a page a chunk of
+ * 4096 frames where the frames keep their words in state pages (1.4), none where
+ * the host's range holds them all (16 bytes a frame or more, before).
+ */
+const STATE_PAGES = framesBytes(FRAMES, RAM) < FRAMES * 16 ? Math.ceil(FRAMES / 4096) : 0;
+
+/**
+ * One space laid out: account, quiet, table, state; the null frame; then the RAM,
+ * and the state pages beside it, so the frames hold `ram` pages either way.
+ */
 const spaceOf = (ram = RAM)=>{
-    const quietAt = Math.ceil(pagesAccountBytes(ram) / 64) * 64;
+    const account = ram + STATE_PAGES;
+    const quietAt = Math.ceil(pagesAccountBytes(account) / 64) * 64;
     const tableAt = quietAt + Math.ceil(quietBytes(4) / 64) * 64;
     const stateAt = tableAt + FRAMES * 4;
-    const nullPage = Math.ceil((stateAt + framesBytes(FRAMES, ram)) / F);
+    const nullPage = Math.ceil((stateAt + framesBytes(FRAMES, account)) / F);
     const first = nullPage + 1;
-    const memory = new WebAssembly.Memory({ initial: first, maximum: first + ram, shared: true });
+    const memory = new WebAssembly.Memory({ initial: first, maximum: first + account,
+        shared: true });
     const identity = identityOf();
-    const pages = openPages({ memory, at: 0, first, count: ram, identity });
+    const pages = openPages({ memory, at: 0, first, count: account, identity });
     const quiet = openQuiet({ memory, at: quietAt, slots: 4, identity });
     const table = new Uint32Array(memory.buffer, tableAt, FRAMES);
     for (let frame = 0; frame < FRAMES; frame++)
@@ -92,6 +105,7 @@ const summary = values=>{
 
 /** @type {Record<string, number[]>} */
 const results = { trim64: [], mapEvicting: [], faultRestoring: [], figures: [], touch: [],
+    evictCold8: [],
     view: [], figures8192: [], faultZero: [], faultRestore: [], faultFill: [] };
 /** Each way a page is made, timed over this many faults. */
 const FILLS = 400;
@@ -154,6 +168,13 @@ for (let run = 0; run < runs; run++)
         space.fault(frame);
     }
     results.touch.push((performance.now() - started) * 1000 / Math.max(1, trimmed.length));
+    // Eight cold frames chosen by their stamps and put out: the RAM's pages walked once.
+    space.trim(RAM);
+    space.trim(RAM);
+    started = performance.now();
+    space.evictCold(8);
+    results.evictCold8.push((performance.now() - started) * 1000);
+    space.settle();
     // A view of a resident frame and its release.
     space.fault(0);
     started = performance.now();

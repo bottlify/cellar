@@ -12,9 +12,9 @@
  * it; a wake-up lost leaves a side asleep and the gate runs out of time.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
+import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import assert from 'node:assert/strict';
-import { PerformanceObserver } from 'node:perf_hooks';
 import { Worker } from 'node:worker_threads';
 import { ChannelClosed, createChannel, openClient, openServer } from './channel.js';
 import { GATE_SLOT_BYTES, answerTo, requestOf } from './channel-gate.fixture.js';
@@ -34,9 +34,8 @@ test('a thread that blocks serves another that asks, blocking and not', { timeou
         const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
         const served = resultOf(server);
         const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 11,
-            count: COUNT } });
+            count: COUNT, closeAfter: true } });
         const { failures } = await resultOf(client);
-        openClient(memory).close();
         assert.deepEqual(failures, []);
         assert.equal((await served).served, COUNT);
         await Promise.all([client.terminate(), server.terminate()]);
@@ -109,55 +108,46 @@ test('calls of a thread with an event loop, served by one that blocks', { timeou
     });
 
 /**
- * Asks `count` times of a server whose handler takes `holdMs`: the
- * collections on the asking thread meanwhile.
+ * The bytes an ask makes on the asking thread, of a server whose handler takes
+ * `holdMs`: counted by the heap profiler (`bytesPerCall`), not by collections,
+ * which a loop starved by the machine's load meets by its time, not by what it
+ * makes.
  *
- * @param {number} count @param {number} holdMs
+ * @param {number} holdMs
  */
-async function collectionsOf(count, holdMs){
+async function bytesAnAsk(holdMs){
     const memory = createChannel({ slots: 4, slotBytes: 16 });
     const server = new Worker(WORKER, { workerData: { role: 'server', memory, holdMs } });
     const served = resultOf(server);
     const client = openClient(memory);
     const request = new Uint8Array([1, 0, 0, 0, 2, 0, 0, 0]);
     const options = { read: (/** @type {Uint8Array} */ answer)=>answer[0] };
-    for (let n = 0; n < 2000; n++)
-    {
-        client.ask(request, options);
-    }
-    let collections = 0;
-    const observer = new PerformanceObserver(list=>{
-        collections += list.getEntries().length;
-    });
-    observer.observe({ entryTypes: ['gc'] });
     let sum = 0;
-    for (let n = 0; n < count; n++)
-    {
+    let asked = 0;
+    const bytes = await bytesPerCall(()=>{
         sum += client.ask(request, options);
-    }
-    await new Promise(resolve=>setTimeout(resolve, 50));
-    observer.disconnect();
+        asked++;
+    }, { calls: 4000, empty: ()=>undefined });
     client.close();
     await served;
     await server.terminate();
-    assert.equal(sum, count * 2, 'every answer');
-    return collections;
+    assert.equal(sum, asked * 2, 'every answer');
+    return bytes;
 }
 
 // Each look at the clock while an ask waited was a number made on the heap:
-// ~75 bytes an ask, a collection every few thousand asks. Two tests, one a
-// way an ask waits: one test of both took 8 s here.
-test('an ask answered at once makes no garbage: it mostly spins, and a call by the channel'
-    + ' collects nothing on the asking thread', { timeout: 40_000 }, async()=>{
-    const quick = await collectionsOf(200_000, 0);
-    assert.ok(quick <= 2, `${quick} collections in 200 000 asks answered at once`);
+// ~75 bytes an ask. Two tests, one a way an ask waits.
+test('an ask answered at once makes nothing on the heap: it mostly spins', async()=>{
+    const bytes = await bytesAnAsk(0);
+    assert.ok(bytes < NOISE_BYTES, `${bytes.toFixed(2)} bytes an ask answered at once:`
+        + ` ${allocatedWhere()}`);
 });
 
-test('an ask answered after its handler worked makes no garbage: it spins to its end and sleeps,'
-    + ' and a call by the channel collects nothing on the asking thread', { timeout: 40_000 },
-async()=>{
-    const worked = await collectionsOf(50_000, 0.1);
-    assert.ok(worked <= 2, `${worked} collections in 50 000 asks answered after 0.1 ms`);
+test('an ask answered after its handler worked makes nothing on the heap: it spins to its end'
+    + ' and sleeps', async()=>{
+    const bytes = await bytesAnAsk(0.1);
+    assert.ok(bytes < NOISE_BYTES, `${bytes.toFixed(2)} bytes an ask answered after 0.1 ms:`
+        + ` ${allocatedWhere()}`);
 });
 
 test('a call that waits for room is sent before every request made after'

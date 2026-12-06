@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import {
     createAccountMemory, createChannel, createDoorbell, createJournalMemory, createLinkMemory,
@@ -61,8 +61,9 @@ function statesItsBytes(what, memory){
 
 test('every primitive states the exact bytes of its memory', ()=>{
     statesItsBytes('doorbell', createDoorbell());
-    statesItsBytes('ring', createRingMemory(64));
-    statesItsBytes('ring with a shared doorbell', createRingMemory(64, createDoorbell()));
+    statesItsBytes('ring', createRingMemory({ capacity: 64 }));
+    statesItsBytes('ring with a shared doorbell', createRingMemory({ capacity: 64,
+        bell: createDoorbell() }));
     statesItsBytes('link', createLinkMemory({ capacity: 64, words: 2, slots: 2 }));
     statesItsBytes('journal', createJournalMemory({ records: 8, bytes: 256 }));
     statesItsBytes('journal in one thread', createJournalMemory({ records: 8, bytes: 256,
@@ -84,10 +85,12 @@ test('a link counts its shared rings and word block once, not once a side', ()=>
 
 test('a doorbell shared by two rings is counted once when both are together', ()=>{
     const bell = createDoorbell();
-    const pair = { a: createRingMemory(64, bell), b: createRingMemory(64, bell) };
+    const pair = { a: createRingMemory({ capacity: 64, bell }),
+        b: createRingMemory({ capacity: 64, bell }) };
     assert.equal(memoryBytes(pair), sumOf(pair));
-    assert.equal(memoryBytes(pair), pair.a.control.byteLength + pair.a.data.byteLength
-        + pair.b.control.byteLength + pair.b.data.byteLength + bell.buffer.byteLength);
+    // Each ring one buffer of its own, its control words and bytes in it; the bell once.
+    assert.equal(memoryBytes(pair), pair.a.control.buffer.byteLength
+        + pair.b.control.buffer.byteLength + bell.buffer.byteLength);
 });
 
 test('every field is walked, a view is its buffer, and a growable buffer'

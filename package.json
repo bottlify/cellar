@@ -1,6 +1,6 @@
 {
   "name": "@bottlify/cellar",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "type": "module",
   "sideEffects": false,
   "license": "MPL-2.0",
@@ -29,7 +29,7 @@
     "browser"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "exports": {
     ".": {
@@ -52,8 +52,8 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test --test-timeout=40000 \"src/**/*.test.js\"",
-    "test:integration": "node --test --test-timeout=40000 \"src/**/*.itest.js\"",
+    "test": "node scripts/run-tests.mjs \"src/**/*.test.js\"",
+    "test:integration": "node scripts/run-tests.mjs \"src/**/*.itest.js\"",
     "test:ordering": "node scripts/ordering-mutants.mjs",
     "test:memory": "node scripts/memory-gate.mjs",
     "test:browser": "node scripts/browser-gate.mjs",

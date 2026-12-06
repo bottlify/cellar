@@ -1,0 +1,201 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * What a call of each main path makes on the heap, beside those its own
+ * suite measures (the cache's with and put, the channel, the lending, the
+ * frames' touch and fault, the arena, a byte ring): a ring's records, a
+ * journal of each kind, a link's calls, the pages and the account. Each
+ * either makes nothing - under `NOISE_BYTES` a call - or a
+ * stated constant: what it hands its caller.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { createRingMemory, openRing } from './ring.js';
+import { createJournalMemory, openJournal } from './journal.js';
+import { createLinkMemory, openLink } from './link.js';
+import { openPages } from './pages.js';
+import { createAccountMemory, openAccount } from './account.js';
+import { tableOf } from './identity.fixture.js';
+import { mayWait, pause } from './bell.js';
+
+const empty = ()=>undefined;
+/** @param {() => unknown} body */
+const measured = body=>bytesPerCall(body, { calls: 4000, empty });
+/** What one view of shared memory costs on this engine: made here, a call at a time. */
+const oneView = async()=>{
+    const shared = new SharedArrayBuffer(4096);
+    let n = 0;
+    return measured(()=>{
+        n += new Uint8Array(shared, (n & 15) * 256, 256).length;
+        return undefined;
+    });
+};
+
+test('a ring\'s record makes only the view a peek hands out, and none read where it lies',
+    async()=>{
+        const ring = openRing(createRingMemory({ capacity: 4096 }));
+        const record = new Uint8Array(32);
+        const written = await measured(()=>{
+            ring.write(record);
+            ring.peek();
+            ring.release();
+            return undefined;
+        });
+        const reserved = await measured(()=>{
+            const at = ring.reserve(32);
+            ring.bytes[at] = 1;
+            ring.commit();
+            ring.peek();
+            ring.release();
+            return undefined;
+        });
+        /** @param {Uint8Array} bytes @param {number} at @param {number} length */
+        const take = (bytes, at, length)=>bytes[at] + length;
+        const drained = await measured(()=>{
+            ring.write(record);
+            ring.drainAt(take);
+            return undefined;
+        });
+        assert.ok(drained < NOISE_BYTES, `${drained.toFixed(1)} bytes a write and drainAt:`
+            + ` ${allocatedWhere()}`);
+        const view = await oneView();
+        assert.ok(view > 0, 'a view not measured');
+        for (const [what, bytes] of /** @type {const} */ ([['write', written],
+            ['reserve and commit', reserved]]))
+        {
+            assert.ok(bytes < view + 16, `${bytes.toFixed(1)} bytes a ${what}, peek and release,`
+            + ` a view ${view.toFixed(1)}: ${allocatedWhere()}`);
+        }
+    });
+
+test('asking whether a thread may block, and a pause, make nothing: one word a thread', async()=>{
+    const bytes = await measured(()=>{
+        mayWait();
+        pause(0);
+        return undefined;
+    });
+    assert.ok(bytes < NOISE_BYTES, `${bytes.toFixed(1)} bytes a look and a pause:`
+        + ` ${allocatedWhere()}`);
+});
+
+test('a journal\'s commit and read make nothing, of one writer and of many', async()=>{
+    const one = openJournal(createJournalMemory({ records: 64, bytes: 64 }));
+    const many = openJournal(createJournalMemory({ records: 64, writers: 4, slotBytes: 64 }),
+        { identity: tableOf(8).join() });
+    /** @param {DataView} record @param {number} length */
+    const take = (record, length)=>length;
+    for (const [what, journal] of /** @type {const} */ ([['one', one], ['many', many]]))
+    {
+        const bytes = await measured(()=>{
+            journal.draft(16).setInt32(0, 7, true);
+            journal.read(journal.commit(), take);
+            return undefined;
+        });
+        assert.ok(bytes < NOISE_BYTES, `${bytes.toFixed(1)} bytes a commit and read, ${what}`
+            + ` writer: ${allocatedWhere()}`);
+    }
+});
+
+test('a link\'s word call makes nothing; a call in place makes its promise; a value call its'
+    + ' records and values', async()=>{
+    const words = createLinkMemory({ words: 2 });
+    const executor = openLink(words.b, {});
+    const process = openLink(words.a, {});
+    const wordCall = await measured(()=>{
+        process.request[0] = 3;
+        process.sendWords();
+        const run = /** @type {Int32Array} */ (executor.takeWords());
+        executor.reply[0] = run[0] + 1;
+        executor.answerWords();
+        process.answered();
+        return undefined;
+    });
+    assert.ok(wordCall < NOISE_BYTES, `${wordCall.toFixed(1)} bytes a word call:`
+        + ` ${allocatedWhere()}`);
+
+    const inPlace = createLinkMemory({ words: 2 });
+    const asking = openLink(inPlace.a, {});
+    const serving = openLink(inPlace.b, {}, { words: (request, answer)=>{
+        answer[0] = request[0] + 1;
+    } });
+    const request = new Uint8Array(8);
+    /** @param {Uint8Array} answer */
+    const read = answer=>answer[0];
+    const awaited = await measured(async()=>{
+        await Promise.resolve();
+    });
+    const bytesCall = await measured(async()=>{
+        const answered = asking.callBytes(request, read);
+        serving.pump();
+        asking.pump();
+        await answered;
+    });
+    // The promise it hands back, its two settlers and its settling, over an async
+    // body's own: 192.0 to 193.2 bytes in ten runs on Node 24 beside four CPU hogs,
+    // the bound that and `NOISE_BYTES`. An executor or a context of its own made a
+    // call (as it did) is 400.
+    assert.ok(bytesCall - awaited < 195, `${bytesCall.toFixed(1)} bytes a call in place, an`
+        + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
+
+    const values = createLinkMemory();
+    const left = openLink(values.a, {});
+    const right = openLink(values.b, { sum: { add: (/** @type {number} */ x,
+        /** @type {number} */ y)=>x + y, sub: (/** @type {number} */ x,
+        /** @type {number} */ y)=>x - y } });
+    // The method a call names changes from call to call, as a program's do: no name
+    // the engine could fold into a constant.
+    const methods = ['add', 'sub'];
+    let turn = 0;
+    const valueCall = await measured(async()=>{
+        const answered = left.call('sum', methods[turn++ & 1], [1, 2]);
+        right.pump();
+        left.pump();
+        await answered;
+    });
+    // Written in place and read where they lie, no view made: the arguments and
+    // the answer decoded as values, the waiting call's entry and its map's
+    // room, the promise - 544.0 to 545.9 bytes in ten runs on Node 24 beside four
+    // CPU hogs (the map's room grown in some), a constant, not a size; the bound that
+    // and `NOISE_BYTES`. A name made a call ("target.method", for its count) was 25 more.
+    assert.ok(valueCall - awaited < 547, `${valueCall.toFixed(1)} bytes a value call, an`
+        + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
+});
+
+test('a page taken and given back, and an account\'s take and give, make nothing', async()=>{
+    const memory = new WebAssembly.Memory({ initial: 4, maximum: 64, shared: true });
+    const pages = openPages({ memory, at: 0, first: 1, count: 32, identity: tableOf(4).join() });
+    const page = await measured(()=>{
+        const taken = /** @type {{ page: number }} */ (pages.take());
+        pages.placed(taken.page);
+        pages.give(taken.page);
+        return undefined;
+    });
+    const pageSites = allocatedWhere();
+    // A take answers `{ page, given }`, its contract: an engine that does not
+    // elide it (Node 24; Node 22 does) makes that one object, measured here beside it.
+    /** @type {{ page: number, given: boolean }[]} */
+    const kept = [{ page: 0, given: false }];
+    let n = 0;
+    const answer = await measured(()=>{
+        kept[0] = { page: n++, given: (n & 1) === 0 };
+        return undefined;
+    });
+    assert.ok(page < answer + NOISE_BYTES, `${page.toFixed(1)} bytes a page taken and given,`
+        + ` its answer`
+        + ` ${answer.toFixed(1)}: ${pageSites}`);
+    const account = openAccount(createAccountMemory({ limit: 1 << 30,
+        kinds: { guest: Infinity } }));
+    const taken = await measured(()=>{
+        account.take(1 << 16, 'guest');
+        account.give(1 << 16, 'guest');
+        return undefined;
+    });
+    assert.ok(taken < NOISE_BYTES, `${taken.toFixed(1)} bytes an account's take and give:`
+        + ` ${allocatedWhere()}`);
+});

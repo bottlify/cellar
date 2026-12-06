@@ -12,7 +12,7 @@
  * done.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
@@ -111,7 +111,7 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
     fill(bytes(), from, 100, 2);
     assert.deepEqual(borrowed(borrower, slot), expected(100, 1));
     assert.deepEqual(lender.figures(), { outstanding: 0, lent: 1, refused: 0, stashed: 1,
-        waited: 0, timedOut: 0, lostBegins: 0, stashFree: 4096 });
+        waited: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, stashFree: 4096 });
 });
 
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
@@ -289,6 +289,21 @@ test('a thread said gone opens no side: refused at its fence, the side left free
             next();
         }
     });
+
+test('settled: whether the borrower is finished with a lend, asked with no claim and no copy', ()=>{
+    const { from, lender, borrower } = lendingOf(8, 4096);
+    const slot = lender.lend(from, 64);
+    assert.equal(lender.settled(slot), false, 'lent, not begun');
+    assert.equal(borrower.begin(slot), IN_PLACE);
+    assert.equal(lender.settled(slot), false, 'being read');
+    borrower.done(slot);
+    assert.equal(lender.settled(slot), true, 'read and done');
+    assert.equal(lender.figures().stashed, 0, 'nothing copied');
+    assert.equal(lender.figures().waited, 0, 'nothing waited for');
+    lender.lend(from, 64);
+    assert.equal(lender.settled(slot), true, 'given back at the next lend');
+    assert.throws(()=>lender.settled(8), RangeError);
+});
 
 test('positions and slots are integers in their domain', ()=>{
     const { from, lender, borrower } = lendingOf(8, 4096);
@@ -579,4 +594,116 @@ test('a borrower whose thread sees the memory as it was before the lender\'s gre
         got.push(...bytes.subarray(offset, offset + length));
     }), true);
     assert.deepEqual(got, [...new Uint8Array(memory.buffer, from, 64)]);
+});
+
+test('10 000 lendings opened and closed on one identity hold no repair, and gone after their range'
+    + ' was used again touches nothing of it', ()=>{
+    const arena = createArena({ bytes: 1 << 20, most: 1 << 26 });
+    const table = tableOf(4);
+    const me = table.join();
+    const other = table.join();
+    const bytes = lendingBytes({ slots: 8, stash: 4096 });
+    const from = arena.take(4096, 64);
+    let at = -1;
+    for (let n = 0; n < 10_000; n++)
+    {
+        at = arena.take(bytes, 64);
+        const lending = createLendingMemory({ memory: arena.memory, at, slots: 8, stash: 4096 });
+        const lender = openLender(lending, {}, { identity: me });
+        const borrower = openBorrower(lending, {}, { identity: me });
+        const slot = lender.lend(from, 64);
+        assert.equal(borrower.borrow(slot, ()=>{}), true);
+        borrower.close();
+        lender.close();
+        arena.give(at, bytes);
+    }
+    assert.equal(table.figures().repairs, 0, 'every opening\'s repair taken off at its close');
+    // The range used again for something else, every word another thread's id:
+    // a repair left behind would take it for a lending of that thread's.
+    const canary = arena.take(bytes, 64);
+    assert.equal(canary, at);
+    const words = new Int32Array(arena.memory.buffer, canary, bytes / 4).fill(other.id);
+    table.gone(other.id);
+    assert.ok(words.every(word=>word === other.id), 'gone touched nothing of the range');
+});
+
+test('a lender closes, never refusing: a lend not begun withdrawn, one being read waited out,'
+    + ' serving meanwhile, or taken back at once where the borrower is said gone; a borrower'
+    + ' closed ends its reads', async()=>{
+    const { lending, from, bytes, table, ids } = lendingOf(8, 4096);
+    const lender = openLender(lending, {}, { identity: table.join() });
+    const borrower = openBorrower(lending, {}, { identity: table.join() });
+    fill(bytes(), from, 128, 5);
+    const waiting = lender.lend(from, 64);
+    const reading = lender.lend(from + 64, 64);
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    // The read ends while the close waits on it: done from the wait's own hook.
+    let served = 0;
+    whileWaiting(()=>{
+        if (++served === 3)
+        {
+            borrower.done(reading);
+        }
+    });
+    try
+    {
+        lender.close();
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
+    assert.ok(served >= 3, 'served while it waited');
+    assert.throws(()=>lender.lend(from, 4), /closed/);
+    assert.equal(borrower.begin(waiting), -1, 'withdrawn: nobody reads it');
+    assert.equal(lender.figures().withdrawn, 1);
+    assert.equal(lender.figures().outstanding, 0);
+    // A borrower closed in a read: the read done, the next borrower takes the side.
+    const next = openLender(lending, {}, { identity: table.join() });
+    const slot = next.lend(from, 64);
+    borrower.begin(slot);
+    borrower.close();
+    assert.throws(()=>borrower.begin(slot), /closed/);
+    next.claim(from, 64);
+    assert.equal(next.figures().outstanding, 0, 'the read the borrower closed in, done');
+    // A borrower's thread said gone (a terminated worker) mid-read: the close
+    // takes the lend back at once, no wait.
+    const worker = openIdentities(ids).join();
+    const dying = openBorrower(lending, {}, { identity: worker });
+    const held = next.lend(from, 64);
+    assert.equal(dying.begin(held), IN_PLACE);
+    table.fence(worker.id);
+    const started = performance.now();
+    next.close();
+    assert.ok(performance.now() - started < 1000, 'no wait on a borrower said gone');
+    assert.equal(next.figures().outstanding, 0);
+});
+
+test('a lend at an address past 4 GiB is read where it lies and stashed whole, its address'
+    + ' kept in two words', ()=>{
+    const { from, bytes, lenderOf, borrowerOf } = lendingOf(4, 1 << 16);
+    // The lender's addresses are a space's past 4 GiB: its memory begins 5 GiB in.
+    const base = 5 * 2 ** 30 - from;
+    const lender = lenderOf({ base });
+    const borrower = borrowerOf({ base });
+    bytes().fill(7, from, from + 4096);
+    const address = 5 * 2 ** 30;
+    const read = (/** @type {number} */ slot)=>{
+        let first = -1;
+        assert.ok(borrower.borrow(slot, (memory, offset)=>{
+            first = memory[offset];
+        }));
+        return first;
+    };
+    assert.equal(read(lender.lend(address, 4096)), 7, 'read in place');
+    lender.claim(address, 4096);
+    const slot = lender.lend(address, 4096);
+    // A claim before the read stashes it: the claim finds the lend by its whole address.
+    lender.claim(address, 4096);
+    bytes().fill(9, from, from + 4096);
+    assert.equal(read(slot), 7, 'read from the stash, as it was lent');
+    assert.throws(()=>lender.lend(2 ** 53, 1), /an address/);
+    // Its end past 2^53: the sums a claim compares would round.
+    assert.throws(()=>lender.lend(2 ** 53 - 1, 4), /an address/);
+    assert.throws(()=>lender.claim(2 ** 53 - 1, 4), /an address/);
 });

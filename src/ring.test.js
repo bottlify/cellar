@@ -4,10 +4,11 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { ROOM_WORD, RingClosed, createRingMemory, openRing } from './ring.js';
+import { ROOM_WORD, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
+    from './ring.js';
 import { createDoorbell, openDoorbell } from './bell.js';
 
 /** @param {number} seed */
@@ -36,7 +37,7 @@ test('records come out in order, whole, across every wrap, and a full ring'
     for (let seed = 1; seed <= 50; seed++)
     {
         const next = random(seed);
-        const ring = openRing(createRingMemory(256));
+        const ring = openRing(createRingMemory({ capacity: 256 }));
         /** @type {Uint8Array[]} */
         const queued = [];
         let sent = 0;
@@ -74,7 +75,7 @@ test('records come out in order, whole, across every wrap, and a full ring'
 });
 
 test('an empty record is a record, and one longer than half the ring is refused outright', ()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     assert.equal(ring.write(new Uint8Array(0)), true);
     assert.deepEqual(ring.peek(), new Uint8Array(0));
     ring.release();
@@ -83,7 +84,7 @@ test('an empty record is a record, and one longer than half the ring is refused 
 });
 
 test('the doorbell counts writes, and a wait on a stale count returns at once', ()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     const seen = ring.bell.seen();
     ring.write(Uint8Array.of(1));
     assert.equal(ring.bell.wait(seen, 1000), 'moved',
@@ -94,8 +95,8 @@ test('the doorbell counts writes, and a wait on a stale count returns at once', 
 test('rings that share a doorbell wake their reader whichever is written', ()=>{
     const memory = createDoorbell();
     const bell = openDoorbell(memory);
-    const first = openRing(createRingMemory(64, memory));
-    const second = openRing(createRingMemory(64, memory));
+    const first = openRing(createRingMemory({ capacity: 64, bell: memory }));
+    const second = openRing(createRingMemory({ capacity: 64, bell: memory }));
     const seen = bell.seen();
     second.write(Uint8Array.of(2));
     assert.equal(bell.wait(seen, 1000), 'moved');
@@ -123,7 +124,7 @@ function inWorker(body, data){
 
 test('a reader asleep on the doorbell is woken by each write from another thread, and'
     + ' reads all of them in order', { timeout: 30000 }, async()=>{
-    const memory = createRingMemory(1024);
+    const memory = createRingMemory({ capacity: 1024 });
     const count = 20000;
     const reader = inWorker(`
         const r = ring.openRing(memory);
@@ -179,7 +180,7 @@ test('a reader asleep on the doorbell is woken by each write from another thread
 
 test('a writer that may block waits for the reader to make room, and gives up after its time',
     { timeout: 30000 }, async()=>{
-        const memory = createRingMemory(64);
+        const memory = createRingMemory({ capacity: 64 });
         const stopped = new SharedArrayBuffer(4);
         const writer = inWorker(`
         const w = ring.openRing(memory);
@@ -222,7 +223,7 @@ test('a writer that may block waits for the reader to make room, and gives up af
 
 test('a ring closed: what was written is read, then the reader finds it'
     + ' closed; a write after throws', ()=>{
-    const ring = openRing(createRingMemory(256));
+    const ring = openRing(createRingMemory({ capacity: 256 }));
     ring.write(Uint8Array.of(1));
     const seen = ring.bell.seen();
     ring.close();
@@ -236,7 +237,7 @@ test('a ring closed: what was written is read, then the reader finds it'
 
 test('a drain takes no more than it is asked: a ring written without a pause'
     + ' leaves room for the others', ()=>{
-    const ring = openRing(createRingMemory(1024));
+    const ring = openRing(createRingMemory({ capacity: 1024 }));
     for (let n = 0; n < 10; n++)
     {
         ring.write(Uint8Array.of(n));
@@ -251,7 +252,7 @@ test('a drain takes no more than it is asked: a ring written without a pause'
 
 test('a writer that may not block waits for room on its event loop, and a close ends the wait',
     { timeout: 30000 }, async()=>{
-        const memory = createRingMemory(64);
+        const memory = createRingMemory({ capacity: 64 });
         const writer = openRing(memory);
         const reader = openRing(memory);
         const record = new Uint8Array(writer.maxRecord);
@@ -273,7 +274,7 @@ test('a writer that may not block waits for room on its event loop, and a close 
 
 test('a writer asleep on a full ring in another thread ends when the reader closes the ring',
     { timeout: 30000 }, async t=>{
-        const memory = createRingMemory(64);
+        const memory = createRingMemory({ capacity: 64 });
         const writer = inWorker(`
         const w = ring.openRing(memory);
         const bytes = new Uint8Array(w.maxRecord);
@@ -304,8 +305,8 @@ test('a close moves the word a writer sleeps on: a wait that looked before the c
     // The writer's last look at the closed word, then the close, then its
     // sleep: a close that only notified would wake nobody, and the sleep
     // would run its time out. A close that moves the word makes it return.
-    const memory = createRingMemory(64);
-    const words = new Int32Array(memory.control);
+    const memory = createRingMemory({ capacity: 64 });
+    const words = /** @type {Int32Array} */ (memory.control);
     const room = Atomics.load(words, ROOM_WORD);
     openRing(memory).close();
     assert.equal(Atomics.wait(words, ROOM_WORD, room, 1000), 'not-equal');
@@ -313,7 +314,7 @@ test('a close moves the word a writer sleeps on: a wait that looked before the c
 
 test('a take that drains its own ring, or a release with no record peeked, throws'
     + ' and leaves the ring whole', ()=>{
-    const ring = openRing(createRingMemory(256));
+    const ring = openRing(createRingMemory({ capacity: 256 }));
     ring.write(Uint8Array.of(1));
     ring.write(Uint8Array.of(2));
     assert.throws(()=>ring.release(), /no record peeked/);
@@ -336,7 +337,7 @@ test('a take that drains its own ring, or a release with no record peeked, throw
 });
 
 test('a record that is not bytes is refused, not cut or written as zeros', async()=>{
-    const ring = openRing(createRingMemory(256));
+    const ring = openRing(createRingMemory({ capacity: 256 }));
     for (const record of [Uint32Array.of(0x12345678), new Float64Array(1),
         new DataView(new ArrayBuffer(4)), new ArrayBuffer(4), null, 'hello', { length: 3 },
         [300], [-1], [1.5]])
@@ -356,7 +357,7 @@ test('a record that is not bytes is refused, not cut or written as zeros', async
 
 test('a ring\'s methods work taken off it', async()=>{
     const { write, writeWaiting, writeWaitingAsync, reserve, reserveWaiting, reserveWaitingAsync,
-        commit, abandon, bytes, drain } = openRing(createRingMemory(256));
+        commit, abandon, bytes, drain } = openRing(createRingMemory({ capacity: 256 }));
     assert.equal(write(Uint8Array.of(1)), true);
     reserve(1);
     abandon();
@@ -375,13 +376,13 @@ test('a ring\'s methods work taken off it', async()=>{
 test('a ring of a capacity that is not a number of bytes is refused', ()=>{
     for (const capacity of [NaN, -1, 0, /** @type {any} */ ('64')])
     {
-        assert.throws(()=>createRingMemory(capacity), RangeError);
+        assert.throws(()=>createRingMemory({ capacity }), RangeError);
     }
 });
 
 test('a take that releases its own record: freed once, and the drain throws'
     + ' rather than free the next', ()=>{
-    const ring = openRing(createRingMemory(256));
+    const ring = openRing(createRingMemory({ capacity: 256 }));
     ring.write(Uint8Array.of(1));
     ring.write(Uint8Array.of(2));
     assert.throws(()=>ring.drain(()=>ring.release()), /no record peeked/);
@@ -393,7 +394,7 @@ test('a take that releases its own record: freed once, and the drain throws'
 });
 
 test('a record that grows while it is written is written as long as it was', ()=>{
-    const ring = openRing(createRingMemory(256));
+    const ring = openRing(createRingMemory({ capacity: 256 }));
     const shared = new /** @type {any} */ (SharedArrayBuffer)(8, { maxByteLength: 1024 });
     let reads = 0;
     /** A length-tracking view that grows once its length has been taken to size the copy. */
@@ -421,7 +422,7 @@ test('records built in the ring come out in order, whole and as long as committe
     for (let seed = 1; seed <= 50; seed++)
     {
         const next = random(seed);
-        const ring = openRing(createRingMemory(256));
+        const ring = openRing(createRingMemory({ capacity: 256 }));
         /** @type {Uint8Array[]} */
         const queued = [];
         let sent = 0;
@@ -478,7 +479,7 @@ test('records built in the ring come out in order, whole and as long as committe
 
 test('a reservation that would run past the end starts the buffer again, and a writer'
     + ' fills it where it is read', ()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     // 16 bytes taken and read, then 24 more: 24 left before the end.
     assert.equal(ring.write(new Uint8Array(12)), true);
     ring.drain(()=>{});
@@ -492,12 +493,12 @@ test('a reservation that would run past the end starts the buffer again, and a w
     ring.commit();
     const got = ring.peek();
     assert.deepEqual(got, new Uint8Array(24).fill(9));
-    assert.equal(got?.byteOffset, at, 'read where it was built');
+    assert.equal((got?.byteOffset ?? 0) - ring.bytes.byteOffset, at, 'read where it was built');
 });
 
 test('one reservation at a time, a commit of no more than was reserved, and an'
     + ' abandoned one gives its room back', ()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     assert.throws(()=>ring.commit(), /nothing reserved/);
     const at = ring.reserve(ring.maxRecord);
     assert.ok(at >= 0);
@@ -523,7 +524,7 @@ test('one reservation at a time, a commit of no more than was reserved, and an'
 });
 
 test('a reservation the ring was closed under is published by no commit', ()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     const at = ring.reserve(8);
     ring.bytes.fill(1, at, at + 8);
     ring.close();
@@ -535,7 +536,7 @@ test('a reservation the ring was closed under is published by no commit', ()=>{
 
 test('a writer waiting for room for a reservation gives up after its time holding nothing, and a'
     + ' close ends an asynchronous wait', async()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
     assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
     assert.equal(ring.reserveWaiting(1, 5), -1);
@@ -549,7 +550,7 @@ test('a writer waiting for room for a reservation gives up after its time holdin
 });
 
 test('a record growing while its writer waits for room is written as long as it was', async()=>{
-    const ring = openRing(createRingMemory(64));
+    const ring = openRing(createRingMemory({ capacity: 64 }));
     assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
     assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
     const shared = new /** @type {any} */ (SharedArrayBuffer)(4, { maxByteLength: 64 });
@@ -567,7 +568,7 @@ test('a writer\'s waits for room learn their spin: a reader that frees room only
     // Four records of 12 bytes fill a ring of 64; the reader takes one only
     // once the writer counted itself asleep for room (the control block's
     // second word) and the wait before it said it ended.
-    const memory = createRingMemory(64);
+    const memory = createRingMemory({ capacity: 64 });
     const ended = new Int32Array(new SharedArrayBuffer(4));
     const ring = openRing(memory);
     for (let n = 0; n < 4; n++)
@@ -576,7 +577,7 @@ test('a writer\'s waits for room learn their spin: a reader that frees room only
     }
     const reader = inWorker(`
         const r = ring.openRing(memory);
-        const control = new Int32Array(memory.control);
+        const control = /** @type {Int32Array} */ (memory.control);
         const ended = new Int32Array(data.ended);
         const nap = new Int32Array(new SharedArrayBuffer(4));
         for (let n = 0; n < 3; n++)
@@ -647,7 +648,7 @@ test('the close gate: a reader looping as docs/ring.md says reads every record w
     for (const at of ['before the count', 'before the closed word', 'before the drain',
         'before the wait'])
     {
-        const memory = createRingMemory(256);
+        const memory = createRingMemory({ capacity: 256 });
         const reader = openRing(memory);
         const writer = openRing(memory);
         const doorbell = openDoorbell(memory.bell);
@@ -675,7 +676,7 @@ test('the close gate across threads: every trial\'s reader reads every record'
     // the reader drained and went to wait, then closes it.
     const TRIALS = 100;
     const RECORDS = 4;
-    const memories = Array.from({ length: TRIALS }, ()=>createRingMemory(256));
+    const memories = Array.from({ length: TRIALS }, ()=>createRingMemory({ capacity: 256 }));
     const reader = new Worker(`
         const { parentPort, workerData } = require('node:worker_threads');
         Promise.all([import(workerData.ring), import(workerData.bell)]).then(([{ openRing },
@@ -731,7 +732,7 @@ test('the close gate across threads: every trial\'s reader reads every record'
 
 test('a reader skipping the tail a wrap left frees that room, and a writer asleep for it is woken',
     { timeout: 40_000 }, async t=>{
-        const memory = createRingMemory(64);
+        const memory = createRingMemory({ capacity: 64 });
         const ring = openRing(memory);
         const r24 = new Uint8Array(24);
         ring.write(r24);
@@ -751,7 +752,7 @@ test('a reader skipping the tail a wrap left frees that room, and a writer aslee
             writer.once('message', resolve);
             writer.once('error', reject);
         });
-        const control = new Int32Array(memory.control);
+        const control = /** @type {Int32Array} */ (memory.control);
         while (Atomics.load(control, 1) === 0)
         {
         // The writer's waits asleep for room, counted beside it.
@@ -769,11 +770,11 @@ test('a writer whose wait for room ran out takes a last look: room made while it
     // here): the wait times out, and the last look finds the room.
         for (const asynchronous of [false, true])
         {
-            const memory = createRingMemory(64);
+            const memory = createRingMemory({ capacity: 64 });
             const ring = openRing(memory);
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
-            const control = new Int32Array(memory.control);
+            const control = /** @type {Int32Array} */ (memory.control);
             const freeAll = ()=>Atomics.store(control, 2, Atomics.load(control,
                 0));   // read = written
             const wait = Atomics.wait;
@@ -804,21 +805,23 @@ test('a writer whose wait for room ran out takes a last look: room made while it
     });
 
 test('memory that is not a ring of this layout is refused at open, not read as counts', ()=>{
-    const a = createRingMemory(64);
-    const b = createRingMemory(1 << 12);
+    const a = createRingMemory({ capacity: 64 });
+    const b = createRingMemory({ capacity: 1 << 12 });
     assert.throws(()=>openRing({ control: a.control, data: b.data, bell: a.bell }), /not a ring/,
         'one ring\'s control over another\'s data');
-    assert.throws(()=>openRing({ control: new SharedArrayBuffer(64), data: a.data, bell: a.bell }),
-        /not a ring/, 'a control block of zeros');
-    assert.throws(()=>openRing({ control: new SharedArrayBuffer(8), data: a.data, bell: a.bell }),
-        /not a ring/, 'a control block too short');
+    assert.throws(()=>openRing({ control: new Int32Array(new SharedArrayBuffer(64)), data: a.data,
+        bell: a.bell }),
+    /not a ring/, 'a control block of zeros');
+    assert.throws(()=>openRing({ control: new Int32Array(new SharedArrayBuffer(8)), data: a.data,
+        bell: a.bell }),
+    /not a ring/, 'a control block too short');
     assert.equal(openRing(a).capacity, 64);
 });
 
 test('a writer waiting on the event loop for room is woken when the reader'
     + ' frees some, and only then',
 async()=>{
-    const memory = createRingMemory(64);
+    const memory = createRingMemory({ capacity: 64 });
     const writer = openRing(memory);
     const reader = openRing(memory);
     while (writer.write(new Uint8Array(16)))
@@ -844,7 +847,7 @@ test('a commit the reader closes against is either read by the reader\'s last dr
     // drained against in between said it was written, and no one read it.
         for (let at = 1; ; at++)
         {
-            const memory = createRingMemory(256);
+            const memory = createRingMemory({ capacity: 256 });
             const writer = openRing(memory);
             const reader = openRing(memory);
             writer.reserve(4);
@@ -888,3 +891,19 @@ test('a commit the reader closes against is either read by the reader\'s last dr
                 `closed at the commit's load ${at}: read or refused`);
         }
     });
+
+test('a ring placed in a memory is opened elsewhere from its place alone; no ring, refused', ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const at = 1024;
+    const writer = openRing(createRingMemory({ capacity: 256, memory, at }));
+    const reader = openRing(ringMemoryAt(memory, at));
+    assert.equal(writer.write(Uint8Array.of(4, 5)), true);
+    /** @type {number[][]} */
+    const read = [];
+    reader.drain(bytes=>{
+        read.push([...bytes]);
+    });
+    assert.deepEqual(read, [[4, 5]]);
+    assert.throws(()=>ringMemoryAt(memory, at + ringBytes({ capacity: 256 })), /no ring lies at/);
+    assert.throws(()=>ringMemoryAt(memory, 30), /a place of 30/);
+});

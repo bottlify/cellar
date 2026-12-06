@@ -41,6 +41,8 @@ export const DELTA = 2;
 const PACK_END = 2 ** 31;
 /** Bytes of a chunk before its packs, and its checksum. */
 const HEAD_BYTES = 28;
+/** The packs a chunk's head has room kept for before its entries: more move them up once. */
+const RESERVED_PACKS = 64;
 /** The top bit of an entry's unit count: its name is one byte a unit. */
 const NARROW = 0x80000000;
 
@@ -60,7 +62,10 @@ const checksum = (bytes, from, to)=>{
 export function chunkWriter(){
     let bytes = new Uint8Array(64 * 1024);
     let view = new DataView(bytes.buffer);
-    let top = 0;
+    // The entries go after room for the head, its count and so many packs; the head
+    // is written into it at the end, so the chunk is handed as it lies, not copied.
+    let start = HEAD_BYTES + RESERVED_PACKS * 4 + 4;
+    let top = start;
     let count = 0;
     /** @param {number} more */
     const room = more=>{
@@ -123,9 +128,20 @@ export function chunkWriter(){
          * @returns {Uint8Array}
          */
         finish({ kind, generation, nextPack, packs }){
-            const length = HEAD_BYTES + packs.length * 4 + 4 + top + 4;
-            const out = new Uint8Array(length);
-            const words = new DataView(out.buffer);
+            const headLength = HEAD_BYTES + packs.length * 4 + 4;
+            if (headLength > start)
+            {
+                // More packs than the room kept: the entries moved up once.
+                room(headLength - start + 4);
+                bytes.copyWithin(headLength, start, top);
+                top += headLength - start;
+                start = headLength;
+            }
+            room(4);
+            const from = start - headLength;
+            const length = headLength + top - start + 4;
+            const out = bytes.subarray(from, from + length);
+            const words = new DataView(bytes.buffer, from, length);
             words.setUint32(0, MAGIC, true);
             words.setUint32(4, length, true);
             words.setUint32(8, kind, true);
@@ -133,13 +149,12 @@ export function chunkWriter(){
             words.setUint32(20, nextPack, true);
             words.setUint32(24, packs.length, true);
             let at = HEAD_BYTES;
-            for (const pack of packs)
+            for (let i = 0; i < packs.length; i++)
             {
-                words.setUint32(at, pack, true);
+                words.setUint32(at, packs[i], true);
                 at += 4;
             }
             words.setUint32(at, count, true);
-            out.set(bytes.subarray(0, top), at + 4);
             words.setUint32(length - 4, checksum(out, 0, length - 4), true);
             return out;
         },

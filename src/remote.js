@@ -38,12 +38,13 @@
  *              (`reserveFlags`: 0, or the disk for this run)
  *     RESTORE  a: the offset where the body is read to, b: its length
  *     COOL     the body cold now (`Keeper.coolNow`)
+ *     DROP_UNDER name: a prefix; every body under it goes, whoever put it (`Keeper.release`)
  *
  * An answer: five words, the first its status, or a failure.
  *
  *     OK    RESERVE: id, segment, offset (the memory's), mark; RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
- *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -;
+ *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE, COOL: -
  *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
  *           ROOM none made, EVICT not out, RESTORE no body, COOL refused
@@ -73,6 +74,7 @@ export const ROOM = 6;
 export const EVICT = 7;
 export const RESTORE = 8;
 export const COOL = 9;
+export const DROP_UNDER = 10;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -109,15 +111,22 @@ const lyingOf = view=>{
 };
 
 /**
+ * What went from under a prefix: the bodies there were and their bytes, and
+ * how many of them are still read, going when their last reader leaves.
+ *
+ * @typedef {{ bodies: number, bytes: number, waiting: number }} Released
+ */
+
+/**
  * What the keeper's thread answers a remote keeper's requests with: the
  * keeper's calls, and the owners of names, where this thread gives them out
  * (none: an owner's request is a failure).
  *
  * @typedef {Object} KeeperServed
  * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
- *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow'>>} keeper
- *     `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be cooled
- *     from the other side
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow' | 'release'>>}
+ *     keeper  `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be
+ *     cooled from the other side, `release` where they may be dropped by a prefix
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
@@ -158,6 +167,13 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         say(status, length);
         return HEAD + length;
     };
+    /**
+     * What a prefix let go of, or NONE where an owner's was gone already.
+     *
+     * @param {Released | null} left
+     */
+    const sayLeft = left=>(left === null ? say(NONE) : say(OK, left.bodies,
+        left.bytes % 0x1_0000_0000, Math.floor(left.bytes / 0x1_0000_0000), left.waiting));
     /** Where the keeper answers a reserve. */
     const place = new Int32Array(PLACE_WORDS);
     /**
@@ -189,7 +205,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > COOL)
+        if (op < RESERVE || op > DROP_UNDER)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -214,6 +230,15 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 keeper.drop(name);
                 return say(OK);
+            }
+            if (op === DROP_UNDER)
+            {
+                if (!keeper.release)
+                {
+                    return sayText(FAILED, 'remote keeper: no bodies are dropped by a prefix'
+                        + ' from here');
+                }
+                return sayLeft(keeper.release(name));
             }
             if (op === COOL)
             {
@@ -254,9 +279,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
                 const prefix = owners.own(name);
                 return prefix === null ? say(NONE) : sayText(OK, prefix);
             }
-            const left = owners.release(name, a >>> 0);
-            return left === null ? say(NONE) : say(OK, left.bodies, left.bytes % 0x1_0000_0000,
-                Math.floor(left.bytes / 0x1_0000_0000), left.waiting);
+            return sayLeft(owners.release(name, a >>> 0));
         }
         catch (e){
             return sayText(FAILED, String(/** @type {any} */ (e)?.message ?? e));
@@ -272,7 +295,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
  * before the close answered. Its answers are written in memory of its own,
  * which the channel copies into its slot.
  *
- * @param {SharedArrayBuffer} memory @param {KeeperAnswer} answer
+ * @param {import('./channel.js').ChannelMemory} memory @param {KeeperAnswer} answer
  * @returns {{ close: () => void, ended: Promise<void> }}
  */
 export function serveKeeperChannel(memory, answer){
@@ -537,6 +560,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             },
             raiseAsync: name=>carrier.call(write(RAISE, name, 0, 0, 0), { read: readYes }),
             coolNow: name=>carrier.ask(write(COOL, name, 0, 0, 0), { read: readYes }),
+            release: prefix=>/** @type {Released} */ (carrier.ask(write(DROP_UNDER, prefix, 0, 0,
+                0), { read: readLeft })),
         },
 
         /**

@@ -37,9 +37,9 @@
  * reader is rung to find it closed, after it has read what was written before.
  */
 
-import { createDoorbell, createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync, whole,
+import { createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync, whole,
     wake } from './bell.js';
-import { alignUp, bytesOf } from './bytes.js';
+import { alignUp, bytesOf, placeIn } from './bytes.js';
 
 /**
  * Words of the control block: bytes ever written and the writer's waits
@@ -86,54 +86,15 @@ const aligned = n=>alignUp(n, ALIGN);
 
 /**
  * @typedef {Object} RingMemory
- * @property {SharedArrayBuffer | Int32Array} control  its control words: a buffer of its
- *     own, or a view of a range of one memory (`placeRingMemory`)
- * @property {SharedArrayBuffer | Uint8Array} data  its bytes, the same
+ * @property {Int32Array} control  its control words, in its range
+ * @property {Uint8Array} data  its bytes, after them
  * @property {import('./bell.js').DoorbellMemory} bell  the doorbell it rings
  * @property {import('./bell.js').DoorbellMemory | null} [roomBell]  the writer's, rung as room
  *     is freed, or none
  */
 
-/**
- * The memory of a new ring, to be opened on both sides.
- *
- * @param {number} capacity  bytes, rounded up to a power of two of at least 64
- * @param {import('./bell.js').DoorbellMemory} [bell]  one shared with other rings; the
- *     ring's own by default
- * @param {import('./bell.js').DoorbellMemory | null} [roomBell]  the writer's doorbell, rung
- *     as the reader frees room while the writer wants room (`wantRoom`), so
- *     that a writer waiting on its bell for everything it is told (a link's
- *     side) waits on one word: none by default
- * @param {'records' | 'bytes'} [mode]  records (`openRing`), or a stream of bytes
- *     (`openByteRing`): what every opening of the memory finds
- * @returns {RingMemory & { control: SharedArrayBuffer, data: SharedArrayBuffer }}
- */
-export function createRingMemory(capacity, bell = createDoorbell(), roomBell = null,
-    mode = 'records')
-{
-    if (mode !== 'records' && mode !== 'bytes')
-    {
-        throw new RangeError(`ring: a ring of ${mode}`);
-    }
-    const size = ringSize(capacity);
-    const control = new SharedArrayBuffer(CONTROL_WORDS * 4);
-    const words = new Int32Array(control);
-    words[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
-    words[CAPACITY] = size;
-    return { control, data: new SharedArrayBuffer(size), bell, roomBell };
-}
-
-/**
- * The bytes a ring of `capacity` placed in a range takes (`placeRingMemory`):
- * its control words and its doorbell, then its bytes, the capacity rounded up
- * as `createRingMemory` rounds it.
- *
- * @param {number} capacity
- */
-export const placedRingBytes = capacity=>PLACED_HEAD + ringSize(capacity);
-
-/** The control words and the doorbell, before a placed ring's bytes: a line. */
-const PLACED_HEAD = 64;
+/** The control words and the ring's own doorbell, before its bytes: a line. */
+const HEAD_BYTES = 64;
 
 /** @param {number} capacity */
 const ringSize = capacity=>{
@@ -154,46 +115,75 @@ const ringSize = capacity=>{
 };
 
 /**
- * The memory of a new ring in a range of one shared memory - a range an arena
- * gave, or a keeper's reservation - in place of buffers of its own: its control
- * words, its doorbell and its bytes at byte `at` (a multiple of 64),
- * `placedRingBytes(capacity)` long, zero when placed. What a part of a larger
- * structure in Cellar's one memory is made of.
+ * The bytes a ring of `capacity` takes where it is placed (`createRingMemory`'s
+ * `memory` and `at`): its control words and its doorbell, then its bytes, the
+ * capacity rounded up to a power of two of at least 64.
  *
- * @param {SharedArrayBuffer} buffer @param {number} at @param {number} capacity
- * @param {'records' | 'bytes'} [mode]
+ * @param {{ capacity: number }} options
+ */
+export const ringBytes = ({ capacity })=>HEAD_BYTES + ringSize(capacity);
+
+/**
+ * The memory of a ring another thread placed at byte `at` of `memory`
+ * (`createRingMemory` with its own bell), read from its control words: a
+ * thread handed only the place opens it, as a value call can hand a place
+ * and not views. Throws where no ring lies there.
+ *
+ * @param {WebAssembly.Memory | SharedArrayBuffer} memory @param {number} at
  * @returns {RingMemory}
  */
-export function placeRingMemory(buffer, at, capacity, mode = 'records'){
+export function ringMemoryAt(memory, at){
+    const buffer = /** @type {SharedArrayBuffer} */ (memory instanceof WebAssembly.Memory
+        ? memory.buffer : memory);
+    if (!Number.isInteger(at) || at < 0 || at % 64 !== 0 || at + HEAD_BYTES > buffer.byteLength)
+    {
+        throw new RangeError(`ring: a place of ${at}`);
+    }
+    const control = new Int32Array(buffer, at, CONTROL_WORDS);
+    const layout = Atomics.load(control, LAYOUT);
+    const size = Atomics.load(control, CAPACITY);
+    if (layout !== RING_LAYOUT && layout !== BYTES_LAYOUT
+        || at + HEAD_BYTES + size > buffer.byteLength)
+    {
+        throw new RangeError(`ring: no ring lies at ${at}`);
+    }
+    return { control, data: new Uint8Array(buffer, at + HEAD_BYTES, size),
+        bell: { buffer, index: at / 4 + CONTROL_WORDS }, roomBell: null };
+}
+
+/**
+ * The memory of a new ring, to be opened on both sides: at byte `at` of
+ * `memory` (a range of one shared memory, `ringBytes` long, as every primitive
+ * is placed), or in a buffer of its own.
+ *
+ * @param {Object} options
+ * @param {number} options.capacity  bytes, rounded up to a power of two of at least 64
+ * @param {'records' | 'bytes'} [options.mode]  records (`openRing`), or a stream of bytes
+ *     (`openByteRing`): what every opening of the memory finds
+ * @param {import('./bell.js').DoorbellMemory} [options.bell]  one shared with other rings;
+ *     the ring's own by default, in its range
+ * @param {import('./bell.js').DoorbellMemory | null} [options.roomBell]  the writer's
+ *     doorbell, rung as the reader frees room while the writer wants room (`wantRoom`), so
+ *     that a writer waiting on its bell for everything it is told (a link's side) waits on
+ *     one word: none by default
+ * @param {WebAssembly.Memory | SharedArrayBuffer} [options.memory]  where it is placed
+ * @param {number} [options.at]  its byte there, a multiple of 64
+ * @returns {RingMemory}
+ */
+export function createRingMemory({ capacity, mode = 'records', bell, roomBell = null, memory,
+    at } = /** @type {any} */ ({}))
+{
     if (mode !== 'records' && mode !== 'bytes')
     {
         throw new RangeError(`ring: a ring of ${mode}`);
     }
     const size = ringSize(capacity);
-    whole('ring', 'a place', at, 0, buffer.byteLength - PLACED_HEAD - size);
-    if (at % 64 !== 0)
-    {
-        throw new RangeError(`ring: a place of ${at}, not a multiple of 64`);
-    }
-    const control = new Int32Array(buffer, at, CONTROL_WORDS);
+    const place = placeIn('ring', { memory, at }, HEAD_BYTES + size);
+    const control = new Int32Array(place.buffer, place.at, CONTROL_WORDS);
     control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
     control[CAPACITY] = size;
-    return { control, data: new Uint8Array(buffer, at + PLACED_HEAD, size),
-        bell: { buffer, index: at / 4 + CONTROL_WORDS }, roomBell: null };
-}
-
-/**
- * The memory of a ring placed at byte `at` of `buffer` before
- * (`placeRingMemory`), to open: what another thread, or a structure that
- * keeps a ring in its range, opens it from.
- *
- * @param {SharedArrayBuffer} buffer @param {number} at
- * @returns {RingMemory}
- */
-export function placedRingMemory(buffer, at){
-    const control = new Int32Array(buffer, at, CONTROL_WORDS);
-    return { control, data: new Uint8Array(buffer, at + PLACED_HEAD, control[CAPACITY]),
-        bell: { buffer, index: at / 4 + CONTROL_WORDS }, roomBell: null };
+    return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
+        bell: bell ?? { buffer: place.buffer, index: place.at / 4 + CONTROL_WORDS }, roomBell };
 }
 
 /**
@@ -364,6 +354,35 @@ export function openRing(memory){
 
     /** The reader holds a record `peek` returned and has not released. */
     let peeked = false;
+    /** The length of the record `next` found. */
+    let nextLength = 0;
+    /**
+     * The next record, held as `peek` holds it: its offset in `bytes` and its
+     * length in `nextLength`, or -1 where there is none.
+     */
+    const next = ()=>{
+        let read = load(READ);
+        const written = load(WRITTEN);
+        if (read === written)
+        {
+            peeked = false;
+            return -1;
+        }
+        let at = read & mask;
+        let length = words.getUint32(at, true);
+        if (length === WRAP)
+        {
+            // The tail skipped is room, as much as a record released: a
+            // writer waiting for it is told the same way.
+            read = (read + (capacity - at)) >>> 0;
+            freed(read);
+            at = 0;
+            length = words.getUint32(0, true);
+        }
+        peeked = true;
+        nextLength = length;
+        return at + ALIGN;
+    };
     /** The reader is inside `drain`'s `take`. */
     let draining = false;
 
@@ -578,26 +597,8 @@ export function openRing(memory){
          * @returns {Uint8Array | null}
          */
         peek(){
-            let read = load(READ);
-            const written = load(WRITTEN);
-            if (read === written)
-            {
-                peeked = false;
-                return null;
-            }
-            let at = read & mask;
-            let length = words.getUint32(at, true);
-            if (length === WRAP)
-            {
-                // The tail skipped is room, as much as a record released: a
-                // writer waiting for it is told the same way.
-                read = (read + (capacity - at)) >>> 0;
-                freed(read);
-                at = 0;
-                length = words.getUint32(0, true);
-            }
-            peeked = true;
-            return bytes.subarray(at + ALIGN, at + ALIGN + length);
+            const at = next();
+            return at < 0 ? null : bytes.subarray(at, at + nextLength);
         },
 
         /**
@@ -632,6 +633,19 @@ export function openRing(memory){
          * @param {number} [most]
          */
         drain(take, most = Infinity){
+            return self.drainAt((ring, at, length)=>take(ring.subarray(at, at + length)), most);
+        },
+
+        /**
+         * `drain` with no view made: each record handed to `take` as where it
+         * lies, the ring's bytes (`bytes`), its offset and its length, valid
+         * until `take` returns. For a reader that reads a record's words in
+         * place and makes nothing of it (a link).
+         *
+         * @param {(ring: Uint8Array, at: number, length: number) => void} take
+         * @param {number} [most]
+         */
+        drainAt(take, most = Infinity){
             if (draining)
             {
                 throw new Error('ring: drained from inside its own take');
@@ -640,10 +654,10 @@ export function openRing(memory){
             let count = 0;
             try
             {
-                for (let record = count < most ? self.peek() : null; record !== null;
-                    record = count < most ? self.peek() : null)
+                for (let at = count < most ? next() : -1; at >= 0;
+                    at = count < most ? next() : -1)
                 {
-                    take(record);
+                    take(bytes, at, nextLength);
                     self.release();
                     count++;
                 }
@@ -702,11 +716,11 @@ export function openByteRing(memory){
      *   BYTES_PER_ELEMENT: number }} Type @returns {T}
      */
     const viewOf = Type=>{
-        for (const view of views)
+        for (let i = 0; i < views.length; i++)
         {
-            if (view.constructor === Type)
+            if (views[i].constructor === Type)
             {
-                return /** @type {T} */ (view);
+                return /** @type {T} */ (views[i]);
             }
         }
         if (Type.BYTES_PER_ELEMENT > capacity)

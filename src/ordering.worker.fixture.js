@@ -8,7 +8,9 @@
  * The threads of the ordering gate (`ordering.cases.fixture.js`): a writer
  * and a reader of the journal itself, and a writer and a reader of the two
  * shapes beside it that say what the machine does - plain words with no
- * atomic at all, and a sequence check with no bracket. The same file is a
+ * atomic at all, and a sequence check with no bracket; and a writer and a
+ * reader of the frame table's 8-byte entries, with the writer's shape with no
+ * FRAME_CHECK beside it. The same file is a
  * node worker (its role in `workerData`) and a browser's module worker (its
  * role in the first message).
  */
@@ -17,6 +19,76 @@ import { openJournal } from './journal.js';
 import { openIdentities } from './identity.js';
 import { openBorrower, openLender } from './lending.js';
 import { openRing } from './ring.js';
+import { FRAME_BYTES, FRAME_SEAM, mapFrame, placeOf } from './frame-table.js';
+import { WIDE_FRAMES, WIDE_NULL, widePlace } from './ordering.cases.fixture.js';
+
+/**
+ * A wasm reader of the wide table as generated code reads it: `entry(frame)` is
+ * one aligned `i64.load` of frame `frame`'s entry from the memory's first byte.
+ */
+const WIDE_READER = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // the magic, version 1
+    0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7e, // types: (i32) -> i64
+    0x02, 0x0b, 0x01, 0x01, 0x6d, 0x03, 0x6d, 0x65, 0x6d, // imports: "m" "mem"
+    0x02, 0x03, 0x01, 0x01, // a memory, shared with a maximum, 1 page and at most 1
+    0x03, 0x02, 0x01, 0x00, // functions: one of type 0
+    0x07, 0x09, 0x01, 0x05, 0x65, 0x6e, 0x74, 0x72, 0x79, 0x00, 0x00, // exports: "entry"
+    0x0a, 0x0c, 0x01, 0x0a, 0x00, // code: one body of 10 bytes, no locals
+    0x20, 0x00, 0x41, 0x03, 0x74, // local.get 0, i32.const 3, i32.shl
+    0x29, 0x03, 0x00, 0x0b, // i64.load align 8 offset 0, end
+]);
+
+/**
+ * One wide writer's remaps for as long as it races: every frame to its other
+ * place by `store(frame, place)`.
+ *
+ * @param {(frame: number, place: number) => void} store @param {() => boolean} stopped
+ */
+const remapping = (store, stopped)=>{
+    let written = 0;
+    for (let which = 1; !stopped(); which ^= 1)
+    {
+        for (let frame = 0; frame < WIDE_FRAMES; frame++)
+        {
+            store(frame, widePlace(frame, which));
+            written++;
+        }
+    }
+    return { written };
+};
+
+/**
+ * A wide reader: every frame's place read in JS (`placeOf`) and by the wasm
+ * reader's `i64.load`, each one of the frame's two places or the slow
+ * path; any other is torn.
+ *
+ * @param {WebAssembly.Memory} memory @param {() => boolean} stopped
+ */
+const wideReading = (memory, stopped)=>{
+    const table = new BigInt64Array(memory.buffer, 0, WIDE_FRAMES);
+    const { entry } = /** @type {{ entry: (frame: number) => bigint }} */ (
+        /** @type {unknown} */ (new WebAssembly.Instance(new WebAssembly.Module(WIDE_READER),
+            { m: { mem: memory } }).exports));
+    let read = 0;
+    let torn = 0;
+    while (!stopped())
+    {
+        for (let frame = 0; frame < WIDE_FRAMES; frame++)
+        {
+            const first = widePlace(frame, 0);
+            const second = widePlace(frame, 1);
+            const js = placeOf(table, frame * FRAME_BYTES);
+            const whole = entry(frame);
+            const wasm = (whole & 1n) !== 0n ? -1 : frame * FRAME_BYTES + Number(whole & ~3n);
+            for (const place of [js, wasm])
+            {
+                read += place === -1 ? 0 : 1;
+                torn += place === -1 || place === first || place === second ? 0 : 1;
+            }
+        }
+    }
+    return { read, torn };
+};
 
 /** Words a record or block holds; each one says the write it is of. */
 const WORDS = 16;
@@ -26,6 +98,21 @@ const DATA = 128;
 
 /** @type {Record<string, (memory: any, stopped: () => boolean, id?: number) => Record<string, number>>} */
 const roles = {
+    wideWriter(memory, stopped){
+        const table = new BigInt64Array(memory.buffer, 0, WIDE_FRAMES);
+        return remapping((frame, place)=>mapFrame(table, WIDE_NULL, frame, place), stopped);
+    },
+    wideReader: wideReading,
+    // The matched control: the high half, then the low, no FRAME_CHECK between.
+    wideBareWriter(memory, stopped){
+        const halves = new Int32Array(memory.buffer, 0, WIDE_FRAMES * 2);
+        return remapping((frame, place)=>{
+            const delta = place - frame * FRAME_BYTES;
+            Atomics.store(halves, frame * 2 + 1, Math.floor(delta / 2 ** 32));
+            Atomics.store(halves, frame * 2, delta % 2 ** 32 + FRAME_SEAM);
+        }, stopped);
+    },
+    wideBareReader: wideReading,
     journalWriter(memory, stopped){
         const journal = openJournal(memory);
         let written = 0;

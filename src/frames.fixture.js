@@ -26,7 +26,7 @@ export { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, fileByte, fileSourc
  *
  * @param {number} frames @param {number} ram
  * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile,
- *     debug?: boolean }} [options]
+ *     debug?: boolean, limit?: number }} [options]
  */
 export const spaceOf = async(frames, ram, options = {})=>{
     const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16, disk: memoryDisk() });
@@ -34,15 +34,15 @@ export const spaceOf = async(frames, ram, options = {})=>{
     const memory = memoryFor(frames, ram);
     const file = keeperFile(keeper);
     const opened = openSpace(memory, frames, ram, options.wrap?.(file) ?? file,
-        { debug: options.debug });
+        { debug: options.debug, limit: options.limit });
     closeTable(opened.table);
     return { keeper, memory, ...opened,
         /** @param {number} address */
         read: address=>readByte(memory, opened.table, opened.space, address),
         /** @param {number} address @param {number} value */
         write: (address, value)=>writeByte(memory, opened.table, opened.space, address, value),
-        /** Pages the account shows taken. */
-        taken: ()=>ram - opened.pages.free(),
+        /** Pages the account shows taken for frames: its state pages left out. */
+        taken: ()=>opened.pages.count - opened.pages.free() - opened.space.figures().statePages,
         /** The frames' names the keeper holds. */
         onDisk: ()=>keeper.under('frames/').bodies };
 };

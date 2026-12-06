@@ -11,17 +11,21 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
-import { FIRST_PAGE, STOPPED, closeTable, keeperFile, layoutOf, memoryFor, openSpace, spaceOf,
+import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
+    openSpace, readByte, spaceOf, writeByte,
     whole } from './frames.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { openPages, pageArena } from './pages.js';
-import { openFrames } from './frames.js';
+import { framesBytes, openFrames } from './frames.js';
 import { openQuiet } from './quiet.js';
+import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
+import { whileWaiting } from './bell.js';
+import { GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
 
@@ -53,7 +57,8 @@ test('a trim marks frames, an access says one is used; one still trimmed later g
         {
             s.write(frame * F, frame + 1);
         }
-        assert.equal(s.space.trim(2), 2);
+        // The account's first page is the space's state page, which the hand passes.
+        assert.equal(s.space.trim(3), 2);
         assert.equal(s.table[0] & (FRAME_CHECK | FRAME_TRIMMED), FRAME_CHECK | FRAME_TRIMMED);
         assert.equal(s.space.trim(2), 2, 'the next pass goes on where the last stopped');
         assert.equal(s.read(0), 1, 'frame 0 used: a soft fault, no disk');
@@ -334,14 +339,17 @@ test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s 
         assert.equal(s.space.map(k * 128 * F, F), 'ok');
     }
     let before = looked();
+    // The account: the RAM and the space's state page, as the hand walks it.
+    const account = s.pages.count;
     assert.equal(s.space.trim(64), ram, 'every resident frame trimmed');
-    assert.equal(looked() - before, ram, 'a trim looks at the RAM at most, whatever its limit');
+    assert.equal(looked() - before, account,
+        'a trim looks at the RAM at most, whatever its limit');
     before = looked();
     s.space.trim(5);
     assert.equal(looked() - before, 5, 'and at its limit');
     before = looked();
     assert.equal(s.space.evictCold(2), 2);
-    assert.equal(looked() - before, ram, 'evictCold looks at each page once');
+    assert.equal(looked() - before, account, 'evictCold looks at each page once');
     // The RAM full, every frame trimmed: a map evicts the first the clock finds.
     s.space.map(7 * F, F);
     s.space.trim(ram);
@@ -353,7 +361,7 @@ test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s 
     assert.equal(s.space.fault(0), 'ok', 'read back, one evicted for it');
     assert.ok(looked() - before <= 2, `a fault under pressure looked at ${looked() - before}`);
     const figures = s.space.figures();
-    assert.equal(figures.resident + figures.giving, ram - s.pages.free());
+    assert.equal(figures.resident + figures.giving, account - s.pages.free() - figures.statePages);
 });
 
 test('a touch, a pin and its release, and a view of a resident run make nothing but the view',
@@ -442,6 +450,56 @@ test('an opening gone while it held the lock: gone breaks it, named in the figur
     assert.throws(()=>s.space.gone(s.space.id), /not another's/);
 });
 
+for (const [lock, dies] of /** @type {const} */ ([
+    // Inside a map, the frames' lock held (`placed` is under it).
+    ['the frames\' lock', (/** @type {any} */ s, /** @type {any} */ y)=>{
+        assert.throws(()=>y.space.map(4 * F, 2 * F), STOPPED);
+        assert.equal(s.space.figures().lockedBy, y.space.id);
+    }],
+    // Inside a grow or a charge: the account's lock word, word 0 of its head, its.
+    ['the account\'s lock', (/** @type {any} */ s, /** @type {any} */ y)=>{
+        Atomics.store(new Int32Array(s.memory.buffer, 0, 1), 0, y.space.id);
+        assert.equal(s.pages.figures().lockedBy, y.space.id);
+    }],
+]))
+{
+    for (const seen of [true, false])
+    {
+        test(`${lock} held by a thread that died ${seen ? 'and was fenced: another\'s gone'
+            + ' completes, the holder repaired on its way' : 'unseen: another\'s gone is'
+            + ' LockHeld within the bound, and said again once the holder is fenced completes'}`,
+        async()=>{
+            const s = await spaceOf(8, 6);
+            assert.equal(s.space.map(0, 3 * F), 'ok');
+            s.write(F + 5, 9);
+            const x = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+            assert.equal(x.space.map(6 * F, F), 'ok', 'X holds a frame its gone mends');
+            const y = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+                { stop: { at: 'pages.placed' } });
+            dies(s, y);
+            if (!seen)
+            {
+                const started = performance.now();
+                assert.throws(()=>s.identities.gone(x.identity.id), LockHeld);
+                const waited = performance.now() - started;
+                assert.ok(waited >= GONE_BOUND_MS && waited < 3 * GONE_BOUND_MS,
+                    `LockHeld after ${waited.toFixed(0)} ms`);
+            }
+            // The host learns Y ended: fenced, then X said gone (again).
+            s.identities.fence(y.space.id);
+            assert.doesNotThrow(()=>s.identities.gone(x.identity.id));
+            assert.deepEqual([s.space.figures().lockedBy, s.pages.figures().lockedBy], [0, 0]);
+            whole(s, `${lock}: X said gone, Y repaired on the way`);
+            assert.equal(s.read(F + 5), 9, 'frame 1\'s bytes kept');
+            assert.doesNotThrow(()=>s.identities.gone(y.space.id));
+            whole(s, `${lock}: Y said gone too`);
+            assert.equal(s.space.unmap(0, 8 * F), true);
+            whole(s, `${lock}: then all given back`);
+            assert.equal(s.taken(), 0);
+        });
+    }
+}
+
 for (const [said, stop, work] of /** @type {const} */ ([
     ['a map, after the frame recorded its page and before it was placed', 'pages.placed',
         'map'],
@@ -450,6 +508,10 @@ for (const [said, stop, work] of /** @type {const} */ ([
     ['a write out, giving its page back', 'pages.give', 'evict'],
     ['an eviction begun, its entry out and its ticket not taken', 'quiet.ticket', 'evict'],
     ['an unmap, giving its page back', 'quiet.ticket', 'unmap'],
+    ['a map, its page recorded and its count on the account not yet moved', 'pages.hold',
+        'map'],
+    ['an unmap, its page let go of and its count on the account not yet moved', 'pages.hold',
+        'unmap'],
 ]))
 {
     test(`an opening stopped in ${said}: gone leaves the frames and the pages whole`,
@@ -484,6 +546,8 @@ for (const [said, stop, work] of /** @type {const} */ ([
             }, STOPPED);
             assert.doesNotThrow(()=>s.space.gone(dead.id));
             whole(s, said);
+            assert.equal(s.pages.figures().held, s.space.figures().held,
+                `${said}: the space's count on the account made again from its words`);
             if (work !== 'unmap')
             {
                 assert.equal(s.read(F + 5), 9, `${said}: frame 1's bytes kept`);
@@ -668,7 +732,8 @@ test('frames whose table, state and pages are not apart in one memory are refuse
         assert.throws(open({ quiet: openQuiet({ memory: memoryFor(8, 4), at: quietAt,
             slots: 8, identity: tableOf(8).join() }) }), /quiet's words are not in the memory/);
         memory.grow(1);
-        assert.throws(open({ at: FIRST_PAGE * F - 64 }), /the frames' state overlaps the pages/);
+        assert.throws(open({ at: FIRST_PAGE * F - 64 }),
+            /page 2 under the frames' state is not taken and placed/);
         const other = memoryFor(8, 4);
         assert.throws(open({ table: new Uint32Array(other.buffer, tableAt, 8) }),
             /the table is no view of the memory/);
@@ -678,3 +743,372 @@ test('frames whose table, state and pages are not apart in one memory are refuse
             /the pages' account is not in the memory/);
         assert.doesNotThrow(open({}));
     });
+
+test('every opening on a thread closes: its repair taken off the identity\'s table, a call after'
+    + ' it refused, and the thread parts with none left', async()=>{
+    const s = await spaceOf(4, 4);
+    try
+    {
+        const identities = s.identities;
+        const before = identities.figures().repairs;
+        assert.ok(before >= 3, `${before} repairs: the pages', the frames' and quiet's`);
+        const journal = openJournal(createJournalMemory({ writers: 4, records: 8, slotBytes: 16 }),
+            { identity: s.identity });
+        assert.equal(identities.figures().repairs, before + 1);
+        journal.close();
+        assert.throws(()=>{
+            journal.draft(4);
+            journal.commit();
+        }, /closed/);
+        s.quiet.close();
+        assert.throws(()=>s.quiet.join(), /closed/);
+        s.space.close();
+        assert.throws(()=>s.space.map(0, F), /closed/);
+        const page = s.pages.take();
+        assert.ok(page !== null);
+        s.pages.close();
+        assert.equal(s.pages.takerOf(page.page), 0, 'a page it took and never placed, given back');
+        assert.throws(()=>s.pages.take(), /closed/);
+        assert.equal(identities.figures().repairs, 0, 'none left');
+        // A thread parted with openings never closed drops their repairs too.
+        const other = identities.join();
+        openQuiet({ memory: s.memory, at: s.quiet.at, slots: 8, identity: other });
+        assert.equal(identities.figures().repairs, 1);
+        other.part();
+        assert.equal(identities.figures().repairs, 0, 'dropped at the part');
+    }
+    finally
+    {
+        await s.keeper.close?.();
+    }
+});
+
+/**
+ * Spaces over one pages account, one a process, each keeping its frames' state
+ * and table in pages it took from the account and placed, each opened by a
+ * thread of its own over one keeper's page file.
+ *
+ * @param {number} frames @param {number} ram @param {number} spaces
+ * @param {number[]} [mosts]  each space's ceiling (`most`), none where not given
+ */
+const spacesInPages = async(frames, ram, spaces, mosts = [])=>{
+    const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 1 << 16,
+        disk: memoryDisk() });
+    await keeper.ready();
+    const memory = memoryFor(frames, ram);
+    const { identitiesAt, quietAt } = layoutOf(frames, ram);
+    const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
+    const metaBytes = Math.ceil(frames * 4 / 64) * 64 + framesBytes(frames, ram);
+    const metaPages = Math.ceil(metaBytes / F);
+    const opened = [];
+    for (let n = 0; n < spaces; n++)
+    {
+        const me = identities.join();
+        const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: ram, identity: me });
+        const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity: me });
+        const run = /** @type {{ page: number }} */ (pages.takeRun(metaPages));
+        pages.placed(run.page, metaPages);
+        const table = new Uint32Array(memory.buffer, run.page * F, frames);
+        const at = run.page * F + Math.ceil(frames * 4 / 64) * 64;
+        const space = openFrames({ memory, table, at,
+            nullFrame: NULL_FRAME, pages, quiet, pageFile: keeperFile(keeper), prefix: `p${n}/`,
+            most: mosts[n] });
+        closeTable(table);
+        opened.push({ identity: me, pages, quiet, table, space, meta: run.page,
+            /** @param {number} address */
+            read: address=>readByte(memory, table, space, address),
+            /** @param {number} address @param {number} value */
+            write: (address, value)=>writeByte(memory, table, space, address, value) });
+    }
+    return { keeper, memory, identities, metaPages, spaces: opened };
+};
+
+test('the frames\' state and table may lie in pages of the account the opening took and placed:'
+    + ' refused on a page not placed, or one a frame of the space records, the page named', ()=>{
+    const memory = memoryFor(8, 8);
+    const { quietAt } = layoutOf(8, 8);
+    const me = tableOf(8).join();
+    const pages = openPages({ identity: me, memory, at: 0, first: FIRST_PAGE, count: 8 });
+    const quiet = openQuiet({ memory, at: quietAt, slots: 8, identity: me });
+    const taken = /** @type {{ page: number }} */ (pages.take());
+    const table = ()=>new Uint32Array(memory.buffer, (taken.page + 1) * F - 64, 8);
+    /** @param {number} at */
+    const open = at=>()=>openFrames({ memory, table: table(), at, nullFrame: F, pages, quiet });
+    assert.throws(open(taken.page * F), new RegExp(`page ${taken.page} under the frames' state is`
+        + ' not taken and placed'));
+    pages.placed(taken.page);
+    memory.grow(1);
+    assert.throws(open((taken.page + 1) * F), new RegExp(`page ${taken.page + 1} under the`
+        + ' frames\' state is not taken and placed'));
+    assert.doesNotThrow(open(taken.page * F));
+});
+
+test('a repair after a thread\'s gone never gives back the pages the frames\' state and table'
+    + ' lie in; the account\'s gone frees only what the dead opening took and never placed',
+async()=>{
+    const s = await spacesInPages(16, 8, 1);
+    const [one] = s.spaces;
+    // Another thread of the process: it maps, takes a page and dies holding it.
+    const other = s.identities.join();
+    const otherPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: 8,
+        identity: other });
+    const half = otherPages.take();
+    assert.ok(half !== null);
+    assert.equal(one.space.map(0, 4 * F), 'ok');
+    for (let frame = 0; frame < 4; frame++)
+    {
+        one.write(frame * F + 7, frame + 1);
+    }
+    const before = [...new Uint8Array(s.memory.buffer, one.meta * F, s.metaPages * F)];
+    s.identities.gone(other.id);
+    for (let page = one.meta; page < one.meta + s.metaPages; page++)
+    {
+        assert.ok(one.pages.taken(page) && one.pages.takerOf(page) === 0,
+            `page ${page} of the state still placed`);
+    }
+    assert.equal(one.pages.takerOf(half.page), 0, 'the dead opening\'s page given back');
+    assert.equal(one.pages.taken(half.page), false);
+    one.space.settle();
+    const after = new Uint8Array(s.memory.buffer, one.meta * F, s.metaPages * F);
+    // Only the counters the repair keeps may move; the frames' records are as they were.
+    for (let frame = 0; frame < 4; frame++)
+    {
+        assert.equal(one.read(frame * F + 7), frame + 1, `frame ${frame} as written`);
+    }
+    assert.equal(after.length, before.length);
+});
+
+test('several spaces on one account, each its state and table in its own pages, map and evict'
+    + ' under pressure; one gone and ended leaves the other whole, every page accounted for',
+async()=>{
+    const ram = 12;
+    const s = await spacesInPages(32, ram, 2);
+    const [a, b] = s.spaces;
+    // Ten pages left for frames: five each, then each evicts its own and reads
+    // them back, writing between.
+    assert.equal(a.space.map(0, 5 * F), 'ok');
+    assert.equal(b.space.map(0, 5 * F), 'ok');
+    for (let round = 0; round < 3; round++)
+    {
+        for (let frame = 0; frame < 5; frame++)
+        {
+            a.write(frame * F + round, 10 + frame + round);
+            b.write(frame * F + round, 100 + frame + round);
+        }
+        a.space.evictNow(0, 3 * F);
+        b.space.evictNow(2 * F, 3 * F);
+        a.space.settle();
+        b.space.settle();
+    }
+    for (let frame = 0; frame < 5; frame++)
+    {
+        assert.equal(a.read(frame * F + 2), 12 + frame);
+        assert.equal(b.read(frame * F + 2), 102 + frame);
+    }
+    const figures = [a.space.figures(), b.space.figures()];
+    assert.ok(figures.every(f=>f.pagesOut > 0 && f.pagesIn > 0),
+        `out ${figures.map(f=>f.pagesOut)}, in ${figures.map(f=>f.pagesIn)}`);
+    // A space makes room only from its own frames: with every page taken, b maps
+    // more by evicting its own, a's left as they are...
+    const aResident = a.space.figures().resident;
+    const bEvictions = b.space.figures().evictions;
+    assert.equal(b.space.map(5 * F, 3 * F), 'ok');
+    assert.equal(a.space.figures().resident, aResident, 'a\'s frames as they were');
+    assert.ok(b.space.figures().evictions > bEvictions, 'b evicted its own');
+    // ...and one with none of its own resident is not starved: it asks the account
+    // (its demand), and the space over its share gives at its next call.
+    b.space.evictNow(0, 8 * F);
+    b.space.settle();
+    assert.equal(b.space.figures().resident, 0);
+    const free = a.pages.free();
+    assert.equal(a.space.map(5 * F, free * F), 'ok', `a takes the ${free} pages free`);
+    a.space.settle();
+    assert.equal(a.pages.free(), 0);
+    assert.equal(b.space.map(20 * F, F), 'later', 'b has no frame of its own: it asks');
+    assert.equal(a.pages.figures().demand, 1);
+    assert.ok(a.space.figures().held > a.pages.share(), 'a holds more than its share');
+    a.space.settle();
+    assert.ok(a.space.figures().gaveForDemand >= 1, 'a gave at its next call');
+    assert.equal(b.space.map(20 * F, F), 'ok', 'b mapped');
+    assert.equal(a.pages.figures().demand, 0, 'the demand met');
+    // Process a ends: its thread said gone, its space ended by the host.
+    const host = s.identities.join();
+    const hostPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: ram,
+        identity: host });
+    s.identities.gone(a.identity.id);
+    const ending = openFrames({ memory: s.memory, table: a.table, at: a.meta * F
+        + Math.ceil(32 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: hostPages,
+    quiet: openQuiet({ memory: s.memory, at: layoutOf(32, ram).quietAt, slots: SLOTS,
+        identity: host }), pageFile: keeperFile(s.keeper), prefix: 'p0/' });
+    ending.close({ end: true });
+    for (let page = a.meta; page < a.meta + s.metaPages; page++)
+    {
+        assert.equal(hostPages.taken(page), false, `page ${page} of a's state given back last`);
+    }
+    assert.equal(s.keeper.under('p0/').bodies, 0, 'a\'s copies in the page file dropped');
+    for (let frame = 0; frame < 5; frame++)
+    {
+        assert.equal(b.read(frame * F + 2), 102 + frame, `b's frame ${frame} as written`);
+    }
+    for (let page = b.meta; page < b.meta + s.metaPages; page++)
+    {
+        assert.ok(b.pages.taken(page) && b.pages.takerOf(page) === 0);
+    }
+    b.space.settle();
+    const resident = b.space.figures().resident;
+    assert.equal(b.pages.free(), ram - s.metaPages - b.space.figures().statePages - resident,
+        'every page: b\'s head, b\'s state page, b\'s resident frames, or free');
+});
+
+test('the demand across three spaces: only a space over its share gives, at its own next call;'
+    + ' one waiting is woken by a bell, not a spin', async()=>{
+    // Eighteen pages, three spaces: a share of six each; a page each for its head and
+    // one for its state, twelve pages for frames.
+    const s = await spacesInPages(32, 18, 3);
+    const [a, b, c] = s.spaces;
+    assert.equal(a.pages.share(), 6);
+    assert.equal(a.space.map(0, 4 * F), 'ok');
+    assert.equal(b.space.map(0, 8 * F), 'ok');
+    a.space.settle();
+    b.space.settle();
+    assert.equal(a.pages.free(), 1, 'a page left: c\'s state page, taken at its first map');
+    assert.equal(c.space.map(0, 3 * F), 'later', 'c holds nothing of its own to evict');
+    assert.equal(c.pages.figures().demand, 3);
+    // a, under its share, gives nothing; b, two over, gives two.
+    a.space.settle();
+    assert.equal(a.space.figures().gaveForDemand, 0, 'a space under its share never gives');
+    // c waits on the bell; b's next call, made while c waits, rings it.
+    whileWaiting(()=>{
+        b.space.settle();
+    });
+    const started = performance.now();
+    try
+    {
+        c.space.waitRoom(5000);
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
+    assert.ok(performance.now() - started < 4000, 'woken, not timed out');
+    assert.equal(b.space.figures().gaveForDemand, 2);
+    assert.equal(b.space.figures().held, 6, 'b down to its share');
+    assert.equal(c.space.map(0, 2 * F), 'ok', 'c maps what b gave');
+    // The third: no space over its share any more, so c makes room from its own.
+    const before = c.space.figures().evictions;
+    assert.equal(c.space.map(2 * F, F), 'ok');
+    assert.ok(c.space.figures().evictions > before, 'c evicted its own');
+    assert.equal(c.pages.figures().demand, 0, 'c\'s want taken off once it found room');
+    // c ended: its want and its word off the account.
+    const host = s.identities.join();
+    const hostPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: 18,
+        identity: host });
+    s.identities.gone(c.identity.id);
+    const ending = openFrames({ memory: s.memory, table: c.table, at: c.meta * F
+        + Math.ceil(32 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: hostPages,
+    quiet: openQuiet({ memory: s.memory, at: layoutOf(32, 18).quietAt, slots: SLOTS,
+        identity: host }), pageFile: keeperFile(s.keeper), prefix: 'p2/' });
+    ending.close({ end: true });
+    assert.equal(hostPages.figures().demand, 0, 'its want taken off');
+    assert.equal(hostPages.figures().spaces, 2);
+    assert.equal(hostPages.share(), 9);
+    assert.equal(hostPages.figures().held, a.space.figures().held + b.space.figures().held);
+});
+
+test('a space\'s ceiling: its frames hold that many pages at most, its own evicted past it',
+    async()=>{
+        const memory = memoryFor(16, 12);
+        const { quietAt, identitiesAt } = layoutOf(16, 12);
+        const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 1 << 16,
+            disk: memoryDisk() });
+        await keeper.ready();
+        const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
+        const me = identities.join();
+        const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: 12, identity: me });
+        const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity: me });
+        const run = /** @type {{ page: number }} */ (pages.takeRun(1));
+        pages.placed(run.page);
+        const table = new Uint32Array(memory.buffer, run.page * F, 16);
+        const space = openFrames({ memory, table, at: run.page * F + 64, nullFrame: NULL_FRAME,
+            pages, quiet, pageFile: keeperFile(keeper), most: 3 });
+        closeTable(table);
+        assert.equal(space.map(0, 6 * F), 'ok');
+        space.settle();
+        assert.ok(space.figures().held <= 3, `${space.figures().held} pages held, the ceiling 3`);
+        assert.equal(space.figures().most, 3);
+        assert.ok(pages.free() >= 12 - 1 - 1 - 3,
+            'the rest of the account left free: its head, its state page and its 3');
+        assert.throws(()=>openFrames({ memory, table, at: run.page * F + 64, nullFrame: NULL_FRAME,
+            pages, quiet, most: 0 }), RangeError);
+    });
+
+test('a space blocked by its own ceiling, nothing of its own to evict, fails as its own:'
+    + ' no demand on the account, and no other space gives for it', async()=>{
+    const s = await spacesInPages(16, 16, 2, [3]);
+    const [capped, other] = s.spaces;
+    assert.equal(other.space.map(0, 2 * F), 'ok');
+    other.space.settle();
+    assert.equal(capped.space.map(0, 3 * F), 'ok');
+    assert.equal(capped.space.pin(0, 3 * F), 'ok');
+    const free = capped.pages.free();
+    assert.ok(free >= 6, `the account half free: ${free} pages`);
+    assert.equal(capped.space.map(3 * F, F), 'failed', 'its ceiling, not the account');
+    assert.equal(capped.space.figures().ceilingRefused, 1);
+    assert.equal(capped.pages.figures().demand, 0, 'no demand posted');
+    assert.equal(other.space.map(2 * F, F), 'ok', 'the other space\'s next call');
+    assert.equal(other.space.figures().gaveForDemand, 0);
+    assert.equal(other.space.figures().evictions, 0, 'it evicted nothing for the capped one');
+    capped.space.release(0, 3 * F);
+});
+
+test('a space that wants pages wakes at once where another gives for it between its want and'
+    + ' its wait: the bell\'s count read before the want', async()=>{
+    const s = await spacesInPages(16, 8, 2);
+    const [a, b] = s.spaces;
+    // b's account: a ring from a lands right after b says its want.
+    const pages = b.pages;
+    const ringing = new Proxy(pages, { get: (target, key)=>(key === 'want'
+        ? (/** @type {number} */ need)=>{
+            target.want(need);
+            a.pages.ringRoom();
+        }
+        : Reflect.get(target, key)) });
+    const space = openFrames({ memory: s.memory, table: b.table, at: b.meta * F
+        + Math.ceil(16 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: ringing, quiet: b.quiet,
+    pageFile: keeperFile(s.keeper), prefix: 'p1/' });
+    assert.equal(a.space.map(0, a.pages.free() * F), 'ok');
+    a.space.settle();
+    assert.equal(space.map(0, F), 'later');
+    const started = performance.now();
+    space.waitRoom(2000);
+    const waited = performance.now() - started;
+    assert.ok(waited < 500, `woke after ${waited.toFixed(0)} ms, not at once`);
+});
+
+test('a space that wants pages ended, or its thread gone: its want and its word off the account,'
+    + ' its count made again from its words', async()=>{
+    const s = await spacesInPages(16, 8, 2);
+    const [a, b] = s.spaces;
+    assert.equal(a.space.map(0, a.pages.free() * F), 'ok');
+    a.space.settle();
+    assert.equal(b.space.map(0, F), 'later');
+    assert.equal(a.pages.figures().demand, 1);
+    assert.equal(a.pages.figures().spaces, 2);
+    // a's count on the account said wrong, as a thread of a ended between its
+    // two stores would leave it: a's repair at the next gone makes it again.
+    a.pages.hold(0, 5);
+    const host = s.identities.join();
+    const hostPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: 8,
+        identity: host });
+    s.identities.gone(b.identity.id);
+    const ending = openFrames({ memory: s.memory, table: b.table, at: b.meta * F
+        + Math.ceil(16 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: hostPages,
+    quiet: openQuiet({ memory: s.memory, at: layoutOf(16, 8).quietAt, slots: SLOTS,
+        identity: host }), pageFile: keeperFile(s.keeper), prefix: 'p1/' });
+    ending.close({ end: true });
+    assert.equal(hostPages.figures().demand, 0, 'b\'s want taken off');
+    assert.equal(hostPages.figures().spaces, 1, 'b\'s word free');
+    a.space.gone(host.id);
+    assert.equal(hostPages.figures().held, a.space.figures().held,
+        'a\'s count made again from its words by its repair');
+});

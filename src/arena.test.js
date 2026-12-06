@@ -5,8 +5,10 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { test } from './test.fixture.js';
 import { RANGE_UNIT, WASM_PAGE, bytesOf, createArena } from './arena.js';
+import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 test('ranges are taken apart from each other, aligned, rounded to a unit', ()=>{
     const arena = createArena({ most: 16 * WASM_PAGE });
@@ -153,4 +155,44 @@ test('an alignment is a power of two read whole, not its low 32 bits', ()=>{
         assert.throws(()=>arena.take(RANGE_UNIT, align), RangeError, `${align}`);
     }
     assert.equal(arena.take(RANGE_UNIT, 2 ** 16), 0);
+});
+
+test('a take and a give make nothing: the free list is edited in place', async()=>{
+    const arena = createArena({ bytes: 16 * WASM_PAGE, most: 16 * WASM_PAGE });
+    // Free ranges either side, so a take splits one and a give merges again.
+    const kept = [arena.take(RANGE_UNIT), arena.take(RANGE_UNIT), arena.take(RANGE_UNIT)];
+    arena.give(kept[1], RANGE_UNIT);
+    const empty = ()=>undefined;
+    const split = await bytesPerCall(()=>{
+        const at = arena.take(RANGE_UNIT, 2 * RANGE_UNIT);
+        arena.give(at, RANGE_UNIT);
+        return undefined;
+    }, { calls: 4000, empty });
+    const exact = await bytesPerCall(()=>{
+        const at = arena.take(RANGE_UNIT);
+        arena.give(at, RANGE_UNIT);
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(split < NOISE_BYTES && exact < NOISE_BYTES, `${split.toFixed(1)} and`
+        + ` ${exact.toFixed(1)} bytes a take`
+        + ` and give: ${allocatedWhere()}`);
+});
+
+test('an arena the engine has no room for is Cellar\'s RangeError, naming what was asked, the'
+    + ' engine\'s own its cause', { skip: process.platform !== 'linux'
+    && 'needs a shell\'s ulimit' }, ()=>{
+    // A process allowed 2 GB of address space: a memory of 1 GiB at first is refused
+    // by the engine, as under a container's limit.
+    const arena = new URL('./arena.js', import.meta.url).href;
+    const script = `import('${arena}').then(({ createArena })=>{`
+        + ' try { createArena({ bytes: 2 ** 30, most: 2 ** 32 }); console.log("made"); }'
+        + ' catch (e) { console.log(JSON.stringify({ name: e.name, message: e.message,'
+        + ' cause: String(e.cause) })); } })';
+    const run = spawnSync('bash', ['-c', `ulimit -v 2000000; exec "${process.execPath}"`
+        + ' --input-type=module -e "$0"', script], { encoding: 'utf8' });
+    const said = JSON.parse(run.stdout.trim().split('\n').at(-1) ?? '{}');
+    assert.equal(said.name, 'RangeError', run.stdout + run.stderr);
+    assert.match(said.message,
+        /^memory: this engine made no shared memory32 of 1073741824 bytes, 4294967296 at most/);
+    assert.match(said.cause, /WebAssembly\.Memory/);
 });

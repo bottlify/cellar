@@ -4,9 +4,9 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { decodeValue, encodeValue } from './codec.js';
+import { decodeValue, encodeInto, encodeValue } from './codec.js';
 
 /** @param {number} seed */
 const random = seed=>()=>{
@@ -105,3 +105,73 @@ test('a value is read out of shared memory as a browser reads it, which decodes 
             globalThis.TextDecoder = Original;
         }
     });
+
+test('a key named __proto__ comes back an own property, the prototype untouched, nested too',
+    ()=>{
+        const value = JSON.parse('{"__proto__": 1, "a": 2, "inner": {"__proto__": {"b": 3}}}');
+        const back = decodeValue(encodeValue(value));
+        assert.equal(Object.getPrototypeOf(back), Object.prototype);
+        assert.deepEqual(Object.getOwnPropertyNames(back), ['__proto__', 'a', 'inner']);
+        assert.equal(Object.getOwnPropertyDescriptor(back, '__proto__')?.value, 1);
+        assert.equal(Object.getPrototypeOf(back.inner), Object.prototype);
+        assert.deepEqual(Object.getOwnPropertyDescriptor(back.inner, '__proto__')?.value,
+            { b: 3 });
+        assert.equal(back.inner.b, undefined, 'the inner record is not its prototype');
+        assert.deepEqual(encodeValue(back), encodeValue(value), 'the same bytes again');
+    });
+
+test('a length past the bytes left is a codec error, never a slice or an array it cannot hold',
+    ()=>{
+        /** @param {number} tag @param {number} length @param {number} [room] */
+        const bytesOf = (tag, length, room = 3)=>{
+            const bytes = new Uint8Array(5 + room);
+            bytes[0] = tag;
+            new DataView(bytes.buffer).setUint32(1, length, true);
+            return bytes;
+        };
+        // STRING, BYTES, UNITS, ARRAY, OBJECT: one past what is left, and the largest.
+        for (const [tag, unit] of [[6, 1], [7, 1], [10, 2], [8, 1], [9, 2]])
+        {
+            for (const length of [Math.floor(3 / unit) + 1, 0xffffffff])
+            {
+                assert.throws(()=>decodeValue(bytesOf(tag, length)),
+                    (/** @type {Error} */ e)=>e.constructor === Error
+                        && new RegExp(`^codec: tag ${tag} says \\d+ bytes at 5, and 3 are`
+                            + ' left$').test(e.message), `tag ${tag}, length ${length}`);
+            }
+        }
+        assert.throws(()=>decodeValue(new Uint8Array([4, 1, 2])), /tag 4 says 4 bytes at 1/);
+        assert.throws(()=>decodeValue(new Uint8Array([5, 1])), /tag 5 says 8 bytes at 1/);
+        assert.throws(()=>decodeValue(new Uint8Array([6, 1, 0])), /tag 6 says 4 bytes at 1/);
+        assert.throws(()=>decodeValue(new Uint8Array([8, 1, 0, 0, 0])),
+            /tag 8 says 1 bytes at 5, and 0 are left/);
+        assert.throws(()=>decodeValue(new Uint8Array(0)), /the bytes end at 0/);
+    });
+
+test('encodeInto writes the bytes encodeValue makes where it is given room, and says -1 for any'
+    + ' room short of them; a value is read from a range where it lies', ()=>{
+    const next = random(11);
+    const shared = new Uint8Array(new SharedArrayBuffer(8192), 16, 4096);
+    for (let round = 0; round < 300; round++)
+    {
+        const value = anyValue(next, 0);
+        const bytes = encodeValue(value);
+        for (let room = 0; room <= bytes.length + 1; room += room < bytes.length - 3 ? 7 : 1)
+        {
+            const written = encodeInto(value, shared, 5, 5 + room);
+            assert.equal(written, room >= bytes.length ? bytes.length : -1,
+                `${bytes.length} bytes into ${room}`);
+            if (written >= 0)
+            {
+                assert.deepEqual(shared.subarray(5, 5 + written), bytes);
+                assert.deepStrictEqual(decodeValue(shared, 5, 5 + written), value);
+            }
+        }
+    }
+    // Room left before a value, for a caller's own words.
+    const headed = encodeValue([1, 'two'], 9);
+    assert.deepEqual([...headed.subarray(0, 9)], [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert.deepStrictEqual(decodeValue(headed, 9), [1, 'two']);
+    assert.throws(()=>encodeInto(new Map(), shared, 0, 100), /cannot cross/);
+    assert.throws(()=>decodeValue(headed, 9, headed.length - 1), /codec:/);
+});

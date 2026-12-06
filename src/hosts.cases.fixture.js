@@ -19,13 +19,17 @@
  */
 
 import { createDoorbell, mayWait, openDoorbell } from './bell.js';
+import { identitiesBytes, openIdentities } from './identity.js';
+import { createLinkMemory, openLink } from './link.js';
 import { FRAME_BYTES, placeOf } from './frame-table.js';
-import { closeTable, fileByte, keeperFile, memoryFor, openSpace, problemsOf,
+import { closeTable, farSpaceOf, fileByte, keeperFile, memoryFor, openSpace, problemsOf,
     readByte, writeByte } from './frames-space.fixture.js';
 import { openKeeper } from './keeper.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
+import { createMemory } from './memory.js';
+import { openRing, ringMemoryAt } from './ring.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
 
@@ -128,8 +132,190 @@ const removeDirectory = async(root, name)=>{
     }
 };
 
+/**
+ * A worker of the module at `url`, in a browser (a module worker) or under node:
+ * its first message, sending one, and its end.
+ *
+ * @param {URL} url
+ */
+const workerOf = async url=>{
+    if (typeof process === 'object' && typeof window !== 'object'
+        && typeof (/** @type {any} */ (globalThis).WorkerGlobalScope) === 'undefined')
+    {
+        const { Worker: NodeWorker } = await import('node:worker_threads');
+        const worker = new NodeWorker(url);
+        return { post: (/** @type {any} */ data)=>worker.postMessage(data),
+            next: ()=>new Promise((resolve, reject)=>{
+                worker.once('message', resolve);
+                worker.once('error', reject);
+            }),
+            end: ()=>worker.terminate() };
+    }
+    const worker = new Worker(url, { type: 'module' });
+    return { post: (/** @type {any} */ data)=>worker.postMessage(data),
+        next: ()=>new Promise((resolve, reject)=>{
+            worker.onmessage = event=>resolve(event.data);
+            worker.onerror = event=>{
+                event.preventDefault();
+                reject(new Error(event.message));
+            };
+        }),
+        end: ()=>worker.terminate() };
+};
+
 /** @type {Record<string, () => Promise<HostVerdict>>} */
 export const hostCases = {
+    async ['a run attaches a module worker with no message of its own: it joins, a call each'
+        + ' way over the link, a ring it placed read here, the host\'s own messages pass in'
+        + ' order around attach, and end says it gone, its places back'](){
+        /** @type {string[]} */
+        const said = [];
+        const url = new URL('./memory.worker.fixture.js', import.meta.url);
+        const inNode = typeof process === 'object' && typeof window !== 'object'
+            && typeof (/** @type {any} */ (globalThis).WorkerGlobalScope) === 'undefined';
+        /** @type {any[]} */
+        const heard = [];
+        /** @type {any} */
+        let worker;
+        if (inNode)
+        {
+            const { Worker: NodeWorker } = await import('node:worker_threads');
+            worker = new NodeWorker(url);
+            worker.on('message', (/** @type {any} */ message)=>heard.push(message));
+        }
+        else
+        {
+            worker = new Worker(url, { type: 'module' });
+            worker.addEventListener('message', (/** @type {MessageEvent} */ event)=>{
+                heard.push(event.data);
+            });
+        }
+        const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+        const before = run.figures();
+        try
+        {
+            worker.postMessage('run before');
+            const { link } = await run.attach(worker, { extra: { name: 'one' },
+                handlers: { run: { twice: (/** @type {number} */ value)=>2 * value } } });
+            worker.postMessage('run after');
+            const serving = link.serve();
+            const extra = await link.call('worker', 'extra', []);
+            const back = await link.call('worker', 'askBack', [20]);
+            if (extra?.name !== 'one' || back !== 41)
+            {
+                return { said, fail: `the worker answered ${JSON.stringify(extra)} and ${back}` };
+            }
+            said.push('joined; extra and a call each way, at depth, answered by value');
+            const ring = openRing(ringMemoryAt(run.memory, await link.call('worker', 'ring',
+                [3])));
+            let records = 0;
+            ring.drain(()=>{
+                records++;
+            });
+            if (records !== 3)
+            {
+                return { said, fail: `the worker's ring read ${records} records here, not 3` };
+            }
+            worker.postMessage('report');
+            const until = performance.now() + 10_000;
+            while (!heard.some(message=>message?.seen !== undefined)
+                && performance.now() < until)
+            {
+                await new Promise(resolve=>setTimeout(resolve, 5));
+            }
+            const seen = heard.find(message=>message?.seen !== undefined)?.seen;
+            if (JSON.stringify(seen) !== JSON.stringify(['run before', 'run after', 'report'])
+                || heard[0] !== 'worker before' || heard[1] !== 'worker after')
+            {
+                return { said, fail: `the host's own messages: the worker saw`
+                    + ` ${JSON.stringify(seen)}, this side ${JSON.stringify(heard)}` };
+            }
+            said.push('the host\'s own messages in order both ways, attach\'s not among them');
+            await run.end(worker);
+            await serving.catch(()=>{});
+            const after = run.figures();
+            if (after.workers !== 0 || after.identities.live !== 1
+                || after.places.small.used !== before.places.small.used)
+            {
+                return { said, fail: `after end: ${after.workers} workers,`
+                    + ` ${after.identities.live} live, ${after.places.small.used} bytes placed` };
+            }
+            said.push('end said it gone: its identity and its ranges back');
+            return { said };
+        }
+        finally
+        {
+            run.close();
+            await worker.terminate();
+        }
+    },
+    async ['a link between this thread and a worker: value calls both ways by name, small,'
+        + ' past the room tried and in parts, and a word call, each checked by value; the'
+        + ' worker terminated mid-call, its calls fail as closed and it is said gone'](){
+        /** @type {string[]} */
+        const said = [];
+        const count = 4;
+        const table = new SharedArrayBuffer(identitiesBytes(count));
+        const identities = openIdentities({ memory: table, at: 0, count });
+        // A ring of 16 KiB: a record past 8 KiB goes in parts.
+        const { a, b } = createLinkMemory({ capacity: 16 * 1024, words: 2 });
+        const sizes = [8, 600, 3000, 20_000];
+        const link = openLink(a, { page: { echo: (/** @type {unknown} */ value)=>value } },
+            { words: (request, answer)=>{
+                answer[0] = request[0] + request[1];
+            } });
+        const serving = link.serve();
+        const worker = await workerOf(new URL('./link-host.worker.fixture.js', import.meta.url));
+        try
+        {
+            const first = worker.next();
+            worker.post({ end: b, table, count, sizes,
+                linkModule: new URL('./link.js', import.meta.url).href,
+                identityModule: new URL('./identity.js', import.meta.url).href });
+            const told = /** @type {any} */ (await first);
+            if (told.error !== undefined)
+            {
+                return { said, fail: `the worker threw: ${told.error}` };
+            }
+            if (told.wrong.length > 0)
+            {
+                return { said, fail: `the worker's calls: ${told.wrong.join('; ')}` };
+            }
+            said.push(`the worker's ${sizes.length} calls and its word call answered by value`);
+            for (const size of sizes)
+            {
+                const text = 'p'.repeat(size);
+                const back = await link.call('w', 'echo', [{ text }]);
+                const length = await link.call('w', 'length', [text]);
+                if (back?.text !== text || length !== size)
+                {
+                    return { said, fail: `a call of ${size} came back otherwise` };
+                }
+            }
+            said.push(`this side's ${2 * sizes.length} calls answered by value, the last in parts`);
+            // Mid-call: the worker never answers this one, and is terminated.
+            const hanging = link.call('w', 'hang');
+            hanging.catch(()=>{});
+            await new Promise(resolve=>setTimeout(resolve, 20));
+            await worker.end();
+            link.close();
+            const failed = await hanging.then(()=>'answered', e=>e?.name ?? String(e));
+            if (failed !== 'LinkClosed')
+            {
+                return { said, fail: `the call out when the worker ended: ${failed}` };
+            }
+            identities.gone(told.id);
+            said.push('the call out failed as closed; the worker said gone');
+            await serving;
+            return { said };
+        }
+        finally
+        {
+            link.close();
+            await worker.end();
+        }
+    },
+
     async 'text in shared memory is written and read where it lies, as TextEncoder makes it'(){
         const encodes = refuses(view=>new TextEncoder().encodeInto('é', view));
         const said = [`this host's own encodeInto ${encodes ? 'refuses' : 'takes'} a shared view,
@@ -227,7 +413,7 @@ export const hostCases = {
         const memory = memoryFor(FRAMES, RAM);
         const s = { ...openSpace(memory, FRAMES, RAM, keeperFile(keeper), { boundMs: 1000 }),
             taken: ()=>0 };
-        s.taken = ()=>RAM - s.pages.free();
+        s.taken = ()=>s.pages.count - s.pages.free() - s.space.figures().statePages;
         closeTable(s.table);
         /** @type {string[]} */
         const said = [];
@@ -477,7 +663,7 @@ export const hostCases = {
                 putOut.add(Number(frameName.split('/')[1].split('.')[0]));
                 return pageFile.evict(frameName, view);
             } }), taken: ()=>0 };
-        s.taken = ()=>RAM - s.pages.free();
+        s.taken = ()=>s.pages.count - s.pages.free() - s.space.figures().statePages;
         closeTable(s.table);
         /** @type {number[]} */
         const fills = [];
@@ -570,6 +756,86 @@ export const hostCases = {
         finally
         {
             file.close();
+            keeper.close();
+        }
+        const left = await removeDirectory(root, name);
+        if (left !== '')
+        {
+            said.push(left);
+        }
+        return fail === undefined ? { said } : { said, fail };
+    },
+    async ['a 12 GiB space over 16 hot pages of a memory32, its page file a keeper on OPFS:'
+        + ' frames across 4 and 8 GiB written, put out and read back whole, viewed across 4 GiB,'
+        + ' its state pages kept until the space ends'](){
+        const opfs = await opfsDirectory('cellar-far');
+        if ('skip' in opfs)
+        {
+            return { said: [], skip: opfs.skip };
+        }
+        const { root, name, dir } = opfs;
+        const F = FRAME_BYTES;
+        const G4 = 2 ** 32;
+        const tally = { written: 0, read: 0, flushMs: 0 };
+        const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16,
+            disk: opfsDisk(dir, tally) });
+        await keeper.ready();
+        /** @type {string[]} */
+        const said = [];
+        /** @type {string | undefined} */
+        let fail;
+        try
+        {
+            const far = farSpaceOf({ frames: 3 * 65536, hot: 16, pageFile: keeperFile(keeper) });
+            const { space, read, write, pages } = far.open();
+            /** @param {number} address */
+            const byteAt = address=>(Math.floor(address / 7) + (address % 251)) & 255;
+            for (const [frame, length] of [[0, 2], [65534, 4], [131070, 4], [196606, 2]])
+            {
+                fail ??= space.map(frame * F, length * F) === 'ok' ? undefined
+                    : `frames ${frame} on not mapped`;
+            }
+            const addresses = [5, G4 - 2, G4 - 1, G4, G4 + 1, 2 * G4 - 3, 2 * G4 + 7,
+                3 * G4 - 1];
+            for (const address of addresses)
+            {
+                write(address, byteAt(address));
+            }
+            for (let k = 0; k < 40; k++)
+            {
+                fail ??= space.map((1000 + k * 4096) * F, F) === 'ok' ? undefined
+                    : `frame ${1000 + k * 4096} not mapped`;
+                write((1000 + k * 4096) * F + k, k + 1);
+            }
+            const wrong = addresses.filter(address=>read(address) !== byteAt(address))
+                .concat(Array.from({ length: 40 }, (_, k)=>k)
+                    .filter(k=>read((1000 + k * 4096) * F + k) !== k + 1));
+            fail ??= wrong.length > 0 ? `read back wrong at ${wrong.join(', ')}` : undefined;
+            space.evictNow(65534 * F, 4 * F);
+            const pieces = space.view(G4 - 2, 4);
+            const seen = Array.isArray(pieces) ? pieces.flatMap(piece=>[...piece]) : [];
+            fail ??= seen.join() === [G4 - 2, G4 - 1, G4, G4 + 1].map(byteAt).join() ? undefined
+                : `the view across 4 GiB read ${seen.join()}`;
+            space.release(G4 - 2, 4);
+            const figures = space.figures();
+            said.push(`pagesOut ${figures.pagesOut}, pagesIn ${figures.pagesIn}, state pages`
+                + ` ${figures.statePages}; OPFS ${tally.written} bytes written,`
+                + ` ${tally.read} read`);
+            space.unmap(0, 3 * 65536 * F);
+            space.settle();
+            fail ??= figures.pagesOut < 20 ? `${figures.pagesOut} frames put out` : undefined;
+            const statePages = space.figures().statePages;
+            fail ??= statePages === figures.statePages && pages.free() === far.account - statePages
+                ? undefined : `left: ${statePages} state pages, ${pages.free()} pages free`;
+            space.close({ end: true });
+            fail ??= pages.free() === far.account ? undefined
+                : `${pages.free()} pages free once the space ended`;
+        }
+        catch (e){
+            fail = String(/** @type {Error} */ (e).stack ?? e);
+        }
+        finally
+        {
             keeper.close();
         }
         const left = await removeDirectory(root, name);

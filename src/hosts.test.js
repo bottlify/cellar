@@ -9,7 +9,7 @@
  * `scripts/browser-gate.mjs` runs in a browser as well.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import { hostCases } from './hosts.cases.fixture.js';
 import { judge } from './verdict.fixture.js';
 

@@ -48,7 +48,7 @@
  * joined that one place since.
  */
 
-import { mayWait, sharedOnly, whole } from './bell.js';
+import { mayWait, pause, sharedOnly, whole } from './bell.js';
 
 /** A place's states. */
 const FREE = 0;
@@ -84,12 +84,201 @@ export const GONE_BOUND_MS = 1000;
 export const identitiesBytes = count=>(HEAD_WORDS + 1 + whole('identity', 'a count of places',
     count, 1, PLACE_MASK)) * 4;
 
+/**
+ * One end of a two-sided primitive (a link's side, a channel's client or
+ * server), which one opening holds at a time: what it keeps of the stream -
+ * names it was sent, a record coming in parts, answers owed to its requests -
+ * is its own, and a second opening would read another's. Word `at` of `words`
+ * holds the opening's identity, or, with none, a number of its own (negative,
+ * from the counter word `counter`); the word after it is the identity while it
+ * is inside a call that reads or writes the end (`enter`, `leave`).
+ *
+ * An end held by a live identity, or by an opening of no identity, is refused
+ * to another opening. One held by an identity said gone is taken over: as
+ * `gone` does, the new opening waits, `GONE_BOUND_MS` at most, for the old one
+ * to leave a call it was inside, and the old one, a zombie that goes on, is
+ * refused at its next call - `Fenced` at its fence, or at the owner word it no
+ * longer holds - before its first store into the end. An opening of no identity
+ * is checked by nothing and holds its end for the primitive's life: nobody can
+ * say it gone.
+ *
+ * @param {Int32Array} words @param {number} at @param {number} counter
+ * @param {Identity | undefined} identity @param {string} what
+ */
+export const openEnd = (words, at, counter, identity, what)=>{
+    // A fenced thread claims no end, free or a dead one's.
+    identity?.check();
+    const busy = at + 1;
+    const mine = identity !== undefined ? identity.id
+        : -((Atomics.add(words, counter, 1) & 0x3fffffff) + 1);
+    for (;;)
+    {
+        const held = Atomics.load(words, at);
+        if (held !== 0 && !(held > 0 && identity !== undefined && identity.identities.freed(held)))
+        {
+            throw new Error(`${what} is open already, by ${held > 0 ? `identity ${held}`
+                : 'an opening with no identity'}: one opening an end at a time`);
+        }
+        if (Atomics.compareExchange(words, at, held, mine) === held)
+        {
+            if (held > 0)
+            {
+                // The old holder's call under way, waited out as gone waits: it saw
+                // the word still its own before this took it, or sees it is not.
+                identity?.identities.left(()=>Atomics.load(words, busy) === held);
+                Atomics.compareExchange(words, busy, held, 0);
+            }
+            break;
+        }
+    }
+    let depth = 0;
+    const plain = identity === undefined;
+    return {
+        /**
+         * Inside a call that reads or writes the end: throws `Fenced` where this
+         * opening's thread was said gone or its end was taken over. Calls inside
+         * one another enter once.
+         */
+        enter(){
+            if (plain || depth++ > 0)
+            {
+                return;
+            }
+            try
+            {
+                identity.check();
+                Atomics.store(words, busy, mine);
+                if (Atomics.load(words, at) !== mine)
+                {
+                    Atomics.store(words, busy, 0);
+                    throw new Fenced(mine);
+                }
+            }
+            catch (e){
+                depth = 0;
+                throw e;
+            }
+        },
+        /**
+         * Throws `Fenced` where this opening's thread was said gone or its end
+         * was taken over: a call's first look, before anything of it is kept.
+         */
+        check(){
+            if (!plain)
+            {
+                identity.check();
+                if (Atomics.load(words, at) !== mine)
+                {
+                    throw new Fenced(mine);
+                }
+            }
+        },
+        /** Out of the call `enter` began. */
+        leave(){
+            if (!plain && --depth === 0)
+            {
+                Atomics.store(words, busy, 0);
+            }
+        },
+        /** The end free again, where this opening still holds it. */
+        release(){
+            Atomics.compareExchange(words, at, mine, 0);
+        },
+        /** Whether this opening still holds the end: not where it was taken over. */
+        holds: ()=>Atomics.load(words, at) === mine,
+    };
+};
+
 /** What an entry point of a fenced identity throws: the thread was said gone. */
 export class Fenced extends Error {
     /** @param {number} id */
     constructor(id){
         super(`identity: ${id} was said gone, and makes no change`);
         this.name = 'Fenced';
+    }
+}
+
+/**
+ * What taking a lock throws where its holder is live and held it past
+ * `GONE_BOUND_MS`: a thread that died unseen - its host has not fenced it - is
+ * an error the caller sees, never a hang. Once the host fences the holder, the
+ * call made again repairs it on the way (`lockOwned`).
+ */
+export class LockHeld extends Error {
+    /** @param {string} lock @param {number} holder @param {number} waitedMs */
+    constructor(lock, holder, waitedMs){
+        super(`${lock}: the lock is held by identity ${holder}, live, for`
+            + ` ${Math.round(waitedMs)} ms: fence it if its thread ended`);
+        this.name = 'LockHeld';
+        this.lock = lock;
+        this.holder = holder;
+        this.waitedMs = waitedMs;
+    }
+}
+
+/** Spins between two looks at the clock while a lock is held: the free path reads none. */
+const SPINS_A_LOOK = 1024;
+
+/**
+ * Word `index` of `words` taken as a lock by `identity` (its id stored there)
+ * - the one lock of every primitive whose holder is a thread. Free, one
+ * compare-exchange. Held by a thread fenced or gone, `repairOf(holder)` runs
+ * first - what the holder's `gone` runs for that lock: it is broken and what
+ * the holder left half done mended - and the take goes on. Held by a live
+ * thread, it is spun on, `GONE_BOUND_MS` at most from when that holder was
+ * first seen, then `LockHeld` naming `lock`, the holder and the wait. A thread
+ * fenced while it waits stops with `Fenced`.
+ *
+ * @param {Int32Array} words @param {number} index @param {Identity} identity
+ * @param {(holder: number) => unknown} repairOf @param {string} lock
+ */
+export function lockOwned(words, index, identity, repairOf, lock){
+    if (Atomics.compareExchange(words, index, 0, identity.id) !== 0)
+    {
+        contended(words, index, identity, repairOf, lock);
+    }
+}
+
+/**
+ * `lockOwned`'s wait, apart so the free path stays small.
+ *
+ * @param {Int32Array} words @param {number} index @param {Identity} identity
+ * @param {(holder: number) => unknown} repairOf @param {string} lock
+ */
+function contended(words, index, identity, repairOf, lock){
+    let seen = 0;
+    let since = 0;
+    for (let spins = 1; ; spins++)
+    {
+        const holder = Atomics.load(words, index);
+        if (holder === 0)
+        {
+            if (Atomics.compareExchange(words, index, 0, identity.id) === 0)
+            {
+                return;
+            }
+            continue;
+        }
+        if (holder !== identity.id && !identity.identities.live(holder))
+        {
+            repairOf(holder);
+            seen = 0;
+            continue;
+        }
+        if (spins % SPINS_A_LOOK === 0)
+        {
+            identity.check();
+            const now = performance.now();
+            if (holder !== seen)
+            {
+                seen = holder;
+                since = now;
+            }
+            else if (now - since > GONE_BOUND_MS)
+            {
+                throw new LockHeld(lock, holder, now - since);
+            }
+        }
     }
 }
 
@@ -131,6 +320,13 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
     const ofId = (word, id)=>((word >>> 2) & GENERATION_MASK) === id >>> PLACE_BITS;
     /** The repairs known here, each with the id of the opening that gave it. @type {[number, (id: number) => void][]} */
     const repairs = [];
+    /**
+     * The repairs a gone that threw had run, by the id it was for: the next gone of
+     * it runs the rest.
+     *
+     * @type {Map<number, Set<[number, (id: number) => void]>>}
+     */
+    const cutShort = new Map();
     const self = {
         count,
         /**
@@ -155,6 +351,24 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
                 }
             }
             throw new RangeError(`identity: all ${count} places are taken`);
+        },
+        /**
+         * The identity of `id`, a place another thread joined for this one: a run
+         * takes a worker's place before the worker starts (`attach`), so the run
+         * knows its id from the first, and the worker takes it up here. Throws
+         * where `id` is not live.
+         *
+         * @param {number} id
+         * @returns {Identity}
+         */
+        adopt(id){
+            const word = placeOf(id);
+            const mine = Atomics.load(words, word);
+            if (!ofId(mine, id) || (mine & STATES) !== LIVE)
+            {
+                throw new Fenced(id);
+            }
+            return identityOf(words, word - HEAD_WORDS, mine, self);
         },
         /**
          * Fences `id`: its entry points refuse from now on. False where the id is
@@ -192,7 +406,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          */
         left(holds, boundMs = bound){
             const until = performance.now() + boundMs;
-            const pause = mayWait() ? new Int32Array(new SharedArrayBuffer(4)) : null;
+            const pauses = mayWait();
             while (holds())
             {
                 if (performance.now() > until)
@@ -200,9 +414,9 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
                     Atomics.add(words, H_BOUND, 1);
                     return false;
                 }
-                if (pause !== null)
+                if (pauses)
                 {
-                    Atomics.wait(pause, 0, 0, 1);
+                    pause(1);
                 }
             }
             return true;
@@ -215,6 +429,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          * @param {number} owner @param {(id: number) => void} repair
          * @param {boolean} [first]  run before those given before it: a repair
          *     whose records another's depends on (the frames' before the pages')
+         * @returns {() => void}  the repair taken off again: an opening's `close`
          */
         onGone(owner, repair, first = false){
             // An opening by a thread said gone repairs nothing: its repair would
@@ -224,21 +439,58 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             {
                 throw new Fenced(owner);
             }
+            /** @type {[number, (id: number) => void]} */
+            const entry = [owner, repair];
             if (first)
             {
-                repairs.unshift([owner, repair]);
+                repairs.unshift(entry);
             }
             else
             {
-                repairs.push([owner, repair]);
+                repairs.push(entry);
             }
+            return ()=>{
+                const n = repairs.indexOf(entry);
+                if (n >= 0)
+                {
+                    repairs.splice(n, 1);
+                }
+            };
+        },
+        /**
+         * `id`'s thread ends of its own: every repair its openings gave here
+         * dropped, then its place freed. Its openings should be closed first;
+         * one that is not is finished with it all the same, and counted: how
+         * many repairs were still there.
+         *
+         * @param {number} id
+         */
+        part(id){
+            let dropped = 0;
+            for (let n = repairs.length - 1; n >= 0; n--)
+            {
+                if (repairs[n][0] === id)
+                {
+                    repairs.splice(n, 1);
+                    dropped++;
+                }
+            }
+            const word = placeOf(id);
+            const was = Atomics.load(words, word);
+            if (ofId(was, id) && (was & STATES) === LIVE)
+            {
+                Atomics.compareExchange(words, word, was, (was & ~STATES) | FREE);
+            }
+            return dropped;
         },
         /**
          * `id`'s thread is finished, stopped or not: fenced, every repair known
          * here run (each waits for it to leave what it holds inside a call),
          * then its place freed. False where the id was gone already: its
          * repairs run again all the same, mending what a zombie did after the
-         * first `gone`, and nothing else.
+         * first `gone`, and nothing else. A gone that threw part way (a repair
+         * met a lock a live thread holds: `LockHeld`) said again runs the
+         * repairs it had not run, none of those it had twice.
          *
          * @param {number} id
          */
@@ -247,13 +499,21 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             // is the same made twice), so a host that says it again mends what
             // a zombie still did after the first.
             const fenced = self.fence(id);
-            for (const [owner, repair] of repairs)
+            // Each repair run once a gone: one that threw (`LockHeld`) leaves those run
+            // before it done, and the gone said again goes on from it.
+            const ran = cutShort.get(id) ?? new Set();
+            cutShort.set(id, ran);
+            // Over the repairs as the gone began: one taken off meanwhile (its opening
+            // closed by another's repair) shifts none past, and is not run.
+            for (const entry of [...repairs])
             {
-                if (owner !== id)
+                if (entry[0] !== id && !ran.has(entry) && repairs.includes(entry))
                 {
-                    repair(id);
+                    entry[1](id);
+                    ran.add(entry);
                 }
             }
+            cutShort.delete(id);
             // Its own openings here are finished with it: their repairs would
             // refuse at their fence when another id is said gone after.
             for (let n = repairs.length - 1; n >= 0; n--)
@@ -304,7 +564,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             const was = Atomics.load(words, placeOf(id));
             return ofId(was, id) && (was & STATES) === LIVE;
         },
-        /** The places live and fenced now, the ids fenced, and the waits that ran out. */
+        /**
+         * The places live and fenced now, the ids fenced, the waits that ran out,
+         * and the repairs this thread's openings hold here.
+         */
         figures(){
             let live = 0;
             let fenced = 0;
@@ -314,8 +577,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
                 live += state === LIVE ? 1 : 0;
                 fenced += state === FENCED ? 1 : 0;
             }
+            // `repairs`: those this thread's openings gave here and still hold, so an
+            // opening never closed shows.
             return { live, fenced, fencedEver: Atomics.load(words, H_FENCED),
-                boundsReached: Atomics.load(words, H_BOUND) };
+                boundsReached: Atomics.load(words, H_BOUND), repairs: repairs.length };
         },
     };
     return self;
@@ -359,9 +624,12 @@ function identityOf(words, place, mine, identities){
                 throw new Fenced(id);
             }
         },
-        /** This thread's place given back, as it ends of its own. */
+        /**
+         * This thread's place given back, as it ends of its own, its repairs dropped:
+         * how many were still there (`Identities.part`).
+         */
         part(){
-            Atomics.compareExchange(words, word, mine, (mine & ~STATES) | FREE);
+            return identities.part(id);
         },
     };
 }

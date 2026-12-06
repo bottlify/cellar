@@ -10,7 +10,7 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { tableOf } from './identity.fixture.js';
 import { Fenced } from './identity.js';

@@ -4,12 +4,14 @@
  * See LICENSE for details
  */
 
-import { afterEach, test } from 'node:test';
+import { afterEach } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
-import { openDoorbell } from './bell.js';
+import { openDoorbell, servedHere } from './bell.js';
 import { openRing } from './ring.js';
+import { Fenced, identitiesBytes, openIdentities } from './identity.js';
 
 const LINK = new URL('./link.js', import.meta.url).href;
 
@@ -303,16 +305,32 @@ test('a failure crosses with what it says of itself, not only its message', { ti
                 drop: e.drop }; }`);
         assert.deepEqual(answer, { message: 'blocks are missing', code: 'BLOCK_MISS',
             blocks: [{ index: 3, offset: 0, packed: 7 }], drop: undefined });
-        // And the other way, to a promise.
-        const back = open(b, { endpoint: { fail: ()=>{
-            throw Object.assign(new Error('no window'), { code: 1400 });
-        } } });
-        const asked = system.call('endpoint', 'fail');
-        back.pump();
-        await assert.rejects(asked, (/** @type {any} */ e)=>e.code === 1400
-            && e.message === 'no window');
         system.close();
         await serving;
+        // And the other way, to a promise: a link of its own, b's side being the worker's.
+        const other = createLinkMemory();
+        const caller = open(other.a, {});
+        const back = open(other.b, { endpoint: { fail: ()=>{
+            throw Object.assign(new Error('no window'), { code: 1400 });
+        }, failOdd: ()=>{
+            const e = new Error('odd');
+            Object.defineProperty(e, '__proto__', { value: { code: 7 }, enumerable: true,
+                writable: true, configurable: true });
+            throw e;
+        } } });
+        const asked = caller.call('endpoint', 'fail');
+        back.pump();
+        caller.pump();
+        await assert.rejects(asked, (/** @type {any} */ e)=>e.code === 1400
+            && e.message === 'no window');
+        // A property named __proto__ crosses as its own, the failure still an Error.
+        const askedOdd = caller.call('endpoint', 'failOdd');
+        back.pump();
+        caller.pump();
+        await assert.rejects(askedOdd, (/** @type {any} */ e)=>Object.getPrototypeOf(e)
+            === Error.prototype && e.code === undefined
+            && Object.getOwnPropertyDescriptor(e, '__proto__')?.value.code === 7);
+        caller.close();
     });
 
 test('an answer that cannot cross reaches the caller as a failure, and the link goes on',
@@ -659,7 +677,7 @@ test('a call in place made inside the wait for another takes the next slot; with
 
 test('memory that is no link is refused', ()=>{
     const { a } = createLinkMemory();
-    assert.throws(()=>open({ ...a, words: new SharedArrayBuffer(64) }), /not a link/);
+    assert.throws(()=>open({ ...a, words: new Int32Array(new SharedArrayBuffer(64)) }), /not a link/);
     assert.throws(()=>createLinkMemory({ words: -1 }), RangeError);
 });
 
@@ -1374,11 +1392,12 @@ test('a serve asleep on a still bell wakes for records left unsent, and keeps on
         {
             call.catch(()=>{});
         }
-        for (let i = 0; i < 400 && link.figures().sent < 40; i++)
+        for (let i = 0; i < 400 && link.figures().sent < 41; i++)
         {
             await new Promise(resolve=>setTimeout(resolve, 5));
         }
-        assert.equal(link.figures().sent, 40, 'every call went, its serve woken for the room');
+        // Forty records and the name they call by, sent once before them.
+        assert.equal(link.figures().sent, 41, 'every call went, its serve woken for the room');
         assert.ok(sleepers() <= 1, `${sleepers()} waits asleep on a bell that never rang`);
     }
     finally
@@ -1691,7 +1710,7 @@ test('a side that writes its last call and closes between this side\'s drain and
     // The other side's last word and its close, just before this side first
     // looks whether its inbound ring is closed (the ring's word 4).
     /** @type {any} */ (Atomics).load = (/** @type {any} */ view, /** @type {number} */ index)=>{
-        if (!injected && view.buffer === a.in.control && index === 4)
+        if (!injected && view === a.in.control && index === 4)
         {
             injected = true;
             there.call('sink', 'take', [1]).catch(()=>{});
@@ -1710,4 +1729,132 @@ test('a side that writes its last call and closes between this side\'s drain and
     assert.equal(injected, true);
     // The pump that saw the close ended this side: it must have read the call too.
     assert.equal(handled, 1, 'the last call written before the close is handled');
+});
+
+test('values of every size go in place or past the room tried, in order; names go once, by'
+    + ' number after', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 64 * 1024 });
+    /** @type {any[]} */
+    const seen = [];
+    /** @type {Record<string, Record<string, (value: any) => any>>} */
+    const handlers = {};
+    for (let t = 0; t < 5; t++)
+    {
+        handlers[`target${t}`] = {};
+        for (let m = 0; m < 5; m++)
+        {
+            handlers[`target${t}`][`method${m}`] = value=>{
+                seen.push(value);
+                return value;
+            };
+        }
+    }
+    const caller = open(a, {});
+    const callee = open(b, handlers);
+    // Each side's reset read before the calls: one read after would have the
+    // caller send its names again, as to a side opened anew.
+    callee.pump();
+    caller.pump();
+    /** @type {Promise<any>[]} */
+    const calls = [];
+    /** @type {any[]} */
+    const sent = [];
+    for (let i = 0; i < 200; i++)
+    {
+        // Sizes that start under the room first tried, run past it, and past the ring's longest.
+        const value = { i, text: 'x'.repeat((i * 97) % 3000 + (i % 50 === 49 ? 40_000 : 0)) };
+        sent.push(value);
+        calls.push(caller.call(`target${i % 5}`, `method${(i >>> 2) % 5}`, [value]));
+        if (i % 7 === 0)
+        {
+            callee.pump();
+            caller.pump();
+        }
+    }
+    for (let turn = 0; turn < 200 && seen.length < 200; turn++)
+    {
+        callee.pump();
+        caller.pump();
+    }
+    assert.deepEqual(await Promise.all(calls), sent, 'every answer its own call\'s');
+    assert.deepEqual(seen, sent, 'handled in the order they were called');
+    // Each name sent once: the calls, their names and the parts of the long ones, no more.
+    const names = new Set(Array.from({ length: 200 }, (_, i)=>`${i % 5}.${(i >>> 2) % 5}`)).size;
+    const parts = sent.filter(value=>value.text.length > 32 * 1024).length;
+    assert.equal(caller.figures().sent, 200 + names + parts, `${names} names, ${parts} long`);
+});
+
+test('a record not of 1.4\'s wire is said unreadable, naming its kind', ()=>{
+    const { a, b } = createLinkMemory();
+    const side = open(b, {});
+    // What a 1.3 side wrote: a codec array, its first byte the array's tag.
+    const ring = openRing(a.out);
+    ring.write(Uint8Array.of(8, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    assert.throws(()=>side.pump(), /no record is of kind 8 \(the other side not 1\.4\?\)/);
+});
+
+test('a serve whose side was closed, then its thread parted, ends without a refusal', async()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+        count: 2 });
+    const { a, b } = createLinkMemory();
+    const here = identities.join();
+    const link = openLink(a, {}, { identity: here });
+    const other = openLink(b);
+    const serving = link.serve();
+    await new Promise(resolve=>setTimeout(resolve, 5));
+    link.close();
+    here.part();
+    await serving;
+    other.close();
+});
+
+test('a call in place refused at its fence holds nothing: no reader, no promise, no timer, its'
+    + ' slot free', async()=>{
+    const { Session } = await import('node:inspector/promises');
+    const session = new Session();
+    session.connect();
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+        count: 2 });
+    const here = identities.join();
+    const { a, b } = createLinkMemory({ slots: 1, words: 2, capacity: 1024 });
+    const server = openLink(a, {}, { words: (request, answer)=>{
+        answer[0] = request[0];
+    } });
+    const client = openLink(b, {}, { identity: here });
+    // The first call's reader says this thread gone: the second call waits for the one
+    // slot, which runs that reader - so its send meets the fence.
+    const first = client.callBytes([1], answer=>{
+        identities.fence(here.id);
+        return answer[0];
+    });
+    server.pump();
+    const timeouts = ()=>process.getActiveResourcesInfo().filter(kind=>kind === 'Timeout').length;
+    const before = timeouts();
+    const readerHeld = (()=>{
+        const reader = (/** @type {Uint8Array} */ answer)=>answer[0];
+        const second = client.callBytes([2], reader, 60_000);
+        return { second, reader: new WeakRef(reader) };
+    })();
+    await assert.rejects(readerHeld.second, Fenced);
+    assert.equal(await first, 1);
+    assert.equal(timeouts(), before, 'no timer armed for the call refused');
+    await session.post('HeapProfiler.collectGarbage');
+    assert.equal(readerHeld.reader.deref(), undefined, 'its reader not kept on the slot');
+    session.disconnect();
+    server.close();
+});
+
+test('an opening refused at its first record holds neither its end nor its in-thread'
+    + ' server', ()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+        count: 2 });
+    const gone = identities.join();
+    identities.fence(gone.id);
+    const { a, b } = createLinkMemory();
+    assert.throws(()=>openLink(a, {}, { identity: gone }), Fenced);
+    assert.equal(servedHere(a.in.control), -1, 'no in-thread server left for the side');
+    const other = openLink(b);
+    const again = openLink(a, {}, { identity: identities.join() });
+    again.close();
+    other.close();
 });

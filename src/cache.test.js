@@ -9,7 +9,7 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
@@ -1439,3 +1439,17 @@ async function reservedPastStale(size){
     }
     assert.fail(`no body was placed past the ${before} bytes the reader saw`);
 }
+
+test('a keeper\'s disk bound: an only copy that would pass it stays hot, counted, and one that'
+    + ' fits goes', async()=>{
+    for (const [diskBytes, look] of /** @type {const} */ ([[UNIT, 'cold'], [UNIT - 1, 'hot']]))
+    {
+        const { keeper, reader, step } = await cacheOf({ disk: crashDisk(), diskBytes });
+        assert.ok(reader.put('a', bodyOf(UNIT, 1), F_ONLY_COPY));
+        step(200);
+        assert.equal(reader.look('a'), look, `a bound of ${diskBytes}`);
+        assert.equal(keeper.figures().diskFull > 0, look === 'hot');
+        keeper.close();
+    }
+    await assert.rejects(cacheOf({ diskBytes: -1 }), /a disk of -1 bytes at most/);
+});

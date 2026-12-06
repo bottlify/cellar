@@ -126,7 +126,8 @@ if (!isMainThread)
         const ring = openRing(workerData.ring);
         const own = new Uint32Array(words);
         const own8 = new Uint8Array(own.buffer);
-        const inRing = new Uint32Array(ring.bytes.buffer);
+        const inRing = new Uint32Array(ring.bytes.buffer, ring.bytes.byteOffset,
+            ring.bytes.byteLength / 4);
         const start = cpu();
         for (let n = 0; n < count; n++)
         {
@@ -197,7 +198,7 @@ else
         }
         else
         {
-            const ring = createRingMemory(Math.max(1 << 20, size * 8));
+            const ring = createRingMemory({ capacity: Math.max(1 << 20, size * 8) });
             reader = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'read',
                 ring } });
             sender = new Worker(new URL(import.meta.url), { workerData: { ...shared, role: 'send',

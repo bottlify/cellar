@@ -6,14 +6,15 @@
 
 /**
  * Whether the ordering gate can fail: the journal with its bracket taken
- * out, on each side and on both, each run under the journal's case it cuts
- * from. Every mutant is first proved to apply, on any machine. Only a machine
- * that moves plain accesses can kill one (ARM64; x86 lets every one
- * through), so off such a machine this says "not measured" and exits 0,
- * unless CELLAR_EXPECT_REORDERING=1 says the machine must answer. On one
- * that does, each case's matched control (its shape with no bracket) runs
- * first: a case whose control tears nothing has its mutants not measured; a
- * case whose control tears has them judged (`judgeMutant`).
+ * out, on each side and on both, and the wide frame table's writer with its
+ * FRAME_CHECK taken out, each run under the case it cuts from. Every mutant is
+ * first proved to apply, on any machine. Only a machine that moves plain
+ * accesses can kill a journal's (ARM64; x86 lets every one through), so off
+ * such a machine those say "not measured", unless CELLAR_EXPECT_REORDERING=1
+ * says the machine must answer; the wide table's tears by interleaving alone
+ * and is raced on any. Each raced case's matched control (its shape with no
+ * bracket) runs first: a case whose control tears nothing has its mutants not
+ * measured; a case whose control tears has them judged (`judgeMutant`).
  *
  *   node scripts/ordering-mutants.mjs
  *
@@ -26,7 +27,8 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { cutJournals, judgeMutant, mutantCases, mutants } from '../src/ordering.cases.fixture.js';
+import { cutSources, fileOf, judgeMutant, mutantCases, mutants }
+    from '../src/ordering.cases.fixture.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const mustMeasure = process.env.CELLAR_EXPECT_REORDERING === '1';
@@ -59,8 +61,7 @@ const gate = (src, cases, name, ms)=>{
     return JSON.parse(last);
 };
 
-const journal = readFileSync(join(root, 'src', 'journal.js'), 'utf8');
-const { cuts, errors: cutWrong } = cutJournals(journal);
+const { cuts, errors: cutWrong } = cutSources(file=>readFileSync(join(root, 'src', file), 'utf8'));
 for (const wrong of cutWrong)
 {
     console.log(`${wrong}: ERROR`);
@@ -74,10 +75,13 @@ const general = spawnSync(process.execPath, ['--test', '--test-reporter=spec',
     '--test-name-pattern=this machine tears', join(root, 'src', 'ordering.itest.js')],
 { encoding: 'utf8',
     timeout: 120_000, env: { ...process.env, CELLAR_EXPECT_REORDERING: '' } });
-if (/# not measured/.test(general.stdout))
+// Off a machine that moves plain accesses, the cases whose tear needs one are not
+// raced; a case that tears by interleaving alone (the wide table's) is.
+const reorders = !/# not measured/.test(general.stdout);
+if (!reorders)
 {
-    console.log('ordering mutants: not measured - this machine does not tear unbracketed copies');
-    process.exit(mustMeasure ? 1 : 0);
+    console.log('ordering mutants: the cases that need reordering not measured - this machine'
+        + ' does not tear unbracketed copies');
 }
 
 // Each case's matched control first: its mutants are judged only where it
@@ -85,8 +89,12 @@ if (/# not measured/.test(general.stdout))
 /** @type {Record<string, import('../src/verdict.fixture.js').Verdict>} */
 const controls = {};
 let failed = 0;
-for (const [name, { ms }] of Object.entries(mutantCases))
+for (const [name, { ms, reordering }] of Object.entries(mutantCases))
 {
+    if (reordering && !reorders)
+    {
+        continue;
+    }
     const control = gate(join(root, 'src'), 'mutantControls', name, ms);
     controls[name] = control;
     const wrong = control.fail
@@ -99,7 +107,7 @@ let measured = 0;
 for (const [n, mutant] of mutants.entries())
 {
     const control = controls[mutant.case];
-    if (control.fail !== undefined)
+    if (control === undefined || control.fail !== undefined)
     {
         continue;
     }
@@ -107,7 +115,7 @@ for (const [n, mutant] of mutants.entries())
     const stage = mkdtempSync(join(os.tmpdir(), 'cellar-mutant-'));
     const src = join(stage, 'src');
     cpSync(join(root, 'src'), src, { recursive: true });
-    writeFileSync(join(src, 'journal.js'), cuts[n]);
+    writeFileSync(join(src, fileOf(mutant)), cuts[n]);
     const verdict = gate(src, 'orderingCases', mutant.case, mutantCases[mutant.case].ms);
     rmSync(stage, { recursive: true, force: true });
     const { fails, line } = judgeMutant(mutant, verdict, control);
@@ -116,7 +124,7 @@ for (const [n, mutant] of mutants.entries())
 }
 // A machine said to move plain accesses that measures no case's mutants is a
 // gate failing to see what it is for.
-if (mustMeasure && measured === 0)
+if (mustMeasure && (!reorders || measured === 0))
 {
     console.log('ordering mutants: no case measured on a machine expected to reorder');
     failed++;

@@ -27,27 +27,19 @@ let decoder;
 /** Whether shared memory exists here. */
 const SHARED = typeof SharedArrayBuffer === 'function';
 
-/** A surrogate with no partner: what UTF-8 cannot carry. */
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-
-/**
- * Whether `text` is whole UTF-16, every surrogate in its pair: what UTF-8
- * carries unchanged.
- *
- * @param {string} text
- */
-export const wellFormed = text=>!LONE_SURROGATE.test(text);
-
 /**
  * Writes `text` as UTF-8 into `bytes` from `at`, as much as fits before
- * `end` (whole characters): the bytes written. A lone surrogate is written
- * as U+FFFD, as `TextEncoder` writes it. A view of shared memory is written
+ * `end` (whole characters): the bytes written. A lone surrogate, which UTF-8
+ * cannot carry, is written as U+FFFD, as `TextEncoder` writes it; or, with
+ * `whole`, answers -1 the moment one is met, so a caller that must carry it
+ * finds out in the one pass that writes - and -2 where the text runs past
+ * `end`, which it then does not cut. A view of shared memory is written
  * in place.
  *
  * @param {Uint8Array} bytes @param {number} at @param {string} text
- * @param {number} [end]
+ * @param {number} [end] @param {boolean} [whole]
  */
-export const writeText = (bytes, at, text, end = bytes.length)=>{
+export const writeText = (bytes, at, text, end = bytes.length, whole = false)=>{
     let to = at;
     for (let n = 0; n < text.length; n++)
     {
@@ -59,6 +51,10 @@ export const writeText = (bytes, at, text, end = bytes.length)=>{
             {
                 code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
             }
+            else if (whole)
+            {
+                return -1;
+            }
             else
             {
                 code = 0xfffd;
@@ -67,6 +63,10 @@ export const writeText = (bytes, at, text, end = bytes.length)=>{
         const size = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
         if (to + size > end)
         {
+            if (whole)
+            {
+                return -2;
+            }
             break;
         }
         if (size === 1)

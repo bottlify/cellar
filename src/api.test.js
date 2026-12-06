@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import * as root from './index.js';
@@ -19,11 +19,13 @@ import { cacheOf } from './cache.fixture.js';
 const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
     'FRAME_BYTES', 'FRAME_CHECK', 'FRAME_CLOSED', 'FRAME_ENTRY_BITS', 'FRAME_OUT', 'FRAME_SEAM',
-    'FRAME_TRIMMED', 'deltaOf', 'framesBytes', 'isUnmapped', 'mapFrame', 'markFrameClosed',
+    'FRAME_TRIMMED', 'FRAMES_MOST', 'deltaOf', 'entryBytesFor', 'frameAt', 'frameBits',
+    'frameDelta', 'framesBytes', 'isUnmapped', 'mapFrame', 'markFrameClosed',
     'markSeams', 'openFrames', 'openQuiet', 'placeOf', 'quietBytes', 'readPlace',
     'LinkClosed', 'LinkNotAnswered', 'LinkNotSent', 'PAGE_BYTES',
     'RUN_HOLDER',
-    'RingClosed', 'SPIN_MS', 'answerKeeper', 'createAccountMemory', 'createArena', 'createChannel',
+    'RingClosed', 'SPIN_MS', 'accountBytes', 'answerKeeper', 'createAccountMemory',
+    'createArena', 'createChannel',
     'createDoorbell',
     'createJournalMemory', 'createLinkMemory', 'createReader', 'createRingMemory', 'createSpin',
     'createTableMemory', 'deadlineOf', 'grainsOf', 'keeperWords', 'linkCarrier', 'mayWait',
@@ -35,11 +37,13 @@ const ROOT = [
     'reserveFlags',
     'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
     'IN_PLACE', 'LEND', 'LendTimedOut', 'createLendingMemory', 'lendingBytes', 'openBorrower',
-    'openLender', 'Fenced', 'GONE_BOUND_MS', 'identitiesBytes', 'openIdentities',
+    'openLender', 'Fenced', 'LockHeld', 'GONE_BOUND_MS', 'identitiesBytes', 'openIdentities',
+    'reaches', 'viewReaching', 'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
+    'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT', 'decodeValue',
-    'encodeValue', 'packFile', 'readSaved', 'textOf',
+    'encodeInto', 'encodeValue', 'packFile', 'readSaved', 'textOf',
 ];
 
 test('the root and the advanced entry export what the API says, each name in one of them', ()=>{

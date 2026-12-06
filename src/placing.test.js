@@ -15,7 +15,7 @@
  * exactly what each block placed costs.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { GRAIN, UNIT } from './buddy.js';
 import { cacheOf } from './cache.fixture.js';

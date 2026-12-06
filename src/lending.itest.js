@@ -12,7 +12,7 @@
  * as it was at its lend: a checksum per lend.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
@@ -38,7 +38,7 @@ test('every byte a borrower reads is the range as it was lent, the lender writin
             at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
         const span = 1 << 16;
         const from = arena.take(span, 64);
-        const ring = createRingMemory(1 << 12);
+        const ring = createRingMemory({ capacity: 1 << 12 });
         const ids = { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 };
         const reading = run({ role: 'borrower', lending, ring, seed, ids });
         const lent = await run({ role: 'lender', lending, ring, seed, count: 5000, from, span,

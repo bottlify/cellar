@@ -65,7 +65,7 @@ else if (role === 'source')
     const { counts, source } = fileSource();
     /** @type {string[]} */
     const wrong = [];
-    if (!space.source(first * F, length * F, source))
+    if (space.source(first * F, length * F, source) !== 'ok')
     {
         wrong.push('the source not given');
     }

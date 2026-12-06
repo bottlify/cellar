@@ -13,12 +13,12 @@
  */
 
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { openKeeper } from './keeper.js';
 import { createReader } from './reader.js';
-import { identity, idsWhere } from './identity.fixture.js';
+import { identity, idsWhere, tableOf } from './identity.fixture.js';
 
 /**
  * A shared memory holding its first page (the account) and growing to `count` more.
@@ -174,7 +174,8 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes(12), (6 + 2 + 12) * 4, 'head, two bit sets, a taker a page');
+    assert.equal(pagesAccountBytes(12), (11 + 2 * 64 + 2 + 12) * 4,
+        'head, two words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
         'opened again with another count');
@@ -387,7 +388,7 @@ test('a thread that ends holding pages it took and had not placed: gone gives th
     assert.equal(pages.taken(said.run), true);
     assert.equal(pages.taken(said.one), false);
     assert.deepEqual(pages.figures(), { lockedBy: 0, locksBroken: 0, reclaimed: 3,
-        unplaced: 0 });
+        unplaced: 0, demand: 0, spaces: 0, held: 0, committed: 0, limit: 0 });
     assert.throws(()=>pages.gone(pages.id), /not another's/);
     assert.throws(()=>pages.placed(said.run), /not taken by opening/);
 });
@@ -471,3 +472,147 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
         assert.equal(pages.figures().locksBroken, 1);
         assert.equal(pages.take()?.page, 1, 'a take that grows the memory goes on');
     });
+
+test('an account has as many spaces of frames as it was made for: chosen at its making, every'
+    + ' opening saying the same, one more refused loudly', ()=>{
+    const memory = memoryOf(8);
+    assert.equal(pagesAccountBytes(8, 2), (11 + 2 * 2 + 2 * 1 + 8) * 4);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
+        spaces: 2 });
+    assert.equal(pages.spaces, 2);
+    pages.joinSpace();
+    pages.joinSpace();
+    assert.throws(()=>pages.joinSpace(), /all 2 spaces of frames/);
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 }),
+        /words for 2 spaces, not 64/);
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
+        spaces: 0 }), RangeError);
+});
+
+test('a space past the account\'s, or no whole number, is refused by every call that names one,'
+    + ' and nothing past the spaces\' words is written', ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 64, shared: true });
+    const pages = openPages({ memory, at: 0, first: 1, count: 8, identity: identity(), spaces: 2 });
+    const before = new Int32Array(memory.buffer).slice();
+    for (const space of [2, -1, 1.5, NaN])
+    {
+        assert.throws(()=>pages.commit(space, 1), /pages: a space/);
+        assert.throws(()=>pages.hold(space, 1), /pages: a space/);
+        assert.throws(()=>pages.endSpace(space), /pages: a space/);
+        assert.throws(()=>pages.heldBy(space), /pages: a space/);
+    }
+    assert.deepEqual(new Int32Array(memory.buffer), before, 'nothing written');
+});
+
+test('a space ending and a commit to it, whatever the order and wherever the ender stops: a'
+    + ' space ended holds no charge, and none is added to it', ()=>{
+    const real = Atomics.exchange;
+    const realStore = Atomics.store;
+    const stopped = new Error('stopped');
+    try
+    {
+        for (let stop = 0; stop < 8; stop++)
+        {
+            const memory = memoryOf(8);
+            const ids = tableOf(4, 5);
+            const ender = openPages({ identity: ids.join(), memory, at: 0, first: 1, count: 8 });
+            const other = openPages({ identity: ids.join(), memory, at: 0, first: 1, count: 8 });
+            const space = ender.joinSpace();
+            assert.equal(ender.commit(space, 3), true);
+            // The ender stops after `stop` stores and exchanges to the account, as a
+            // thread terminated there: what it holds stays held.
+            let left = stop;
+            const words = new Int32Array(memory.buffer);
+            /** @param {Function} op */
+            const stopping = op=>(/** @type {any} */ view, /** @type {any[]} */ ...rest)=>{
+                if (view.buffer === memory.buffer && left-- === 0)
+                {
+                    throw stopped;
+                }
+                return op(view, ...rest);
+            };
+            Atomics.exchange = stopping(real);
+            Atomics.store = stopping(realStore);
+            try
+            {
+                ender.endSpace(space);
+            }
+            catch (e){
+                assert.equal(e, stopped);
+            }
+            finally
+            {
+                Atomics.exchange = real;
+                Atomics.store = realStore;
+            }
+            ids.fence(ender.id);
+            const charged = other.commit(space, 1);
+            const ended = Atomics.load(words, 11 + space) === 0;
+            if (ended)
+            {
+                assert.deepEqual([charged, other.figures().committed], [false, 0],
+                    `stopped at ${stop}: an ended space charged nothing`);
+            }
+        }
+    }
+    finally
+    {
+        Atomics.exchange = real;
+        Atomics.store = realStore;
+    }
+});
+
+test('an ended space is charged or held by no call: commit, commitNow, hold and holdNow leave it'
+    + ' ended with nothing', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const space = pages.joinSpace();
+    pages.hold(space, 2);
+    assert.equal(pages.commit(space, 3), true);
+    pages.endSpace(space);
+    const words = new Int32Array(memory.buffer);
+    /** The space's word and the account's charge. */
+    const state = ()=>[Atomics.load(words, 11 + space), pages.figures().committed];
+    assert.deepEqual(state(), [0, 0], 'ended');
+    assert.equal(pages.commit(space, 1), false);
+    pages.commitNow(space, 4);
+    pages.hold(space, 1);
+    pages.holdNow(space, 5);
+    assert.deepEqual(state(), [0, 0], 'still ended, nothing charged or held');
+    assert.equal(pages.joinSpace(), space, 'the word free for the next space');
+    assert.deepEqual([pages.heldBy(space), pages.figures().committed], [0, 0], 'with nothing');
+});
+
+test('a mark is an int32 of -2 or less in placed and retake: one past it is refused, nothing'
+    + ' changed', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const { page } = /** @type {{ page: number }} */ (pages.take());
+    const before = pages.figures().unplaced;
+    for (const mark of [-3e9, -(2 ** 31) - 1, 0, 1, -1.5, NaN])
+    {
+        assert.throws(()=>pages.placed(page, 1, mark), /pages: a mark's size/);
+        assert.throws(()=>pages.retake(page, mark), /pages: a mark's size/);
+    }
+    assert.throws(()=>pages.retake(page, -1), /pages: a mark's size/, 'PLACED is no mark');
+    assert.equal(pages.figures().unplaced, before, 'nothing changed');
+    pages.placed(page, 1, -(2 ** 31));
+    assert.equal(pages.retake(page, -(2 ** 31)), true, 'the least mark taken back');
+    pages.give(page);
+});
+
+test('only endSpace ends a space: a hold or holdNow below nothing is a RangeError, the space'
+    + ' left as it was', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const space = pages.joinSpace();
+    pages.hold(space, 2);
+    assert.throws(()=>pages.hold(space, -3), new RegExp(`space ${space} holds 2 pages, not -1`));
+    assert.throws(()=>pages.holdNow(space, -1), new RegExp(`space ${space} holds 2 pages`));
+    assert.equal(pages.heldBy(space), 2, 'as it was');
+    pages.hold(space, -2);
+    assert.equal(pages.heldBy(space), 0);
+    assert.throws(()=>pages.hold(space, -1), /more let go of than it held/);
+    assert.notEqual(pages.joinSpace(), space, 'still open: not handed to another');
+    assert.equal(pages.commit(space, 1), true, 'and charged as one open');
+});

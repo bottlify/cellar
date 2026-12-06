@@ -13,7 +13,7 @@
  * while the keeper's thread waits on the worker.
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { bodyOf, cacheOf, controlOf } from './cache.fixture.js';

@@ -76,6 +76,7 @@ export async function cacheOf(options = {}){
             drop: name=>{
                 keeper.drop(name);
             },
+            release: prefix=>keeper.release(prefix),
         },
     });
     // The first pack opens behind a promise, as on OPFS.

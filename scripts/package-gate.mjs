@@ -39,8 +39,8 @@ try
         [npmCli, 'install', '--ignore-scripts', '--no-audit', '--no-fund', tarball],
         { cwd: work, stdio: 'inherit' });
     writeFileSync(join(work, 'check.mjs'), `
-        import { createAccountMemory, createChannel, openAccount, openClient, openServer }
-            from '@bottlify/cellar';
+        import { createAccountMemory, createChannel, openAccount, openClient, openServer, reaches,
+            viewReaching } from '@bottlify/cellar';
         import { decodeValue, encodeValue } from '@bottlify/cellar/advanced';
         const memory = createChannel({ slots: 2, slotBytes: 32 });
         const client = openClient(memory);
@@ -64,8 +64,17 @@ try
         {
             throw new Error('the account did not take');
         }
+        const grown = new WebAssembly.Memory({ initial: 1, maximum: 2, shared: true });
+        const before = new Uint8Array(grown.buffer);
+        grown.grow(1);
+        if (!reaches(grown, 2 * 65536)
+            || viewReaching(before, grown, 2 * 65536).length !== 2 * 65536)
+        {
+            throw new Error('the memory did not reach what it holds');
+        }
         client.close();
-        console.log('package: both entries imported, a call answered, the account taken');
+        console.log('package: both entries imported, a call answered, the account taken,'
+            + ' a memory reached');
     `);
     execFileSync(process.execPath, [join(work, 'check.mjs')], { cwd: work, stdio: 'inherit' });
     // "sideEffects": false lets a bundler drop a module nothing imports from: true only

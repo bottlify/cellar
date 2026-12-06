@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from 'node:test';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createTableMemory, openTable } from './table.js';
@@ -338,7 +338,7 @@ test('a table of slots is claimed, not published or advanced, and only it is cla
 });
 
 test('a counting column only grows, and an add to it makes nothing', async()=>{
-    const { allocatedWhere, bytesPerCall } = await import('./allocation.fixture.js');
+    const { NOISE_BYTES, allocatedWhere, bytesPerCall } = await import('./allocation.fixture.js');
     const table = openTable(createTableMemory({ rows: 2, columns: ['id', 'bytes', 'writes'],
         counting: ['bytes', 'writes'] }));
     table.set(0, 0, -7);
@@ -356,7 +356,7 @@ test('a counting column only grows, and an add to it makes nothing', async()=>{
         table.add(1, 2, 1);
         return settled;
     });
-    assert.ok(made < 4, `${made} bytes a writer's two adds: ${allocatedWhere()}`);
+    assert.ok(made < NOISE_BYTES, `${made} bytes a writer's two adds: ${allocatedWhere()}`);
     assert.throws(()=>createTableMemory({ rows: 1, columns: ['a'], counting: ['b'] }), RangeError);
 });
 
