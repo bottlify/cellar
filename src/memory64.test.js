@@ -11,7 +11,6 @@
  */
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES, mapFrame, placeOf } from './frame-table.js';
 import { keeperFile, readByte, writeByte } from './frames.fixture.js';
@@ -29,9 +28,8 @@ import { createMemory } from './memory.js';
 const F = FRAME_BYTES;
 const G4 = 2 ** 32;
 
-/** This process's resident memory, in bytes. */
-const rss = ()=>Number(/VmRSS:\s+(\d+) kB/.exec(readFileSync('/proc/self/status', 'utf8'))?.[1])
-    * 1024;
+/** This process's resident memory, in bytes: the engine's own count, on every platform. */
+const rss = ()=>process.memoryUsage.rss();
 
 test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to it; past'
     + ' 16 GiB refused, the limit named', ()=>{
