@@ -117,7 +117,7 @@ async function across(carrier, { cache: options = {}, slots = 16, closeAfter = I
 for (const carrier of /** @type {const} */ (['channel', 'link']))
 {
     test(`a reader in a worker over a ${carrier}: reserves, commits and reads; a cold body raised; `
-        + 'an owner\'s names given and let go of', { timeout: 60_000 }, async()=>{
+        + 'an owner\'s names given and let go of', { timeout: 40_000 }, async()=>{
         const other = await across(carrier);
         try
         {
@@ -147,7 +147,7 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
 for (const carrier of /** @type {const} */ (['channel', 'link']))
 {
     test(`the keeper's account from a worker over a ${carrier}: a take that does not fit has `
-        + 'cold bodies go here, and both threads see one account', { timeout: 60_000 }, async()=>{
+        + 'cold bodies go here, and both threads see one account', { timeout: 40_000 }, async()=>{
         /** @param {{ reader: any }} cache */
         const fill = ({ reader: into })=>{
             for (let n = 0; n < 16; n++)
@@ -188,7 +188,7 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
 }
 
 test('every request out at once, past the channel\'s slots: each answered with room of its own',
-    { timeout: 60_000 },
+    { timeout: 40_000 },
     async()=>{
         const other = await across('channel', { slots: 4, cache: { budget: 1024 * 1024 },
             client: { unsentLimit: 64 * 256 } });
@@ -213,7 +213,7 @@ test('every request out at once, past the channel\'s slots: each answered with r
     });
 
 test('the channel closed in the middle: what was asked before is answered, the rest fail'
-    + ' closed, none waits for ever', { timeout: 60_000 }, async()=>{
+    + ' closed, none waits for ever', { timeout: 40_000 }, async()=>{
     const other = await across('channel', { slots: 4, closeAfter: 3,
         client: { unsentLimit: 32 * 256 } });
     try
@@ -239,7 +239,7 @@ test('the channel closed in the middle: what was asked before is answered, the r
 });
 
 test('a body of a segment of its own placed from the worker, read here in place',
-    { timeout: 60_000 },
+    { timeout: 40_000 },
     async()=>{
         const other = await across('channel', { cache: { budget: 64 * MIB,
             segmentBytes: 16 * MIB } });
@@ -260,7 +260,7 @@ test('a body of a segment of its own placed from the worker, read here in place'
 
 test('over a link, a keeper call the worker makes while the keeper\'s thread'
     + ' waits on it is'
-    + ' answered inside that wait', { timeout: 60_000 }, async()=>{
+    + ' answered inside that wait', { timeout: 40_000 }, async()=>{
     const other = await across('link');
     try
     {

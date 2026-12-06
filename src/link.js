@@ -882,6 +882,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      */
     const pump = ()=>{
         unlessClosed(()=>flush(false));
+        // Closed looked at before the drain: a close seen first has every record
+        // written before it in the drain after it. Looked at after, a last record
+        // and the close could both land between the two, and go unread.
+        const wasClosed = inbound.closed();
         let count = inbound.drain(take);
         while (taken.length > 0)
         {
@@ -897,7 +901,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         // Closed by the other side, read to its last word: this side ends too,
         // its calls failed closed, whoever pumps it. A serve ends it as it leaves.
-        if (!state.looping && !state.ended && inbound.closed())
+        if (!state.looping && !state.ended && wasClosed)
         {
             stop();
             endOnce();

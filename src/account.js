@@ -28,6 +28,7 @@
  */
 
 import { canShare, sharedBuffer } from './shared.js';
+import { reaches, zero } from './bytes.js';
 
 /** The bytes of a unit. */
 export const ACCOUNT_UNIT = 4096;
@@ -145,7 +146,7 @@ export function createAccountMemory({ limit, kinds, memory }){
     const buffer = inMemory ? memory.memory.buffer : sharedBuffer(WORDS * 4);
     const words = new Int32Array(buffer, base, WORDS);
     // A range given back may hold anything.
-    words.fill(0);
+    zero(buffer, base, WORDS * 4);
     words[LAYOUT] = ACCOUNT_LAYOUT;
     words[LIMIT] = boundOf(limit, 'a limit');
     words[KINDS] = names.length;
@@ -220,7 +221,7 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
 {
     const base = memory.at;
     if (!(Number.isInteger(base) && base % 4 === 0 && base >= 0
-        && base + WORDS * 4 <= memory.buffer.byteLength)
+        && reaches(memory, base + WORDS * 4))
         || new Int32Array(memory.buffer, base, WORDS)[LAYOUT] !== ACCOUNT_LAYOUT)
     {
         throw new RangeError('account: memory not of an account\'s layout');

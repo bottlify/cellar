@@ -41,6 +41,8 @@
  * inside.
  */
 
+import { reaches } from './bytes.js';
+
 /** Records a run holds at most: an id fits in 20 bits. */
 export const MAX_RECORDS = 1 << 20;
 /** Records a chunk holds. */
@@ -409,7 +411,7 @@ export function viewIndex(place){
     const memory = place?.memory;
     const root = place?.root;
     if (!(memory instanceof WebAssembly.Memory) || !Number.isInteger(root) || root < 0
-        || root % 4 !== 0 || root + ROOT_BYTES > memory.buffer.byteLength)
+        || root % 4 !== 0 || !reaches(memory, root + ROOT_BYTES))
     {
         throw new Error('cache: the memory is not a cache of this layout');
     }
@@ -430,8 +432,15 @@ export function viewIndex(place){
     /** The table as this thread last read where it lies, and its generation. */
     let table = new Int32Array(0);
     let generation = -1;
-    /** Both views made again over the memory as it is now. */
-    const grown = ()=>{
+    /**
+     * Both views made again over the memory as it is now, as far as `end`
+     * bytes where it reaches them: never the buffer this thread saw before
+     * another grew it (`reaches` asks again only where it looks short).
+     *
+     * @param {number} [end]
+     */
+    const grown = (end = 0)=>{
+        reaches(memory, end);
         words = new Int32Array(memory.buffer);
         names = new Uint16Array(memory.buffer);
         header = new Int32Array(memory.buffer, root, ROOT_WORDS);
@@ -475,7 +484,7 @@ export function viewIndex(place){
     const cover = id=>{
         if (at(id) + RECORD_WORDS > words.length)
         {
-            grown();
+            grown((at(id) + RECORD_WORDS) * 4);
         }
         return words;
     };
@@ -493,7 +502,7 @@ export function viewIndex(place){
         const word = letGoWordOf(id);
         if (word >= words.length)
         {
-            grown();
+            grown((word + 1) * 4);
         }
         Atomics.or(words, word, 1 << (id & 31));
         Atomics.add(header, H_LET_GO, 1);
@@ -507,7 +516,7 @@ export function viewIndex(place){
             const slots = Atomics.load(header, H_TABLE_SLOTS);
             if (from + slots > words.length)
             {
-                grown();
+                grown((from + slots) * 4);
             }
             table = words.subarray(from, from + slots);
             generation = now;
@@ -586,7 +595,7 @@ export function viewIndex(place){
         }
         if (from + name.length > names.length)
         {
-            grown();
+            grown((from + name.length) * 2);
             if (from + name.length > names.length)
             {
                 return false;

@@ -28,7 +28,7 @@ const resultOf = worker=>new Promise((resolve, reject)=>{
     worker.once('error', reject);
 });
 
-test('a thread that blocks serves another that asks, blocking and not', { timeout: 120_000 },
+test('a thread that blocks serves another that asks, blocking and not', { timeout: 40_000 },
     async()=>{
         const memory = createChannel({ slots: 8, slotBytes: GATE_SLOT_BYTES });
         const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
@@ -42,7 +42,7 @@ test('a thread that blocks serves another that asks, blocking and not', { timeou
         await Promise.all([client.terminate(), server.terminate()]);
     });
 
-test('a thread with an event loop to keep serves on it', { timeout: 120_000 }, async()=>{
+test('a thread with an event loop to keep serves on it', { timeout: 40_000 }, async()=>{
     const memory = createChannel({ slots: 4, slotBytes: GATE_SLOT_BYTES });
     const server = openServer(memory);
     const client = new Worker(WORKER, { workerData: { role: 'client', memory, seed: 23,
@@ -72,7 +72,7 @@ test('a thread with an event loop to keep serves on it', { timeout: 120_000 }, a
     await client.terminate();
 });
 
-test('calls of a thread with an event loop, served by one that blocks', { timeout: 120_000 },
+test('calls of a thread with an event loop, served by one that blocks', { timeout: 40_000 },
     async()=>{
         const memory = createChannel({ slots: 16, slotBytes: GATE_SLOT_BYTES });
         const server = new Worker(WORKER, { workerData: { role: 'server', memory } });
@@ -144,20 +144,24 @@ async function collectionsOf(count, holdMs){
     return collections;
 }
 
-test('an ask makes no garbage, answered at once or after its handler worked: a call by the channel'
-    + ' collects nothing on the asking thread', { timeout: 120_000 }, async()=>{
-    // Answered at once, the ask mostly spins; after a handler that works
-    // longer than the spin, every ask spins to its end and sleeps. Each look
-    // at the clock while waiting was a number made on the heap: ~75 bytes an
-    // ask, a collection every few thousand asks.
+// Each look at the clock while an ask waited was a number made on the heap:
+// ~75 bytes an ask, a collection every few thousand asks. Two tests, one a
+// way an ask waits: one test of both took 8 s here.
+test('an ask answered at once makes no garbage: it mostly spins, and a call by the channel'
+    + ' collects nothing on the asking thread', { timeout: 40_000 }, async()=>{
     const quick = await collectionsOf(200_000, 0);
     assert.ok(quick <= 2, `${quick} collections in 200 000 asks answered at once`);
+});
+
+test('an ask answered after its handler worked makes no garbage: it spins to its end and sleeps,'
+    + ' and a call by the channel collects nothing on the asking thread', { timeout: 40_000 },
+async()=>{
     const worked = await collectionsOf(50_000, 0.1);
     assert.ok(worked <= 2, `${worked} collections in 50 000 asks answered after 0.1 ms`);
 });
 
 test('a call that waits for room is sent before every request made after'
-    + ' it, a blocking ask included', { timeout: 60_000 }, async()=>{
+    + ' it, a blocking ask included', { timeout: 40_000 }, async()=>{
     const memory = createChannel({ slots: 2, slotBytes: 8 });
     // A server slow enough that the channel is full: it answers each request
     // with the order it came in.

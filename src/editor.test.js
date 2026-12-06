@@ -102,7 +102,7 @@ const effects = async(count, view, epoch, repeats, tableMemory)=>{
 
 test('a video editor on the declared API: frames in place, a window on disk,'
     + ' stripes, a seek, one budget',
-{ timeout: 120_000 }, async()=>{
+{ timeout: 40_000 }, async()=>{
     let clock = 0;
     const account = createAccountMemory({ limit: 16 * MIB,
         kinds: { frames: CACHE, queues: 2 * MIB, control: Infinity } });

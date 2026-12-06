@@ -227,7 +227,7 @@ else
         }
     }
     /** @param {number[]} values */
-    const median = values=>[...values].sort((a, b)=>a - b)[values.length >> 1];
+    const median = values=>[...values].sort((a, b)=>a - b)[values.length >>> 1];
     /** @param {number[]} values @param {number} digits */
     const span = (values, digits)=>`${median(values).toFixed(digits)} (${Math.min(...values)
         .toFixed(digits)}-${Math.max(...values).toFixed(digits)})`;

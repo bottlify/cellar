@@ -107,7 +107,7 @@ export const nextLooks = spin=>(++spin.waits % PROBE_EVERY === 0 ? spin.most : s
  * @returns {number}
  */
 export const learnt = (spin, looks, slept)=>slept
-    ? Math.max(Math.min(spin.most, SPIN_LOOKS + 1), spin.looks - (spin.looks >> 3))
+    ? Math.max(Math.min(spin.most, SPIN_LOOKS + 1), spin.looks - (spin.looks >>> 3))
     : Math.min(spin.most, Math.max(spin.looks, looks * 2));
 
 /**
@@ -160,6 +160,26 @@ export const checkBound = (owner, name, limit)=>{
     {
         throw new RangeError(`${owner}: ${name} ${String(limit)} is not a count or Infinity`);
     }
+};
+
+/**
+ * `value`, where it is an integer from `least` to `most`; a RangeError naming
+ * `owner` and `what` where it is not. The one rule for every position, length
+ * and sequence a public method takes: a fraction is never truncated into
+ * another place. A call of `Number.isInteger` and two comparisons.
+ *
+ * @param {string} owner @param {string} what @param {unknown} value
+ * @param {number} [least] @param {number} [most]
+ * @returns {number}
+ */
+export const whole = (owner, what, value, least = 0, most = Number.MAX_SAFE_INTEGER)=>{
+    if (!(Number.isInteger(value) && /** @type {number} */ (value) >= least
+        && /** @type {number} */ (value) <= most))
+    {
+        throw new RangeError(`${owner}: ${what} ${String(value)}, not an integer from ${least}`
+            + ` to ${most}`);
+    }
+    return /** @type {number} */ (value);
 };
 
 /**
@@ -245,6 +265,23 @@ const checkTimes = (deadline, spinMs)=>{
 };
 
 /**
+ * `buffer`, where it is shared between threads; a RangeError naming `what`
+ * where it is not. Words every thread opens over one memory must lie in a
+ * shared one: a memory not shared is a copy per thread, and its buffer is
+ * detached by the first grow, so views kept over it come loose.
+ *
+ * @param {ArrayBufferLike} buffer @param {string} what
+ * @returns {SharedArrayBuffer}
+ */
+export function sharedOnly(buffer, what){
+    if (!(typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer))
+    {
+        throw new RangeError(`${what}: the memory is not shared, and its words are for threads`);
+    }
+    return buffer;
+}
+
+/**
  * Whether this thread may block on a shared word (`waitFor`): a worker may;
  * a page's own thread may not, even cross-origin isolated, where it has
  * `SharedArrayBuffer` but `Atomics.wait` throws. Asked of the thread by a
@@ -268,8 +305,42 @@ export function mayWait(){
 }
 
 /**
+ * What this thread serves while it blocks (`whileWaiting`), and how long it
+ * sleeps between two turns of it.
+ *
+ * @type {{ hook: (() => void) | null, sliceMs: number, running: boolean }}
+ */
+const serving = { hook: null, sliceMs: 1, running: false };
+
+/**
+ * Gives this thread something to serve while any blocking wait of Cellar holds
+ * it - a link's `ask`, a channel's, a ring's wait for room, a doorbell's, a
+ * frame's restore: `hook` runs before each sleep and between sleeps of
+ * `sliceMs` at most, so a thread another one waits on answers it even while it
+ * waits on that one itself (a keeper's thread asking a worker that faults on a
+ * page only the keeper can read back). It is the thread's, not a wait's: every
+ * wait serves it, at any depth, and a wait inside the hook does not run it again.
+ * What it throws ends the wait it ran in. Null takes it away.
+ *
+ * @param {(() => void) | null} hook @param {number} [sliceMs]
+ */
+export function whileWaiting(hook, sliceMs = 1){
+    if (hook !== null && typeof hook !== 'function')
+    {
+        throw new TypeError('bell: a hook to serve while waiting is a function or null');
+    }
+    if (!(sliceMs > 0 && sliceMs <= MAX_SPIN_MS))
+    {
+        throw new RangeError(`bell: slices of ${sliceMs} ms between turns of the hook`);
+    }
+    serving.hook = hook;
+    serving.sliceMs = sliceMs;
+}
+
+/**
  * Blocks until `words[index]` is no longer `seen`: for a thread that may
- * block (`mayWait`: a worker, never a page's own thread).
+ * block (`mayWait`: a worker, never a page's own thread). The thread's hook
+ * (`whileWaiting`) runs while it sleeps.
  *
  * @param {Int32Array} words @param {number} index @param {number} seen
  * @param {number} sleeps  the word counting the waits asleep on `index`
@@ -367,10 +438,29 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
             }
             return 'closed';
         }
-        const left = deadline === Infinity ? Infinity : deadline - clock.now();
+        let left = deadline === Infinity ? Infinity : deadline - clock.now();
         if (left <= 0)
         {
             return 'timed-out';
+        }
+        const hook = serving.running ? null : serving.hook;
+        if (hook !== null)
+        {
+            serving.running = true;
+            try
+            {
+                hook();
+            }
+            finally
+            {
+                serving.running = false;
+            }
+            // What it served may be what this wait waits for.
+            if (Atomics.load(words, index) !== seen)
+            {
+                break;
+            }
+            left = Math.min(left, serving.sliceMs);
         }
         Atomics.add(words, sleeps, 1);
         slept = true;

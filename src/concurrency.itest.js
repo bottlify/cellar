@@ -35,18 +35,30 @@ const OWNED = 150;
 /** Hot reads, writes and hot reads of owned names each thread makes at least: a fourth of 1000 and one. */
 const LEAST = 251;
 /**
- * Names each thread puts once and drops at least: of 100 units or so, as
- * many as make the names dropped outweigh those held some times over.
+ * Names each thread puts once and drops at least, where a gate is of the
+ * names packed: of 100 units or so, as many as make the names dropped
+ * outweigh those held some times over.
  */
 const UNIQUE = 800;
+/** Turns each thread makes at least. */
+const OPERATIONS = 6000;
+/**
+ * A gate's load: its turns, the names put once it needs, and the share of
+ * turns that put or drop them. A gate of reads makes its turns; a gate of
+ * the names packed makes as few as reach `UNIQUE`, most of them puts and
+ * drops: one gate of both took two minutes on a slow machine.
+ */
+const READS = { operations: OPERATIONS, unique: 0, onceShare: 0 };
+const PACKS = { operations: 0, unique: UNIQUE, onceShare: 40 };
 
 /**
  * Runs the threads over a keeper of `options` and checks what every gate
  * checks; answers the keeper's figures and what the threads counted.
  *
  * @param {Partial<import('./keeper.js').KeeperOptions>} options
+ * @param {typeof READS} load
  */
-async function gate(options){
+async function gate(options, load){
     /** @type {Worker[]} */
     const workers = [];
     const keeper = await openTestKeeper({
@@ -65,7 +77,7 @@ async function gate(options){
         links.push(serveKeeperChannel(memory, answerKeeper({ keeper })));
         const worker = new Worker(new URL('./concurrency.worker.fixture.js', import.meta.url), {
             workerData: { channel: memory, shared: keeper.shared, seed: 0x9e3779b9 + t * 7919,
-                operations: 6000, least: LEAST, unique: UNIQUE,
+                ...load, least: load.unique > 0 ? 0 : LEAST,
                 pool: POOL, thread: t,
                 threads: THREADS, owned: OWNED },
         });
@@ -101,19 +113,27 @@ async function gate(options){
     assert.deepEqual(failures, [], `${results.reduce((sum, r)=>sum + r.failed, 0)} bad reads`);
     /** @param {string} what */
     const sum = what=>results.reduce((all, result)=>all + result.counts[what], 0);
-    assert.ok(sum('hits') > 1000, `hits ${sum('hits')}`);
-    assert.ok(sum('written') > 1000, `written ${sum('written')}`);
-    assert.ok(sum('ownHits') > 1000, `owned names read ${sum('ownHits')}`);
-    // How often a write meets a read is the scheduler's: the path ran, and
-    // cache.test.js drives it by hand. So do the records taken again.
-    assert.ok(figures.replaced > 0, `written anew while read ${figures.replaced}`);
-    // Tables the keeper made anew, larger or of names left, while the threads read.
-    const tables = viewIndex(keeper.shared).header[H_TABLE_GENERATION];
-    assert.ok(tables > 0, 'the first table was never made anew');
-    // The names put once left the index and were packed while read.
-    assert.ok(figures.namesPacked > 0, `names packed ${figures.namesPacked}`);
-    assert.ok(figures.freeRecords > 0 || figures.records < sum('onceWritten'),
-        `records ${figures.records} for ${sum('onceWritten')} names put once: none taken again`);
+    if (load.unique === 0)
+    {
+        assert.ok(sum('hits') > 1000, `hits ${sum('hits')}`);
+        assert.ok(sum('written') > 1000, `written ${sum('written')}`);
+        assert.ok(sum('ownHits') > 1000, `owned names read ${sum('ownHits')}`);
+        // How often a write meets a read is the scheduler's: the path ran, and
+        // cache.test.js drives it by hand.
+        assert.ok(figures.replaced > 0, `written anew while read ${figures.replaced}`);
+        // Tables the keeper made anew, larger or of names left, while the threads read.
+        const tables = viewIndex(keeper.shared).header[H_TABLE_GENERATION];
+        assert.ok(tables > 0, 'the first table was never made anew');
+    }
+    else
+    {
+        // The names put once left the index and were packed while read, and
+        // their records were taken again.
+        assert.ok(figures.namesPacked > 0, `names packed ${figures.namesPacked}`);
+        assert.ok(figures.freeRecords > 0 || figures.records < sum('onceWritten'),
+            `records ${figures.records} for ${sum('onceWritten')} names put once:`
+            + ' none taken again');
+    }
 
     // Every name dropped, the threads gone: nothing may stay placed.
     const names = [...Array.from({ length: POOL }, (_, i)=>`n${i}`),
@@ -131,10 +151,14 @@ async function gate(options){
     return figures;
 }
 
-test('threads on one pool never read a body the keeper gave away', { timeout: 120_000 }, async()=>{
-    // Short of room, and a clock that makes everything idle at once.
-    const figures = await gate({ segmentBytes: 64 * KIB, coldAfterMs: 5, goneAfterMs: 200,
-        releaseAfterMs: 10 });
+/** Short of room, and a clock that makes everything idle at once. */
+const COOLING = { segmentBytes: 64 * KIB, coldAfterMs: 5, goneAfterMs: 200, releaseAfterMs: 10 };
+/** Nothing idles out: a record the index leads to wrongly is read, not missed. */
+const HOT = { budget: 64 * 1024 * KIB, segmentBytes: 1024 * KIB, coldAfterMs: 1e9,
+    goneAfterMs: 1e9, releaseAfterMs: 1e9 };
+
+test('threads on one pool never read a body the keeper gave away', { timeout: 40_000 }, async()=>{
+    const figures = await gate(COOLING, READS);
     // The moves the gate is for happened, many times over.
     assert.ok(figures.cooled > 100, `cooled ${figures.cooled}`);
     assert.ok(figures.raised > 10, `raised ${figures.raised}`);
@@ -145,9 +169,17 @@ test('threads on one pool never read a body the keeper gave away', { timeout: 12
     assert.ok(figures.segmentBytes <= 512 * KIB);
 });
 
-test('threads never read a name older than one they saw, the bodies kept hot', { timeout: 120_000 },
+test('threads never read a name older than one they saw, the bodies kept hot', { timeout: 40_000 },
     async()=>{
-        // Nothing idles out: a record the index leads to wrongly is read, not missed.
-        await gate({ budget: 64 * 1024 * KIB, segmentBytes: 1024 * KIB, coldAfterMs: 1e9,
-            goneAfterMs: 1e9, releaseAfterMs: 1e9 });
+        await gate(HOT, READS);
+    });
+
+test('names put once leave the index and are packed while threads read them, bodies cooling',
+    { timeout: 40_000 }, async()=>{
+        await gate(COOLING, PACKS);
+    });
+
+test('names put once leave the index and are packed while threads read them, bodies hot',
+    { timeout: 40_000 }, async()=>{
+        await gate(HOT, PACKS);
     });

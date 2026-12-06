@@ -34,7 +34,7 @@ const BODY = 256;
 /** @param {number[]} values */
 const spread = values=>{
     const sorted = [...values].sort((a, b)=>a - b);
-    return { median: sorted[sorted.length >> 1] ?? NaN, low: sorted[0] ?? NaN,
+    return { median: sorted[sorted.length >>> 1] ?? NaN, low: sorted[0] ?? NaN,
         high: sorted.at(-1) ?? NaN };
 };
 const heap = ()=>{

@@ -1,0 +1,473 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * One memory's pages from one account in the memory: taken from the bottom,
+ * single or in runs, a page given before said so, the memory grown to the
+ * highest page given and no further - what it holds is what was given - and a
+ * keeper whose arena is runs of the same pages, the cache and whatever else the
+ * host takes pages for one memory under one account.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Worker } from 'node:worker_threads';
+import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
+import { openKeeper } from './keeper.js';
+import { createReader } from './reader.js';
+import { identity, idsWhere } from './identity.fixture.js';
+
+/**
+ * A shared memory holding its first page (the account) and growing to `count` more.
+ *
+ * @param {number} count
+ */
+const memoryOf = count=>new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
+
+test('pages from the bottom, single or in runs; the memory grows to the highest given', ()=>{
+    const memory = memoryOf(64);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
+    assert.equal(memory.buffer.byteLength, PAGE_BYTES, 'the account\'s page alone');
+    assert.deepEqual(pages.take(), { page: 1, given: false });
+    assert.equal(memory.buffer.byteLength, 2 * PAGE_BYTES, 'grown to the page given');
+    assert.deepEqual(pages.takeRun(4), { page: 2, given: [] });
+    assert.equal(memory.buffer.byteLength, 6 * PAGE_BYTES);
+    pages.give(3);
+    assert.equal(pages.takeRun(2)?.page, 6, 'a hole of one is no room for two');
+    assert.deepEqual(pages.take(), { page: 3, given: true }, 'the hole, given before');
+    assert.equal(memory.buffer.byteLength, 8 * PAGE_BYTES, 'never past what was given');
+});
+
+test('an opening whose thread sees the memory as it was before another grew it grows it only to'
+    + ' the page it takes, and zeroes a page given before where it lies', ()=>{
+    const memory = memoryOf(64);
+    // As V8 leaves a thread after another grew a shared memory: its old buffer,
+    // until it is interrupted or grows it itself (`grow(0)`).
+    let seen = memory.buffer;
+    const stale = new Proxy(memory, { get(target, key){
+        if (key === 'buffer')
+        {
+            return seen;
+        }
+        if (key === 'grow')
+        {
+            return (/** @type {number} */ pages)=>{
+                const was = target.grow(pages);
+                seen = target.buffer;
+                return was;
+            };
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const here = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
+    const there = openPages({ identity: identity(), memory: stale, at: 0, first: 1, count: 64 });
+    assert.deepEqual(here.takeRun(4), { page: 1, given: [] });
+    here.give(4);
+    assert.equal(memory.buffer.byteLength, 5 * PAGE_BYTES);
+    assert.equal(seen.byteLength, PAGE_BYTES, 'the other thread sees the memory as it was');
+    new Uint8Array(memory.buffer, 4 * PAGE_BYTES, PAGE_BYTES).fill(9);
+    const arena = pageArena(stale, there);
+    assert.equal(arena.take(PAGE_BYTES), 4 * PAGE_BYTES, 'the page given before');
+    assert.ok(new Uint8Array(memory.buffer, 4 * PAGE_BYTES, PAGE_BYTES).every(byte=>byte === 0));
+    assert.equal(arena.take(PAGE_BYTES), 5 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, 6 * PAGE_BYTES, 'grown by the one page taken');
+});
+
+// A run that goes on where another ends: a machine's range grown keeps its pages one run.
+test('a run is the lowest free one, across the hint words and past whole words taken', ()=>{
+    const count = 200;
+    const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+        shared: true });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    let seed = 7;
+    const random = ()=>(seed = (seed * 1103515245 + 12345) >>> 0) / 2 ** 32;
+    while (pages.take() !== null)
+    {
+        // all taken
+    }
+    // Pages 0-63 stay taken (two whole words), the rest freed at random.
+    for (let page = 1 + 64; page <= count; page++)
+    {
+        if (random() < 0.6)
+        {
+            pages.give(page);
+        }
+    }
+    for (let k = 0; k < 400; k++)
+    {
+        const length = 1 + Math.floor(random() * 6);
+        let lowest = -1;
+        for (let page = 1; page + length <= count + 1 && lowest < 0; page++)
+        {
+            let free = 0;
+            while (free < length && !pages.taken(page + free))
+            {
+                free++;
+            }
+            lowest = free === length ? page : -1;
+        }
+        const run = pages.takeRun(length);
+        assert.equal(run?.page ?? -1, lowest, `a run of ${length}, step ${k}`);
+        if (run !== null && random() < 0.5)
+        {
+            for (let page = run.page; page < run.page + length; page++)
+            {
+                pages.give(page);
+            }
+        }
+        const given = 65 + Math.floor(random() * (count - 64));
+        if (pages.taken(given))
+        {
+            pages.give(given);
+        }
+    }
+});
+
+test('a run taken where it is asked for, when every page of it is free', ()=>{
+    const memory = memoryOf(64);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
+    assert.equal(pages.takeRun(2)?.page, 1);
+    assert.deepEqual(pages.takeAt(3, 2), { page: 3, given: [] }, 'right after it');
+    assert.equal(memory.buffer.byteLength, 5 * PAGE_BYTES, 'grown to it');
+    assert.equal(pages.takeAt(4, 2), null, 'one of them taken: none');
+    assert.equal(pages.taken(5), false, 'and nothing claimed for it');
+    assert.equal(pages.takeAt(64, 2), null, 'past the account: none');
+    assert.equal(pages.takeAt(0, 1), null, 'below it: none');
+    pages.give(3);
+    assert.deepEqual(pages.takeAt(3, 1), { page: 3, given: [3] }, 'given before, said so');
+});
+
+test('every page given, none left; a page not taken throws; a page given back taken again',
+    ()=>{
+        const memory = memoryOf(8);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+        for (let page = 1; page <= 8; page++)
+        {
+            assert.equal(pages.take()?.page, page);
+        }
+        assert.equal(pages.take(), null);
+        assert.equal(pages.takeRun(1), null);
+        assert.equal(pages.free(), 0);
+        pages.give(5);
+        pages.give(6);
+        assert.deepEqual(pages.takeRun(2), { page: 5, given: [5, 6] });
+        assert.throws(()=>pages.give(70), /not taken/);
+        pages.give(1);
+        assert.throws(()=>pages.give(1), /not taken/);
+    });
+
+test('a memory that will not grow to a page gives none, and takes back what it claimed', ()=>{
+    // An account of more pages than the memory may hold.
+    const memory = memoryOf(4);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 16 });
+    assert.equal(pages.takeRun(5), null, 'past the memory\'s maximum');
+    assert.equal(pages.free(), 16, 'nothing claimed is kept');
+    assert.equal(pages.takeRun(4)?.page, 1, 'what the maximum holds');
+    assert.equal(pages.take(), null);
+});
+
+test('the account lies in what the memory holds and never in the pages it hands out', ()=>{
+    const memory = memoryOf(16);
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
+    assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
+    assert.equal(pagesAccountBytes(12), (6 + 2 + 12) * 4, 'head, two bit sets, a taker a page');
+    openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
+        'opened again with another count');
+});
+
+test('an account over a memory that is not shared is refused at open', ()=>{
+    // Its views would come loose at the first grow (a buffer not shared is
+    // detached by it), and the account is for threads.
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 8 });
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 4 }), /not shared/);
+});
+
+test('two threads taking and giving one page and many race to no page lost: every page free after',
+    { timeout: 40_000 }, async()=>{
+        // A taker that loses a page's word to another must not leave its hint
+        // saying taken: once the winner gives it, nothing else would clear it.
+        const source = `
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.url).then(({ openPages, openIdentities })=>{
+                const identity = openIdentities(workerData.ids).join();
+                const pages = openPages({ identity, memory: workerData.memory, at: 0, first: 1,
+                    count: workerData.count });
+                for (let k = 0; k < workerData.rounds; k++)
+                {
+                    const run = workerData.count > 1 && k % 3 === 0;
+                    const one = run ? pages.takeRun(3) : pages.take();
+                    if (one === null) continue;
+                    for (let p = 0; p < (run ? 3 : 1); p++) pages.give(one.page + p);
+                }
+                parentPort.postMessage(0);
+            });`;
+        const url = new URL('./index.js', import.meta.url).href;
+        for (const count of [1, 64])
+        {
+            for (let round = 0; round < 4; round++)
+            {
+                const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+                    shared: true });
+                await Promise.all([0, 1].map(()=>new Promise((resolve, reject)=>{
+                    const worker = new Worker(source, { eval: true,
+                        workerData: { url, memory, count, rounds: 100_000, ids: idsWhere } });
+                    worker.once('message', resolve);
+                    worker.once('error', reject);
+                })));
+                const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+                assert.equal(pages.free(), count, `count ${count}, round ${round}: all free`);
+                for (let k = 0; k < count; k++)
+                {
+                    assert.notEqual(pages.take(), null,
+                        `count ${count}, round ${round}: page ${k}`);
+                }
+                assert.equal(pages.take(), null);
+            }
+        }
+    });
+
+test('two threads over one account never take one page, and grow the memory once for both',
+    async()=>{
+        const count = 2048;
+        const memory = memoryOf(count);
+        const source = `
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.url).then(({ openPages, openIdentities })=>{
+                const identity = openIdentities(workerData.ids).join();
+                const pages = openPages({ identity, memory: workerData.memory, at: 0, first: 1,
+                    count: workerData.count });
+                const got = [];
+                for (let k = 0; ; k++)
+                {
+                    const run = k % 7 === 0;
+                    const one = run ? pages.takeRun(3) : pages.take();
+                    if (one === null) break;
+                    for (let p = 0; p < (run ? 3 : 1); p++) got.push(one.page + p);
+                }
+                parentPort.postMessage(got);
+            });`;
+        const url = new URL('./index.js', import.meta.url).href;
+        const runs = await Promise.all([0, 1].map(()=>new Promise((resolve, reject)=>{
+            const worker = new Worker(source, { eval: true, workerData: { url, memory, count,
+                ids: idsWhere } });
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        })));
+        const all = /** @type {number[][]} */ (runs).flat();
+        assert.equal(new Set(all).size, all.length, 'no page twice');
+        assert.ok(all.length >= count - 4, `nearly every page given: ${all.length}`);
+        assert.equal(memory.buffer.byteLength, (Math.max(...all) + 1) * PAGE_BYTES,
+            'grown to the highest page given, once');
+    });
+
+test('a keeper on the pages: its cache lies in the memory\'s pages beside a machine\'s, the'
+    + ' memory as long as both', async()=>{
+    const count = 256;
+    const memory = memoryOf(count);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    // What a machine takes first, as its RAM's frames.
+    const program = Array.from({ length: 32 }, ()=>/** @type {any} */ (pages.take()).page);
+    const keeper = await openKeeper({ budget: 4 << 20, segmentBytes: 1 << 20, disk: null,
+        memory: pageArena(memory, pages) });
+    assert.equal(keeper.shared.memory, memory, 'one memory, no buffer of the keeper\'s own');
+    const reader = createReader({ shared: keeper.shared, keeper: {
+        reserve: keeper.reserve, raise: name=>keeper.raise(name),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        drop: name=>{
+            keeper.drop(name);
+        } } });
+    const body = Uint8Array.from({ length: 200_000 }, (_, i)=>(i * 7) & 255);
+    assert.equal(reader.put('blocks/1', body), true);
+    assert.deepEqual(reader.with('blocks/1', view=>view.slice()), body, 'read where it lies');
+    const taken = Array.from({ length: count }, (_, k)=>k + 1).filter(page=>pages.taken(page));
+    assert.ok(taken.length > program.length, 'the keeper\'s pages in the same account');
+    assert.equal(memory.buffer.byteLength, (Math.max(...taken) + 1) * PAGE_BYTES,
+        'the memory as long as the highest page either took');
+    // The machine takes more past the keeper's: the memory grows, the body still reads.
+    const later = /** @type {any} */ (pages.takeRun(8)).page;
+    assert.ok(later > Math.max(...taken));
+    assert.deepEqual(reader.with('blocks/1', view=>view.slice()), body);
+    keeper.close();
+});
+
+/**
+ * A reader over `keeper` in this thread, its calls the keeper's own.
+ *
+ * @param {import('./keeper.js').Keeper} keeper
+ */
+const readerOf = keeper=>createReader({ shared: keeper.shared, keeper: {
+    reserve: keeper.reserve, raise: name=>keeper.raise(name),
+    raiseLater: name=>{
+        keeper.raise(name);
+    },
+    drop: name=>{
+        keeper.drop(name);
+    } } });
+
+// Measured before: a 70 000-byte body's own segment held 128 KiB of pages and was
+// counted 72 KiB, a 16 KiB shared segment held a page and was counted 16 KiB, each
+// control range held a page and was counted 4 KiB.
+test('a keeper on the pages counts every range it takes as the pages it holds', async()=>{
+    const count = 512;
+    const memory = memoryOf(count);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const keeper = await openKeeper({ budget: 16 << 20, segmentBytes: 16 << 10, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = readerOf(keeper);
+    const held = ()=>(count - pages.free()) * PAGE_BYTES;
+    const counted = ()=>{
+        const figures = keeper.figures();
+        assert.equal(figures.account.kinds.cache.bytes, figures.segmentBytes,
+            'the account holds what the segments count');
+        return figures.segmentBytes + figures.indexBytes;
+    };
+    assert.equal(counted(), held(), 'the index and the account alone');
+    assert.equal(reader.put('own', new Uint8Array(70000)), true);
+    assert.equal(counted(), held(), 'an own segment of a body not a page long');
+    for (let k = 0; k < 6; k++)
+    {
+        assert.equal(reader.put(`small/${k}`, new Uint8Array(3000)), true);
+    }
+    assert.equal(counted(), held(), 'shared segments smaller than a page');
+    // Records past the first chunk, the names and the table grown.
+    for (let k = 0; k < 5000; k++)
+    {
+        assert.equal(reader.put(`name/${'x'.repeat(40)}/${k}`, new Uint8Array(1)), true);
+    }
+    assert.ok(keeper.figures().indexBytes > 4 * PAGE_BYTES, 'the index took ranges more');
+    assert.equal(counted(), held(), 'the record chunks and the names');
+    assert.equal(reader.put('own', new Uint8Array(5000)), true, 'the own body rewritten smaller');
+    assert.equal(counted(), held(), 'an own segment made smaller');
+    keeper.drop('own');
+    for (let k = 0; k < 6; k++)
+    {
+        keeper.drop(`small/${k}`);
+    }
+    keeper.sweep();
+    assert.equal(counted(), held(), 'segments let go of');
+    keeper.close();
+});
+
+test('a thread that ends holding pages it took and had not placed: gone gives them back', async()=>{
+    const count = 16;
+    const memory = memoryOf(count);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openPages, openIdentities })=>{
+                const identity = openIdentities(workerData.ids).join();
+            const pages = openPages({ identity, memory: workerData.memory, at: 0, first: 1,
+                count: 16 });
+            const one = pages.take();
+            const run = pages.takeRun(3);
+            pages.placed(run.page, 1);
+            parentPort.postMessage({ id: pages.id, one: one.page, run: run.page });
+            // Between the take and its placing, for good: a thread terminated there.
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { memory, ids: idsWhere,
+        url: new URL('./index.js', import.meta.url).href } });
+    const said = /** @type {{ id: number, one: number, run: number }} */ (
+        await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        }));
+    await worker.terminate();
+    assert.equal(pages.free(), count - 4);
+    assert.equal(pages.figures().unplaced, 3, 'the one, and two of the run not placed');
+    assert.equal(pages.gone(said.id), 3);
+    assert.equal(pages.free(), count - 1, 'the page it placed stays its owner\'s');
+    assert.equal(pages.taken(said.run), true);
+    assert.equal(pages.taken(said.one), false);
+    assert.deepEqual(pages.figures(), { lockedBy: 0, locksBroken: 0, reclaimed: 3,
+        unplaced: 0 });
+    assert.throws(()=>pages.gone(pages.id), /not another's/);
+    assert.throws(()=>pages.placed(said.run), /not taken by opening/);
+});
+
+test('pages given at every step of a gone leave no page hidden', ()=>{
+    // gone makes the hints again from the words while others take and give: a
+    // page given between its word read and its bit written must not stay marked.
+    const count = 8;
+    const names = /** @type {const} */ (['load', 'store', 'or', 'and', 'compareExchange',
+        'exchange', 'add', 'sub']);
+    /** @type {Record<string, Function>} */
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    for (let living = 0; living < count; living++)
+    {
+        // Grown in full first: the views opened over it keep the buffer it had.
+        const memory = new WebAssembly.Memory({ initial: count + 1, maximum: count + 1,
+            shared: true });
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+        const other = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+        const ended = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+        for (let k = 0; k < count; k++)
+        {
+            (k % 2 === 0 ? other : ended).take();
+        }
+        let inside = false;
+        let step = 0;
+        for (const name of names)
+        {
+            /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+                const answer = real[name](...args);
+                if (!inside && args[0].buffer === memory.buffer)
+                {
+                    inside = true;
+                    // The living opening's turn: the page whose word gone just read
+                    // as the living one's, given back - each look at a word in turn,
+                    // the `living`-th on. (A take after would take it again and hide
+                    // a hint left wrong.)
+                    const page = 1 + args[1];
+                    if (name === 'load' && answer === other.id && args[0].length === count
+                        && other.takerOf(page) === other.id && step++ % 2 === living % 2
+                        && step > living)
+                    {
+                        other.give(page);
+                    }
+                    inside = false;
+                }
+                return answer;
+            };
+        }
+        try
+        {
+            pages.gone(ended.id);
+        }
+        finally
+        {
+            Object.assign(Atomics, real);
+        }
+        let taken = 0;
+        for (let page = 1; page <= count; page++)
+        {
+            taken += pages.taken(page) ? 1 : 0;
+        }
+        assert.equal(pages.free(), count - taken, `from ${living}: the hints say the words`);
+        while (pages.take() !== null)
+        {
+            taken++;
+        }
+        assert.equal(taken, count, `from ${living}: every free page takeable`);
+    }
+});
+
+test('a thread that ends holding the grow lock: gone breaks it, its holder named meanwhile',
+    ()=>{
+        const memory = memoryOf(8);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+        const dead = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+        // What a thread terminated inside `memory.grow` leaves: the lock its id.
+        Atomics.store(new Int32Array(memory.buffer, 0, 1), 0, dead.id);
+        assert.equal(pages.figures().lockedBy, dead.id);
+        assert.equal(pages.gone(dead.id), 0);
+        assert.equal(pages.figures().locksBroken, 1);
+        assert.equal(pages.take()?.page, 1, 'a take that grows the memory goes on');
+    });

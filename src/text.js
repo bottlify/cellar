@@ -74,11 +74,11 @@ export const writeText = (bytes, at, text, end = bytes.length)=>{
             bytes[to++] = code;
             continue;
         }
-        bytes[to++] = size === 2 ? 0xc0 | code >> 6 : size === 3 ? 0xe0 | code >> 12
-            : 0xf0 | code >> 18;
+        bytes[to++] = size === 2 ? 0xc0 | code >>> 6 : size === 3 ? 0xe0 | code >>> 12
+            : 0xf0 | code >>> 18;
         for (let shift = (size - 2) * 6; shift >= 0; shift -= 6)
         {
-            bytes[to++] = 0x80 | code >> shift & 0x3f;
+            bytes[to++] = 0x80 | code >>> shift & 0x3f;
         }
         n += size === 4 ? 1 : 0;
     }

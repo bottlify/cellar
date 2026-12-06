@@ -19,6 +19,13 @@
 export { ACCOUNT_UNIT, RUN_HOLDER, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
+export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
+export { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT, FRAME_SEAM,
+    FRAME_TRIMMED, deltaOf, isUnmapped, mapFrame, markFrameClosed, markSeams, placeOf,
+    readPlace } from './frame-table.js';
+export { framesBytes, openFrames } from './frames.js';
+export { openQuiet, quietBytes } from './quiet.js';
+export { Fenced, GONE_BOUND_MS, identitiesBytes, openIdentities } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';
@@ -26,18 +33,29 @@ export { memoryBytes, reserveFlags } from './shared.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, createChannel,
     openClient, openServer } from './channel.js';
 export { SPIN_MS, createDoorbell, createSpin, deadlineOf, mayWait, openDoorbell, publish, ring,
-    wake, waitFor, waitForAsync } from './bell.js';
-export { RingClosed, createRingMemory, openRing } from './ring.js';
+    wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
+export { RingClosed, createRingMemory, openByteRing, openRing } from './ring.js';
 export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
 export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, openJournal } from './journal.js';
 export { createTableMemory, openTable } from './table.js';
+export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
+    openLender } from './lending.js';
 
 /** @typedef {import('./account.js').Account} Account */
 /** @typedef {import('./account.js').AccountMemory} AccountMemory */
 /** @typedef {import('./account.js').AccountReport} AccountReport */
 /** @typedef {import('./keeper.js').Keeper} Keeper */
+/** @typedef {import('./pages.js').Pages} Pages */
+/** @typedef {import('./identity.js').Identities} Identities */
+/** @typedef {import('./identity.js').Identity} Identity */
+/** @typedef {import('./frames.js').Frames} Frames */
+/** @typedef {import('./frames.js').FrameAnswer} FrameAnswer */
+/** @typedef {import('./frames.js').PageFile} PageFile */
+/** @typedef {import('./frames.js').FrameSource} FrameSource */
+/** @typedef {import('./frame-table.js').FrameTable} FrameTable */
+/** @typedef {import('./quiet.js').Quiet} Quiet */
 /** @typedef {import('./keeper.js').KeeperOptions} KeeperOptions */
 /** @typedef {import('./keeper.js').Disk} Disk */
 /** @typedef {import('./keeper.js').DiskFile} DiskFile */
@@ -52,8 +70,11 @@ export { createTableMemory, openTable } from './table.js';
 /** @typedef {import('./bell.js').Doorbell} Doorbell */
 /** @typedef {import('./ring.js').RingMemory} RingMemory */
 /** @typedef {import('./ring.js').Ring} Ring */
+/** @typedef {import('./ring.js').ByteRing} ByteRing */
 /** @typedef {import('./journal.js').JournalMemory} JournalMemory */
 /** @typedef {import('./journal.js').Journal} Journal */
+/** @typedef {import('./lending.js').LendingMemory} LendingMemory */
+/** @typedef {import('./lending.js').LendSource} LendSource */
 /** @typedef {import('./link.js').LinkEnd} LinkEnd */
 /** @typedef {import('./link.js').Link} Link */
 /** @typedef {import('./link.js').Handlers} LinkHandlers */

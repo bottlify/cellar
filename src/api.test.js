@@ -18,7 +18,10 @@ import { cacheOf } from './cache.fixture.js';
  */
 const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
-    'LinkClosed', 'LinkNotAnswered', 'LinkNotSent',
+    'FRAME_BYTES', 'FRAME_CHECK', 'FRAME_CLOSED', 'FRAME_ENTRY_BITS', 'FRAME_OUT', 'FRAME_SEAM',
+    'FRAME_TRIMMED', 'deltaOf', 'framesBytes', 'isUnmapped', 'mapFrame', 'markFrameClosed',
+    'markSeams', 'openFrames', 'openQuiet', 'placeOf', 'quietBytes', 'readPlace',
+    'LinkClosed', 'LinkNotAnswered', 'LinkNotSent', 'PAGE_BYTES',
     'RUN_HOLDER',
     'RingClosed', 'SPIN_MS', 'answerKeeper', 'createAccountMemory', 'createArena', 'createChannel',
     'createDoorbell',
@@ -26,9 +29,13 @@ const ROOT = [
     'createTableMemory', 'deadlineOf', 'grainsOf', 'keeperWords', 'linkCarrier', 'mayWait',
     'memoryBytes',
     'openAccount', 'openCharge', 'openClient', 'openDoorbell', 'openJournal', 'openKeeper',
-    'openKeeperClient', 'openLink', 'openRing', 'openServer', 'openTable', 'publish',
+    'openKeeperClient', 'openLink', 'openByteRing', 'openPages', 'openRing', 'openServer',
+    'openTable',
+    'pageArena', 'pagesAccountBytes', 'publish',
     'reserveFlags',
-    'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync',
+    'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
+    'IN_PLACE', 'LEND', 'LendTimedOut', 'createLendingMemory', 'lendingBytes', 'openBorrower',
+    'openLender', 'Fenced', 'GONE_BOUND_MS', 'identitiesBytes', 'openIdentities',
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT', 'decodeValue',

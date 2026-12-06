@@ -440,7 +440,7 @@ test('a closed link fails the calls still waiting on it and every call after, on
     });
 
 test('a side that closes the link closes it for the other, and a call in another thread waiting'
-    + ' for room to write is let go', { timeout: 60000 }, async t=>{
+    + ' for room to write is let go', { timeout: 40_000 }, async t=>{
     const memory = createLinkMemory({ capacity: 4096 });
     const here = open(memory.a, {});
     const there = open(memory.b, { echo: { back: (/** @type {any} */ value)=>value } });
@@ -1324,11 +1324,15 @@ test('one serve owns a side: a second while it runs is refused, and the side end
         const client = openLink(b);
         const serving = server.serve();
         await assert.rejects(server.serve(), /served already/);
+        // The caller's side serves too: its answers are settled by its serve
+        // (or a pump), not by the call's timer, which took the test 5 s.
+        const answering = client.serve();
         assert.equal(await client.call('t', 'm', [], 5000), 1);
         server.close();
         await serving;
         await assert.rejects(client.call('t', 'm', [], 5000), LinkClosed);
         client.close();
+        await answering;
     });
 
 test('a serve asleep on a still bell wakes for records left unsent, and keeps one wait on the'
@@ -1576,10 +1580,16 @@ test('a blocking call whose wait for room ended past its time is not sent, thoug
     }
     const wait = Atomics.wait;
     const now = performance.now;
+    // The clock is the test's: it stands still but for the wait. On the host's
+    // clock a loaded machine spun the call's 10 ms away before the wait slept,
+    // the wait timed out without sleeping, and the ring was never emptied.
+    const base = now.call(performance);
     let skew = 0;
-    performance.now = ()=>now.call(performance) + skew;
+    performance.now = ()=>base + skew;
+    let waits = 0;
     // The wait for room sleeps past the call's time, and room comes as it ends.
     Atomics.wait = ()=>{
+        waits++;
         reading.drain(()=>{});
         skew += 1000;
         return 'timed-out';
@@ -1594,6 +1604,7 @@ test('a blocking call whose wait for room ended past its time is not sent, thoug
         Atomics.wait = wait;
         performance.now = now;
     }
+    assert.equal(waits, 1, 'the call slept once for room, the ring full');
     assert.ok(outcome instanceof LinkNotSent, `${outcome}: not sent`);
     assert.equal(reading.drain(()=>{}), 0, 'nothing of it written');
     asking.close();
@@ -1665,4 +1676,38 @@ test('a timed call in place whose afterSend ends it, answers it or calls again l
         process.off('uncaughtException', note);
         process.off('unhandledRejection', note);
     }
+});
+
+test('a side that writes its last call and closes between this side\'s drain and its look at the'
+    + ' close: the call is still handled', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1024, words: 1, slots: 1 });
+    let handled = 0;
+    const here = openLink(a, { sink: { take: ()=>{
+        handled++;
+    } } });
+    const there = openLink(b);
+    const load = Atomics.load;
+    let injected = false;
+    // The other side's last word and its close, just before this side first
+    // looks whether its inbound ring is closed (the ring's word 4).
+    /** @type {any} */ (Atomics).load = (/** @type {any} */ view, /** @type {number} */ index)=>{
+        if (!injected && view.buffer === a.in.control && index === 4)
+        {
+            injected = true;
+            there.call('sink', 'take', [1]).catch(()=>{});
+            there.close();
+        }
+        return load(view, index);
+    };
+    try
+    {
+        here.pump();
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+    assert.equal(injected, true);
+    // The pump that saw the close ended this side: it must have read the call too.
+    assert.equal(handled, 1, 'the last call written before the close is handled');
 });

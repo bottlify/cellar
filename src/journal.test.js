@@ -542,7 +542,7 @@ test('a journal over memory of its own is read on its writer\'s thread the same 
 });
 
 test('a reader on another thread is never handed a torn record, and finds the last one',
-    { timeout: 120_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
     // The writer in a worker writes as fast as it can; this thread reads the
     // newest records over and over. Whatever take is handed must be whole.
         const memory = createJournalMemory({ records: 64, bytes: 4096 });

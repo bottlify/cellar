@@ -28,7 +28,7 @@ import {
     RETIRED, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, WRITING, checkName,
     checkReserve, stateWord, viewIndex,
 } from './shared.js';
-import { bytesOf } from './bytes.js';
+import { bufferReaching, bytesOf } from './bytes.js';
 
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
@@ -42,7 +42,13 @@ import { bytesOf } from './bytes.js';
  * @property {(name: string) => boolean} raise
  * @property {(name: string) => void} raiseLater
  * @property {(name: string) => void} drop
+ * @property {(name: string) => Promise<boolean>} [raiseAsync]  `raise` not blocking, for
+ *     `keepLater`
+ * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
  */
+
+/** How many times `keep` brings a body back that left again before it was entered. */
+const KEEP_TRIES = 8;
 
 /** What a read of a hot body came to. */
 const DONE = 0;
@@ -87,7 +93,8 @@ export function createReader({ shared, keeper }){
     /**
      * `length` bytes of the memory at `offset`, the view of the memory made
      * again where they lie past it: the keeper placed them after it grew (or
-     * a memory of one thread's detached it).
+     * a memory of one thread's detached it). Never shorter: a place past the
+     * memory throws.
      *
      * @param {number} offset @param {number} length
      */
@@ -96,7 +103,9 @@ export function createReader({ shared, keeper }){
     const reach = end=>{
         if (end > memoryBytes.length)
         {
-            memoryBytes = new Uint8Array(memory.buffer);
+            // Never the buffer this thread saw before another grew it: its views
+            // would be cut at the old end (`bufferReaching`).
+            memoryBytes = new Uint8Array(bufferReaching(memory, end));
         }
         return memoryBytes;
     };
@@ -135,8 +144,16 @@ export function createReader({ shared, keeper }){
     const granted = new Int32Array(PLACE_WORDS);
     const counts = {
         hits: 0, misses: 0, cold: 0, moving: 0, raisedWaiting: 0, reserved: 0,
-        refused: 0, abandoned: 0, late: 0, superseded: 0,
+        refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
     };
+    /**
+     * The records kept here (`keep`) by name, one id a keep, the oldest first: a
+     * reader in each, which keeps it hot until `unkeep`. A name written anew while
+     * kept leads to a new record; the old one, retired, stays kept until let go of.
+     *
+     * @type {Map<string, number[]>}
+     */
+    const keeping = new Map();
 
     /**
      * Names this reader found (`Found`). Asked first, it spares a hit the
@@ -420,6 +437,46 @@ export function createReader({ shared, keeper }){
         return slot;
     };
 
+    /**
+     * `name`'s record entered and kept: HOT where it was, COLD where it is
+     * cold or moving (to be brought back), GONE where the name has no body.
+     *
+     * @param {string} name
+     */
+    const enterKept = name=>{
+        known.delete(name);
+        const found = lookUp(name);
+        if (found === undefined)
+        {
+            return GONE;
+        }
+        if (index.enter(found.id))
+        {
+            if (index.holds(found.id, found.nameAt, name.length, found.epoch))
+            {
+                const ids = keeping.get(name);
+                if (ids === undefined)
+                {
+                    keeping.set(name, [found.id]);
+                }
+                else
+                {
+                    ids.push(found.id);
+                }
+                return HOT;
+            }
+            index.leave(found.id);
+            return COLD;
+        }
+        const state = index.state(found.id);
+        return state === COLD || state === MOVING ? COLD : GONE;
+    };
+    /** What a keep came to, counted. @param {number} got */
+    const keptAs = got=>{
+        counts[got === HOT ? 'kept' : 'keepFailed']++;
+        return got === HOT;
+    };
+
     const self = {
         /**
          * Where `name`'s body is, without reading it. A body the keeper is
@@ -619,7 +676,95 @@ export function createReader({ shared, keeper }){
             keeper.drop(name);
         },
 
-        figures: ()=>({ ...counts }),
+        /**
+         * The owner's word that `name`'s body will not be needed soon: cold now
+         * (`Keeper.coolNow`). False, and counted by the keeper, where it is read,
+         * written or kept now.
+         *
+         * @param {string} name
+         */
+        coolNow(name){
+            checkName(name);
+            if (keeper.coolNow === undefined)
+            {
+                throw new Error('cache: these keeper calls cannot cool a body now (`coolNow`)');
+            }
+            return keeper.coolNow(name);
+        },
+
+        /**
+         * Brings `name`'s body back where it is cold and keeps it hot, in place,
+         * until `unkeep`: a body read many times in a row. Blocks while it is
+         * brought back. The pin is a reader in the body's record, in the shared
+         * index: the keeper neither cools nor moves it meanwhile, and a pin never
+         * let go of shows in `figures().keeping` here and in the keeper's
+         * `entered`. False where the name has no body or it could not be brought
+         * back (counted, `keepFailed`). Each keep enters the record the name leads to
+         * now, so a name written anew while kept is kept again (its retired body
+         * stays kept too); `unkeep` lets go of one keep, the oldest first, so a
+         * retired body goes before the name's current one.
+         *
+         * @param {string} name
+         */
+        keep(name){
+            checkName(name);
+            for (let tries = 0; tries < KEEP_TRIES; tries++)
+            {
+                const got = enterKept(name);
+                if (got !== COLD || !keeper.raise(name))
+                {
+                    return keptAs(got);
+                }
+            }
+            return keptAs(COLD);
+        },
+
+        /**
+         * `keep` without blocking: the body brought back through `raiseAsync`.
+         *
+         * @param {string} name @returns {Promise<boolean>}
+         */
+        async keepLater(name){
+            checkName(name);
+            const raiseAsync = keeper.raiseAsync;
+            if (raiseAsync === undefined)
+            {
+                throw new Error('cache: these keeper calls cannot raise without blocking'
+                    + ' (`raiseAsync`)');
+            }
+            for (let tries = 0; tries < KEEP_TRIES; tries++)
+            {
+                const got = enterKept(name);
+                if (got !== COLD || !await raiseAsync(name))
+                {
+                    return keptAs(got);
+                }
+            }
+            return keptAs(COLD);
+        },
+
+        /**
+         * Lets go of one `keep` of `name`, the oldest: false where it is not kept here.
+         *
+         * @param {string} name
+         */
+        unkeep(name){
+            const ids = keeping.get(name);
+            if (ids === undefined)
+            {
+                return false;
+            }
+            const id = /** @type {number} */ (ids.shift());
+            if (ids.length === 0)
+            {
+                keeping.delete(name);
+            }
+            index.leave(id);
+            counts.unkept++;
+            return true;
+        },
+
+        figures: ()=>({ ...counts, keeping: counts.kept - counts.unkept }),
     };
     return self;
 }

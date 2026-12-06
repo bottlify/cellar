@@ -17,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 
 const env = { ...process.env, CELLAR_MEMORY: 'host' };
-for (const [timeout, files] of [['60000', 'src/**/*.test.js'], ['600000', 'src/**/*.itest.js']])
+for (const [timeout, files] of [['40000', 'src/**/*.test.js'], ['40000', 'src/**/*.itest.js']])
 {
     const run = spawnSync(process.execPath, ['--test', `--test-timeout=${timeout}`, files],
         { env, stdio: 'inherit' });

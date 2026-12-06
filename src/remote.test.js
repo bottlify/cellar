@@ -281,7 +281,8 @@ test('a reserve made while a blocking one waits, by a call its carrier serves me
     /** @type {import('./remote.js').Carrier} */
     const carrier = {
         ask: (request, { read })=>{
-            const copy = new Uint8Array(request.length + 3 & ~3).subarray(0, request.length);
+            const copy = new Uint8Array(Math.ceil(request.length / 4) * 4)
+                .subarray(0, request.length);
             copy.set(request);
             const pending = meanwhile;
             meanwhile = ()=>{};

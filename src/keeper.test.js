@@ -417,7 +417,7 @@ async()=>{
             const file = await disk.open(name);
             return { ...file,
                 read(/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where){
-                    return short ? file.read(view.subarray(0, view.length >> 1), where)
+                    return short ? file.read(view.subarray(0, view.length >>> 1), where)
                         : file.read(view, where);
                 } };
         },
@@ -571,7 +571,7 @@ test('a disk that writes less than asked holds no body, and two failed saves'
                         throw new Error('quota');
                     }
                     return short && name.startsWith('pack')
-                        ? file.write(view.subarray(0, view.length >> 1), where) : file.write(view,
+                        ? file.write(view.subarray(0, view.length >>> 1), where) : file.write(view,
                             where);
                 } };
         },
@@ -961,7 +961,7 @@ test('a segment the memory has no room for is counted, and room found by cooling
     assert.deepEqual(reader.with('c', body=>[...body]), [...bodyOf(16 * KIB, 5)]);
 });
 
-test('names are not spent once the records are full', { timeout: 120_000 }, async()=>{
+test('names are not spent once the records are full', { timeout: 40_000 }, async()=>{
     const { reader, keeper } = await cacheOf({ budget: 4096 * KIB, segmentBytes: 1024 * KIB });
     const words = viewIndex(keeper.shared).header;
     const body = bodyOf(8, 1);
@@ -1165,7 +1165,7 @@ function random(seed){
 }
 
 test('a save of what changed leaves the index a base would: seeded runs of writes, reads, drops,'
-    + ' rewrites while read, idle time and packs compacted', { timeout: 120_000 }, async()=>{
+    + ' rewrites while read, idle time and packs compacted', { timeout: 40_000 }, async()=>{
     let deltas = 0;
     let compacted = 0;
     let removed = 0;
@@ -1257,7 +1257,7 @@ test('a save of what changed leaves the index a base would: seeded runs of write
 });
 
 test('a save torn anywhere in its write, base or delta, leaves the index of the save before it',
-    { timeout: 120_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
         const base = memoryDisk();
         /** @type {{ name: string, at: number, length: number } | null} */
         let last;
@@ -2203,7 +2203,7 @@ test(
         const disk = { remove: base.remove, async open(/** @type {string} */ name){
             const file = await base.open(name);
             return { ...file, read: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where)=>
-                (short && name === 'pack-0' ? file.read(view.subarray(0, view.length >> 1), where)
+                (short && name === 'pack-0' ? file.read(view.subarray(0, view.length >>> 1), where)
                     : file.read(view, where)) };
         } };
         const { reader, keeper, step } = await cacheOf({ disk, packBytes: 64 * KIB });
@@ -2268,14 +2268,19 @@ function versionOf(name, body){
     return body.every((byte, at)=>byte === expected[at]) ? version : null;
 }
 
-test('seeded runs crashed at random points, each change a flush had not reached kept or not, index'
-    + ' and pack flushes refused: the next run reads only bodies given under'
-        + ' each name, and every only'
-    + ' copy the last whole save held', { timeout: 600_000 }, async()=>{
+/**
+ * Seeded runs crashed at random points (`seeds`, one run each): each change a
+ * flush had not reached kept or not, index and pack flushes refused. The next
+ * run must read only bodies given under each name, and every only copy the
+ * last whole save held. Answers the crashes and the only copies checked.
+ *
+ * @param {number[]} seeds
+ */
+async function crashedRuns(seeds){
     const options = { packBytes: 48 * KIB, budget: 192 * KIB, goneAfterMs: 1e9 };
     let crashes = 0;
     let promisesKept = 0;
-    for (let seed = 1; seed <= 40; seed++)
+    for (const seed of seeds)
     {
         const next = random(seed * 7919);
         let disk = crashDisk();
@@ -2401,9 +2406,30 @@ test('seeded runs crashed at random points, each change a flush had not reached 
         cache.keeper.close();
         await settle();
     }
-    assert.ok(crashes > 30 && promisesKept > 20,
-        `${crashes} crashes, ${promisesKept} only copies checked`);
-});
+    return { crashes, promisesKept };
+}
+
+
+/**
+ * What ten seeds reach at least: about half of the 117 to 125 crashes and 180
+ * to 213 only copies checked measured, so a change that stopped them crashing
+ * or saving fails, and the scheduler's spread does not.
+ */
+const CRASHES_A_TEN = 50;
+const KEPT_A_TEN = 80;
+// Forty seeds, ten a test: one test of them all took 41 s on a slow machine.
+for (let first = 1; first <= 40; first += 10)
+{
+    test(`seeded runs ${first} to ${first + 9} crashed at random points, each change a flush had`
+        + ' not reached kept or not, index and pack flushes refused: the next run reads only bodies'
+        + ' given under each name, and every only copy the last whole save held',
+    { timeout: 40_000 }, async()=>{
+        const { crashes, promisesKept } = await crashedRuns(Array.from({ length: 10 },
+            (_, k)=>first + k));
+        assert.ok(crashes > CRASHES_A_TEN && promisesKept > KEPT_A_TEN,
+            `${crashes} crashes, ${promisesKept} only copies checked`);
+    });
+}
 
 test('a pack flush that fails may lose what the pack took since the flush before: a body there that'
     + ' can be made again goes, never read back as the bytes written after it', async()=>{

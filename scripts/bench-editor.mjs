@@ -27,7 +27,7 @@ const FRAME = 4 << 20;
 const REPEATS = 10;
 
 /** @param {number[]} values */
-const median = values=>[...values].sort((x, y)=>x - y)[values.length >> 1];
+const median = values=>[...values].sort((x, y)=>x - y)[values.length >>> 1];
 /** @param {number[]} values */
 const range = values=>[Math.min(...values), Math.max(...values)];
 

@@ -11,7 +11,14 @@
  * node's.
  */
 
-/** @typedef {{ said: string[], fail?: string, notMeasured?: string }} Verdict */
+/**
+ * `torn` (of `read`) is what a journal's case or control counted torn, so a
+ * mutant run tells a kill by torn records from a case that failed for another
+ * reason.
+ *
+ * @typedef {{ said: string[], fail?: string, notMeasured?: string, torn?: number,
+ *     read?: number }} Verdict
+ */
 
 /**
  * Set where the machine is known to move plain accesses (CI's ARM64 jobs):

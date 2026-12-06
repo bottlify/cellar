@@ -179,7 +179,7 @@ test(
     });
 
 test('a name written anew while read past 2^20 times still leaves room for a new name',
-    { timeout: 300_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
         const { keeper, reader, step } = await cacheOf({ budget: 32 * 1024 * KIB,
             segmentBytes: 4096 * KIB });
         reader.put('x', bodyOf(64, 0));
@@ -1376,3 +1376,66 @@ test('a record a reserve retires that no one is in by then, its reader gone or i
         assert.equal(index.state(old), GONE, `${meanwhile}: the old one let go of now`);
     }
 });
+
+// Every reserve, whoever placed it (here, a keeper of another thread through a
+// channel, a keeper on pages), is handed through the reader's view of the
+// memory: a body of a segment of its own and one of a shared segment.
+for (const size of [48 * KIB, 3 * KIB])
+{
+    test(`a reader whose thread sees the memory as it was before another grew it is handed the`
+        + ` whole room it reserved, never a view cut at the old end: ${size} bytes`, async()=>{
+        await reservedPastStale(size);
+    });
+}
+
+/**
+ * Reserves bodies of `size` through a reader whose thread sees the memory as
+ * it was, until one lies past where it saw the memory end.
+ *
+ * @param {number} size
+ */
+async function reservedPastStale(size){
+    const { keeper } = await cacheOf({ budget: 8 << 20, segmentBytes: 64 * KIB });
+    const memory = keeper.shared.memory;
+    // As V8 hands a thread a shared memory another grew: its old buffer, until
+    // the thread is interrupted or grows it itself (`grow(0)`).
+    let seen = memory.buffer;
+    const stale = new Proxy(memory, { get(target, key){
+        if (key === 'buffer')
+        {
+            return seen;
+        }
+        if (key === 'grow')
+        {
+            return (/** @type {number} */ pages)=>{
+                const was = target.grow(pages);
+                seen = target.buffer;
+                return was;
+            };
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    } });
+    const reader = createReader({ shared: { ...keeper.shared, memory: stale }, keeper: {
+        reserve: keeper.reserve, raise: name=>keeper.raise(name),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        drop: name=>{
+            keeper.drop(name);
+        } } });
+    const before = seen.byteLength;
+    // Bodies until one lies past where this reader's thread saw the memory end.
+    for (let n = 0; n < 2048; n++)
+    {
+        const view = reader.reserve(`grown/${n}`, size);
+        assert.ok(view !== null, `grown/${n} reserved`);
+        assert.equal(view.length, size, `grown/${n}: the whole room, at ${view.byteOffset}`);
+        assert.ok(reader.commit(`grown/${n}`));
+        if (view.byteOffset + view.length > before)
+        {
+            return;
+        }
+    }
+    assert.fail(`no body was placed past the ${before} bytes the reader saw`);
+}

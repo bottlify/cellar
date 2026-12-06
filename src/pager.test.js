@@ -245,6 +245,30 @@ test('through the remote keeper a page is a range of the memory both sides share
     }
 });
 
+test('through the remote keeper the pages may be a memory that grows: a page past its first'
+    + ' length is put out and read back', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk() });
+    const pages = new WebAssembly.Memory({ initial: 1, maximum: 4, shared: true });
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const served = serveKeeperChannel(memory, answerKeeper({ keeper, pages }));
+    const client = openKeeperClient(openClient(memory));
+    try
+    {
+        pages.grow(2);
+        new Uint8Array(pages.buffer).set(bodyOf(4 * KIB, 5), 128 * KIB);
+        assert.equal(await client.evictLater('page/far', 128 * KIB, 4 * KIB), true);
+        assert.equal(await client.restoreLater('page/far', 160 * KIB, 4 * KIB), true);
+        assert.deepEqual(new Uint8Array(pages.buffer, 160 * KIB, 4 * KIB),
+            Uint8Array.from(bodyOf(4 * KIB, 5)));
+        await assert.rejects(client.evictLater('page/2', 190 * KIB, 4 * KIB), /not in the pages/);
+    }
+    finally
+    {
+        served.close();
+        await served.ended;
+    }
+});
+
 test('a remote keeper given no pages refuses a page as a failure', async()=>{
     const { keeper } = await cacheOf({ disk: memoryDisk() });
     const memory = createChannel({ slots: 4, slotBytes: 512 });
@@ -280,7 +304,7 @@ const watchedDisk = ()=>{
             }
             const short = cut.views.length >= cut.from;
             cut.views.push(view);
-            return write(short ? view.subarray(0, view.length >> 1) : view, at);
+            return write(short ? view.subarray(0, view.length >>> 1) : view, at);
         };
         return file;
     };
@@ -292,7 +316,7 @@ test('pages past the packs open go out as far as a pack is open, the rest asked 
     const { keeper } = await cacheOf({ disk: memoryDisk(), packBytes: 1024 * KIB,
         budget: 16 * 1024 * KIB, segmentBytes: 1024 * KIB });
     const ram = ramOf(3 * 1024 * KIB);
-    ram.set(Uint8Array.from({ length: ram.length }, (_, i)=>i * 7 + (i >> 16)));
+    ram.set(Uint8Array.from({ length: ram.length }, (_, i)=>i * 7 + (i >>> 16)));
     const names = ['a', 'b', 'c'];
     const views = names.map((_, i)=>ram.subarray(i * 1024 * KIB, (i + 1) * 1024 * KIB));
     let out = 0;

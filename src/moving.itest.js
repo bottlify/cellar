@@ -26,7 +26,7 @@ import { F_ONLY_COPY } from './shared.js';
 const WAITS = 1200;
 
 test('a thread waiting on a body the keeper is moving to the disk reads it once the move is over',
-    { timeout: 300_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
         /** 1: the keeper is moving the body; 2: the reader asked to wait for it. */
         const phase = new Int32Array(new SharedArrayBuffer(4));
         let holding = false;

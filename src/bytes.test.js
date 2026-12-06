@@ -6,7 +6,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { bytesOf } from './bytes.js';
+import { alignDown, alignUp, bytesOf, zero } from './bytes.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { PAGE_BYTES, openPages, pageArena } from './pages.js';
+import { identity } from './identity.fixture.js';
 
 test('bytes over a buffer that cannot grow are copied as they are, nothing made for them', ()=>{
     const plain = new Uint8Array(8);
@@ -41,4 +44,143 @@ test('bytes are a view of one-byte elements or an array of integers from 0 to 25
         assert.throws(()=>bytesOf(/** @type {any} */ (bytes), 'test'),
             /test: bytes are a Uint8Array or an array of integers from 0 to 255/, String(bytes));
     }
+});
+
+test('zero: the bytes from `at`, `length` long, zeroed and no other, at every alignment', ()=>{
+    for (const shared of [true, false])
+    {
+        for (let at = 0; at < 24; at++)
+        {
+            for (const length of [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 200])
+            {
+                const bytes = new Uint8Array(shared ? new SharedArrayBuffer(512)
+                    : new ArrayBuffer(512)).fill(0xaa);
+                zero(bytes, at, length);
+                for (let k = 0; k < bytes.length; k++)
+                {
+                    const inside = k >= at && k < at + length;
+                    assert.equal(bytes[k], inside ? 0 : 0xaa, `${shared ? 'shared' : 'own'}, at`
+                        + ` ${at}, ${length} bytes: byte ${k}`);
+                }
+            }
+        }
+    }
+    // A view past the buffer's first byte: offsets are the view's.
+    const view = new Uint8Array(new SharedArrayBuffer(64), 5, 40).fill(1);
+    zero(view, 3, 30);
+    assert.deepEqual([view[2], view[3], view[32], view[33]], [1, 0, 0, 1]);
+    assert.throws(()=>zero(view, 30, 20), RangeError);
+    assert.throws(()=>zero(view, 0.5, 2), RangeError);
+    // A buffer: offsets are the buffer's.
+    const buffer = new SharedArrayBuffer(64);
+    new Uint8Array(buffer).fill(1);
+    zero(buffer, 9, 20);
+    assert.deepEqual([...new Uint8Array(buffer, 8, 22)], [1, ...new Array(20).fill(0), 1]);
+    assert.throws(()=>zero(buffer, 60, 5), RangeError);
+    // A buffer that grew is zeroed past where it ended.
+    const growing = new /** @type {any} */ (SharedArrayBuffer)(64, { maxByteLength: 256 });
+    zero(growing, 0, 64);
+    growing.grow(256);
+    new Uint8Array(growing).fill(1);
+    zero(growing, 100, 150);
+    assert.deepEqual([...new Uint8Array(growing, 99, 152)], [1, ...new Array(150).fill(0), 1]);
+});
+
+test('positions past 2 GiB: aligned as numbers, a range there zeroed and no other, a page taken'
+    + ' again there zeroed', ()=>{
+    // The arithmetic alone: a mask turned these negative.
+    for (const at of [2 ** 31 - 1, 2 ** 31, 2 ** 31 + 3, 2 ** 32 - 5, 2 ** 32 + 9, 2 ** 40 + 1])
+    {
+        assert.equal(alignUp(at, 8), Math.ceil(at / 8) * 8);
+        assert.equal(alignDown(at, 8), at - at % 8);
+        assert.ok(alignUp(at, 8) >= at && alignDown(at, 8) <= at, `${at}`);
+    }
+    const rss = process.memoryUsage().rss;
+    // A buffer past 2 GiB, its pages untouched but the few written here.
+    const buffer = new ArrayBuffer(2 ** 31 + 4096);
+    const near = new Uint8Array(buffer, 2 ** 31 - 8, 256).fill(0xaa);
+    zero(buffer, 2 ** 31 + 3, 100);
+    for (let k = 0; k < near.length; k++)
+    {
+        const inside = k >= 11 && k < 111;
+        assert.equal(near[k], inside ? 0 : 0xaa, `byte ${2 ** 31 - 8 + k}`);
+    }
+    // Pages of a memory past 2 GiB: a page given and taken again is zeroed where it lies.
+    const memory = new WebAssembly.Memory({ initial: 2 ** 15 + 4, maximum: 2 ** 15 + 4,
+        shared: true });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 2 ** 31 / PAGE_BYTES,
+        count: 2 });
+    const arena = pageArena(memory, pages);
+    const at = arena.take(PAGE_BYTES);
+    assert.equal(at, 2 ** 31);
+    new Uint8Array(memory.buffer, at, PAGE_BYTES).fill(0xaa);
+    arena.give(at, PAGE_BYTES);
+    assert.equal(arena.take(PAGE_BYTES), at);
+    assert.ok(new Uint8Array(memory.buffer, at, PAGE_BYTES).every(byte=>byte === 0),
+        'the page taken again is zeroed');
+    // Reserved, not touched: what the test made resident, said with the test.
+    const grew = (process.memoryUsage().rss - rss) / 2 ** 20;
+    assert.ok(grew < 64, `${grew.toFixed(1)} MiB resident for 4 GiB reserved`);
+});
+
+test('a zeroing makes nothing: a small one, of a buffer or a view, and a page taken again from'
+    + ' the pages', async()=>{
+    const buffer = new SharedArrayBuffer(1 << 16);
+    const view = new Uint8Array(buffer, 64, 4096);
+    let n = 0;
+    const empty = ()=>{
+        n++;
+        return undefined;
+    };
+    // A view of the whole buffer and one of its eights were made each call: about 140 bytes.
+    const small = await bytesPerCall(()=>{
+        zero(buffer, (n++ & 63) * 8 + 3, 40);
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(small < 16, `${small.toFixed(1)} bytes a zeroing of a buffer`);
+    const ofView = await bytesPerCall(()=>{
+        zero(view, n++ & 63, 40);
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(ofView < 16, `${ofView.toFixed(1)} bytes a zeroing of a view`);
+    // Ending in a buffer's last bytes, which are no whole eight: its views kept.
+    const odd = new SharedArrayBuffer(8 * 1000 + 5);
+    const last = await bytesPerCall(()=>{
+        zero(odd, odd.byteLength - 20 + (n++ & 3), 16);
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(last < 16, `${last.toFixed(1)} bytes a zeroing at a buffer's end`);
+    // The path a keeper on the pages takes a range by: a page given before,
+    // zeroed as it is taken again.
+    const memory = new WebAssembly.Memory({ initial: 4, maximum: 64, shared: true });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 32 });
+    const arena = pageArena(memory, pages);
+    arena.give(arena.take(PAGE_BYTES), PAGE_BYTES);
+    const taken = await bytesPerCall(()=>{
+        const at = arena.take(PAGE_BYTES);
+        if (at < 0)
+        {
+            throw new Error('no page');
+        }
+        arena.give(at, PAGE_BYTES);
+        return undefined;
+    }, { calls: 2000, empty });
+    const where = allocatedWhere();
+    // The same path without pageArena's zeroing: the run taken, placed and
+    // given back by hand. Its answer (the run and its array of pages given
+    // before) is what both make, 225 to 360 bytes by machine; the views the
+    // zeroing made were about 190 more.
+    const bare = await bytesPerCall(()=>{
+        const run = pages.takeRun(1);
+        if (run === null)
+        {
+            throw new Error('no page');
+        }
+        pages.placed(run.page, 1);
+        pages.give(run.page);
+        return undefined;
+    }, { calls: 2000, empty });
+    assert.ok(n > 0);
+    assert.ok(taken - bare < 16, `${taken.toFixed(1)} bytes a page taken and given back, `
+        + `${bare.toFixed(1)} without its zeroing: ${where}`);
 });

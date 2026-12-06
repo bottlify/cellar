@@ -43,7 +43,7 @@ async function collectionsOf(work){
     return collections;
 }
 
-test('writing a record and reading it back make no garbage', { timeout: 300_000 }, async()=>{
+test('writing a record and reading it back make no garbage', { timeout: 40_000 }, async()=>{
     // A view made for each record would be ~100 bytes on the heap a record:
     // tens of megabytes over the gate, a collection every few thousand.
     const journal = openJournal(createJournalMemory({ records: 1024, bytes: 1 << 16 }));

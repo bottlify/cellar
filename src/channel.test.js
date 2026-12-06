@@ -75,9 +75,9 @@ test('a slot wraps past its count many times and past 2^32 requests', async()=>{
     const server = openServer(memory);
     for (let n = 0; n < 40; n++)
     {
-        const answer = client.call([n & 255, n >> 8]);
+        const answer = client.call([n & 255, n >>> 8]);
         server.serve(request=>[request[0], request[1], 7], { timeoutMs: 0 });
-        assert.deepEqual([...await answer], [n & 255, n >> 8, 7]);
+        assert.deepEqual([...await answer], [n & 255, n >>> 8, 7]);
     }
 });
 
@@ -462,7 +462,7 @@ test('a request that grows while it is written is written as long as it was', as
 });
 
 test('a serving side\'s blocking waits learn their spin from requests that'
-    + ' come only once it sleeps', { timeout: 60_000 }, async()=>{
+    + ' come only once it sleeps', { timeout: 40_000 }, async()=>{
     const memory = createChannel({ slots: 2, slotBytes: 8 });
     const server = openServer(memory);
     // The asking thread asks only once the serving side counted itself asleep
@@ -493,7 +493,7 @@ test('a serving side\'s blocking waits learn their spin from requests that'
 });
 
 test('an asking side\'s blocking waits learn their spin from answers that'
-    + ' come only once it sleeps', { timeout: 60_000 }, async()=>{
+    + ' come only once it sleeps', { timeout: 40_000 }, async()=>{
     const memory = createChannel({ slots: 2, slotBytes: 8 });
     const client = openClient(memory);
     // The handler answers only once the asking side counted itself asleep

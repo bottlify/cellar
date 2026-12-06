@@ -259,13 +259,13 @@ test('a body of its own segment cut short on the disk is no body there: it stays
             return { ...file, write(view, where){
                 if (cut && name.startsWith('pack') && ++pieces === 1)
                 {
-                    return file.write(view.subarray(0, view.length >> 1), where);
+                    return file.write(view.subarray(0, view.length >>> 1), where);
                 }
                 return file.write(view, where);
             } };
         },
     };
-    const body = Uint8Array.from({ length: 2.5 * MIB }, (_, i)=>i * 17 + (i >> 12));
+    const body = Uint8Array.from({ length: 2.5 * MIB }, (_, i)=>i * 17 + (i >>> 12));
     const first = await cacheOf({ budget: 16 * MIB, segmentBytes: MIB, disk });
     cut = true;
     assert.equal(first.reader.put('big', body, ONLY), true);

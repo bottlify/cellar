@@ -18,5 +18,6 @@ const ms = Number(process.env.CELLAR_ORDERING_MS ?? RACE_MS);
 
 for (const [name, body] of Object.entries(orderingCases))
 {
-    test(name, { timeout: 60_000 }, async t=>judge(t, await body(ms)));
+    // A case races once, the control twice: its own bound, not a fixed minute.
+    test(name, { timeout: 2 * ms + 30_000 }, async t=>judge(t, await body(ms)));
 }

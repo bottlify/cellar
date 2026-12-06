@@ -563,7 +563,7 @@ test('a record growing while its writer waits for room is written as long as it 
 });
 
 test('a writer\'s waits for room learn their spin: a reader that frees room only once the writer'
-    + ' sleeps makes it look an eighth less at each wait', { timeout: 60_000 }, async()=>{
+    + ' sleeps makes it look an eighth less at each wait', { timeout: 40_000 }, async()=>{
     // Four records of 12 bytes fill a ring of 64; the reader takes one only
     // once the writer counted itself asleep for room (the control block's
     // second word) and the wait before it said it ended.
@@ -669,7 +669,7 @@ test('the close gate: a reader looping as docs/ring.md says reads every record w
 });
 
 test('the close gate across threads: every trial\'s reader reads every record'
-    + ' written before the close', { timeout: 120_000 }, async t=>{
+    + ' written before the close', { timeout: 40_000 }, async t=>{
     // The reader in a worker loops over the rings in turn as docs/ring.md says;
     // this thread writes each ring's records, the last after a pause in which
     // the reader drained and went to wait, then closes it.
@@ -730,7 +730,7 @@ test('the close gate across threads: every trial\'s reader reads every record'
 });
 
 test('a reader skipping the tail a wrap left frees that room, and a writer asleep for it is woken',
-    { timeout: 60_000 }, async t=>{
+    { timeout: 40_000 }, async t=>{
         const memory = createRingMemory(64);
         const ring = openRing(memory);
         const r24 = new Uint8Array(24);

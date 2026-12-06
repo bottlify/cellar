@@ -281,6 +281,49 @@ const spacesAroundAssignment = context=>{
     };
 };
 
+/**
+ * Byte positions and lengths are numbers, not 32-bit words: a memory, an arena,
+ * pages or frames can pass 2 GiB, where a signed shift or an alignment mask turns
+ * a position negative (`(2**31 + 10) & ~7` is -2147483640). Refused: the signed
+ * `>>` anywhere (`>>>` for the bits of a word or a count meant to wrap, `/` for a
+ * position), and `& ~M` where M is an alignment mask - a literal one below a power
+ * of two from 3 up, or `(x - 1)` (`alignUp` and `alignDown` from `src/bytes.js`).
+ * Not caught, so said here: `| 0` and `<<` on a position; a count meant to wrap
+ * at 2^32 (a ring's, a journal's, a stamp) uses them on purpose, and a rule cannot
+ * tell one from the other by its shape.
+ */
+const noBitAlign = context=>{
+    /** @param {any} node */
+    const literal = node=>(node.type === 'Literal' && typeof node.value === 'number' ? node.value
+        : undefined);
+    /** @param {any} mask */
+    const alignMask = mask=>{
+        const value = literal(mask);
+        if (value !== undefined)
+        {
+            return value >= 3 && Number.isInteger(Math.log2(value + 1));
+        }
+        return mask.type === 'BinaryExpression' && mask.operator === '-'
+            && literal(mask.right) === 1;
+    };
+    return {
+        BinaryExpression: node=>{
+            if (node.operator === '>>')
+            {
+                context.report({ node, message: 'A signed shift turns a position past 2 GiB'
+                    + ' negative: `>>>` for a word\'s bits or a wrapping count, `/` for a'
+                    + ' position' });
+            }
+            if (node.operator === '&' && node.right.type === 'UnaryExpression'
+                && node.right.operator === '~' && alignMask(node.right.argument))
+            {
+                context.report({ node, message: 'An alignment mask wraps a position at 2 GiB:'
+                    + ' alignUp or alignDown from src/bytes.js' });
+            }
+        },
+    };
+};
+
 export const houseStyle = {
     meta: { name: 'bottlify-style', version: '1.0.0' },
     rules: {
@@ -290,5 +333,6 @@ export const houseStyle = {
         'arrow-spaces': { create: arrowSpaces, meta: { fixable: 'code' } },
         'non-ascii': { create: nonAscii },
         'spaces-around-assignment': { create: spacesAroundAssignment },
+        'no-bit-align': { create: noBitAlign },
     },
 };

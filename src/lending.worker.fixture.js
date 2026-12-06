@@ -1,0 +1,145 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The threads of the lending differential (`lending.itest.js`): a lender that
+ * writes ranges, lends them, and writes over ranges at random times after a
+ * claim, telling the borrower each lend and the checksum of its bytes as lent;
+ * and a borrower that reads them at random times and in random order, and
+ * checks every byte it is handed.
+ */
+
+import { parentPort, workerData } from 'node:worker_threads';
+import { openBorrower, openLender } from './lending.js';
+import { openIdentities } from './identity.js';
+import { openRing } from './ring.js';
+
+/** @param {number} seed */
+const random = seed=>{
+    let state = seed >>> 0 || 1;
+    return ()=>{
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        return (state >>> 0) / 0x100000000;
+    };
+};
+
+/** @param {Uint8Array} bytes @param {number} at @param {number} length @param {number} sum */
+const checksum = (bytes, at, length, sum)=>{
+    for (let k = 0; k < length; k++)
+    {
+        sum = Math.imul(sum ^ bytes[at + k], 0x01000193);
+    }
+    return sum >>> 0;
+};
+
+/**
+ * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
+ *     count: number, from: number, span: number, ids: any }} data
+ */
+function lender({ lending, ring, seed, count, from, span, ids }){
+    const next = random(seed);
+    const lend = openLender(lending, {}, { identity: openIdentities(ids).join() });
+    const out = openRing(ring);
+    let lent = 0;
+    let refused = 0;
+    const record = new Uint32Array(4);
+    const bytes = ()=>new Uint8Array(lending.memory.buffer);
+    for (let n = 0; n < count; n++)
+    {
+        const length = 1 + Math.floor(next() * 3000);
+        const address = from + Math.floor(next() * (span - length));
+        // Its bytes, written after a claim as every write here is.
+        lend.claim(address, length);
+        const all = bytes();
+        for (let k = 0; k < length; k++)
+        {
+            all[address + k] = (n * 31 + k) & 255;
+        }
+        const slot = lend.lend(address, length);
+        if (slot < 0)
+        {
+            refused++;
+            continue;
+        }
+        lent++;
+        record[0] = slot;
+        record[1] = address;
+        record[2] = length;
+        record[3] = checksum(all, address, length, 0x811c9dc5);
+        out.writeWaiting(new Uint8Array(record.buffer), 60_000);
+        // At random times a range written over, after its claim.
+        if (next() < 0.5)
+        {
+            const over = 1 + Math.floor(next() * 4000);
+            const at = from + Math.floor(next() * (span - over));
+            lend.claim(at, over);
+            bytes().fill(0xee, at, at + over);
+        }
+    }
+    out.close();
+    return { lent, refused, figures: lend.figures() };
+}
+
+/**
+ * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
+ *     ids: any }} data
+ */
+function borrower({ lending, ring, seed, ids }){
+    const next = random(seed ^ 0x5bd1e995);
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const into = openRing(ring);
+    /** Lends told and not read yet: slot, checksum. @type {[number, number][]} */
+    const held = [];
+    const pause = new SharedArrayBuffer(4);
+    let read = 0;
+    let wrong = 0;
+    let sum = 0;
+    /** @param {Uint8Array} bytes @param {number} offset @param {number} length */
+    const use = (bytes, offset, length)=>{
+        sum = checksum(bytes, offset, length, sum);
+        // A read that takes a while, now and then.
+        if (next() < 0.05)
+        {
+            Atomics.wait(new Int32Array(pause), 0, 0, 0.2);
+        }
+    };
+    const readOne = ()=>{
+        const at = Math.floor(next() * held.length);
+        const [slot, expected] = held[at];
+        held.splice(at, 1);
+        sum = 0x811c9dc5;
+        if (!borrow.borrow(slot, use))
+        {
+            throw new Error(`slot ${slot} was not lent`);
+        }
+        read++;
+        wrong += sum === expected ? 0 : 1;
+    };
+    let closed = false;
+    while (!closed || held.length > 0)
+    {
+        // Closed looked at before the drain (ring.md, the reader): the last
+        // records and the close may land between a drain and a later look.
+        const wasClosed = into.closed();
+        const got = into.drain((/** @type {Uint8Array} */ record)=>{
+            const view = new DataView(record.buffer, record.byteOffset, 16);
+            held.push([view.getUint32(0, true), view.getUint32(12, true)]);
+        }, 64);
+        closed = got === 0 && wasClosed;
+        // Read some of what is held, in random order, at random times.
+        for (let more = held.length > 0; more; more = held.length > 0
+            && (closed || held.length > 8 || next() < 0.3))
+        {
+            readOne();
+        }
+    }
+    return { read, wrong, figures: borrow.figures() };
+}
+
+const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower });
+parentPort?.postMessage(roles[workerData.role](workerData));

@@ -213,7 +213,7 @@ else
     const spread = list=>{
         const sorted = [...list].sort((a, b)=>a - b);
         const f = (/** @type {number} */ v)=>v.toFixed(2);
-        return `${f(sorted[sorted.length >> 1])} (${f(sorted[0])}-${f(sorted.at(-1) ?? 0)})`;
+        return `${f(sorted[sorted.length >>> 1])} (${f(sorted[0])}-${f(sorted.at(-1) ?? 0)})`;
     };
     console.log(`node ${process.version}, ${runs} runs an arm alternated, median (lowest-highest): `
         + 'wall us a batch (one batch after another, both threads busy),'

@@ -37,15 +37,16 @@
  *     EVICT    a: the page's offset in the pages both sides share, b: its length, c: flags
  *              (`reserveFlags`: 0, or the disk for this run)
  *     RESTORE  a: the offset where the body is read to, b: its length
+ *     COOL     the body cold now (`Keeper.coolNow`)
  *
  * An answer: five words, the first its status, or a failure.
  *
  *     OK    RESERVE: id, segment, offset (the memory's), mark; RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE: bodies, bytes (low, high words), waiting; ROOM: -;
- *           EVICT, RESTORE: -
+ *           EVICT, RESTORE, COOL: -
  *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
- *           ROOM none made, EVICT not out, RESTORE no body
+ *           ROOM none made, EVICT not out, RESTORE no body, COOL refused
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -55,6 +56,7 @@
 
 import { ACCOUNT_UNIT } from './account.js';
 import { SPIN_MS, mayWait } from './bell.js';
+import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
 import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags }
@@ -70,6 +72,7 @@ export const RELEASE = 5;
 export const ROOM = 6;
 export const EVICT = 7;
 export const RESTORE = 8;
+export const COOL = 9;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -98,7 +101,7 @@ const lyingOf = view=>{
     if (lying === undefined)
     {
         lying = view.byteOffset % 4 !== 0 ? null : {
-            words: new Int32Array(view.buffer, view.byteOffset, view.byteLength >> 2),
+            words: new Int32Array(view.buffer, view.byteOffset, Math.floor(view.byteLength / 4)),
             bytes: new Uint8Array(view.buffer, view.byteOffset, view.byteLength) };
         lyings.set(view, lying);
     }
@@ -112,17 +115,18 @@ const lyingOf = view=>{
  *
  * @typedef {Object} KeeperServed
  * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
- *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore'>>} keeper  `evict` and
- *     `restore` where `pages` are shared
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow'>>} keeper
+ *     `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be cooled
+ *     from the other side
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
  *     release: (prefix: string, held: number) => { bodies: number, bytes: number,
  *     waiting: number } | null }}
  *     [owners]
- * @property {Uint8Array} [pages]  the memory both sides share whose pages are put out
- *     and read back (`evict`, `restore`), a request naming a range of it; none: such a
- *     request is a failure
+ * @property {Uint8Array | WebAssembly.Memory} [pages]  the memory both sides share whose
+ *     pages are put out and read back (`evict`, `restore`), a request naming a range of it:
+ *     a view, or a memory, read as long as it is now; none: such a request is a failure
  */
 
 /**
@@ -156,6 +160,22 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
     };
     /** Where the keeper answers a reserve. */
     const place = new Int32Array(PLACE_WORDS);
+    /**
+     * The pages as long as they are now, as far as `end` where they reach it:
+     * a memory that grew is viewed again, its length asked anew where this
+     * thread still sees it as it was before another grew it (`reaches`).
+     *
+     * @param {number} end
+     */
+    let pagesNow = pages instanceof Uint8Array ? pages : null;
+    const pagesView = (/** @type {number} */ end)=>{
+        if (pages instanceof WebAssembly.Memory && (pagesNow?.buffer !== pages.buffer
+            || end > pagesNow.length) && reaches(pages, end))
+        {
+            pagesNow = new Uint8Array(pages.buffer);
+        }
+        return pagesNow;
+    };
     return (request, length, answer, answerRoom)=>{
         out = answer;
         room = answerRoom;
@@ -169,7 +189,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > RESTORE)
+        if (op < RESERVE || op > COOL)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -195,6 +215,14 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
                 keeper.drop(name);
                 return say(OK);
             }
+            if (op === COOL)
+            {
+                if (!keeper.coolNow)
+                {
+                    return sayText(FAILED, 'remote keeper: no body is cooled from here');
+                }
+                return say(keeper.coolNow(name) ? OK : NONE);
+            }
             if (op === ROOM)
             {
                 return say(keeper.makeRoom((a >>> 0) * ACCOUNT_UNIT) ? OK : NONE);
@@ -203,16 +231,17 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 const at = a >>> 0;
                 const bytes = b >>> 0;
-                if (!pages || !keeper.evict || !keeper.restore)
+                const shared = pagesView(at + bytes);
+                if (!shared || !keeper.evict || !keeper.restore)
                 {
                     return sayText(FAILED, 'remote keeper: no pages are shared here');
                 }
-                if (bytes === 0 || at + bytes > pages.length)
+                if (bytes === 0 || at + bytes > shared.length)
                 {
                     return sayText(MALFORMED,
                         `remote keeper: ${bytes} bytes at ${at} are not in the pages shared`);
                 }
-                const view = pages.subarray(at, at + bytes);
+                const view = shared.subarray(at, at + bytes);
                 return say((op === EVICT ? keeper.evict(name, view, c) : keeper.restore(name, view))
                     ? OK : NONE);
             }
@@ -506,6 +535,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             drop: name=>{
                 carrier.ask(write(DROP, name, 0, 0, 0), { read: answered });
             },
+            raiseAsync: name=>carrier.call(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            coolNow: name=>carrier.ask(write(COOL, name, 0, 0, 0), { read: readYes }),
         },
 
         /**

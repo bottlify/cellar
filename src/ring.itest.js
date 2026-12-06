@@ -34,7 +34,7 @@ const built = (ring, record, n)=>{
     return true;
 };
 
-test('records come out whole and in order past 4 GiB through the ring', { timeout: 600_000 }, ()=>{
+test('records come out whole and in order past 4 GiB through the ring', { timeout: 40_000 }, ()=>{
     const ring = openRing(createRingMemory(1 << 20));
     // Not a divisor of the ring: records fall at every offset of it and wrap there.
     const length = 48_000 - 4;
@@ -137,7 +137,7 @@ async function collectionsWriting(write){
 }
 
 test('a writer makes no garbage, copying records in or building them in the ring',
-    { timeout: 300_000 },
+    { timeout: 40_000 },
     async()=>{
         // A view made for each record would be ~100 bytes on the heap a record:
         // tens of megabytes over the gate, a collection every few thousand.

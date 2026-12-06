@@ -33,7 +33,7 @@ import { createReader } from './reader.js';
 import { hashName } from './shared.js';
 
 const { channel, shared, seed, operations, least, unique, pool, thread, threads,
-    owned } = workerData;
+    owned, onceShare = 0 } = workerData;
 const reader = createReader({ shared, keeper: openKeeperClient(openClient(channel)).keeper });
 
 let state = seed >>> 0 || 1;
@@ -126,6 +126,15 @@ const write = (name, version, length)=>{
     {
         return false;
     }
+    // A view shorter than asked is a failure with its numbers, never a throw
+    // that names none (a reader once cut one at the memory's old end).
+    if (into.byteLength !== length)
+    {
+        failures.push(`${name}: ${length} bytes reserved, a view of ${into.byteLength} at`
+            + ` ${into.byteOffset} of a buffer of ${into.buffer.byteLength}`);
+        reader.abandon(name);
+        return false;
+    }
     const [a, b] = hashName(name);
     const view = new DataView(into.buffer, into.byteOffset, into.byteLength);
     view.setInt32(0, a, true);
@@ -153,8 +162,11 @@ for (let op = 0; op < operations || !enough(); op++)
         // Between turns the keeper's messages arrive: segments made and let go.
         await new Promise(resolve=>setImmediate(resolve));
     }
-    const roll = next() % 100;
-    if ((next() & 1) === 0)
+    // `onceShare` in a hundred turns put a name once or read and drop one: a
+    // gate of the names packed reaches its count in fewer turns.
+    const forced = onceShare > 0 && next() % 100 < onceShare;
+    const roll = forced ? 92 + next() % 8 : next() % 100;
+    if (!forced && (next() & 1) === 0)
     {
         const writer = roll < 40 ? thread : next() % threads;
         const name = `o${writer}-${next() % owned}`;

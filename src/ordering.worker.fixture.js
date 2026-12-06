@@ -14,6 +14,9 @@
  */
 
 import { openJournal } from './journal.js';
+import { openIdentities } from './identity.js';
+import { openBorrower, openLender } from './lending.js';
+import { openRing } from './ring.js';
 
 /** Words a record or block holds; each one says the write it is of. */
 const WORDS = 16;
@@ -21,7 +24,7 @@ const WORDS = 16;
 const SEQ = 0;
 const DATA = 128;
 
-/** @type {Record<string, (memory: any, stopped: () => boolean) => Record<string, number>>} */
+/** @type {Record<string, (memory: any, stopped: () => boolean, id?: number) => Record<string, number>>} */
 const roles = {
     journalWriter(memory, stopped){
         const journal = openJournal(memory);
@@ -82,6 +85,120 @@ const roles = {
         }
         return { read, torn };
     },
+    // Many writers: every word of a record says its writer and its count.
+    slotsWriter({ journal: memory, ids, words }, stopped, id = 0){
+        const journal = /** @type {import('./journal.js').SlotJournal} */ (openJournal(memory,
+            { identity: openIdentities(ids).join() }));
+        let written = 0;
+        while (!stopped())
+        {
+            for (let k = 0; k < 4096; k++)
+            {
+                const tag = (id << 24) | (written & 0xffffff);
+                const view = journal.draft(words * 4);
+                for (let i = 0; i < words; i++)
+                {
+                    view.setUint32(i * 4, tag, true);
+                }
+                journal.commit();
+                written++;
+            }
+        }
+        return { written };
+    },
+    slotsReader({ journal: memory, words }, stopped){
+        const journal = openJournal(memory);
+        let read = 0;
+        let torn = 0;
+        const take = (/** @type {DataView} */ view, /** @type {number} */ length)=>{
+            const tag = view.getUint32(0, true);
+            let mixed = length !== words * 4;
+            for (let i = 1; i < words && !mixed; i++)
+            {
+                mixed = view.getUint32(i * 4, true) !== tag;
+            }
+            return mixed;
+        };
+        let missed = 0;
+        while (!stopped())
+        {
+            // The slots the writers lap next, read again and again: the claims
+            // after `oldest` take its slot and the one after it, so a copy of
+            // them races the next writers' bytes. The newest, once a round,
+            // keeps a record just stamped in the race as well.
+            for (let k = 0; k < 9; k++)
+            {
+                const sequence = k < 8 ? journal.oldest() + (k & 1) : journal.written() - 1;
+                const mixed = journal.read(sequence >>> 0, take);
+                if (mixed === undefined)
+                {
+                    missed++;
+                    continue;
+                }
+                read++;
+                torn += mixed ? 1 : 0;
+            }
+        }
+        return { read, torn, missed };
+    },
+    // A lending: each lend's words say its count; the lender claims it at once
+    // (stashing it where the borrower has not begun) and writes the next over it.
+    lendingWriter({ lending, ring, from, ids }, stopped){
+        const lender = openLender(lending, {}, { identity: openIdentities(ids).join() });
+        const out = openRing(ring);
+        const words = ()=>new Int32Array(lending.memory.buffer, from, WORDS);
+        const note = new Int32Array(2);
+        let written = 0;
+        while (!stopped())
+        {
+            for (let k = 0; k < 256; k++)
+            {
+                lender.claim(from, WORDS * 4);
+                words().fill(written);
+                const slot = lender.lend(from, WORDS * 4);
+                if (slot < 0)
+                {
+                    continue;
+                }
+                note[0] = slot;
+                note[1] = written++;
+                if (!out.writeWaiting(new Uint8Array(note.buffer), 10_000))
+                {
+                    throw new Error('ordering: the borrower read no note in 10 s');
+                }
+            }
+        }
+        out.close();
+        return { written };
+    },
+    lendingReader({ lending, ring, ids }, stopped){
+        const borrower = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+        const into = openRing(ring);
+        let read = 0;
+        let torn = 0;
+        let tag = 0;
+        /** @param {Uint8Array} bytes @param {number} offset @param {number} length */
+        const use = (bytes, offset, length)=>{
+            const words = new Int32Array(bytes.buffer, offset, length / 4);
+            let mixed = false;
+            for (let i = 0; i < words.length; i++)
+            {
+                mixed ||= words[i] !== tag;
+            }
+            torn += mixed ? 1 : 0;
+        };
+        const take = (/** @type {Uint8Array} */ record)=>{
+            const note = new Int32Array(record.buffer, record.byteOffset, 2);
+            tag = note[1];
+            read += borrower.borrow(note[0], use) ? 1 : 0;
+        };
+        while (!stopped() || !into.closed())
+        {
+            into.drain(take, 64);
+        }
+        into.drain(take);
+        return { read, torn };
+    },
     plainWriter(memory, stopped){
         const w = new Int32Array(memory);
         let k = 0;
@@ -120,6 +237,73 @@ const roles = {
             }
         }
         return { read, torn };
+    },
+    // Many writers' slots with no bracket at all: the journal's claim, mark,
+    // bytes and stamp, the same slots, copy length and lapping reads. The
+    // matched control of the journal of many writers' mutants.
+    bareSlotsWriter({ memory, words }, stopped){
+        const w = new Int32Array(memory);
+        const stride = 2 + words;
+        let written = 0;
+        while (!stopped())
+        {
+            for (let round = 0; round < 4096; round++)
+            {
+                const index = Atomics.add(w, SEQ, 1);
+                const slot = DATA + (index & 7) * stride;
+                const stamp = Atomics.load(w, slot);
+                if ((stamp & 3) !== 0 || Atomics.compareExchange(w, slot, stamp, (index << 2) | 1)
+                    !== stamp)
+                {
+                    continue;
+                }
+                for (let i = 0; i < words; i++)
+                {
+                    w[slot + 2 + i] = index;
+                }
+                Atomics.store(w, slot, index << 2);
+                written++;
+            }
+        }
+        return { written };
+    },
+    bareSlotsReader({ memory, words }, stopped){
+        const w = new Int32Array(memory);
+        const stride = 2 + words;
+        const copy = new Int32Array(words);
+        let read = 0;
+        let torn = 0;
+        let missed = 0;
+        while (!stopped())
+        {
+            for (let k = 0; k < 4096; k++)
+            {
+                const index = (Atomics.load(w, SEQ) - 8 + (k & 1)) | 0;
+                const slot = DATA + (index & 7) * stride;
+                if (index < 0 || Atomics.load(w, slot) !== index << 2)
+                {
+                    missed++;
+                    continue;
+                }
+                for (let i = 0; i < words; i++)
+                {
+                    copy[i] = w[slot + 2 + i];
+                }
+                if (Atomics.load(w, slot) !== index << 2)
+                {
+                    missed++;
+                    continue;
+                }
+                read++;
+                let mixed = false;
+                for (let i = 0; i < words; i++)
+                {
+                    mixed ||= copy[i] !== index;
+                }
+                torn += mixed ? 1 : 0;
+            }
+        }
+        return { read, torn, missed };
     },
     bareWriter(memory, stopped){
         const w = new Int32Array(memory);
@@ -174,10 +358,10 @@ const roles = {
     },
 };
 
-/** @param {{ role: string, memory: unknown, control: SharedArrayBuffer }} data */
-const run = ({ role, memory, control })=>{
+/** @param {{ role: string, memory: unknown, control: SharedArrayBuffer, id?: number }} data */
+const run = ({ role, memory, control, id })=>{
     const stop = new Int32Array(control);
-    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0);
+    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0, id);
 };
 
 if (typeof process === 'object' && process.versions?.node)

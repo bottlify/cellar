@@ -69,7 +69,7 @@ const WORKER = `
     });`;
 
 test('threads racing to claim and release slots never share a row, and a stale handle is refused',
-    { timeout: 120_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
         const WORKERS = 4;
         const memory = createTableMemory({ rows: 16, columns: ['stamp'], slots: true });
         const answers = await Promise.all(Array.from({ length: WORKERS }, (_,

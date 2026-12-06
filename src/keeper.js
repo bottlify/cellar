@@ -51,6 +51,7 @@
 import { createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
+import { bufferReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import {
     COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
@@ -292,14 +293,34 @@ export async function openKeeper(options){
     /** The memory everything the keeper holds lies in. */
     const arena = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
+    const holds = arena.holds ?? 0;
+    if (!(holds === 0 || (Number.isInteger(holds) && holds >= UNIT && holds <= 2 ** 30
+        && (holds & (holds - 1)) === 0)))
+    {
+        throw new RangeError(`cache: an arena that holds ranges in units of ${holds} bytes`);
+    }
     /**
-     * What the segments are taken from: the keeper takes no room of its own,
-     * it cools for it. One of its own lies in its memory.
+     * The unit the keeper counts each range in: the arena's (`Arena.holds`), so that
+     * what it counts is what the memory holds for it - a page of a machine's memory
+     * for a 4 KiB range - and a page of its own where the arena holds as written.
      */
-    const account = openAccount(options.account ?? createAccountMemory({ limit: Infinity,
-        kinds: { [kind]: budget, [controlKind]: Infinity }, memory: arena }));
+    const holdUnit = Math.max(UNIT, holds);
+    /** What a range of `bytes` holds of the memory from its take. @param {number} bytes */
+    const heldOf = bytes=>Math.ceil(bytes / holdUnit) * holdUnit;
     /** Bytes of the memory the keeper's own ranges take: charged as its control kind. */
     let controlTaken = 0;
+    /**
+     * What the segments are taken from: the keeper takes no room of its own,
+     * it cools for it. One of its own lies in its memory, its range counted as the
+     * keeper's others are.
+     */
+    const account = openAccount(options.account ?? createAccountMemory({ limit: Infinity,
+        kinds: { [kind]: budget, [controlKind]: Infinity }, memory: { ...arena,
+            take(bytes, align){
+                const at = arena.take(bytes, align);
+                controlTaken += at < 0 ? 0 : heldOf(bytes);
+                return at;
+            } } }));
     /**
      * The keeper's views made again after a range is taken, once there are
      * views: a memory of one thread's detaches them as it grows.
@@ -318,15 +339,15 @@ export async function openKeeper(options){
         {
             return -1;
         }
-        new Uint8Array(arena.memory.buffer, at, bytes).fill(0);
-        controlTaken += Math.ceil(bytes / RANGE_UNIT) * RANGE_UNIT;
+        zero(bufferReaching(arena.memory, at + bytes), at, bytes);
+        controlTaken += heldOf(bytes);
         afterTake();
         return at;
     };
     /** @param {number} at @param {number} bytes */
     const giveRange = (at, bytes)=>{
         arena.give(at, bytes);
-        controlTaken -= Math.ceil(bytes / RANGE_UNIT) * RANGE_UNIT;
+        controlTaken -= heldOf(bytes);
     };
     const root = takeRange(ROOT_BYTES);
     const firstTable = takeRange(FIRST_TABLE * 4);
@@ -478,7 +499,7 @@ export async function openKeeper(options){
         diskFailures: 0, lostOnDisk: 0, abandoned: 0, skippedEntries: 0,
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
-        pagesOut: 0, pagesOutBytes: 0, pagesIn: 0,
+        pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0,
@@ -938,6 +959,15 @@ export async function openKeeper(options){
     const ownMost = Math.min(Math.floor(budget / UNIT) * UNIT, 2 ** 31 - UNIT);
     /** @param {number} length */
     const pageOf = length=>Math.ceil(length / UNIT) * UNIT;
+    /** The budget an own segment for a body of `length` takes. @param {number} length */
+    const ownNeed = length=>heldOf(pageOf(length));
+    /**
+     * The budget a body of `length` takes in a fresh shared segment: the page its
+     * grains reach, or the whole segment where the arena holds a range from its take.
+     *
+     * @param {number} length
+     */
+    const freshNeed = length=>(holds > 0 ? heldOf(segmentBytes) : pageOf(grainsOf(length)));
     /** Whether a body of `length` has a segment of its own: past a quarter of a segment. @param {number} length */
     const ownsSegment = length=>length > large;
     /** The bytes a body of `length` takes in memory: its grains, or its own segment. @param {number} length */
@@ -949,7 +979,8 @@ export async function openKeeper(options){
      * @param {number} length
      */
     const fits = length=>length > 0
-        && (ownsSegment(length) ? pageOf(length) <= ownMost : pageOf(grainsOf(length)) <= budget);
+        && (ownsSegment(length) ? pageOf(length) <= ownMost && ownNeed(length) <= budget
+            : freshNeed(length) <= budget);
 
     /** @param {number} at */
     const segmentAt = at=>/** @type {NonNullable<typeof segments[0]>} */ (segments[at]);
@@ -1040,9 +1071,9 @@ export async function openKeeper(options){
      * @param {number} offset @param {number} length
      */
     const memoryAt = (offset, length)=>{
-        if (memoryBytes.buffer !== arena.memory.buffer)
+        if (memoryBytes.buffer !== arena.memory.buffer || offset + length > memoryBytes.length)
         {
-            memoryBytes = new Uint8Array(arena.memory.buffer);
+            memoryBytes = new Uint8Array(bufferReaching(arena.memory, offset + length));
         }
         return memoryBytes.subarray(offset, offset + length);
     };
@@ -1110,12 +1141,22 @@ export async function openKeeper(options){
      * @param {number[]} list  `liveSegments` or `heldSegments`
      */
     const newShared = list=>{
-        const base = takeSegment(segmentBytes);
-        if (base < 0)
+        // An arena that holds a range from its take (`Arena.holds`): the budget
+        // counts the segment whole then, as an own segment's pages are.
+        const whole = holds > 0 ? heldOf(segmentBytes) : 0;
+        if (whole > 0 && !take(whole))
         {
             return -1;
         }
+        const base = takeSegment(segmentBytes);
+        if (base < 0)
+        {
+            heldBytes -= whole;
+            account.give(whole, kind);
+            return -1;
+        }
         const at = addSegment(base, segmentBytes, createBuddy(segmentBytes));
+        segmentAt(at).reach = whole;
         list.push(at);
         return at;
     };
@@ -1131,6 +1172,11 @@ export async function openKeeper(options){
      */
     const grow = (at, bytes)=>{
         const one = segmentAt(at);
+        // Counted that far already (a segment whole from its take).
+        if (bytes <= one.reach)
+        {
+            return true;
+        }
         if (!take(bytes - one.reach))
         {
             return false;
@@ -1223,9 +1269,9 @@ export async function openKeeper(options){
             }
             return at * segmentBytes + offset;
         }
-        // One segment more, only where the budget holds the pages the body
-        // reaches in it: taken for a body refused, it would hold none.
-        if (!account.fits(pageOf(grainsOf(length)), kind))
+        // One segment more, only where the budget holds what the body takes in
+        // it: taken for a body refused, it would hold none.
+        if (!account.fits(freshNeed(length), kind))
         {
             return -1;
         }
@@ -1257,23 +1303,24 @@ export async function openKeeper(options){
      */
     const placeOwn = length=>{
         const bytes = pageOf(length);
-        if (!account.fits(bytes, kind))
+        const need = ownNeed(length);
+        if (!account.fits(need, kind))
         {
             letGoEmpty(0);
         }
-        if (!take(bytes))
+        if (!take(need))
         {
             return -1;
         }
         const base = takeSegment(bytes);
         if (base < 0)
         {
-            heldBytes -= bytes;
-            account.give(bytes, kind);
+            heldBytes -= need;
+            account.give(need, kind);
             return -1;
         }
         const at = addSegment(base, bytes, null);
-        segmentAt(at).reach = bytes;
+        segmentAt(at).reach = need;
         segmentAt(at).length = length;
         return at * segmentBytes;
     };
@@ -1640,7 +1687,7 @@ export async function openKeeper(options){
         prepareRoom();
         // The budget a body takes where it grows a segment: its pages, or a
         // fresh segment's page its grains reach.
-        const need = ownSegment ? pageOf(length) : pageOf(grainsOf(length));
+        const need = ownSegment ? ownNeed(length) : freshNeed(length);
         // Whether what can leave gives back budget enough: asked once, where
         // it matters - a state of the call, not a closure that would make a
         // context at every reserve.
@@ -1790,12 +1837,13 @@ export async function openKeeper(options){
                     return -1;
                 }
                 arena.give(one.base, one.size);
-                heldBytes -= one.size - pages;
-                account.give(one.size - pages, kind);
-                counts.letGoBytes += one.size - pages;
+                const fewer = one.reach - heldOf(pages);
+                heldBytes -= fewer;
+                account.give(fewer, kind);
+                counts.letGoBytes += fewer;
                 one.base = base;
                 one.size = pages;
-                one.reach = pages;
+                one.reach = heldOf(pages);
             }
             // The segment the new body's from now on: not let go of with the old one.
             set(id, R_SEGMENT, -1);
@@ -3597,6 +3645,44 @@ export async function openKeeper(options){
         },
 
         /**
+         * The owner's word that `name`'s body will not be needed soon: it goes
+         * cold now, not after `coldAfterMs` - to the disk, an only copy written
+         * first, or away where it can be made again and the disk policy says so.
+         * True where it is cold (or gone) now, a body cold already too. False,
+         * and counted (`coolNowRefused`), where it is read or written now, kept
+         * (`Reader.keep`), held memory, or an only copy the disk cannot take; and,
+         * not counted, where the name has no body.
+         *
+         * @param {string} name
+         */
+        coolNow(name){
+            checkName(name);
+            const id = index.find(name);
+            if (id < 0)
+            {
+                return false;
+            }
+            const word = stateWordOf(id);
+            if (stateOf(word) === COLD)
+            {
+                return true;
+            }
+            // A record the name left: no body, nothing refused.
+            if (stateOf(word) === GONE)
+            {
+                return false;
+            }
+            if (stateOf(word) !== HOT || readersOf(word) !== 0
+                || (get(id, R_FLAGS) & F_HELD) !== 0 || !cool(id))
+            {
+                counts.coolNowRefused++;
+                return false;
+            }
+            counts.cooledNow++;
+            return true;
+        },
+
+        /**
          * Writes `view`'s bytes to the disk as `name`'s cold body, from where
          * they lie in memory the keeper does not place: a page of a machine's
          * RAM put out, whose memory the caller may use for something else
@@ -4153,9 +4239,12 @@ export async function openKeeper(options){
             let coldBytes = 0;
             let hot = 0;
             let cold = 0;
+            let entered = 0;
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
+                entered += readersOf(stateWordOf(id)) > 0 && (state === HOT || state === RETIRED)
+                    ? 1 : 0;
                 if (state === HOT || state === WRITING || state === RETIRED
                     || state === RETIRED_WRITING)
                 {
@@ -4175,6 +4264,9 @@ export async function openKeeper(options){
             const ownBytes = ownSegments.reduce((sum, one)=>sum + one.size, 0);
             return {
                 records: header[H_COUNT], names: named, freeRecords: free.length, hot, hotBytes,
+                // Bodies a reader is in now: read, or kept (`Reader.keep`) - one kept and
+                // never let go of stays here.
+                entered,
                 cold,
                 coldBytes,
                 // Every one held holds memory of the budget's: none is taken ahead.
@@ -4183,7 +4275,8 @@ export async function openKeeper(options){
                 placedBytes: shares.reduce((sum, one)=>sum + one.used(), ownBytes),
                 roundingBytes: shares.reduce((sum, one)=>sum + one.wasted(),
                     ownSegments.reduce((sum, one)=>sum + one.size - one.length, 0)),
-                // The root, the chunks of records and of names, the table.
+                // The root, the chunks of records and of names, the table, the disk's
+                // piece and the keeper's own account: its ranges, as the memory holds them.
                 indexBytes: controlTaken,
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,

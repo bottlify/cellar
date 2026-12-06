@@ -57,6 +57,8 @@ The example omits application shutdown and error reporting. The Keeper must be a
 - `with(name, read, { wait })` calls `read` with an in-place view, or returns `undefined` on a miss. The body is pinned during the synchronous callback only. Do not keep the view or mutate it.
 - `with(name, read)` hands `read` a view of the body where it lies, valid only inside `read`. A hot body read again is read through the same view while it stays where it is, so a read makes no object of its own and a body read item by item (a glyph, a table entry) makes no garbage per read.
 - `hold(name, length)` returns memory the reader writes and reads in place for as long as it holds it: a reservation the Keeper takes back only when its writer is gone (`abandonAfterMs` does not apply), never cools, moves or writes to disk, and no one reads through `with`. It counts under its name (`under`) and against the budget like a body. `abandon(name)` lets it go; its room is the Keeper's again before it next places anything - a `reserve` of any name, a raise, a take of the account (`makeRoom`) - or at a sweep that reaches its record, whichever comes first. Use it for working memory with an owner, such as a ring a realtime thread reads, not for values.
+- `keep(name)` brings a cold body back and keeps it hot until `unkeep(name)`: for a body read many times in a row (a timeline's window), each read a `with` as before, which finds it where it lies. It blocks while the body comes back; `keepLater(name)` does not (it needs the Keeper calls' `raiseAsync`, which the remote keeper's have). The pin is a reader in the body's record in the shared index, so the Keeper neither cools nor moves it, and a pin never let go of shows: `figures().keeping` on the reader, `entered` on the Keeper. Each keep enters the record the name leads to then: a name written anew while kept is kept again, its retired body staying kept as well, and `unkeep(name)` lets go of one keep, the oldest first, so the retired body goes before the current one. False where the name has no body or it could not be brought back (`keepFailed`).
+- `coolNow(name)` is the owner's word that a body will not be needed soon (`keeper.coolNow` on the Keeper's thread): it goes cold at once, not after `coldAfterMs` - to the disk, an only copy written first, or away where it can be made again and its disk policy says so. Refused, and counted (`coolNowRefused`), where it is read, written or kept now, held memory, or an only copy the disk cannot take; false and not counted for a name with no body; `cooledNow` counts those that went.
 - A moving body is reported as cold by `look`; a normal `with` misses and asks for it back. With `wait: true`, a blocking promotion is attempted and the body is read once the move is over, if available.
 - A terminated thread inside `with` leaves its reader count held for the run. The count is not associated with a thread; time-based reclamation would also reclaim bodies from merely slow readers.
 - A new Reader receives `keeper.shared` once, whenever it joins: every body, placed before or after, lies in that memory. Invalid cache layouts are refused.
@@ -139,10 +141,59 @@ Only one Keeper may manage a directory. OPFS sync handles lock files; custom Dis
 | `budget` | Finite nonnegative byte budget for hot bodies, in an account of the Keeper's own; with `account` ([Account](account.md)), the segments are its kind (`kind`, `cache` by default), bounded by its ceiling or the account's limit, and `makeRoom` lets bodies go for the account's other kinds. |
 | `segmentBytes` | Power of two, 4 KiB to 1 GiB. |
 | `segmentAlign` | Power of two, 4 KiB (the default) to 1 GiB: every segment starts on a multiple of it in the memory, so every body of that length or more starts on one too (a host mapping cached bodies into a program's pages names its frame). |
-| `memory` | An arena (`createArena`, or a host's own `{ memory, take, give }`): the one `WebAssembly.Memory` the index, the segments and the Keeper's own account lie in; without it the Keeper makes one of its own. |
+| `memory` | An arena (`createArena`, or a host's own `{ memory, take, give, holds }`, `holds` the unit a range holds memory in from its take): the one `WebAssembly.Memory` the index, the segments and the Keeper's own account lie in; without it the Keeper makes one of its own. |
 | `packBytes` | Positive, below 2 GiB. |
 | Body length | Positive integer, within the budget and below 2 GiB (`refusedLarge`). A body larger than `packBytes` takes a pack of its own on the disk. |
 | Idle and reservation spans | Below half the 32-bit millisecond clock range (about 24.8 days). |
 | Names | Strings only; 2^20 names and 2^25 UTF-16 units held at once. |
 
 A name dropped, with no copy on disk and nothing owed to the next save, leaves the index at the next sweep: its record is reused for another name, and once dead names are at least 64 Ki units and as many as the live ones, a sweep packs the live names together (`figures().namesPacked`). The index is sized by the names held, not by every name a run wrote. A reader that remembered a name gone misses; it never reads the body of the name its record went to. Retired records can be reused after their readers leave. The budget refers to hot body segments, not total process RSS or index storage.
+
+## A memory grown by another thread
+
+A shared `WebAssembly.Memory` grown by one thread can still hand another its old, shorter buffer, even after an atomic handshake with the grower: V8 refreshes it at that thread's next interrupt (node 22: 1 to 3 of 2000 grows seen short right after the grower said so). A view made over it is cut at the old end: a reservation handed back as a view of 0 bytes, a lent range read short. Every place a thread reaches memory another may have grown asks again where it looks short (`memory.grow(0)` refreshes the buffer): the reader's views of bodies and reservations, the index's views, a lending's copies and borrows, the frames' pages, the pages' account and the grow it makes, the remote keeper's pages. A place past the memory as it truly is throws; a view shorter than asked is never handed.
+
+## Pages of one memory
+
+`openPages({ memory, at, first, count })` opens an account of pages `[first, first + count)` of a
+shared `WebAssembly.Memory` (one not shared is refused at open: a grow detaches its buffer), 64 KiB each, kept as a lock word and two bit sets at byte `at` of the same
+memory (`pagesAccountBytes(count)` long, outside those pages, in what the memory holds already).
+Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
+page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
+`length` pages free, `takeAt(page, length)` the run from `page` where all of it is free (a
+machine's range grown goes on in the pages after its own), `give(page)` gives one back. A page past the memory's length grows the memory
+to it first, under the account's lock, so the memory holds what was given and no more: the system
+counts what was given, never the most the memory may hold. A thread's views made before the memory
+grew are made again once it reaches past them. A page given before comes back marked (`given`): its
+bytes are the last holder's, and the taker zeroes it where that matters. A memory just made is
+zero, so a new account needs nothing written.
+
+A thread can end at any point, between any two of its stores (a worker terminated), so nothing it
+holds is left nobody's. Each page has a word that is its truth, changed in one atomic step: 0
+free, its taker's opening id while taken and not placed, placed once its taker says it placed it
+where it keeps it (`placed(page, length)`). An opening's id is its thread's identity
+(`openPages({ ..., identity })`, [Lifecycle](lifecycle.md#one-identity-a-thread-and-its-fence)),
+and every call that changes the account checks the identity's fence first. The bit set of pages
+taken is a hint for finding free pages fast, set after the word and mended by whoever finds it
+stale, and the counts are kept beside. The grow lock holds its taker's id while it grows the
+memory. Whoever owns a thread that is finished says it gone, stopped or not: `gone(id, recorded)`
+fences it, waits a bounded time while it holds the grow lock, then breaks it (a grow is one call,
+so nothing is left half done) and gives back the pages it took that nobody keeps. The rule is that
+whoever owns the account says which pages it keeps: through `placed` as it records each, or
+through `recorded(page)` when `gone` asks - a page the dead thread took that the owner records
+(the frames pass the pages their own words record) is kept, the rest go back. A taker that does
+neither loses its pages to a `gone` of its id. `gone` makes the hints and the counts again from
+the words. `figures()` says, from counters, who holds the lock, how many locks were broken and
+pages given back, and how many pages are taken and not placed now. That last count is made again
+by `gone` while other threads may be taking pages: it can be off by the takes made meanwhile,
+until the next `gone` - a figure, never what a page is. `pageArena` places each range as it hands it to the keeper.
+
+`pageArena(memory, pages)` is an arena whose ranges are runs of those pages: a keeper opened on it
+(`openKeeper({ memory: pageArena(memory, pages) })`) holds its index and bodies in the pages a
+machine takes its RAM from, all under one account and in one memory. A range takes whole pages,
+and one of a page given before is zeroed as it is taken. Its pages are held from the take, so it
+says `holds: 65536` (an `Arena` property: the unit a range holds memory in from its take; absent,
+a range holds its pages as they are written). A keeper counts every range it takes in that unit -
+a shared segment whole when it takes it, an own segment, the index's ranges, its disk piece and
+its own account each to the page - so what its figures count (`segmentBytes` and `indexBytes`) is
+the pages it holds, and a budget that has room is pages that have it.

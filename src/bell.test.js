@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,
     openDoorbell, publish,
-    waitFor, waitForAsync, wake } from './bell.js';
+    waitFor, waitForAsync, wake, whileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 const WORD = 0;
@@ -49,7 +49,7 @@ test('a wait ends at once on a word already moved, at its deadline, and on the c
  * long before 20 000 turns are done (the waits block their workers, never this
  * thread, whose timer must run; the deadline lets their thread end).
  */
-test('no wake is lost between a wait\'s last look and its sleep', { timeout: 60000 }, async()=>{
+test('no wake is lost between a wait\'s last look and its sleep', { timeout: 40_000 }, async()=>{
     const turns = 20000;
     const ping = createDoorbell();
     const pong = createDoorbell();
@@ -217,7 +217,7 @@ test('a spin looks an eighth less after a wait that slept, down to a few hundred
 });
 
 test('a side whose waits always end asleep learns to look little, the one in sixteen that looks '
-    + 'the whole way asleep all the same', { timeout: 60_000 }, async()=>{
+    + 'the whole way asleep all the same', { timeout: 40_000 }, async()=>{
     // The other side moves the word only once the wait counted itself asleep,
     // and the wait before it said it ended (the third word): every wait spends
     // its whole spin, whatever the machine's speed.
@@ -250,7 +250,7 @@ test('a side whose waits always end asleep learns to look little, the one in six
     assert.equal(spin.waits, 40);
 });
 
-test('a doorbell\'s waits learn their spin, unless a wait names its own', { timeout: 60_000 },
+test('a doorbell\'s waits learn their spin, unless a wait names its own', { timeout: 40_000 },
     async()=>{
         const memory = createDoorbell();
         const bell = openDoorbell(memory);
@@ -464,4 +464,41 @@ async()=>{
     assert.deepEqual(fired.sort(), ['one', 'three, again']);
     // Out of the table once fired: clearing it now does nothing.
     timers.clear(1);
+});
+
+test('a blocking wait runs the thread\'s hook between its sleeps, never inside itself', ()=>{
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    let turns = 0;
+    let depth = 0;
+    let deepest = 0;
+    whileWaiting(()=>{
+        turns++;
+        depth++;
+        deepest = Math.max(deepest, depth);
+        // A wait inside the hook does not run it again.
+        waitFor(words, 1, 0, 1, deadlineOf(2), 0);
+        depth--;
+        if (turns === 5)
+        {
+            Atomics.store(words, 0, 1);
+        }
+    }, 0.5);
+    try
+    {
+        assert.equal(waitFor(words, 0, 0, 1, deadlineOf(5000), 0), 'woke',
+            'what the hook served was what the wait waited for');
+        assert.equal(turns, 5);
+        assert.equal(deepest, 1, 'not run inside itself');
+        assert.equal(waitFor(words, 0, 1, 1, deadlineOf(20), 0), 'timed-out');
+        whileWaiting(()=>{
+            throw new Error('the hook failed');
+        });
+        assert.throws(()=>waitFor(words, 0, 1, 1, deadlineOf(1000), 0), /the hook failed/);
+        assert.throws(()=>whileWaiting(()=>{}, 0), RangeError);
+        assert.throws(()=>whileWaiting(/** @type {any} */ (1)), TypeError);
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
 });

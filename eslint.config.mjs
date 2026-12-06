@@ -107,6 +107,7 @@ export default [
             'style/arrow-spaces': 'error',
             'style/non-ascii': 'error',
             'style/spaces-around-assignment': 'error',
+            'style/no-bit-align': 'error',
 
             // --- backlog: warnings, not errors ---
             // These four arrived with an existing codebase and have no autofix, so

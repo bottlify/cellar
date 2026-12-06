@@ -214,7 +214,7 @@ function endOver(memory, { spinMs }){
     const slotAt = (base, n)=>{
         const slot = n & (slots - 1);
         const at = base + slot * stride;
-        const length = words[at >> 2];
+        const length = words[at / 4];
         // A view a slot, made again only when its length changes: a call
         // makes no garbage of its own on either side.
         const views = base === requests ? requestViews : answerViews;
@@ -246,7 +246,7 @@ function endOver(memory, { spinMs }){
         }
         const at = base + (n & (slots - 1)) * stride;
         bytes.set(taken, at + 4);
-        words[at >> 2] = length;
+        words[at / 4] = length;
     };
 
     /**
@@ -257,7 +257,7 @@ function endOver(memory, { spinMs }){
      */
     const writeFailure = (n, failure)=>{
         const at = answers + (n & (slots - 1)) * stride;
-        words[at >> 2] = ~writeText(bytes, at + 4, sayFailure(failure), at + 4 + slotBytes);
+        words[at / 4] = ~writeText(bytes, at + 4, sayFailure(failure), at + 4 + slotBytes);
     };
 
     /**
@@ -267,7 +267,7 @@ function endOver(memory, { spinMs }){
      */
     const failureAt = n=>{
         const at = answers + (n & (slots - 1)) * stride;
-        const word = words[at >> 2];
+        const word = words[at / 4];
         return word < 0 ? readText(bytes, at + 4, ~word) : null;
     };
 

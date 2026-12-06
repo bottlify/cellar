@@ -182,7 +182,7 @@ function reserveOne({ reader }, i){
 }
 
 /** @param {number[]} xs */
-const median = xs=>[...xs].sort((a, b)=>a - b)[xs.length >> 1];
+const median = xs=>[...xs].sort((a, b)=>a - b)[xs.length >>> 1];
 
 console.log(`node ${process.version}, ${cpus()[0]?.model ?? 'cpu not recorded'} x${cpus().length},`
     + ` load ${loadavg().map(x=>x.toFixed(2)).join(' ')}, ${RUNS} runs after a warm-up`);

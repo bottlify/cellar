@@ -171,7 +171,7 @@ test('an add that would step past 2^53 by any amount is refused and stores nothi
     });
 
 test('a reader on another thread sees a counter added to across the carry into its high word',
-    { timeout: 60_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
     // Each add carries every other time: a read of the low word of one value
     // and the high word of another is off the lattice `STEP * n`.
         const STEP = 2 ** 31 + 1;
@@ -212,7 +212,7 @@ test('a table of no rows or no columns is refused', ()=>{
 });
 
 test('readers on other threads see each cell whole while the writer stores into it',
-    { timeout: 60_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
     // Each value differs from the last in both halves of its eight bytes: a
     // read that took one half of an old value and the other of a new one is
     // off the lattice `BASE + STEP * n`.
@@ -258,7 +258,7 @@ test('readers on other threads see each cell whole while the writer stores into 
     });
 
 test('a row filled before its count was published is seen filled by a reader on another thread',
-    { timeout: 60_000 }, async()=>{
+    { timeout: 40_000 }, async()=>{
         const ROWS = 4096;
         const memory = createTableMemory({ rows: ROWS, columns: ['a', 'b', 'c'] });
         const table = openTable(memory);

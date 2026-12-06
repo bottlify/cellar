@@ -70,7 +70,7 @@ const placedOf = length=>(length > SEGMENT / 4 ? Math.ceil(length / UNIT) * UNIT
 
 /** @param {number} length @param {number} seed */
 const patternOf = (length, seed)=>Uint8Array.from({ length }, (_, i)=>(i * 7 + seed * 13
-    + (i >> 8)) & 255);
+    + (i >>> 8)) & 255);
 
 /**
  * @param {number} seed @param {number} budget @param {number} steps
@@ -316,27 +316,25 @@ async function work(seed, budget, steps){
     return seen;
 }
 
-test('bodies of a real run\'s sizes are placed, read and let go as the plain model'
-    + ' says, with room to spare',
-async()=>{
-    for (let seed = 1; seed <= 8; seed++)
-    {
-        const seen = await work(seed, 64 * SEGMENT, 1200);
-        assert.equal(seen.refused, 0, `seed ${seed}: a roomy keeper refuses nothing`);
-    }
-});
+// Eight seeds each, four a test: a test of eight took 5 s here, past 30 on a slow machine.
+for (const seeds of [[1, 2, 3, 4], [5, 6, 7, 8]])
+{
+    test(`bodies of a real run's sizes are placed, read and let go as the plain model says, with`
+        + ` room to spare: seeds ${seeds.join(', ')}`, async()=>{
+        for (const seed of seeds)
+        {
+            const seen = await work(seed, 64 * SEGMENT, 1200);
+            assert.equal(seen.refused, 0, `seed ${seed}: a roomy keeper refuses nothing`);
+        }
+    });
 
-test('bodies of a real run\'s sizes are placed, cooled, raised and let go as the'
-    + ' plain model says, cramped',
-async()=>{
-    let refused = 0;
-    let cold = 0;
-    for (let seed = 1; seed <= 8; seed++)
-    {
-        const seen = await work(seed, 4 * SEGMENT, 1200);
-        refused += seen.refused;
-        cold += seen.cold;
-    }
-    assert.ok(cold > 0, 'room was found by cooling');
-    assert.ok(refused >= 0);
-});
+    test(`bodies of a real run's sizes are placed, cooled, raised and let go as the plain model`
+        + ` says, cramped: seeds ${seeds.join(', ')}`, async()=>{
+        let cold = 0;
+        for (const seed of seeds)
+        {
+            cold += (await work(seed, 4 * SEGMENT, 1200)).cold;
+        }
+        assert.ok(cold > 0, 'room was found by cooling');
+    });
+}
