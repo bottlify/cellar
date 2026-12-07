@@ -24,14 +24,53 @@ import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
 
+test('a limit out of hot <= limit <= hot + min(2 * hot, the disk\'s room) is switched to the'
+    + ' nearest allowed and said on the console', async()=>{
+    const said = /** @type {string[]} */ ([]);
+    const error = console.error;
+    console.error = (/** @type {string} */ text)=>{
+        said.push(text);
+    };
+    try
+    {
+        const cases = [
+            [{ memory: { hot: 8 * MIB, limit: 4 * MIB } }, 8 * MIB, /the least allowed/],
+            [{ memory: { hot: 8 * MIB, limit: 25 * MIB } }, 24 * MIB, /the most allowed/],
+            [{ memory: { hot: 8 * MIB, limit: 20 * MIB }, diskRoom: 4 * MIB }, 12 * MIB,
+                /disk's room of 0\.00 GiB\): switched to 0\.01 GiB, the most allowed/],
+            [{ memory: { hot: 8 * MIB, limit: 20 * MIB }, diskRoom: 64 * MIB }, 20 * MIB, null],
+            [{ memory: { hot: 8 * MIB } }, 24 * MIB, null],
+            [{ memory: { hot: 8 * MIB }, diskRoom: 4 * MIB }, 12 * MIB, null],
+            [{ memory: { hot: 8 * MIB }, diskRoom: 0 }, 8 * MIB, null],
+        ];
+        for (const [options, limit, message] of /** @type {any[]} */ (cases))
+        {
+            said.length = 0;
+            const run = await createMemory(options);
+            assert.equal(run.limit, limit);
+            assert.equal(run.figures().commit.limit, limit);
+            if (message === null)
+            {
+                assert.equal(said.length, 0);
+            }
+            else
+            {
+                assert.equal(said.length, 1);
+                assert.match(said[0], message);
+            }
+            run.close();
+        }
+    }
+    finally
+    {
+        console.error = error;
+    }
+});
+
 test('sizes out of their rules are refused at once, naming the rule and the numbers', async()=>{
     await assert.rejects(createMemory({ memory: { hot: 17 * GIB } }), /past the most, 16 GiB/);
-    await assert.rejects(createMemory({ memory: { hot: 8 * MIB, limit: 4 * MIB } }),
-        /hot <= limit <= 3 \* hot/);
-    await assert.rejects(createMemory({ memory: { hot: 8 * MIB, limit: 25 * MIB } }),
-        /hot <= limit <= 3 \* hot/);
-    await assert.rejects(createMemory({ memory: { hot: 8 * MIB, limit: 20 * MIB },
-        diskRoom: 4 * MIB }), /wants 0\.01 GiB on the disk, which has room for 0\.00 GiB/);
+    await assert.rejects(createMemory({ memory: { hot: 8 * MIB, limit: NaN } }),
+        /a limit of NaN bytes/);
     await assert.rejects(createMemory({ memory: { hot: 0 } }), /hot RAM of 0 bytes/);
     const hot = { hot: 8 * MIB };
     for (const small of [3 * 65536, 32768, 2 ** 31, NaN])
@@ -91,7 +130,7 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         // An older layout's head: refused, naming both.
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
-        assert.throws(()=>openMemory(run.memory), /layout 0, 32-bit, and this Cellar reads layout 1/);
+        assert.throws(()=>openMemory(run.memory), /layout 0, 32-bit, and this Cellar reads layout 2/);
         head[1] = 1;
         other.close();
         run.close();
@@ -268,6 +307,70 @@ const neverJoins = ()=>{
         },
     };
 };
+
+test('a worker whose end meets a failure still has every step done, and its exit event throws'
+    + ' nothing: the failure is said on the console', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const before = run.figures();
+    /** @type {Map<string, Function>} */
+    const listeners = new Map();
+    const worker = { postMessage: ()=>undefined, terminate: ()=>undefined,
+        on: (/** @type {string} */ name, /** @type {Function} */ take)=>listeners.set(name, take),
+        off: (/** @type {string} */ name)=>listeners.delete(name) };
+    const attaching = run.attach(worker, { timeoutMs: 5000 });
+    const gone = run.identities.gone;
+    run.identities.gone = ()=>{
+        throw new Error('a gone that failed');
+    };
+    const said = /** @type {unknown[]} */ ([]);
+    const error = console.error;
+    console.error = (/** @type {unknown} */ e)=>said.push(e);
+    try
+    {
+        /** @type {Function} */ (listeners.get('exit'))(1);
+    }
+    finally
+    {
+        console.error = error;
+        run.identities.gone = gone;
+    }
+    await assert.rejects(attaching, /ended before it joined/);
+    assert.equal(said.length, 1);
+    assert.match(String(/** @type {any} */ (said[0]).message), /a gone that failed/);
+    const after = run.figures();
+    assert.equal(after.places.small.used, before.places.small.used, 'its link\'s range back');
+    assert.equal(after.workers, 0);
+    run.close();
+});
+
+test('a place answers zeros: a small range and a run given back with bytes in them, placed again',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });
+        for (const bytes of [3000, 600_000])
+        {
+            const at = run.place(bytes);
+            new Uint8Array(run.memory.buffer, at, bytes).fill(0xa5);
+            run.give(at);
+            const again = run.place(bytes);
+            assert.equal(again, at, 'the same range placed again');
+            assert.ok(new Uint8Array(run.memory.buffer, again, bytes).every(byte=>byte === 0),
+                `${bytes} bytes of zeros`);
+            run.give(again);
+        }
+        run.close();
+    });
+
+test('a thread that closed the object places, gives, links, attaches and opens a keeper no more',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+        const at = run.place(4096);
+        run.close();
+        assert.throws(()=>run.place(4096), /this thread closed it/);
+        assert.throws(()=>run.give(at), /this thread closed it/);
+        assert.throws(()=>run.link(createLinkMemory().a), /this thread closed it/);
+        await assert.rejects(run.attach(/** @type {any} */ ({})), /this thread closed it/);
+        await assert.rejects(run.openKeeper(), /this thread closed it/);
+    });
 
 /** What an attach may leave behind, to compare before and after. @param {any} run */
 const held = run=>{
@@ -583,6 +686,116 @@ for (const closes of [true, false])
         run.close();
     });
 }
+
+test('a keeper\'s opener said gone in the middle of its close: the gone ends it, a new keeper'
+    + ' takes pages of its own mark, and the old close touches none of them', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const x = openMemory(run.memory);
+    const shape = { budget: 4 * MIB, segmentBytes: 256 * 1024 };
+    const before = run.pages.free();
+    const keeper = await x.openKeeper(shape);
+    assert.equal(x.reader(callsOf(keeper)).put('a', bodyOf(100_000, 1)), true);
+    const retake = x.pages.retake;
+    let said = false;
+    x.pages.retake = (page, mark)=>{
+        if (!said)
+        {
+            said = true;
+            run.identities.gone(x.identity.id);
+        }
+        return retake(page, mark);
+    };
+    keeper.close();
+    x.pages.retake = retake;
+    assert.equal(run.pages.free(), before, 'every page back by the gone');
+    const next = await run.openKeeper(shape);
+    assert.equal(run.reader(callsOf(next)).put('b', bodyOf(100_000, 2)), true);
+    const kept = run.pages.free();
+    keeper.close();
+    assert.equal(run.pages.free(), kept, 'the old close touches no page of the new keeper');
+    next.close();
+    assert.equal(run.pages.free(), before);
+    run.close();
+});
+
+test('a thread that dies in the middle of ending its keeper: its gone takes the end over and'
+    + ' finishes it', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const x = openMemory(run.memory);
+    const shape = { budget: 4 * MIB, segmentBytes: 256 * 1024 };
+    const before = run.pages.free();
+    const keeper = await x.openKeeper(shape);
+    assert.equal(x.reader(callsOf(keeper)).put('a', bodyOf(100_000, 1)), true);
+    // The thread stops at its first page given back: as a terminated one would.
+    const retake = x.pages.retake;
+    x.pages.retake = ()=>{
+        throw new Error('terminated');
+    };
+    assert.throws(()=>keeper.close(), /terminated/);
+    x.pages.retake = retake;
+    assert.ok(run.pages.free() < before, 'its pages still held');
+    run.identities.gone(x.identity.id);
+    assert.equal(run.pages.free(), before, 'every page back by its gone');
+    const next = await run.openKeeper(shape);
+    next.close();
+    assert.equal(run.pages.free(), before);
+    run.close();
+});
+
+test('a keeper\'s claim and its opener, mark and ender are made under the places\' lock: a'
+    + ' thread stopped inside it is waited out by its gone, then its half claim ended', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const x = openMemory(run.memory);
+    const head = new Int32Array(run.memory.buffer, 0, 16);
+    const before = run.pages.free();
+    // x stopped inside its claim: the lock and the root its, the rest not written.
+    head[7] = x.identity.id;
+    head[6] = -x.identity.id;
+    const started = performance.now();
+    run.identities.gone(x.identity.id);
+    const waited = performance.now() - started;
+    assert.ok(waited >= GONE_BOUND_MS, `the holder waited out first: ${waited.toFixed(0)} ms`);
+    assert.equal(head[7], 0, 'its lock broken');
+    assert.equal(head[6], 0, 'its half claim ended');
+    const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
+    keeper.close();
+    assert.equal(run.pages.free(), before);
+    run.close();
+});
+
+test('every keeper\'s mark is a mark of its own past the runs\', the count of openings past an'
+    + ' int32 included', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const head = new Int32Array(run.memory.buffer, 0, 16);
+    const before = run.pages.free();
+    const marks = new Set();
+    head[13] = 2 ** 31 - 2;
+    for (let k = 0; k < 4; k++)
+    {
+        const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
+        const mark = head[11];
+        assert.ok(Number.isInteger(mark) && mark <= -258 && mark >= -(2 ** 31), `${mark}`);
+        marks.add(mark);
+        keeper.close();
+        assert.equal(run.pages.free(), before);
+    }
+    assert.equal(marks.size, 4);
+    run.close();
+});
+
+test('a limit or a disk\'s room of no number is refused by name', async()=>{
+    for (const limit of [null, '20', 2n ** 30n, Infinity, Symbol('x')])
+    {
+        await assert.rejects(createMemory({ memory: { hot: 8 * MIB, limit: /** @type {any} */
+            (limit) } }), /a limit of .* bytes: a finite number/);
+    }
+    for (const diskRoom of [NaN, '1', -1, null])
+    {
+        const options = { memory: { hot: 8 * MIB }, diskRoom: /** @type {any} */ (diskRoom) };
+        await assert.rejects(createMemory(options),
+            /a disk's room of .* bytes: a number of 0 or more/);
+    }
+});
 
 test('a close that throws keeps on its error the count of repairs it dropped', async()=>{
     const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });

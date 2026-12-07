@@ -25,9 +25,12 @@ Three sizes, each saying one thing:
   Past 4 GiB the memory is a 64-bit one (memory64); at or under 4 GiB it is a 32-bit one. The kind
   follows the size: a 64-bit memory under 4 GiB buys nothing, and there is no separate flag.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
-  commit as RAM plus page file. `hot <= limit <= 3 * hot`, and no more than the disk allows (in a
+  commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says
-  `diskRoom`; under node, with neither, the rule alone). `createMemory` answers a promise
+  `diskRoom`; under node, with neither, `3 * hot`). `limit` and `diskRoom` are finite numbers, or a `RangeError` names them. A limit not given is that most: a page file of
+  twice the RAM where the disk has the room. A limit out of the rule is switched to the
+  nearest it allows and said once with `console.error`: the run starts, and `run.limit` is what
+  it got. `createMemory` answers a promise
   everywhere, so a host's code is one. The keeper's disk budget is `limit - hot`
   (`openKeeper({ diskBytes })`): a body that would pass it stays hot, counted as `diskFull`.
 - **a space** - what a program sees: the guest addresses a frame space covers
@@ -38,7 +41,7 @@ Three sizes, each saying one thing:
 
 `hot` and `limit` are rounded up to whole 64 KiB pages, as the head and the pages' account count
 them. A value out of its range throws at once, naming the rule and the numbers: `hot` past 16 GiB or past
-what the engine can make, `limit` under `hot`, over `3 * hot` or over the disk's room.
+what the engine can make; a `limit` that is not a number.
 
 ## Commit
 
@@ -68,15 +71,15 @@ object:
 | `hot`, `limit` | The RAM and the commit limit, in bytes, as the head records them. |
 | `address` | `'i32'`, or `'i64'` past 4 GiB: the memory's address type in WebAssembly's words, what a module importing it declares. A translator emits its loads and stores with that address type. |
 | `entryBytes` | The frame table's entry width over this memory, 4 or 8 - the frames' rule, 4 while every page lies below 4 GiB. A translator's lookup of a guest address loads an entry of that width. |
-| `place(bytes)` | A range of the account for a ring, table, journal, link, channel or doorbell, this thread's. A range of a quarter of the small segment (1 MiB by default, `small`) or less comes from it, its lists (`buddy.js`) kept in the head, so small ranges share pages; a larger one is a run of whole pages. Throws where there is no room. |
+| `place(bytes)` | A range of the account for a ring, table, journal, link, channel or doorbell, this thread's. A range of a quarter of the small segment (1 MiB by default, `small`) or less comes from it, its lists (`buddy.js`) kept in the head, so small ranges share pages; a larger one is a run of whole pages. Its bytes are zeros, a range given back and placed again included. The placing thread's `memory.buffer` reaches it, so a view made over it there at once holds; a thread it is handed to by its place makes its view with `bufferReaching(memory, at + bytes)` (or opens the primitive, which does), as that thread may still see the memory as it was before another grew it. Throws where there is no room. |
 | `give(at)` | Gives back the range `place` answered, from any live thread: its primitive is closed. `at` names the range until its give: a give of an `at` given already - its place perhaps another range's since - is the caller's error, as a double free is. A thread said gone (fenced) gives nothing: `Fenced`. Throws where none is placed at `at`. A range is always someone's: recorded with its owner before its pages are placed, and given from its last page, so a thread that ends inside a place or a give leaves nothing its `gone` cannot give back. A page of a run a host gave by hand through the pages is not the run's any more and is never given again: `give` clears the record, gives the rest and throws `RunBroken`; a `gone` giving such a run counts it (`figures().places.foreignPages`). A primitive's own close does not give its range back: the range is the object's, given back by `give` or by the thread's `close`, while one placed at a place of the host's own (not from `place`) has none. |
 | `account(name)` | An account named in `createMemory({ accounts })`, its words in the head. |
-| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own. The keeper takes its memory through an arena of its own, its pages placed with a mark of their own; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close - gives the pages back and frees the root. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
+| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
 | `reader(calls)` | A reader of that keeper on this thread, with this thread's identity. |
 | `link(end, handlers, options)` | A side of a link opened with this thread's identity. |
 | `attach(worker, options)`, `end(worker)` | A worker handed its part of the run; see [Workers](#workers). |
 | `figures()` | One report for the whole memory: sizes, pages, commit, identities, places, accounts, keeper, workers. |
-| `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - then parts its identity. An attach still waiting fails as ended. Every step runs, whatever another throws, a fenced thread's close included: the thread's own `Fenced` ends its step alone, and every other failure (a worker's end that met a lock held, a give refused) is thrown after the last step, all of them in one `AggregateError` - a close is never half done, and no failure is silent. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and `close()` answers how many such repairs it dropped (0 where none) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. The `AggregateError` a close throws carries that count as its `dropped`. |
+| `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - then parts its identity. An attach still waiting fails as ended. Every step runs, whatever another throws, a fenced thread's close included: the thread's own `Fenced` ends its step alone, and every other failure (a worker's end that met a lock held, a give refused) is thrown after the last step, all of them in one `AggregateError` - a close is never half done, and no failure is silent. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and `close()` answers how many such repairs it dropped (0 where none) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. The `AggregateError` a close throws carries that count as its `dropped`. A close runs once: one called again after its `AggregateError` answers 0 and does not try a failed step again - what that step held is the thread's `gone`'s to repair. After it, `place`, `give`, `link`, `attach` and `openKeeper` throw: the thread closed it. |
 
 `openMemory` refuses a memory whose head is not Cellar's or is of another layout, naming both. Every
 thread of a run uses the same version of Cellar.
@@ -86,10 +89,11 @@ back by the repair the object gives its identity, and the places' lock broken wh
 
 ## Workers
 
-A host never writes a handshake. `run.attach(worker, { extra, link, handlers, calls })` takes a
+A host never writes a handshake. `run.attach(worker, { extra, transfer, link, handlers, calls })` takes a
 place in the identities for the worker, places a link between this thread and it in the memory
 (`place` and `createLinkMemory`, as any host would), and posts one message with the memory, that
-place and `extra`; its key (`@bottlify/cellar attach`) is no host's. In the worker,
+place and `extra`, moving what `transfer` lists (ports `extra` holds) with it rather than cloning
+it; its key (`@bottlify/cellar attach`) is no host's. In the worker,
 `await joined({ handlers, calls })` takes that message, opens the memory with the place taken for
 it, opens its side of the link, and rings a word of the head that `attach` waits on - a word, not a
 reply, so nothing in the host's messages answers for it. `attach` answers `{ id, link }`: the
@@ -107,7 +111,8 @@ lost to one added later.
 
 `attach` watches the worker's end: node's `exit` and `error` events, a browser's `error` event. On an
 end it says the worker gone (`identities.gone`: fenced, the bounded wait, the repairs), closes the
-link and gives its range back; a browser worker that errs is terminated as well, as a fenced worker
+link and gives its range back, each step whatever another throws; an event's listener has no caller,
+so a step that failed there is said with `console.error`, and `run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
 is of no use. A browser has no event for a worker that ended otherwise, so a host there ends one with
 `run.end(worker)`, which terminates it and says it gone - the one way a browser knows. `attach`
 throws for a worker attached already, and where the worker ends, or does not join in `timeoutMs`,

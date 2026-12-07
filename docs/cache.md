@@ -156,7 +156,7 @@ A name dropped, with no copy on disk and nothing owed to the next save, leaves t
 
 A shared `WebAssembly.Memory` grown by one thread can still hand another its old, shorter buffer, even after an atomic handshake with the grower: V8 refreshes it at that thread's next interrupt (node 22: 1 to 3 of 2000 grows seen short right after the grower said so). A view made over it is cut at the old end: a reservation handed back as a view of 0 bytes, a lent range read short. Every place a thread reaches memory another may have grown asks again where it looks short (`memory.grow(0)` refreshes the buffer): the reader's views of bodies and reservations, the index's views, a lending's copies and borrows, the frames' pages, the pages' account and the grow it makes, the remote keeper's pages. A place past the memory as it truly is throws; a view shorter than asked is never handed.
 
-The rule is exported for a program's own views: `viewReaching(view, memory, end)` answers the view to use as far as `end` - the caller's own where it reaches (one length compare, the memory not read: as cheap as no check), and only where it falls short a view of the same type made again over the memory, asked again where that looks short too, or a `RangeError` for a place past the memory. `reaches(memory, end)` is the boolean, and reads the memory's `buffer` each call. A memory that is not shared is never grown, since its `grow(0)` would detach every view. The caller keeps the view it is answered and goes through it at every view over memory another thread may have grown, not once at the thread's start: the memory can grow again at any time.
+The rule is exported for a program's own views: `viewReaching(view, memory, end)` answers the view to use as far as `end` - the caller's own where it reaches (one length compare, the memory not read: as cheap as no check), and only where it falls short a view of the same type made again over the memory, asked again where that looks short too, or a `RangeError` for a place past the memory. `bufferReaching(memory, end)` answers the memory's buffer as far as `end` under the same rule, for a host that needs no view; `reaches(memory, end)` is the boolean, and reads the memory's `buffer` each call. A memory that is not shared is never grown, since its `grow(0)` would detach every view. The caller keeps the view it is answered and goes through it at every view over memory another thread may have grown, not once at the thread's start: the memory can grow again at any time.
 
 ## Pages of one memory
 
@@ -201,6 +201,11 @@ machine takes its RAM from, all under one account and in one memory. A range tak
 and one of a page given before is zeroed as it is taken. Its pages are held from the take, so it
 says `holds: 65536` (an `Arena` property: the unit a range holds memory in from its take; absent,
 a range holds its pages as they are written). A keeper counts every range it takes in that unit -
-a shared segment whole when it takes it, an own segment, the index's ranges, its disk piece and
-its own account each to the page - so what its figures count (`segmentBytes` and `indexBytes`) is
-the pages it holds, and a budget that has room is pages that have it.
+an own segment, the index's ranges, its disk piece and its own account each to the page - so what
+its figures count (`segmentBytes` and `indexBytes`) is the pages it holds, and a budget that has
+room is pages that have it. A shared segment holds only the pages its bodies reach: it takes what
+its first body needs, and grows a page at a time in place as bodies reach further
+(`extend(offset, from, to)`, an `Arena` method: more pages right after a range taken, where they
+are free). Where a machine took the next page, the segment grows no more and a body goes to
+another, so a body of 512 bytes holds one page of the machine's memory, not a whole segment. An
+arena with no `extend` that holds ranges from their take has its shared segments counted whole.

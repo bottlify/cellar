@@ -92,6 +92,23 @@ export function reaches(memory, end){
 }
 
 /**
+ * `memory`'s buffer as far as `end` at least: the one it holds where that reaches,
+ * else the buffer asked again of the memory (a stale one refreshed, `reaches`) -
+ * so a host that needs only the buffer makes no view. A place past the memory as
+ * it truly is is a `RangeError`, never a short buffer.
+ *
+ * @param {{ buffer: ArrayBufferLike }} memory @param {number} end
+ */
+export function bufferReaching(memory, end){
+    if (!reaches(memory, end))
+    {
+        throw new RangeError(`memory: ${end} bytes asked of a memory of`
+            + ` ${memory.buffer.byteLength}`);
+    }
+    return memory.buffer;
+}
+
+/**
  * The view to use over `memory` as far as `end` at least: `view` itself where
  * it reaches `end` - one length compare, nothing read of the memory - and only
  * where it falls short a view of the same type made again over the memory as

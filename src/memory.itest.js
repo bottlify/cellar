@@ -48,6 +48,42 @@ const started = data=>{
     return { worker, said };
 };
 
+test('a port moved with attach (transfer) reaches the worker in its one message', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+    const one = started();
+    const { port1, port2 } = new MessageChannel();
+    const { link } = await run.attach(one.worker, { extra: { name: 'one', port: port2 },
+        transfer: [port2] });
+    const serving = link.serve();
+    const heard = new Promise(resolve=>/** @type {any} */ (port1).once('message', resolve));
+    assert.equal(await link.call('worker', 'portSend', ['through the port']), true);
+    assert.equal(await heard, 'through the port');
+    port1.close();
+    await run.end(one.worker);
+    await serving.catch(()=>{});
+    run.close();
+});
+
+test('a range placed past the memory this thread saw, after a worker grew it, takes a view at once',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 64 * 2 ** 20 }, threads: 4 });
+        const one = started();
+        const { link } = await run.attach(one.worker);
+        const serving = link.serve();
+        const seen = run.memory.buffer.byteLength;
+        // The worker grows the memory to a run of 32 MiB and gives it back.
+        const far = await link.call('worker', 'grow', [32 * 2 ** 20]);
+        assert.ok(far + 32 * 2 ** 20 > seen, 'past what this thread saw');
+        const at = run.place(32 * 2 ** 20);
+        assert.equal(at, far, 'the same pages placed here');
+        const view = new Int32Array(run.memory.buffer, at, 8 * 2 ** 20);
+        assert.ok(view.every(word=>word === 0));
+        run.give(at);
+        await run.end(one.worker);
+        await serving.catch(()=>{});
+        run.close();
+    });
+
 test('two workers attached talk over the memory alone; one terminated is gone by its end, its'
     + ' places back; the host\'s own messages pass in order around attach', async()=>{
     const run = await createMemory({ memory: { hot: 32 * 2 ** 20 }, threads: 8 });

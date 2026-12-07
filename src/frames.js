@@ -267,7 +267,7 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
  * @param {Object} options
  * @param {WebAssembly.Memory} options.memory  the one memory
  * @param {import('./frame-table.js').FrameTable} options.table  the frame table, a view of
- *     `memory`, one entry a frame of the space (65 536 at most: 4 GiB)
+ *     `memory`, one entry a frame of the space (2^20 at most: 64 GiB)
  * @param {number} options.at  where the frames' state lies (`framesBytes`), zero when
  *     first opened, outside the pages handed out
  * @param {number} options.nullFrame  the null frame's place (a frame of the memory never

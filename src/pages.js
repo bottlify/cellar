@@ -219,15 +219,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} space @param {number} value @param {boolean} absolute
      */
     const holdSpace = (space, value, absolute)=>{
+        // A count is an int32: a fraction or Infinity would be cut by the word.
+        whole('pages', 'a count of pages held', value, -(2 ** 31), 2 ** 31 - 1);
         const word = spaceWord(space);
         for (let was = Atomics.load(head, word); !ended(space); was = Atomics.load(head, word))
         {
             const next = absolute ? value : was + value;
             // Only endSpace ends a space: a word of 1 is one that holds nothing.
-            if (!(next >= 1))
+            if (!(next >= 1 && next <= 2 ** 31 - 1))
             {
                 throw new RangeError(`pages: space ${space} holds ${was - 1} pages, not`
-                    + ` ${next - 1}: more let go of than it held`);
+                    + ` ${next - 1}: ${next < 1 ? 'more let go of than it held'
+                        : 'past an int32'}`);
             }
             if (Atomics.compareExchange(head, word, was, next) === was)
             {
@@ -235,6 +238,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** A count of frames charged, checked an int32 of 0 or more. @param {number} frames */
+    const framesWhole = frames=>whole('pages', 'a count of frames', frames, 0, 2 ** 31 - 1);
     /**
      * `mark`, a placed page's word for whose it is (`placed`, `retake`), checked an
      * int32 of -2 or less: past that it would wrap to a taker's id in the word.
@@ -686,8 +691,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             unlockAccount();
         },
         commit: (space, frames)=>{
-            // The space checked before the lock is taken: a throw inside would keep it.
+            // The space and the count checked before the lock is taken: a throw inside
+            // would keep it.
             const charge = chargeOf(space);
+            framesWhole(frames);
             lockAccount();
             const most = Atomics.load(head, H_COMMIT_LIMIT);
             const was = Atomics.load(head, H_COMMITTED);
@@ -704,6 +711,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         uncommit: (space, frames)=>{
             const charge = chargeOf(space);
+            framesWhole(frames);
             lockAccount();
             Atomics.sub(head, H_COMMITTED, frames);
             Atomics.sub(head, charge, frames);
@@ -711,6 +719,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         commitNow: (space, frames)=>{
             const charge = chargeOf(space);
+            framesWhole(frames);
             lockAccount();
             // The space's charge from its words, the account's the spaces' summed: one
             // that ended between its two stores left them apart, which this mends. An
@@ -815,11 +824,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
  * @param {Pages} pages
  * @param {number} [mark]  what its pages are placed with (`placed`): -2 or less, an
  *     owner's own, where `end` is to find them; -1 (placed, no one's) by default
- * @returns {import('./arena.js').Arena & { end: () => void }}
+ * @returns {import('./arena.js').Arena & { end: () => void,
+ *     extend: (offset: number, from: number, to: number) => boolean }}
  */
 // ponytail: a range smaller than a page takes a whole one; a placer inside pages if a
 // keeper's small ranges are found to weigh.
 export function pageArena(memory, pages, mark = PLACED){
+    // Checked here, not at the first take: a take refused after its pages were taken
+    // would hold them.
+    if (mark !== PLACED)
+    {
+        whole('pages', 'an arena\'s mark\'s size', -mark, 2, 2 ** 31);
+    }
     /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(memory.buffer);
     return {
@@ -863,6 +879,39 @@ export function pageArena(memory, pages, mark = PLACED){
             // a thread gone there is the keeper gone, and its cache with it.
             pages.placed(start, length, mark);
             return start * PAGE_BYTES;
+        },
+        extend(offset, from, to){
+            const page = (offset + from) / PAGE_BYTES;
+            const length = (to - from) / PAGE_BYTES;
+            if (!(Number.isInteger(page) && Number.isInteger(length) && length > 0))
+            {
+                throw new RangeError(`pages: an arena's range extended from ${from} to ${to}`
+                    + ` bytes of ${offset}: whole pages`);
+            }
+            const run = pages.takeAt(page, length);
+            if (run === null)
+            {
+                return false;
+            }
+            // Given back where it cannot be placed: a page taken here is no one's else.
+            try
+            {
+                const given = run.given;
+                for (let i = 0; i < given.length; i++)
+                {
+                    memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
+                    zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);
+                }
+                pages.placed(page, length, mark);
+            }
+            catch (e){
+                for (let k = 0; k < length; k++)
+                {
+                    pages.give(page + k);
+                }
+                throw e;
+            }
+            return true;
         },
         give(offset, bytes){
             for (let page = offset / PAGE_BYTES; page < (offset + bytes) / PAGE_BYTES; page++)

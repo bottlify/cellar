@@ -36,10 +36,16 @@ export const RANGE_UNIT = 4096;
  * room; `give(offset, bytes)` takes back a range `take` answered. `holds`: the
  * unit a range holds memory in from its take, whole (a machine's 64 KiB pages: a
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
- * as a fresh memory's do.
+ * as a fresh memory's do. `extend(offset, from, to)`, where an arena that holds ranges
+ * from their take has it, holds `[offset + from, offset + to)` more right after a
+ * range it took, where those bytes are free (false where another holds one): so a
+ * keeper's segment holds the pages its bodies reach, not the whole of it, and is
+ * given back by what it holds.
  *
- * @typedef {{ memory: WebAssembly.Memory, take: (bytes: number, align?: number) => number,
- *     give: (offset: number, bytes: number) => void, holds?: number }} Arena
+ * @typedef {{ memory: WebAssembly.Memory,
+ *     take: (bytes: number, align?: number) => number,
+ *     give: (offset: number, bytes: number) => void, holds?: number,
+ *     extend?: (offset: number, from: number, to: number) => boolean }} Arena
  */
 
 /** @param {number} bytes @param {number} unit */

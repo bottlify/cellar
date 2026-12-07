@@ -2,6 +2,26 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced`. A name is added only with a reason, and a name that exists is not removed or changed in meaning without a major version - with three exceptions: 1.1.0, which by the owner's decision of 2026-11-29 changes the 1.0.0 API where its design was wrong rather than keep it beside a second form; 1.2.0, which by the owner's decision of 2026-11-30 puts the whole cache in one memory and drops the calls that handed its pieces around; and 1.4.0, which by the owner's decision of 2026-12-06 changes the 1.3.0 API where the right design needs it - never only for convenience: a journal's writer table, the stale-buffer rule's export, and what a close does.
 
+## 1.4.1 - 2026-12-07
+
+What is new, in short:
+
+- **A page file by default, and a limit that starts the run.** A `limit` not given is `hot + min(2 * hot, the disk's room)`: a page file of twice the RAM where the disk has the room, where 1.4.0 made it `hot`, with none. A limit out of `hot <= limit <= hot + min(2 * hot, the disk's room)` is switched to the nearest it allows and said once with `console.error` - what was asked, the disk's room and what the run got (`run.limit`) - where 1.4.0 refused it.
+- **A keeper on a machine's pages holds what its bodies reach.** Over `pageArena` a shared segment was taken and counted whole (16 MiB by default), even for one body of 512 bytes, so a cache beside a machine's RAM held pages the machine could not have. A shared segment now takes the pages its first body needs and grows in place a page at a time as bodies reach further (`Arena.extend`, which `pageArena` has); where the next page is a machine's, it grows no more and a body goes to another segment.
+- **`attach` moves what it is given to move:** `run.attach(worker, { extra, transfer })` moves the ports `extra` holds with its one message, so a host sends no second message for them.
+- **`place` answers zeros.** A range given back kept the bytes it held, and was placed again with them; every range `place` answers is now zeros, so a host zeroes none. The placing thread's `memory.buffer` reaches it; a thread it is handed to by its place makes its view with `bufferReaching`.
+- **`bufferReaching(memory, end)`** is exported beside `viewReaching`: the memory's buffer as far as `end` under the same stale-buffer rule, for a host that makes no view.
+
+Fixed from 1.4.0:
+
+- A keeper's claim was seen before its opener and its pages' mark were written, and every keeper of a memory shared one mark: a `gone` landing in a keeper's close, or a worker stopped inside its open, could end a keeper opened after it or leave its pages held. Every keeper now places its pages with a mark of its own; its claim, opener and mark are written under the places' lock, and it is ended there - its pages given back by its mark, then its root cleared - only while its root and its mark are still those its close or its `gone` read. An opener that died in the middle of its close has its end finished by its `gone`, giving nothing twice; a `gone` waits out, a bounded time, a thread stopped inside the lock before breaking it.
+- The pages' `hold`, `holdNow`, `commit`, `uncommit` and `commitNow` took a fraction or `Infinity`, cut by the word (`Infinity` made a space look ended); they refuse what is no int32 with a `RangeError`. `pageArena` checks its mark as it is made, so a bad one takes no page; an `extend` that cannot place the pages it took gives them back.
+- A worker's end, as `attach` watches it, stopped at the first step that threw (a `gone` that met a lock held), leaving its link open and its range taken, and on an `exit` or `error` event threw into the event loop. Every step runs whatever another throws; an event's listener says a failure with `console.error`.
+- After `close()`, `place`, `give`, `link`, `attach` and `openKeeper` worked over pages and a place let go of; they throw that the thread closed it.
+- A `limit`, a `diskRoom` or a `hot` of no finite number (`null`, a string, a `BigInt`) is refused by name, not taken as a number.
+
+**If you used 1.4.0:** the head's layout is 2, so every thread of a run uses 1.4.1. A `limit` you did not give is now a page file of twice the RAM where the disk has room; pass `limit: hot` for none. A `limit` out of its rule no longer throws: check `run.limit`. A gone ends a keeper's memory, not its disk: what it last saved stays, and a keeper opened after reads the disk as a crash leaves it. A memory's close runs once: called again after its `AggregateError` it answers 0 and tries no failed step again.
+
 ## 1.4.0 - 2026-12-06
 
 What is new, in short:

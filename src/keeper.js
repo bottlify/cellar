@@ -318,6 +318,13 @@ export async function openKeeper(options){
      * for a 4 KiB range - and a page of its own where the arena holds as written.
      */
     const holdUnit = Math.max(UNIT, holds);
+    /**
+     * Whether a shared segment holds the arena's pages as its bodies reach them
+     * (`Arena.extend`), not the whole of it from its take: a 512-byte body then
+     * holds a page, not 16 MiB of a machine's memory. A segment no longer than a
+     * page of it holds that page from its take, as any range does.
+     */
+    const reaching = holds > 0 && typeof arena.extend === 'function' && segmentBytes > holds;
     /** What a range of `bytes` holds of the memory from its take. @param {number} bytes */
     const heldOf = bytes=>Math.ceil(bytes / holdUnit) * holdUnit;
     /** Bytes of the memory the keeper's own ranges take: charged as its control kind. */
@@ -1018,11 +1025,13 @@ export async function openKeeper(options){
     const ownNeed = length=>heldOf(pageOf(length));
     /**
      * The budget a body of `length` takes in a fresh shared segment: the page its
-     * grains reach, or the whole segment where the arena holds a range from its take.
+     * grains reach (the arena's unit of it), or the whole segment where the arena
+     * holds a range from its take and cannot extend it.
      *
      * @param {number} length
      */
-    const freshNeed = length=>(holds > 0 ? heldOf(segmentBytes) : pageOf(grainsOf(length)));
+    const freshNeed = length=>(holds > 0 && !reaching ? heldOf(segmentBytes)
+        : heldOf(pageOf(grainsOf(length))));
     /** Whether a body of `length` has a segment of its own: past a quarter of a segment. @param {number} length */
     const ownsSegment = length=>length > large;
     /** The bytes a body of `length` takes in memory: its grains, or its own segment. @param {number} length */
@@ -1177,7 +1186,15 @@ export async function openKeeper(options){
         roomListBytes -= one.buddy?.metadataBytes() ?? 0;
         ownHeld.delete(at);
         segments[at] = null;
-        arena.give(one.base, one.size);
+        // A shared segment that reached its pages holds no more than its reach.
+        if (!reaching || one.buddy === null)
+        {
+            arena.give(one.base, one.size);
+        }
+        else if (one.reach > 0)
+        {
+            arena.give(one.base, one.reach);
+        }
         heldBytes -= bytes;
         account.give(bytes, kind);
         counts.segmentsLetGo++;
@@ -1191,16 +1208,20 @@ export async function openKeeper(options){
      * body is placed in it. Its number, or -1 where the memory has no room.
      *
      * @param {number[]} list  `liveSegments` or `heldSegments`
+     * @param {number} first  what its first body takes of the budget (`freshNeed`): all
+     *     a segment that reaches the arena's pages holds at first
      */
-    const newShared = list=>{
-        // An arena that holds a range from its take (`Arena.holds`): the budget
-        // counts the segment whole then, as an own segment's pages are.
-        const whole = holds > 0 ? heldOf(segmentBytes) : 0;
+    const newShared = (list, first)=>{
+        // An arena that holds a range from its take (`Arena.holds`) and cannot
+        // extend it: the budget counts the segment whole then, as an own segment's
+        // pages are. One that can holds what its first body reaches: the rest come
+        // as reached.
+        const whole = holds > 0 ? (reaching ? first : heldOf(segmentBytes)) : 0;
         if (whole > 0 && !take(whole))
         {
             return -1;
         }
-        const base = takeSegment(segmentBytes);
+        const base = takeSegment(reaching ? whole : segmentBytes);
         if (base < 0)
         {
             heldBytes -= whole;
@@ -1214,22 +1235,45 @@ export async function openKeeper(options){
     };
 
     /**
-     * Segment `at` holding `bytes` from now on, where the budget has room:
-     * false where it has none. A page of a shared segment is the budget's
-     * only once written: it counts the segment to the page past its last
-     * block, which never comes back down while it is held. An own segment
-     * is its body's pages from the start.
+     * Segment `at` holding `wanted` bytes from now on, where the budget has
+     * room: false where it has none, or where a segment that reaches the
+     * arena's pages finds the next ones taken. A page of a shared segment is
+     * the budget's only once written: it counts the segment to the page past
+     * its last block, which never comes back down while it is held. An own
+     * segment is its body's pages from the start.
      *
-     * @param {number} at @param {number} bytes
+     * @param {number} at @param {number} wanted
      */
-    const grow = (at, bytes)=>{
+    const grow = (at, wanted)=>{
         const one = segmentAt(at);
+        // A segment that reaches the arena's pages grows by whole ones of them.
+        const bytes = reaching ? Math.min(heldOf(wanted), one.size) : wanted;
         // Counted that far already (a segment whole from its take).
         if (bytes <= one.reach)
         {
             return true;
         }
         if (!take(bytes - one.reach))
+        {
+            return false;
+        }
+        // Its pages past its reach taken in place, where no one else took them
+        // meanwhile: else it grows no more, and a body goes to another segment.
+        let extended = !reaching;
+        try
+        {
+            extended ||= arena.extend?.(one.base, one.reach, bytes) === true;
+        }
+        finally
+        {
+            if (!extended)
+            {
+                heldBytes -= bytes - one.reach;
+                account.give(bytes - one.reach, kind);
+                counts.segmentFailures++;
+            }
+        }
+        if (!extended)
         {
             return false;
         }
@@ -1327,7 +1371,7 @@ export async function openKeeper(options){
         {
             return -1;
         }
-        const at = newShared(list);
+        const at = newShared(list, freshNeed(length));
         if (at < 0)
         {
             return -1;

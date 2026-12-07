@@ -36,6 +36,12 @@ let here;
 // `role: 'badLink'`: a side of the link it cannot open, after the memory it did.
 const calls = role === 'badLink' ? { unsentLimit: -1 } : undefined;
 const joining = joined({ timeoutMs, calls, handlers: { worker: {
+    /** A range of `bytes` placed and given back here: the memory grown to it. @param {number} bytes */
+    grow(bytes){
+        const at = here.place(bytes);
+        here.give(at);
+        return at;
+    },
     /** A ring placed here, `count` records written to it: its place. @param {number} count */
     ring(count){
         const at = here.place(ringBytes({ capacity: 4096 }));
@@ -51,6 +57,11 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
         return await here.link.call('run', 'twice', [value]) + 1;
     },
     extra: ()=>here.extra,
+    /** A text sent on the port the host moved with attach. @param {string} text */
+    portSend(text){
+        /** @type {any} */ (here.extra).port.postMessage(text);
+        return true;
+    },
 } } });
 // The host's own messages: added after joined(), as a worker does.
 /** @type {unknown[]} */

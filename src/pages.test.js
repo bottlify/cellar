@@ -616,3 +616,85 @@ test('only endSpace ends a space: a hold or holdNow below nothing is a RangeErro
     assert.notEqual(pages.joinSpace(), space, 'still open: not handed to another');
     assert.equal(pages.commit(space, 1), true, 'and charged as one open');
 });
+
+test('a count held or charged is an int32: a fraction, Infinity or one past it is refused, and'
+    + ' an arena\'s mark is checked as it is made, before any take', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const space = pages.joinSpace();
+    pages.hold(space, 2);
+    for (const value of [1.5, Infinity, -Infinity, NaN, 2 ** 31])
+    {
+        assert.throws(()=>pages.hold(space, value), /a count of pages held/);
+        assert.throws(()=>pages.holdNow(space, value), /a count of pages held|past an int32/);
+        assert.throws(()=>pages.commit(space, value), /a count of frames/);
+        assert.throws(()=>pages.uncommit(space, value), /a count of frames/);
+        assert.throws(()=>pages.commitNow(space, value), /a count of frames/);
+    }
+    assert.throws(()=>pages.hold(space, 2 ** 31 - 2), /past an int32/);
+    assert.equal(pages.heldBy(space), 2, 'as it was');
+    assert.equal(pages.commit(space, 1), true, 'still open and charged');
+    const free = pages.free();
+    for (const mark of [0, 1, -1.5, -(2 ** 31) - 1])
+    {
+        assert.throws(()=>pageArena(memory, pages, mark), /an arena's mark's size/);
+    }
+    assert.equal(pages.free(), free, 'no page taken');
+});
+
+test('a keeper on the pages holds the pages its bodies reach, not a whole segment: a small'
+    + ' body a page, and a segment whose next page a machine took grows into another', async()=>{
+    const count = 512;
+    const memory = memoryOf(count);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const keeper = await openKeeper({ budget: 64 << 20, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = readerOf(keeper);
+    const free = pages.free();
+    assert.equal(reader.put('small', new Uint8Array(512)), true);
+    assert.equal(keeper.figures().segmentBytes, PAGE_BYTES,
+        'one page of a segment for a body of 512 bytes, not 16 MiB');
+    // Beside it, what the keeper keeps of the segment (its room lists): a few pages.
+    assert.ok(free - pages.free() <= 6, `pages held: ${free - pages.free()}`);
+    // A machine takes the page right after it: the segment cannot grow in place.
+    const machine = /** @type {any} */ (pages.take()).page;
+    const before = pages.free();
+    assert.equal(reader.put('large', new Uint8Array(3 << 20)), true, 'placed all the same');
+    assert.ok(before - pages.free() <= 49, `pages it reaches only: ${before - pages.free()}`);
+    for (let k = 0; k < 40; k++)
+    {
+        assert.equal(reader.put(`more/${k}`, new Uint8Array(60_000)), true);
+    }
+    const figures = keeper.figures();
+    assert.equal(figures.account.kinds.cache.bytes, figures.segmentBytes);
+    assert.equal(figures.segmentBytes + figures.indexBytes, (count - pages.free() - 1)
+        * PAGE_BYTES, 'the budget counts every page the keeper holds, and no more');
+    assert.deepEqual(reader.with('small', view=>view.length), 512);
+    pages.give(machine);
+    keeper.close();
+});
+
+test('an arena\'s extend that cannot place what it took gives it back; a keeper whose segment is'
+    + ' no longer than a page holds that page from its take', async()=>{
+    const memory = memoryOf(64);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
+    const arena = pageArena(memory, pages);
+    const at = arena.take(PAGE_BYTES);
+    const free = pages.free();
+    const placed = pages.placed;
+    pages.placed = ()=>{
+        throw new Error('the account refused');
+    };
+    assert.throws(()=>arena.extend(at, PAGE_BYTES, 3 * PAGE_BYTES), /the account refused/);
+    pages.placed = placed;
+    assert.equal(pages.free(), free, 'the pages it took given back');
+    assert.equal(arena.extend(at, PAGE_BYTES, 3 * PAGE_BYTES), true);
+    arena.give(at, 3 * PAGE_BYTES);
+    const keeper = await openKeeper({ budget: 4 << 20, segmentBytes: 16 << 10, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = readerOf(keeper);
+    assert.equal(reader.put('small', new Uint8Array(3000)), true);
+    const figures = keeper.figures();
+    assert.equal(figures.segmentBytes, PAGE_BYTES, 'a segment of 16 KiB holds its page');
+    keeper.close();
+});
