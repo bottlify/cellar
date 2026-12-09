@@ -24,7 +24,7 @@ export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js'
 export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
     FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
     mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
-export { framesBytes, openFrames } from './frames.js';
+export { MOST_PINS, framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
 export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
 export { openKeeper } from './keeper.js';

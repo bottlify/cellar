@@ -76,10 +76,18 @@ const LOST = 16;
 const SOURCE = 32;
 /** A source's frame its program may write, filled: its own from then on, a frame like any. */
 const DIRTY = 64;
-const FLAGS = OFFERED | LOST | SOURCE | DIRTY;
+/**
+ * A source's frame its program made its own (`own`): DIRTY from its fill on, whatever
+ * the source's `writable` says - one not filled yet, or being filled, as one filled
+ * again after its contents were let go of (`discard`). Until it is unmapped.
+ */
+const OWN = 128;
+const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
 /** One pin; the pins on a frame are its state word from this bit up. */
-const PIN = 128;
-const PIN_SHIFT = 7;
+const PIN = 256;
+const PIN_SHIFT = 8;
+/** The most pins a frame holds: one more would reach the word's sign. */
+export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 
 /*
  * The header's words, the frames in each state and the pins kept as they
@@ -120,7 +128,8 @@ const COUNTERS = /** @type {const} */ ([
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
     'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked', 'recovered',
     'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
-    'sourced', 'filled', 'fillFailed', 'gaveForDemand', 'wantedOfOthers', 'ceilingRefused',
+    'sourced', 'filled', 'fillFailed', 'fillLater', 'owned', 'gaveForDemand', 'wantedOfOthers',
+    'ceilingRefused', 'pinsRefused',
     'overCommit',
 ]);
 const C_AT = K_AT + 7;
@@ -191,7 +200,9 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  * What a fault, a map or a view comes to: `ok` - done, access again (a fault's
  * frame is mapped now); `real` - not a frame this space backs, or FRAME_CHECK
  * only for a page its owner closed: the caller's own fault; `later` - room is on
- * its way: leave the section, `settle`, ask again; `failed` - not possible: no
+ * its way: leave the section, `settle`, ask again (`waitRoom`); or a source's bytes
+ * are (its `fill` said so): leave the section, ask again once its host has them;
+ * `failed` - not possible: a frame pinned `MOST_PINS` times already, no
  * room and nothing to evict, the page file refused, or a frame another thread
  * had busy did not come back in time; counted.
  *
@@ -215,15 +226,20 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  * writes all 64 KiB of frame `frame`'s page - the file's bytes at the frame's
  * offset, zeros past its end, and any change the host makes to them (a PE
  * image's base relocations) - and answers whether it could; synchronous, as
- * `PageFile.restore`. A change that spans two frames (a 4-byte fixup at 0xFFFE)
- * is written by each frame's fill for its own bytes of it: the two are filled
+ * `PageFile.restore`. `'later'` where its bytes are not there yet (a block still
+ * on its way): the frame stays unfilled, its page given back, and the call that
+ * met it answers `later` - not a loss; the next access fills it. A change that
+ * spans two frames (a 4-byte fixup at 0xFFFE) is written by each frame's fill for
+ * its own bytes of it: the two are filled
  * apart, in either order, each again after it went. `writable` says whether the
- * program may write the frame: one that may is its own from its first fill, put
- * out to the page file and read back from it; one that may not is clean, let go
- * of with nothing written and filled again. A function does not cross threads:
+ * program may write the frame, asked at each fill: one that may is its own from
+ * its first fill, put out to the page file and read back from it; one that may not
+ * is clean, let go of with nothing written and filled again - until its program
+ * makes it its own (`own`), as a write to a page of an image makes it a private
+ * copy, whatever `writable` says. A function does not cross threads:
  * each opening is given the source by its host (`source` on every opening).
  *
- * @typedef {{ fill: (frame: number, bytes: Uint8Array) => boolean,
+ * @typedef {{ fill: (frame: number, bytes: Uint8Array) => boolean | 'later',
  *     writable: (frame: number) => boolean }} FrameSource
  */
 
@@ -1274,6 +1290,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             // for nothing, whichever way.
             const filling = clean(stateOf(frame));
             const name = filling ? '' : nameOf(frame, generations[k]);
+            /** @type {boolean | 'later'} */
             let read = false;
             let dirty = false;
             try
@@ -1284,7 +1301,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     // unfilled, never a frame the program may write taken as clean.
                     const source = sourceOf(frame);
                     dirty = source !== null && source.writable(frame);
-                    read = source !== null && source.fill(frame, bytesOfPage(page));
+                    read = source === null ? false : source.fill(frame, bytesOfPage(page));
                 }
                 else
                 {
@@ -1298,11 +1315,14 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             // Freed meanwhile (its copy maybe dropped before it was read): nothing
             // failed, the frame is just not this read's any more.
             const stale = get(frame, F_GEN) !== generations[k] || flagless(frame) !== RESTORING;
-            if (!stale && read)
+            if (!stale && read === true)
             {
                 mapTo(frame, page, frameBits(table, frame) & FRAME_CLOSED);
-                // A frame its program may write is its own from its first fill: dirty.
-                setState(frame, (stateOf(frame) & ~KIND) | RESIDENT | (dirty ? DIRTY : 0));
+                // A frame its program may write is its own from its first fill: dirty,
+                // as is one made its own while it was filled.
+                const state = stateOf(frame);
+                dirty ||= (state & OWN) !== 0;
+                setState(frame, (state & ~KIND) | RESIDENT | (dirty ? DIRTY : 0));
                 // A generation of its own: the next eviction's copy is not the one this
                 // thread drops below, after the lock is let go.
                 put(frame, F_GEN, generations[k] + 1);
@@ -1317,14 +1337,23 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     own(page, -1);
                 }
             }
-            if (!stale && !read)
+            if (!stale && read !== true)
             {
                 unread(frame);
-                count1(filling ? 'fillFailed' : 'restoreFailed');
-                answer = 'failed';
+                // Its source's bytes on their way: not filled, nothing lost.
+                if (read === 'later' && filling)
+                {
+                    count1('fillLater');
+                    answer = answer === 'failed' ? answer : 'later';
+                }
+                else
+                {
+                    count1(filling ? 'fillFailed' : 'restoreFailed');
+                    answer = 'failed';
+                }
             }
             unlock();
-            if (!stale && read && !filling)
+            if (!stale && read === true && !filling)
             {
                 // The copy on the disk is of no use now: the frame is in memory.
                 /** @type {PageFile} */ (pageFile).drop(name);
@@ -1337,18 +1366,22 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     /**
      * Pins the frames of `[first, first + length)`, each read back first where it is
      * on the disk: `ok` with every one pinned and resident, else none pinned. A
-     * resident range makes nothing.
+     * frame answered `later` is passed and the rest looked at, so a range answers
+     * `later` only where no frame of it failed. A resident range makes nothing.
      *
      * @param {number} first @param {number} length @returns {FrameAnswer}
      */
     const pinFrames = (first, length)=>{
+        /** Where the look goes on from: the frames before it are resident, or `later`. */
+        let from = first;
+        let later = false;
         for (;;)
         {
             /** The first frame not pinnable now, or -1, and what it is. */
             let blocked = -1;
             let blockedState = 0;
             lock();
-            for (let frame = first; frame < first + length && blocked < 0; frame++)
+            for (let frame = from; frame < first + length && blocked < 0; frame++)
             {
                 const state = stateOf(frame);
                 if ((state & KIND) === EVICTING)
@@ -1365,8 +1398,23 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     blockedState = state;
                 }
             }
+            if (blocked < 0 && later)
+            {
+                unlock();
+                return 'later';
+            }
             if (blocked < 0)
             {
+                // A frame pinned as often as its word holds: none pinned, said.
+                for (let frame = first; frame < first + length; frame++)
+                {
+                    if (stateOf(frame) >>> PIN_SHIFT >= MOST_PINS)
+                    {
+                        unlock();
+                        count1('pinsRefused');
+                        return 'failed';
+                    }
+                }
                 for (let frame = first; frame < first + length; frame++)
                 {
                     if ((frameBits(table, frame) & FRAME_TRIMMED) !== 0)
@@ -1388,10 +1436,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             /** @type {FrameAnswer} */
             let got;
+            /** Past the frames this step was about. */
+            let end = blocked + 1;
             if (elsewhere(blockedState))
             {
                 // The run of frames kept elsewhere from it read back together.
-                let end = blocked + 1;
                 while (end < first + length && elsewhere(stateOf(end)))
                 {
                     end++;
@@ -1406,7 +1455,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 got = waitBusy(blocked, blockedState);
             }
-            if (got !== 'ok')
+            if (got === 'later')
+            {
+                later = true;
+                from = end;
+            }
+            else if (got !== 'ok')
             {
                 return got;
             }
@@ -2349,6 +2403,43 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             unlock();
             count1('offered', offered);
             return offered;
+        },
+
+        /**
+         * The frames of `[from, from + length)` made from a source made their program's
+         * own, as a write makes a page of an image a private copy (the program made it
+         * writable, `VirtualProtect`): each one filled and clean is its own from now -
+         * written out to the page file, never let go of with nothing written - and
+         * each one not filled yet, being filled now, or filled again after its
+         * contents went (`discard`), is filled as its own, until it is unmapped. A
+         * frame that is its program's alone already, or no source's, is left as it
+         * is. How many were made so (`owned`).
+         *
+         * @param {number} from @param {number} length
+         */
+        own(from, length){
+            rangeOf(from, length);
+            let owned = 0;
+            lock();
+            for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
+            {
+                // A chunk with no state page has no frame in use: passed whole.
+                if (fw(frame, F_STATE) < 0)
+                {
+                    frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
+                    continue;
+                }
+                const state = stateOf(frame);
+                if (!clean(state) || (state & OWN) !== 0)
+                {
+                    continue;
+                }
+                setState(frame, state | OWN | ((state & KIND) === RESIDENT ? DIRTY : 0));
+                owned++;
+            }
+            unlock();
+            count1('owned', owned);
+            return owned;
         },
 
         /**

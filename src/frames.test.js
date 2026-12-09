@@ -20,7 +20,7 @@ import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { openPages, pageArena } from './pages.js';
-import { framesBytes, openFrames } from './frames.js';
+import { MOST_PINS, framesBytes, openFrames } from './frames.js';
 import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
@@ -362,6 +362,37 @@ test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s 
     assert.ok(looked() - before <= 2, `a fault under pressure looked at ${looked() - before}`);
     const figures = s.space.figures();
     assert.equal(figures.resident + figures.giving, account - s.pages.free() - figures.statePages);
+});
+
+test('a frame pinned as often as its state word holds refuses one pin more, pinning none of'
+    + ' its range; every pin released, it is freed', async()=>{
+    const s = await spaceOf(4, 4);
+    assert.equal(MOST_PINS, 2 ** 23 - 1, 'the word\'s bits above its state and flags');
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    for (let k = 0; k < MOST_PINS; k++)
+    {
+        if (s.space.pin(F, F) !== 'ok')
+        {
+            assert.fail(`pin ${k} refused`);
+        }
+    }
+    assert.equal(s.space.pin(F, F), 'failed', 'one more');
+    assert.equal(s.space.pin(0, 2 * F), 'failed', 'a range with it');
+    const figures = s.space.figures();
+    assert.deepEqual([figures.pinsRefused, figures.pinsNow, figures.pinned],
+        [2, MOST_PINS, 1], 'none of the range pinned');
+    assert.equal(s.space.unmap(F, F), false, 'pinned: not freed');
+    assert.equal(s.space.release(F, F), true);
+    assert.equal(s.space.pin(F, F), 'ok', 'room for one again');
+    for (let k = 0; k < MOST_PINS; k++)
+    {
+        if (!s.space.release(F, F))
+        {
+            assert.fail(`release ${k} refused`);
+        }
+    }
+    assert.equal(s.space.release(F, F), false, 'no pin left');
+    assert.equal(s.space.unmap(F, F), true);
 });
 
 test('a touch, a pin and its release, and a view of a resident run make nothing but the view',

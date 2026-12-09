@@ -193,6 +193,135 @@ test('discard, offer and unmap of a source\'s frames: what went is the source\'s
     assert.equal(s.space.figures().takeableNow, 0, 'plain frames now');
 });
 
+test('a clean frame its program makes its own keeps its writes: written out, read back, never'
+    + ' filled again', async()=>{
+    const { s, writes } = await counting(16, 4);
+    const { counts, source } = fileSource();
+    assert.equal(s.space.source(2 * F, 2 * F, source), 'ok');
+    assert.ok(isFile(s, 3), 'filled clean');
+    // The program made its image's page writable and writes it (VirtualProtect, a write).
+    assert.equal(s.space.own(2 * F, 2 * F), 2, 'the filled one and the one not filled yet');
+    assert.equal(s.space.own(2 * F, 2 * F), 0, 'its own already');
+    s.write(3 * F + 9, 200);
+    assert.equal(s.space.evictNow(3 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 1, 'written out, not let go of');
+    assert.equal(s.read(3 * F + 9), 200, 'read back with the program\'s write');
+    assert.equal(s.read(3 * F + 10), fileByte(3, 10));
+    assert.equal(counts.fills, 1, 'never filled from the source again');
+    // The one not filled yet: filled as its own, though its source says it may not be written.
+    assert.equal(s.read(2 * F + 4), fileByte(2, 4));
+    assert.equal(counts.fills, 2);
+    s.write(2 * F + 4, 7);
+    assert.equal(s.space.evictNow(2 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 2);
+    assert.equal(s.read(2 * F + 4), 7);
+    assert.equal(counts.fills, 2);
+    assert.equal(s.space.figures().owned, 2);
+    // Its contents let go of: filled again, and its own again.
+    assert.equal(s.space.discard(3 * F, F), 1);
+    assert.equal(s.read(3 * F + 9), fileByte(3, 9), 'the source\'s again');
+    s.write(3 * F + 9, 201);
+    assert.equal(s.space.evictNow(3 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 3, 'written out: still its own');
+    assert.equal(s.read(3 * F + 9), 201);
+    // Frames no source's, or of none mapped: left as they are.
+    assert.equal(s.space.map(8 * F, F), 'ok');
+    assert.equal(s.space.own(8 * F, 4 * F), 0);
+});
+
+test('a frame made its own while it is filled, or before a fill that failed, is filled as its'
+    + ' own', async()=>{
+    const { s, writes } = await counting(16, 4);
+    const { source } = fileSource();
+    let failing = true;
+    assert.equal(s.space.source(2 * F, F, { ...source, fill: (frame, bytes)=>{
+        if (failing)
+        {
+            failing = false;
+            assert.equal(s.space.own(frame * F, F), 1, 'being filled: made its own');
+            throw new Error('the file could not be read');
+        }
+        return source.fill(frame, bytes);
+    } }), 'ok');
+    assert.equal(s.space.fault(2), 'failed');
+    // Filled again: still its own, made so before.
+    assert.equal(s.read(2 * F + 1), fileByte(2, 1));
+    s.write(2 * F + 1, 9);
+    assert.equal(s.space.evictNow(2 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 1);
+    assert.equal(s.read(2 * F + 1), 9);
+    // Made its own inside a fill that goes on: the fill comes out its own.
+    assert.equal(s.space.source(4 * F, F, { ...source, fill: (frame, bytes)=>{
+        assert.equal(s.space.own(frame * F, F), 1);
+        return source.fill(frame, bytes);
+    } }), 'ok');
+    assert.equal(s.read(4 * F), fileByte(4, 0));
+    s.write(4 * F, 3);
+    assert.equal(s.space.evictNow(4 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 2, 'written out');
+    assert.equal(s.read(4 * F), 3);
+});
+
+test('a fill whose bytes are not there yet answers later: the frame unfilled, its page given'
+    + ' back, nothing lost; the next access fills it', async()=>{
+    const { s, writes } = await counting(8, 4);
+    const { counts, source } = fileSource();
+    let there = false;
+    assert.equal(s.space.source(2 * F, 2 * F, { ...source,
+        fill: (frame, bytes)=>(there ? source.fill(frame, bytes) : 'later') }), 'ok');
+    assert.equal(s.space.own(3 * F, F), 1);
+    assert.equal(s.space.fault(2), 'later');
+    assert.equal(s.space.pin(2 * F, 2 * F), 'later', 'a range with a frame to come: none pinned');
+    const figures = s.space.figures();
+    assert.deepEqual([figures.fillLater, figures.fillFailed, figures.filled, figures.pinned],
+        [3, 0, 0, 0]);
+    assert.equal(s.taken(), 0, 'its pages given back');
+    assert.notEqual(s.table[2] & FRAME_OUT, 0, 'still unfilled');
+    there = true;
+    assert.equal(s.space.fault(2), 'ok');
+    assert.ok(isFile(s, 2));
+    assert.equal(counts.fills, 1);
+    // One frame failing and one to come: the range failed, whichever comes first.
+    assert.equal(s.space.source(5 * F, 2 * F, { ...source,
+        fill: frame=>(frame === 5 ? false : 'later') }), 'ok');
+    assert.equal(s.space.pin(5 * F, 2 * F), 'failed');
+    // A frame made its own before its fill came later is filled as its own all the same.
+    assert.equal(s.read(3 * F + 2), fileByte(3, 2));
+    s.write(3 * F + 2, 11);
+    assert.equal(s.space.evictNow(3 * F, F), 1);
+    s.space.settle();
+    assert.equal(writes.count, 1, 'written out: its own');
+    assert.equal(s.read(3 * F + 2), 11);
+});
+
+test('a range with a frame to come and a frame that fails answers failed, whatever lies between'
+    + ' them: pin, view and pageIn alike', async()=>{
+    const s = await spaceOf(16, 8);
+    const { source } = fileSource();
+    // [later, resident, failed] and [failed, resident, later].
+    for (const [first, later, failing] of [[2, 2, 4], [6, 8, 6]])
+    {
+        assert.equal(s.space.source(first * F, 3 * F, { ...source, fill: (frame, bytes)=>{
+            if (frame === later)
+            {
+                return 'later';
+            }
+            return frame === failing ? false : source.fill(frame, bytes);
+        } }), 'ok');
+        assert.equal(s.read((first + 1) * F), fileByte(first + 1, 0), 'the middle one resident');
+        assert.equal(s.space.pin(first * F, 3 * F), 'failed', `pin from ${first}`);
+        assert.equal(s.space.pageIn(first * F, 3 * F), 'failed', `pageIn from ${first}`);
+        assert.equal(s.space.view(first * F, 3 * F), 'failed', `view from ${first}`);
+        assert.equal(s.space.pin(later * F, F), 'later', 'the frame to come alone: later');
+    }
+    assert.equal(s.space.figures().pinned, 0, 'none pinned');
+});
+
 test('a fill that fails, and a frame touched where no source was given, fail and are counted',
     async()=>{
         const s = await spaceOf(8, 4);

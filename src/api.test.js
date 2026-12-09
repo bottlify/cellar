@@ -19,7 +19,7 @@ import { cacheOf } from './cache.fixture.js';
 const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
     'FRAME_BYTES', 'FRAME_CHECK', 'FRAME_CLOSED', 'FRAME_ENTRY_BITS', 'FRAME_OUT', 'FRAME_SEAM',
-    'FRAME_TRIMMED', 'FRAMES_MOST', 'deltaOf', 'entryBytesFor', 'frameAt', 'frameBits',
+    'FRAME_TRIMMED', 'FRAMES_MOST', 'MOST_PINS', 'deltaOf', 'entryBytesFor', 'frameAt', 'frameBits',
     'frameDelta', 'framesBytes', 'isUnmapped', 'mapFrame', 'markFrameClosed',
     'markSeams', 'openFrames', 'openQuiet', 'placeOf', 'quietBytes', 'readPlace',
     'LinkClosed', 'LinkNotAnswered', 'LinkNotSent', 'PAGE_BYTES',
