@@ -45,6 +45,7 @@ import { decodeValue, encodeInto, encodeValue, setOwn } from './codec.js';
 import { bytesOf, placeIn } from './bytes.js';
 import { Fenced, openEnd } from './identity.js';
 import { RingClosed, createRingMemory, openRing, ringBytes } from './ring.js';
+import { createQueue } from './queue.js';
 
 /** What a settler is before the first promise. */
 function noSettle(){}
@@ -89,8 +90,6 @@ const RECORD_HEAD = 9;
 const UNREADABLE = -1;
 /** The arguments of no call. */
 const NO_ARGS = /** @type {any[]} */ ([]);
-/** What a record written in place answers for the record a call may take back: none. */
-const IN_PLACE = new Uint8Array(0);
 /** The room a record is first tried in, in place; it grows to the longest one sent. */
 const FIRST_GUESS = 256;
 
@@ -471,9 +470,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * fails its caller if the deadline passes before any of it went; a record
      * begun is finished, its parts being one stream.
      *
-     * @type {{ record: Uint8Array, until: number, expire: (() => void) | null, fresh: boolean }[]}
+     * A record taken back before any of it went leaves by its ticket (`queue.js`).
+     *
+     * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number,
+     *     expire: (() => void) | null, fresh: boolean }>>}
      */
-    const unsent = [];
+    const unsent = createQueue();
     let unsentAt = 0;
     /** Bytes of the records in `unsent`: what this side holds for a reader that does not read. */
     let unsentBytes = 0;
@@ -536,18 +538,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
     /**
-     * Takes `record` back from what waits to be sent, where none of it is out:
-     * true where it was, so the other side will never run it.
+     * Takes the record of `ticket` (what `send` answered) back from what waits
+     * to be sent, where none of it is out: true where it was, so the other
+     * side will never run it.
      *
-     * @param {Uint8Array} record
+     * @param {number} ticket
      */
-    const takeUnsent = record=>{
-        const at = unsent.findIndex(entry=>entry.record === record);
-        if (at < 0 || (at === 0 && unsentAt > 0))
+    const takeUnsent = ticket=>{
+        if (ticket < 0 || (ticket === unsent.headTicket() && unsentAt > 0))
         {
             return false;
         }
-        const [entry] = unsent.splice(at, 1);
+        const entry = unsent.remove(ticket);
+        if (entry === undefined)
+        {
+            return false;
+        }
         unsentBytes -= entry.record.length;
         return true;
     };
@@ -570,7 +576,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             while (unsent.length > 0)
             {
-                const entry = unsent[0];
+                const entry = /** @type {NonNullable<ReturnType<typeof unsent.peek>>} */ (
+                    unsent.peek());
                 const record = entry.record;
                 // A record already waiting whose time passed is taken back, not
                 // sent; the one just handed in tries the ring first, so a time
@@ -634,7 +641,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             if (e instanceof RingClosed)
             {
-                unsent.length = 0;
+                unsent.takeAll();
                 unsentAt = 0;
                 unsentBytes = 0;
             }
@@ -656,11 +663,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
     /**
+     * `record` waiting to go: its ticket, which takes it back while none of it went.
+     *
      * @param {Uint8Array} record @param {number} [until]
      * @param {(() => void) | null} [expire]  what fails its caller if it is not begun by `until`
      */
     const send = (record, until = Infinity, expire = null)=>{
-        unsent.push({ record, until, expire, fresh: unsent.length === 0 });
+        const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0 });
         unsentBytes += record.length;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         flush(canBlock && unsent.length === 1);
@@ -670,6 +679,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             bell.ring();
         }
         told();
+        return ticket;
     };
     /** The room a record is tried in, in place: as long as the longest sent since, rounded up. */
     let guess = FIRST_GUESS;
@@ -680,12 +690,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * longest record sent since, and one that runs past it is given up and
      * goes as a record of its own, through `send`, as one past the ring's
      * room or longer than it does. A value the codec does not carry throws,
-     * nothing sent. The record a call may take back before it goes, or
-     * `IN_PLACE` where it went.
+     * nothing sent. The ticket a call takes its record back by before it
+     * goes (`takeUnsent`), or -1 where it went.
      *
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
      * @param {number} [until] @param {(() => void) | null} [expire]
-     * @returns {Uint8Array}
+     * @returns {number}
      */
     const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null)=>{
         if (unsent.length === 0 && !flushing)
@@ -735,7 +745,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                         counts.sent++;
                         told();
                     }
-                    return IN_PLACE;
+                    return -1;
                 }
             }
         }
@@ -745,8 +755,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             guess *= 2;
         }
-        send(record, until, expire);
-        return record;
+        return send(record, until, expire);
     };
     /**
      * The calls' names this side sent, by target and method: their numbers.
@@ -789,6 +798,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         methods.set(method, number);
         return number;
     };
+    /**
+     * Whether a send's failure `e` means what it sent goes to nobody: the other
+     * side closed the link, or this thread was said gone (its gone's repair
+     * finished the side; a handler that ran on answers into nothing).
+     *
+     * @param {unknown} e
+     */
+    const toNobody = e=>e instanceof RingClosed || e instanceof Fenced;
     /** Writes what waits, which goes to nobody once the other side closed the link. */
     const flushUnlessClosed = ()=>{
         try
@@ -796,7 +813,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             flush(false);
         }
         catch (e){
-            if (!(e instanceof RingClosed))
+            if (!toNobody(e))
             {
                 throw e;
             }
@@ -819,7 +836,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 sendRecord(ANSWER, id, ok ? 1 : 0, ok ? value : failureOf(value));
             }
             catch (e){
-                if (e instanceof RingClosed)
+                if (toNobody(e))
                 {
                     throw e;
                 }
@@ -827,8 +844,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
         }
         catch (e){
-            // What goes to nobody once the other side closed the link.
-            if (!(e instanceof RingClosed))
+            // What goes to nobody: the other side closed the link, or this thread
+            // was said gone while its handler ran.
+            if (!toNobody(e))
             {
                 throw e;
             }
@@ -1050,7 +1068,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 sendRecord(WORDS_FAILED, callsTaken, 0, failureOf(failure));
             }
             catch (e){
-                if (!(e instanceof RingClosed))
+                if (!toNobody(e))
                 {
                     throw e;
                 }
@@ -1421,7 +1439,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             laterReads[slot] = laterResolves[slot] = laterRejects[slot] = /** @type {any} */ (null);
         }
-        unsent.length = 0;
+        unsent.takeAll();
         unsentAt = 0;
         unsentBytes = 0;
         taken.length = 0;
@@ -1555,12 +1573,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {(value: any) => void} resolve @param {(error: Error) => void} reject
      * @param {number} until  when it fails not answered, Infinity for never
      * @param {number} timeoutMs  the wait it was given, for the error
-     * @returns {Uint8Array}  the call's record
+     * @returns {number}  the ticket its record is taken back by (`takeUnsent`), -1 where it went
      */
     const sendCall = (id, target, method, args, resolve, reject, until, timeoutMs)=>{
         // Its name made only for an error: not a string a call.
-        /** @type {Uint8Array | null} */
-        let record = null;
+        let ticket = -1;
         try
         {
             if (state.closed)
@@ -1584,19 +1601,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             waiting.set(id, { resolve, reject, target, method });
             counts.waitingPeak = Math.max(counts.waitingPeak, waiting.size);
-            record = sendRecord(CALL, id, nameOf(target, method), args, until,
+            ticket = sendRecord(CALL, id, nameOf(target, method), args, until,
                 until === Infinity ? null : expiring(id, callName(target, method), reject,
                     timeoutMs));
-            return record;
+            return ticket;
         }
         catch (e){
             waiting.delete(id);
             // Taken back where none of it went, whatever ended it: the other
             // side never runs it, and its bytes no longer count as unsent.
-            if (record !== null)
-            {
-                takeUnsent(record);
-            }
+            takeUnsent(ticket);
             if (e === NOT_SENT)
             {
                 throw notSent(callName(target, method), timeoutMs);
@@ -1642,17 +1656,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             return Promise.reject(e);
         }
         return new Promise((resolve, reject)=>{
-            /** @type {Uint8Array} */
-            let record;
+            /** @type {number} */
+            let ticket;
             try
             {
-                record = sendCall(id, target, method, args, resolve, reject, until, timeoutMs);
+                ticket = sendCall(id, target, method, args, resolve, reject, until, timeoutMs);
             }
             catch (e){
                 reject(e);
                 return;
             }
-            const recordSent = record;
+            const takeBack = ticket;
             const what = `${target}.${method}`;
             const call = waiting.get(id);
             if (call === undefined)
@@ -1672,7 +1686,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     return;
                 }
                 waiting.delete(id);
-                if (takeUnsent(recordSent))
+                if (takeUnsent(takeBack))
                 {
                     reject(notSent(what, timeoutMs));
                     return;
@@ -1891,7 +1905,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const until = deadlineOf(timeoutMs);
             /** @type {{ value?: any, error?: Error }} */
             const got = {};
-            const record = sendCall(id, target, method, args, value=>{
+            const ticket = sendCall(id, target, method, args, value=>{
                 got.value = value;
             }, error=>{
                 got.error = error;
@@ -1902,7 +1916,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             catch (e){
                 // Its time ran out with the record still waiting behind others: not sent.
-                if (takeUnsent(record))
+                if (takeUnsent(ticket))
                 {
                     throw notSent(`${target}.${method}`, timeoutMs);
                 }

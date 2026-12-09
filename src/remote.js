@@ -34,15 +34,17 @@
  *     OWN      name: the kind of names an owner is given
  *     RELEASE  name: the owner's prefix, a: the bodies it says it held
  *     ROOM     a: the units of 4 KiB the account wants room for (`makeRoom`), no name
- *     EVICT    a: the page's offset in the pages both sides share, b: its length, c: flags
+ *     EVICT    a: the page's place in the pages both sides share, in grains (`placeWord`),
+ *              b: its length, c: flags
  *              (`reserveFlags`: 0, or the disk for this run)
- *     RESTORE  a: the offset where the body is read to, b: its length
+ *     RESTORE  a: the place where the body is read to, in grains, b: its length
  *     COOL     the body cold now (`Keeper.coolNow`)
  *     DROP_UNDER name: a prefix; every body under it goes, whoever put it (`Keeper.release`)
  *
  * An answer: five words, the first its status, or a failure.
  *
- *     OK    RESERVE: id, segment, offset (the memory's), mark; RAISE: -; DROP: -
+ *     OK    RESERVE: id, segment, place (the memory's, in grains: `P_OFFSET`), mark;
+ *           RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE, COOL: -
@@ -60,8 +62,8 @@ import { SPIN_MS, mayWait } from './bell.js';
 import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
-import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags }
-    from './shared.js';
+import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
+    placeWord, wordPlace } from './shared.js';
 import { readText, writeText } from './text.js';
 
 /** The ops. */
@@ -254,7 +256,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             }
             if (op === EVICT || op === RESTORE)
             {
-                const at = a >>> 0;
+                const at = wordPlace(a);
                 const bytes = b >>> 0;
                 const shared = pagesView(at + bytes);
                 if (!shared || !keeper.evict || !keeper.restore)
@@ -489,13 +491,14 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      * @param {number} flags
      */
     const pageOf = (op, name, offset, length, flags)=>{
-        // Each in a word of its own: a range that ends at 4 GiB holds a length a word does not.
-        if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(length) || length <= 0
-            || length > 0xffff_ffff || offset + length > 0x1_0000_0000)
+        // Each in a word of its own: its place in grains, so a memory64's page past
+        // 4 GiB is named; a length up to 4 GiB less one.
+        if (!Number.isInteger(offset) || offset < 0 || offset % PLACE_GRAIN !== 0
+            || !Number.isInteger(length) || length <= 0 || length > 0xffff_ffff)
         {
             throw new RangeError(`remote keeper: ${length} bytes at ${offset} are no page`);
         }
-        return write(op, name, offset | 0, length | 0, flags);
+        return write(op, name, placeWord(offset), length | 0, flags);
     };
     /** @param {string} name @param {number} length @param {number} flags */
     const reserveOf = (name, length, flags)=>{

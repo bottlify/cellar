@@ -53,17 +53,19 @@ import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy
 import { RANGE_UNIT, createArena } from './arena.js';
 import { viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
+import { isShared } from './memory64.js';
 import { enteredBytes, openEntries } from './entered.js';
 import {
     COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
-    H_NAMES, H_NAMES_EPOCH, H_TABLE,
+    H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
     H_TABLE_GENERATION, H_TABLE_SLOTS, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
     RECORD_CHUNK, RECORD_CHUNK_WORDS, ROOT_BYTES, ROOT_RECORDS,
-    MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B, R_LENGTH, R_NAME,
-    R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK, WRITING,
+    MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B,
+    R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK,
+    WRITING,
     P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkFlags, checkName, checkReserve,
-    TABLE_LEFT, hashName, readersOf, stateOf, stateWord, viewIndex,
+    TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 
 const MIB = 1024 * 1024;
@@ -344,7 +346,7 @@ export async function openKeeper(options){
     function ownAccount(){
         const shape = { limit: Infinity, kinds: { [kind]: budget, [controlKind]: Infinity } };
         if (!(typeof SharedArrayBuffer === 'function'
-            && arena.memory.buffer instanceof SharedArrayBuffer))
+            && isShared(arena.memory.buffer)))
         {
             return createAccountMemory(shape);
         }
@@ -401,6 +403,7 @@ export async function openKeeper(options){
         const rootWords = new Int32Array(arena.memory.buffer, root, ROOT_BYTES / 4);
         rootWords[H_LAYOUT] = CACHE_LAYOUT;
         rootWords[H_TABLE] = firstTable / 4;
+        rootWords[H_NAMES_AT] = firstNames / 4;
         rootWords[H_TABLE_SLOTS] = FIRST_TABLE;
         if (readers !== undefined)
         {
@@ -439,6 +442,8 @@ export async function openKeeper(options){
     const chunks = [];
     /** Where the names lie, as the memory's unit they begin at, and the units they have room for. */
     let namesAt = firstNames / 2;
+    /** Where record `id`'s name lies in `names`: its place from the names' range. @param {number} id */
+    const nameAt = id=>namesAt + get(id, R_NAME);
     let namesRoom = FIRST_NAMES;
     /** Where the table lies, and its slots. */
     let tableAt = firstTable;
@@ -684,7 +689,7 @@ export async function openKeeper(options){
         }
         const from = namesAt + header[H_NAMES];
         const [a, b] = hashName(name);
-        const id = newRecord(a, b, from, name.length);
+        const id = newRecord(a, b, header[H_NAMES], name.length);
         if (id < 0)
         {
             return -1;
@@ -703,9 +708,10 @@ export async function openKeeper(options){
      * A record of no body yet, one given back or a new one at the end of the
      * records, not in the table: its id, or -1 where the records are full.
      *
-     * @param {number} a @param {number} b @param {number} nameAt @param {number} nameLength
+     * @param {number} a @param {number} b @param {number} namePlace  its name's place
+     *     from the names' range (`R_NAME`) @param {number} nameLength
      */
-    const newRecord = (a, b, nameAt, nameLength)=>{
+    const newRecord = (a, b, namePlace, nameLength)=>{
         const count = header[H_COUNT];
         const id = free.length > 0 ? /** @type {number} */ (free[free.length - 1]) : count;
         if (id >= MAX_RECORDS)
@@ -735,7 +741,7 @@ export async function openKeeper(options){
         // written, and the state stored after says whose it is now.
         set(id, R_HASH_A, a);
         set(id, R_HASH_B, b);
-        set(id, R_NAME, nameAt);
+        set(id, R_NAME, namePlace);
         set(id, R_NAME_LENGTH, nameLength);
         set(id, R_SEGMENT, -1);
         set(id, R_PACK, -1);
@@ -889,18 +895,19 @@ export async function openKeeper(options){
         let lastTo = 0;
         for (const id of naming)
         {
-            const from = get(id, R_NAME);
+            const from = nameAt(id);
             if (from !== lastFrom)
             {
                 const length = get(id, R_NAME_LENGTH);
                 names.copyWithin(into + to, from, from + length);
                 lastFrom = from;
-                lastTo = into + to;
+                lastTo = to;
                 to += length;
             }
             set(id, R_NAME, lastTo);
         }
         namesAt = into;
+        Atomics.store(header, H_NAMES_AT, into / 2);
         namesRoom = room;
         header[H_NAMES] = to;
         Atomics.store(header, H_NAMES_EPOCH, Atomics.load(header, H_NAMES_EPOCH) + 1);
@@ -1139,7 +1146,7 @@ export async function openKeeper(options){
         return memoryBytes.subarray(offset, offset + length);
     };
     /** Where record `id`'s body lies in the memory. @param {number} id */
-    const bodyAt = id=>get(id, R_OFFSET) >>> 0;
+    const bodyAt = id=>wordPlace(get(id, R_OFFSET));
     /** Where record `id`'s body lies in its segment, as its room list counts. @param {number} id */
     const offsetIn = id=>bodyAt(id) - (segments[get(id, R_SEGMENT)]?.base ?? 0);
 
@@ -2058,7 +2065,7 @@ export async function openKeeper(options){
     const placeBody = (id, segment, offset)=>{
         const one = segmentAt(segment);
         set(id, R_SEGMENT, segment);
-        set(id, R_OFFSET, one.base + offset);
+        set(id, R_OFFSET, placeWord(one.base + offset));
         // A segment knows whose its bodies are: its blocks' owners, or its one.
         if (one.buddy === null)
         {
@@ -2838,7 +2845,7 @@ export async function openKeeper(options){
      * @param {number} id @param {string} prefix
      */
     const namedUnder = (id, prefix)=>{
-        const at = get(id, R_NAME);
+        const at = nameAt(id);
         if (get(id, R_NAME_LENGTH) < prefix.length)
         {
             return false;
@@ -3751,7 +3758,7 @@ export async function openKeeper(options){
             counts.reserved++;
             place[P_ID] = id;
             place[P_SEGMENT] = segment;
-            place[P_OFFSET] = segmentAt(segment).base + offset;
+            place[P_OFFSET] = placeWord(segmentAt(segment).base + offset);
             place[P_MARK] = mark;
             return true;
         },
@@ -4188,7 +4195,7 @@ export async function openKeeper(options){
                 const from = get(id, R_PACK);
                 const flags = hasEntry ? get(id, R_FLAGS) & F_ONLY_COPY : 0;
                 writer.entry(hasEntry ? from : -1, hasEntry ? get(id, R_PACK_OFFSET) : 0,
-                    hasEntry ? get(id, R_LENGTH) : 0, flags, names, get(id, R_NAME),
+                    hasEntry ? get(id, R_LENGTH) : 0, flags, names, nameAt(id),
                     get(id, R_NAME_LENGTH));
                 if (flags !== 0)
                 {

@@ -17,7 +17,7 @@ import { BASE, chunkWriter, readIndexFile } from './index-file.js';
 import {
     COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, H_TABLE_GENERATION,
     RECORD_CHUNK, RECORD_CHUNK_WORDS,
-    R_FLAGS, R_LENGTH, R_NAME,
+    R_FLAGS, R_LENGTH,
     R_NAME_LENGTH, R_PACK, R_PACK_OFFSET, R_STATE, hashName, reserveFlags, viewIndex,
 } from './shared.js';
 
@@ -1173,7 +1173,7 @@ function indexNow(keeper){
         if ((state === HOT || state === COLD)
             && (flags & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) === F_ON_DISK)
         {
-            const from = index.words[at + R_NAME];
+            const from = index.nameAt(id);
             const name = String.fromCharCode(...index.names.subarray(from,
                 from + index.words[at + R_NAME_LENGTH]));
             out.set(name, { pack: index.words[at + R_PACK], offset: index.words[at + R_PACK_OFFSET],

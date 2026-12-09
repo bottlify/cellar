@@ -41,8 +41,9 @@
  * inside.
  */
 
+import { GRAIN } from './buddy.js';
 import { reaches } from './bytes.js';
-import { newBuffer } from './memory64.js';
+import { isShared, newBuffer } from './memory64.js';
 
 /** Records a run holds at most: an id fits in 20 bits. */
 export const MAX_RECORDS = 1 << 20;
@@ -89,8 +90,15 @@ export const H_TABLE_GENERATION = 8;
 export const H_ENTRIES = 9;
 export const H_ENTRY_PLACES = 10;
 export const H_ENTRY_SLOTS = 11;
+/**
+ * Where the names lie: the memory's word their range begins at. A record's
+ * name (`R_NAME`) is its place in units from there, so it reaches the whole
+ * of a memory64, as every word of the memory these words name is read
+ * unsigned (`wordAt`).
+ */
+export const H_NAMES_AT = 12;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430d02;
+export const CACHE_LAYOUT = 0x43430d03;
 /** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
 export const ROOT_RECORDS = HEADER_WORDS;
 /** The root's words, and its bytes. */
@@ -102,6 +110,40 @@ export const ROOT_BYTES = ROOT_WORDS * 4;
 export const TABLE_LEFT = -1;
 
 
+/**
+ * What a body's place is a multiple of: the buddy's grain, as every body of a
+ * shared segment lies on one, and one with a segment of its own at the
+ * segment's start (a multiple of 4096).
+ */
+export const PLACE_GRAIN = GRAIN;
+/**
+ * A body's place as a word holds it (`R_OFFSET`, `P_OFFSET`, the remote wire): in
+ * grains, so a word reaches 2 TiB. One off the grain or past that is refused: it
+ * would be read back elsewhere.
+ *
+ * @param {number} place
+ */
+export const placeWord = place=>{
+    if (!(Number.isInteger(place) && place >= 0 && place % PLACE_GRAIN === 0
+        && place < 2 ** 32 * PLACE_GRAIN))
+    {
+        throw new RangeError(`cache: a body placed at ${place}: a word holds a place on a grain`
+            + ` of ${PLACE_GRAIN} below ${2 ** 32 * PLACE_GRAIN}`);
+    }
+    return place / PLACE_GRAIN;
+};
+/** The place word `word` holds (`placeWord`). @param {number} word */
+export const wordPlace = word=>(word >>> 0) * PLACE_GRAIN;
+
+/**
+ * The memory's word a word of the index names (a chunk of records, the table,
+ * the names, the readers' entries): read unsigned, so it reaches 2^32 words,
+ * the whole of a memory of 16 GiB.
+ *
+ * @param {number} word
+ */
+export const wordAt = word=>word >>> 0;
+
 /** One record, in 32-bit words. */
 export const RECORD_WORDS = 12;
 export const R_HASH_A = 0;
@@ -112,10 +154,15 @@ export const R_HASH_B = 1;
  */
 export const R_STATE = 2;
 export const R_SEGMENT = 3;
+/**
+ * The body's place in the memory, in grains of `PLACE_GRAIN` bytes: a word holds
+ * 2 TiB of them, past every memory, where its bytes would stop at 4 GiB.
+ */
 export const R_OFFSET = 4;
 export const R_LENGTH = 5;
 /** `H_TICK` at the last use. */
 export const R_TICK = 6;
+/** The name's place, in units from the names' range (`H_NAMES_AT`); -1 for none. */
 export const R_NAME = 7;
 export const R_NAME_LENGTH = 8;
 /** The pack holding the body on the disk, -1 for none. */
@@ -232,8 +279,9 @@ export function reserveFlags(options = {}){
 /**
  * Room the keeper granted, as the words of a record its asker owns and hands
  * to every reserve (`KeeperCalls.reserve`), so that a reserve makes no object:
- * the body's record, the segment and offset to write it at, and the
- * reservation's mark, which `commit` names.
+ * the body's record, the segment and the place to write it at (`P_OFFSET`, its
+ * place in the memory in grains: `wordPlace` reads it), and the reservation's
+ * mark, which `commit` names.
  */
 export const P_ID = 0;
 export const P_SEGMENT = 1;
@@ -260,7 +308,7 @@ export function memoryBytes(memory, seen = new Set(), objects = new Set()){
         return 0;
     }
     if (memory instanceof ArrayBuffer
-        || (typeof SharedArrayBuffer === 'function' && memory instanceof SharedArrayBuffer))
+        || isShared(memory))
     {
         if (seen.has(memory))
         {
@@ -463,7 +511,7 @@ export function viewIndex(place){
      *
      * @param {number} chunk
      */
-    const baseOf = chunk=>header[ROOT_RECORDS + chunk];
+    const baseOf = chunk=>wordAt(header[ROOT_RECORDS + chunk]);
     /**
      * The word record `id` begins at, in `words`. A memory of one thread's
      * detaches the views as it grows (no length then): they are made again
@@ -473,7 +521,7 @@ export function viewIndex(place){
      */
     let lastId = -1;
     let lastAt = 0;
-    const at = typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer
+    const at = isShared(memory.buffer)
         ? (/** @type {number} */ id)=>(id === lastId ? lastAt
             : (lastAt = baseOf((lastId = id) >>> 12) + (id & (RECORD_CHUNK - 1)) * RECORD_WORDS))
         : (/** @type {number} */ id)=>{
@@ -496,7 +544,7 @@ export function viewIndex(place){
         return words;
     };
     /** The word holding record `id`'s let-go bit. @param {number} id */
-    const letGoWordOf = id=>header[ROOT_RECORDS + (id >>> 12)] + RECORD_CHUNK * RECORD_WORDS
+    const letGoWordOf = id=>baseOf(id >>> 12) + RECORD_CHUNK * RECORD_WORDS
         + ((id & (RECORD_CHUNK - 1)) >>> 5);
     /**
      * Tells the keeper record `id`'s room is let go of: its bit first, then
@@ -519,7 +567,7 @@ export function viewIndex(place){
         const now = Atomics.load(header, H_TABLE_GENERATION);
         if (now !== generation)
         {
-            const from = Atomics.load(header, H_TABLE);
+            const from = wordAt(Atomics.load(header, H_TABLE));
             const slots = Atomics.load(header, H_TABLE_SLOTS);
             if (from + slots > words.length)
             {
@@ -594,12 +642,13 @@ export function viewIndex(place){
         }
         return -1;
     };
-    /** @param {number} from @param {string} name */
-    const sameName = (from, name)=>{
-        if (from < 0)
+    /** @param {number} nameAt  its place from the names' range (`R_NAME`) @param {string} name */
+    const sameName = (nameAt, name)=>{
+        if (nameAt < 0)
         {
             return false;
         }
+        const from = wordAt(Atomics.load(header, H_NAMES_AT)) * 2 + nameAt;
         if (from + name.length > names.length)
         {
             grown((from + name.length) * 2);
@@ -702,6 +751,17 @@ export function viewIndex(place){
             const base = at(id);
             return words[base + R_NAME] === nameAt && words[base + R_NAME_LENGTH] === length
                 && header[H_NAMES_EPOCH] === epoch;
+        },
+        /**
+         * Where record `id`'s name lies in `names`, -1 for none: its place from
+         * the names' range, which the keeper moves only between two moves of the
+         * epoch.
+         *
+         * @param {number} id
+         */
+        nameAt(id){
+            const from = cover(id)[at(id) + R_NAME];
+            return from < 0 ? -1 : wordAt(Atomics.load(header, H_NAMES_AT)) * 2 + from;
         },
         /** @param {number} id */
         stamp(id){

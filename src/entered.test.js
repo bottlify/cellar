@@ -83,7 +83,8 @@ test('a thread said gone is taken out of its long holds; a sync read writes no e
     assert.equal(other.reader.with('read', body=>body.length), 1000);
 });
 
-test('a reader closed lets its long holds go; one with no identity writes none', async()=>{
+test('a reader closed lets its long holds go, its keeps counted let go of; one with no identity'
+    + ' writes no entry and lets them go as well', async()=>{
     const { keeper, readerOf } = await cacheWithIdentities();
     const { reader } = readerOf();
     assert.equal(reader.put('a', bodyOf(1000, 1)), true);
@@ -93,6 +94,7 @@ test('a reader closed lets its long holds go; one with no identity writes none',
     assert.equal(keeper.figures().entered, 1);
     reader.close();
     assert.equal(keeper.figures().entered, 0);
+    assert.equal(reader.figures().keeping, 0, 'the keep let go of at the close');
     hold.settle();
     await answer;
     assert.equal(reader.figures().leavesRefused, 1, 'its own leave after the close');
@@ -106,6 +108,20 @@ test('a reader closed lets its long holds go; one with no identity writes none',
     later.settle();
     await held;
     assert.equal(keeper.figures().entered, 0);
+    // Closed with a keep and a hold: both let go of, a keep after refused, the
+    // hold's own leave after the close refused, not made twice.
+    const again = pending();
+    const heldAgain = plain.with('a', ()=>again.promise);
+    assert.equal(plain.keep('a'), true);
+    assert.equal(keeper.figures().entered, 1, 'one record, held and kept');
+    plain.close();
+    assert.equal(keeper.figures().entered, 0, 'a reader with no identity closed holds nothing');
+    assert.equal(plain.figures().keeping, 0);
+    assert.throws(()=>plain.keep('a'), /closed/);
+    again.settle();
+    await heldAgain;
+    assert.equal(keeper.figures().entered, 0);
+    assert.equal(plain.figures().leavesRefused, 1);
     const without = await openTestKeeper({ budget: 64 * KIB, segmentBytes: 64 * KIB });
     assert.throws(()=>createReader({ shared: without.shared, keeper: { reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} }, identity: readerOf().identity }),

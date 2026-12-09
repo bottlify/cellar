@@ -175,3 +175,63 @@ test('encodeInto writes the bytes encodeValue makes where it is given room, and 
     assert.throws(()=>encodeInto(new Map(), shared, 0, 100), /cannot cross/);
     assert.throws(()=>decodeValue(headed, 9, headed.length - 1), /codec:/);
 });
+
+test('a byte-order mark is text like any other: a key or a string that starts with one comes'
+    + ' back with it, never merged with the one without', ()=>{
+    const value = { x: 1, '﻿x': 2, text: '﻿aé' };
+    assert.deepEqual(decodeValue(encodeValue(value)), value);
+});
+
+test('a byte array decoded from a Node.js Buffer is its own copy: the input changed after does'
+    + ' not change it', ()=>{
+    const input = Buffer.from(encodeValue(Uint8Array.of(42, 43)));
+    const got = decodeValue(input);
+    input.fill(0);
+    assert.deepEqual(got, Uint8Array.of(42, 43));
+    assert.equal(Object.getPrototypeOf(got), Uint8Array.prototype);
+});
+
+test('a decode keeps nothing of its input: a large buffer read once, shared or not, is collected'
+    + ' after', async()=>{
+    const { Session } = await import('node:inspector/promises');
+    const session = new Session();
+    session.connect();
+    try
+    {
+        for (const Buffer of [ArrayBuffer, SharedArrayBuffer])
+        {
+            const held = (()=>{
+                const input = new Uint8Array(new Buffer(32 << 20));
+                input.set(encodeValue(7));
+                assert.equal(decodeValue(input, 0, encodeValue(7).length), 7);
+                return new WeakRef(input.buffer);
+            })();
+            for (let k = 0; k < 3 && held.deref() !== undefined; k++)
+            {
+                await session.post('HeapProfiler.collectGarbage');
+                await new Promise(resolve=>setImmediate(resolve));
+            }
+            assert.equal(held.deref(), undefined, `${Buffer.name}: the input still reachable`);
+        }
+    }
+    finally
+    {
+        session.disconnect();
+    }
+});
+
+test('a host with no shared memory encodes and decodes: nothing asks for SharedArrayBuffer by'
+    + ' name', ()=>{
+    const shared = Object.getOwnPropertyDescriptor(globalThis, 'SharedArrayBuffer');
+    delete (/** @type {any} */ (globalThis)).SharedArrayBuffer;
+    try
+    {
+        assert.equal(decodeValue(encodeValue('ok')), 'ok');
+        assert.deepEqual(decodeValue(encodeValue({ text: 'd\u00e9j\u00e0', n: 1.5 })),
+            { text: 'd\u00e9j\u00e0', n: 1.5 });
+    }
+    finally
+    {
+        Object.defineProperty(globalThis, 'SharedArrayBuffer', /** @type {PropertyDescriptor} */ (shared));
+    }
+});

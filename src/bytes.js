@@ -5,7 +5,7 @@
  */
 
 import { sharedOnly, whole } from './bell.js';
-import { growMemory, newBuffer } from './memory64.js';
+import { growMemory, isShared, newBuffer } from './memory64.js';
 
 /** Why something is not bytes. @param {string} what @returns {never} */
 const notBytes = what=>{
@@ -84,7 +84,7 @@ export function reaches(memory, end){
     // Only a shared one: a memory of one thread is never stale, and its
     // grow(0) would detach the buffer every view of it holds.
     if (typeof WebAssembly === 'object' && memory instanceof WebAssembly.Memory
-        && typeof SharedArrayBuffer === 'function' && memory.buffer instanceof SharedArrayBuffer)
+        && isShared(memory.buffer))
     {
         growMemory(memory, 0);
     }
@@ -167,7 +167,7 @@ export function placeIn(what, { memory, at = 0 }, bytes){
         }
         return { buffer: newBuffer(bytes), at: 0 };
     }
-    const shared = typeof SharedArrayBuffer === 'function' && memory instanceof SharedArrayBuffer;
+    const shared = isShared(memory);
     whole(what, 'a place', at, 0, Number.MAX_SAFE_INTEGER);
     if (at % 64 !== 0)
     {

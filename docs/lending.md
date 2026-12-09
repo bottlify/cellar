@@ -22,42 +22,45 @@ const lending = createLendingMemory({ memory: arena.memory, at: arena.take(bytes
 
 // the lender's thread: guest memory at `base`, or a frame space ({ space })
 const lender = openLender(lending, { base }, { identity });   // this thread's: identities.join()
-const slot = lender.lend(address, length);      // -1: refused, counted - copy instead
-if (slot >= 0) send({ slot, address, length });
+const lend = lender.lend(address, length);      // -1: refused, counted - copy instead
+if (lend >= 0) send({ lend, address, length });
 // ... later, before anything here lets the program write there again:
 lender.claim(address, length);
 
 // the borrower's thread
 const borrower = openBorrower(lending, { base }, { identity });
 const use = (bytes, offset, length, at)=>queue.writeBuffer(buffer, at, bytes, offset, length);
-borrower.borrow(slot, use);                     // in place or from the stash, then done
+borrower.borrow(lend, use);                     // in place or from the stash, then done
 ```
 
 ## How it is built
 
-Everything lies in one range of the one memory, inside its budget: a head of counts, the lends' slots, and the stash, plain bytes. `lendingBytes({ slots, stash })` says how long. A host sizes the stash as the most bytes it wants out at once and still claimable without a copy at the lend: a lend that finds no room, or no slot, is refused (`-1`, counted in `figures().refused`) and the caller copies.
+Everything lies in one range of the one memory, inside its budget: a head of counts, the lends' slots, a bit a slot for those in use, the stash's lists and the stash, plain bytes. `lendingBytes({ slots, stash })` says how long. A host sizes the stash as the most bytes it wants out at once and still claimable without a copy at the lend: a lend that finds no room, or no slot, is refused (`-1`, counted in `figures().refused`) and the caller copies.
 
-The lends are a ring of `slots` in lend order, as the stash's rooms are. The lender takes the next slot and the stash room after the last (whole: a room that would run past the stash's end starts it again, the tail skipped). The stash keeps no counts of its own: the lender, its one writer, knows where its next room goes, and the oldest lend still out says where the rooms in use begin. The lender gives back, at its next lend, the lends done before every one still out, in lend order - one store of the tail for all it passes, no lock. A lend done before an earlier one is given back with it, so one lend held out long holds everything lent after it. `figures()` counts a lend done as given back at once.
+A lend takes any free slot and a room of the stash where one fits: the stash is a power of two from 4 KiB to 1 GiB, its rooms taken in grains of 512 bytes from lists of free rooms by size ([`buddy.js`](../src/buddy.js)). A lend done frees its slot whatever lends before it are still out, so a lend a borrower never reads holds its own slot and room, nothing else. A free slot keeps its room for the next lend there that fits it, so a lend in the steady state makes no change to the stash's lists; the rooms free slots keep go back to the lists where a lend finds none. The lender, the one that takes and gives slots and rooms, gives back what is done a few slots at each lend (the next lend goes in the first slot it finds done), and all of it where a lend finds no slot or no room. `figures()` counts a lend done as given back at once.
+
+What `lend` answers names the lend: its slot and its number there, the slot's own count of the lends made in it (29 bits), so an answer stays its lend's for 2^29 lends of its slot however many slots there are. It is a safe integer below 2^49, not an int32: a host keeps it in a number or a `Float64Array`. A slot taken again by a later lend is not the earlier lend's, so a `begin`, `done`, `settled` or `withdraw` of the earlier finds it gone, never the later one. A lend not read that will not be - its range lent again or freed - is withdrawn by the lender: `withdraw(lend)`, counted as dropped, not as read, its slot and room given back and its pin let go of at once.
 
 | Call | What it does |
 | --- | --- |
-| `lend(address, length)` | A slot, its stash room taken; a range of a frame space pinned. -1 and counted where no slot, no room or no pin. Makes nothing. |
-| `claim(address, length)` | Every lend the range overlaps made safe to write over (the table above). O(1) with nothing out, O(lends out) at most. Makes nothing. |
-| `settled(slot)` | The lender's: whether the borrower is finished with the lend (read and done, or given back). One load: no claim, no copy, nothing waited for - what a lender asks before each write it would otherwise claim for. |
-| `begin(slot)` | Where the bytes lie: an offset of the memory in the stash, whole; `IN_PLACE`, where they were lent; -1, counted, where the lend is not there. |
-| `done(slot)` | The lend read; a claim waiting on it woken; what is done given back. |
-| `borrow(slot, use)` | `begin`, `use(bytes, offset, length, at)` for each piece - one, but for a frame space whose pages do not follow one another - then `done`. `use` made once makes the borrow make nothing. |
+| `lend(address, length)` | A slot, its stash room taken; a range of a frame space pinned. What names the lend (an integer of 0 or more, below 2^49), or -1 and counted where no slot, no room or no pin. Makes nothing. |
+| `claim(address, length)` | Every lend the range overlaps made safe to write over (the table above). It looks only at the lends that can reach into the range: the lender indexes each lend at the size of its length's class c, in the bucket of 2^(c + 1) addresses it starts in, so one reaching into the range starts in the range's buckets of its class or the one before; a claim looks at those for each class in use, or at the class's lends where they are fewer. Makes nothing. |
+| `settled(lend)` | The lender's: whether the borrower is finished with the lend (read and done, withdrawn, or given back). One load: no claim, no copy, nothing waited for - what a lender asks before each write it would otherwise claim for. |
+| `begin(lend)` | Where the bytes lie: an offset of the memory in the stash, whole; `IN_PLACE`, where they were lent; -1, counted, where the lend is not there. |
+| `done(lend)` | The lend read; a claim waiting on it woken; its slot and room the lender's to give back, whatever lends before it are still out. |
+| `withdraw(lend)` | The lender's: a lend not being read taken back, counted in `figures().dropped`; a `begin` of it after finds it lost. False where it is being read or done. |
+| `borrow(lend, use)` | `begin`, `use(bytes, offset, length, at)` for each piece - one, but for a frame space whose pages do not follow one another - then `done`. `use` made once makes the borrow make nothing. |
 | `gone(id)` | The lender's or the borrower's identity said gone (below); `identities.gone(id)` runs it. |
 | `close()` | The side ends of its own, never refusing (below). |
-| `figures()` | Lends out (`outstanding`), `lent`, `refused`, `stashed`, claims that `waited`, waits past their limit (`timedOut`), begins of lends not there (`lostBegins`), lends `withdrawn` by a close, `stashFree`. A lend never claimed nor done shows as out. |
+| `figures()` | Lends out (`outstanding`), `lent`, `refused`, `stashed`, claims that `waited`, waits past their limit (`timedOut`), begins of lends not there (`lostBegins`), lends `withdrawn` by a close, lends `dropped` by `withdraw`, `stashFree` (the stash less the rooms of lends out). A lend never claimed nor done shows as out. |
 
-A slot's state moves LENT -> READING -> DONE on the borrower's side, or LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first; one compareExchange on each side decides which.
+A slot's state moves LENT -> READING -> DONE on the borrower's side, or LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or LENT or STASHED -> DONE when it is withdrawn; one compareExchange on each side decides which, on a word that holds the state and the lend's number in its slot.
 
 ## Order of accesses
 
 - A borrower that finds a lend stashed reads whole bytes: the lender copies them into the stash first, then moves the state by its compareExchange, a store-release at least; the borrower moves it by its own, a load-acquire at least, before it reads the stash.
 - A lender that finds a lend done may write the range: the borrower reads before it stores DONE, a store-release; the lender loads DONE, a load-acquire, before it lets anything write.
-- A stash room is not reused under a read: the lender takes room only past the room of the oldest lend it has not given back, and gives one back only once it and every lend before it are done.
+- A stash room is not reused under a read: the lender gives a room back, or lends in its slot again, only once its lend is done.
 
 The ordering gate ([`src/ordering.cases.fixture.js`](../src/ordering.cases.fixture.js)) races a lender, claiming each lend at once and writing the next over it, against a borrower, and fails on a lend handed on torn.
 
@@ -72,9 +75,9 @@ Whoever owns a thread that ended says it gone, as for the [frames and the pages]
 Each side is opened with its thread's identity (`openLender(lending, source, { identity })`, `openBorrower(lending, source, { identity })`); every call checks its fence first ([Lifecycle](lifecycle.md#one-identity-a-thread-and-its-fence)). One opening holds a side: opening a second lender (or borrower) while the first's identity is live, or fenced with its repairs to come, throws; once the first is said gone (`identities.gone(id)` to the end), the next opening takes the side. Both sides' identities are of one table, the run's: an id of no place of that table is read as held, and one of another table at a place this one has cannot be told from its own, so a lending opened from two tables is a misuse no check catches.
 
 - The borrower gone: fenced, every lend done, so no claim waits on a read that will not end.
-- The lender gone: fenced, its stash copy waited out (bounded), every lend not being read done; one being read when the borrower is done with it.
+- The lender gone: fenced, a call it was inside waited out (bounded), every lend not being read done; one being read when the borrower is done with it.
 
-Then the next lender's first lend gives the slots and the stash back. A zombie lender still inside its last lend after its `gone` may move the tail behind the next lender's: the lends between are done, and the next lend gives them back again. A pin the lender took and had not recorded is the frames' to report (`pinsAtGone`), as every pin a thread ends with. [`src/lending.test.js`](../src/lending.test.js) stops each side after every change it makes to the memory - a lend, one across the stash's end, a claim, a begin, a borrow, a sweep - says it gone, and checks that the slots and the stash are whole and lend on.
+Then the next lender gives back what is done; on taking the side it marks done what the one gone left lent. A lend the lender died making before it stored its state is none: its slot, free or done with its bit set, is given back as one. A lender says itself inside a call that writes (a lend, a withdraw, a close, a claim from its first store) in its side's end ([`openEnd`](../src/identity.js)) before it looks at its fence, and a gone of it, or the next lender taking the side, waits that call out, a bounded time: a zombie inside its last lend stores nothing into a slot the next lender took, unless it is not run for longer than the bound ([Lifecycle](lifecycle.md)). The borrower says itself inside nowhere: each change it makes is one compareExchange from the word it read, on the lend's own number, so one a zombie makes after the repair changes nothing. A pin the lender took and had not recorded is the frames' to report (`pinsAtGone`), as every pin a thread ends with. [`src/lending.test.js`](../src/lending.test.js) stops each side after every change it makes to the memory - a lend, a claim, a begin, a borrow - says it gone, and checks that the slots and the stash are whole and lend on.
 
 ## A side that closes
 
@@ -90,4 +93,4 @@ Then every pin is let go of, what is done given back, the side's repair taken of
 
 ## Measured
 
-`scripts/bench-lending.mjs` runs the cycle bottlify's core measures its own lending by: one thread, 200 000 cycles after a warm-up pass of each mode, each lending 64 KiB at `(i & 31) * 64 KiB` over 4 MiB, one lend out at a time. Node.js 22 on a 4-core x86 VM, 3 runs each, the medians of 6 runs in both orders, against 1.3.0: in place (a lend, a borrow reading byte 0, a claim once done) 146 to 197 ns, against 433 to 761; with a stash (a lend, a claim before the read copying 64 KiB, the borrow) 1928 to 2439 ns, against 2493 to 3046. On Node.js 24, the address in two words (1.4), 6 runs of 3 interleaved with the tree just before it: in place 157 to 254 ns (one run under load; the rest 157 to 174), against 153 to 176.
+`scripts/bench-lending.mjs` runs the cycle bottlify's core measures its own lending by: one thread, 200 000 cycles after a warm-up pass of each mode, each lending 64 KiB at `(i & 31) * 64 KiB` over 4 MiB, one lend out at a time. Node.js 22 on a 4-core x86 VM, 3 runs each, the medians of 6 runs in both orders, against 1.3.0: in place (a lend, a borrow reading byte 0, a claim once done) 146 to 197 ns, against 433 to 761; with a stash (a lend, a claim before the read copying 64 KiB, the borrow) 1928 to 2439 ns, against 2493 to 3046. On Node.js 24, the address in two words (1.4), 6 runs of 3 interleaved with the tree just before it: in place 157 to 254 ns (one run under load; the rest 157 to 174), against 153 to 176. Slots given back out of order (1.4.2), on Node.js 22: 6 pairs of 5 runs interleaved with 1.4.1, in place 192 to 248 ns (median 207), against 195 to 237 (219); with a stash 2220 to 2308 ns (2276), against 2200 to 2419 (2316): level, within the spread. The lender said inside each lend (1.4.2, two fences a lend), on Node.js 24, 8 rounds of 5 runs interleaved with the tree just before it and with 1.4.1: in place 216 to 293 ns (median 224), against 185 to 373 (191) and 184 to 232 (196) - 33 ns a lend more; with a stash 6429 to 7502 ns (6852), against 6261 to 7730 (6621) and 6173 to 6934 (6574), within the spread (a 64 KiB copy costs Node.js 24 about three times what it costs Node.js 22 here). A claim indexed by where the lends start (1.4.2): 2 000 claims outside every lend out took 3.42, 35.04 and 292.82 ms with 128, 1 024 and 8 192 lends out, and take 0.24, 0.55 and 0.16 ms (medians of 5 runs, Node.js 24); the in-place cycle, 8 rounds interleaved, 246 to 435 ns (median 258) against 218 to 362 (228) - 30 ns a lend to keep the index - with a stash within the spread. Indexed at each lend's own size (1.4.2): a claim right past 8 192 lends of 1, 64 and 1 024 bytes one after another took 89.80, 22.41 and 1.46 us with one bucket of 64 KiB for every size, and takes 0.08, 0.25 and 0.07 (Node.js 24, medians of 5); the in-place cycle 192 to 204 ns (median 194) against 186 to 202 (190), 8 rounds interleaved, with a stash within the spread.

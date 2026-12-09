@@ -15,6 +15,7 @@
  */
 
 export { INDEX_FILES, packFile, readSaved } from './keeper.js';
-export { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT } from './shared.js';
+export { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, placeWord, wordPlace }
+    from './shared.js';
 export { decodeValue, encodeInto, encodeValue } from './codec.js';
 export { textOf } from './text.js';

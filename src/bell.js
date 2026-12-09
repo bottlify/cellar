@@ -37,7 +37,7 @@
  */
 
 import { placeIn } from './bytes.js';
-import { newBuffer } from './memory64.js';
+import { isShared, newBuffer } from './memory64.js';
 
 /**
  * About how long a wait looks before it sleeps, in ms (`LOOKS_PER_MS`): the
@@ -277,7 +277,7 @@ const checkTimes = (deadline, spinMs)=>{
  * @returns {SharedArrayBuffer}
  */
 export function sharedOnly(buffer, what){
-    if (!(typeof SharedArrayBuffer === 'function' && buffer instanceof SharedArrayBuffer))
+    if (!isShared(buffer))
     {
         throw new RangeError(`${what}: the memory is not shared, and its words are for threads`);
     }

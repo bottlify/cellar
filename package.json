@@ -1,6 +1,6 @@
 {
   "name": "@bottlify/cellar",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "type": "module",
   "sideEffects": false,
   "license": "MPL-2.0",

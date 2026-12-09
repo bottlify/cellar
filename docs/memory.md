@@ -19,11 +19,16 @@ const ring = createRingMemory({ memory: here.memory, at, capacity: 1 << 16 });
 
 ## Hot, limit and space
 
-Three sizes, each saying one thing:
+Four sizes, each saying one thing:
 
-- **`hot`** - the RAM: the size of the shared `WebAssembly.Memory`, what is resident. Up to 16 GiB.
-  Past 4 GiB the memory is a 64-bit one (memory64); at or under 4 GiB it is a 32-bit one. The kind
-  follows the size: a 64-bit memory under 4 GiB buys nothing, and there is no separate flag.
+- **`hot`** - the RAM: the pages of the shared `WebAssembly.Memory` the account hands out, what is
+  resident. Up to 16 GiB. The memory's addresses are `hot` and `reserve`: past 4 GiB of them it is a
+  64-bit one (memory64), at or under 4 GiB a 32-bit one. The kind follows the size: a 64-bit
+  memory under 4 GiB buys nothing, and there is no separate flag.
+- **`reserve`** - address room past the RAM, 0 by default: where a place `reaching` lies, charged
+  a page of the RAM as each of its pages is reached ([Places charged as reached](#places-charged-as-reached)).
+  `hot` and `reserve` together are up to 16 GiB of addresses. Room nothing reached costs addresses
+  only: no page of the account and nothing resident.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says
@@ -39,9 +44,36 @@ Three sizes, each saying one thing:
   the ordinary case - hot frames in pages, cold ones in the page file, a fault bringing back the one
   an access needs.
 
-`hot` and `limit` are rounded up to whole 64 KiB pages, as the head and the pages' account count
-them. A value out of its range throws at once, naming the rule and the numbers: `hot` past 16 GiB or past
-what the engine can make; a `limit` that is not a number.
+`hot`, `reserve` and `limit` are rounded up to whole 64 KiB pages, as the head and the pages'
+account count them. A value out of its range throws at once, naming the rule and the numbers: `hot`
+past 16 GiB or past what the engine can make, `hot` and `reserve` past 16 GiB together; a `limit`
+that is not a number.
+
+## Places charged as reached
+
+A table indexed directly over a space - a translator's flags for every page of a 16 GiB guest
+space, 29 MiB of them - is one range, and most of it is never written: a program maps a few
+regions of its space. Placed as any range, all of it is the account's from the place. Placed
+`reaching`, it is a run of the address room past the RAM, as a system with virtual memory reserves
+addresses: its bytes read as zeros and the memory reaches all of it, but it holds no page of the
+account until its holder says a part of it is about to be written (`reach(at, from, to)`). Then
+each page of that part not reached before is charged one page of the RAM's account, placed with the
+range's own mark and held until the range is given back, by `give`, the thread's `close` or its
+`gone`. A page reached once is not charged again, on whatever thread; two threads reaching one page
+at once charge it once, and one that finds no free page as the other charges it with the last is not
+refused. Each page of the room names in the pages' account the page that pays for it, written before
+that page is placed: a thread stopped inside a reach leaves a charge its `gone` places for the page
+or gives back, never one held for nothing, and a give takes back the charges of its own range's
+pages, in a time that follows the range, not the RAM. So such a table costs what its writes reach, it stays one range of direct
+addresses, and an access looks nothing up: the reach is its holder's, at the moment it maps a
+region, not at each access.
+
+Bytes written where nothing was reached are not charged: that is the holder's error, as writing
+past a range is. A range given back zeroes, as the next place in the room takes them, only the pages
+that were charged; a page never reached was never written and stays untouched. A reach where the
+account has no free page throws, as a `place` with no room does, and charges nothing for the page it
+stopped at, nor marks it for the next place to zero. `figures().places` counts `runBytes`, the pages charged (a place `reaching`'s as
+reached), and `reservedBytes`, the room its places take.
 
 ## Commit
 
@@ -68,13 +100,15 @@ object:
 | `identities` | The threads' identities: `identities.gone(id)` says a thread gone where no `attach` watches it. |
 | `pages` | The pages' account. |
 | `arena` | An arena of the pages, for a host's own ranges of whole pages. |
-| `hot`, `limit` | The RAM and the commit limit, in bytes, as the head records them. |
+| `hot`, `limit`, `reserve` | The RAM, the commit limit and the address room past the RAM, in bytes, as the head records them. |
 | `address` | `'i32'`, or `'i64'` past 4 GiB: the memory's address type in WebAssembly's words, what a module importing it declares. A translator emits its loads and stores with that address type. |
 | `entryBytes` | The frame table's entry width over this memory, 4 or 8 - the frames' rule, 4 while every page lies below 4 GiB. A translator's lookup of a guest address loads an entry of that width. |
 | `place(bytes)` | A range of the account for a ring, table, journal, link, channel or doorbell, this thread's. A range of a quarter of the small segment (1 MiB by default, `small`) or less comes from it, its lists (`buddy.js`) kept in the head, so small ranges share pages; a larger one is a run of whole pages. Its bytes are zeros, a range given back and placed again included. The placing thread's `memory.buffer` reaches it, so a view made over it there at once holds; a thread it is handed to by its place makes its view with `bufferReaching(memory, at + bytes)` (or opens the primitive, which does), as that thread may still see the memory as it was before another grew it. Throws where there is no room. |
+| `place(bytes, { reaching: true })` | A run of whole pages in the address room past the RAM (`reserve`), charged nothing until it is reached; see [Places charged as reached](#places-charged-as-reached). Throws where the room has no free run that long. |
+| `reach(at, from, to)` | Bytes `[from, to)` of a place `reaching` at `at`, about to be written: each of its pages not reached before charged a page of the RAM's account. From any thread that holds the range. Throws where `at` is no such range or the bytes lie outside it, and where the account has no free page (the pages before that one charged). |
 | `give(at)` | Gives back the range `place` answered, from any live thread: its primitive is closed. `at` names the range until its give: a give of an `at` given already - its place perhaps another range's since - is the caller's error, as a double free is. A thread said gone (fenced) gives nothing: `Fenced`. Throws where none is placed at `at`. A range is always someone's: recorded with its owner before its pages are placed, and given from its last page, so a thread that ends inside a place or a give leaves nothing its `gone` cannot give back. A page of a run a host gave by hand through the pages is not the run's any more and is never given again: `give` clears the record, gives the rest and throws `RunBroken`; a `gone` giving such a run counts it (`figures().places.foreignPages`). A primitive's own close does not give its range back: the range is the object's, given back by `give` or by the thread's `close`, while one placed at a place of the host's own (not from `place`) has none. |
 | `account(name)` | An account named in `createMemory({ accounts })`, its words in the head. |
-| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
+| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own, as the page it starts (its arena's ranges are whole pages), so a root anywhere in 16 GiB reads back as a root. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
 | `reader(calls)` | A reader of that keeper on this thread, with this thread's identity. |
 | `link(end, handlers, options)` | A side of a link opened with this thread's identity. |
 | `attach(worker, options)`, `end(worker)` | A worker handed its part of the run; see [Workers](#workers). |

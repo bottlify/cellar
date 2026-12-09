@@ -11,7 +11,7 @@
 
 import { openKeeper } from './keeper.js';
 import { createReader } from './reader.js';
-import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT } from './shared.js';
+import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, wordPlace } from './shared.js';
 import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
 
 const KIB = 1024;
@@ -27,7 +27,7 @@ const KIB = 1024;
 export function placeOf(calls, name, length, flags = 0){
     const place = new Int32Array(PLACE_WORDS);
     return calls.reserve(name, length, flags, place) ? { id: place[P_ID],
-        segment: place[P_SEGMENT], offset: place[P_OFFSET] >>> 0, mark: place[P_MARK] } : null;
+        segment: place[P_SEGMENT], offset: wordPlace(place[P_OFFSET]), mark: place[P_MARK] } : null;
 }
 
 /**

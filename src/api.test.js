@@ -43,8 +43,9 @@ const ROOT = [
     'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',
 ];
 const ADVANCED = [
-    'INDEX_FILES', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT', 'decodeValue',
-    'encodeInto', 'encodeValue', 'packFile', 'readSaved', 'textOf',
+    'INDEX_FILES', 'PLACE_GRAIN', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT',
+    'decodeValue', 'encodeInto', 'encodeValue', 'packFile', 'placeWord', 'readSaved', 'textOf',
+    'wordPlace',
 ];
 
 test('the root and the advanced entry export what the API says, each name in one of them', ()=>{

@@ -20,7 +20,8 @@ import { openKeeper } from './keeper.js';
 import { memoryDisk } from './disk.fixture.js';
 import { MEMORY32_MOST, MEMORY64_MOST, growMemory, memoryKind, newBuffer, newMemory }
     from './memory64.js';
-import { openPages, pagesAccountBytes } from './pages.js';
+import { openPages, pageArena, pagesAccountBytes } from './pages.js';
+import { createReader } from './reader.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { reaches, viewReaching, zero } from './bytes.js';
 import { createMemory } from './memory.js';
@@ -135,6 +136,44 @@ test('pages, frames of 8-byte entries and a keeper\'s page file over pages past 
         + ` ${(memory.buffer.byteLength / 2 ** 30).toFixed(2)} GiB reserved to 8`);
     assert.ok(grown < 256 * 2 ** 20, `${(grown / 2 ** 20).toFixed(0)} MiB resident more, for a`
         + ` memory of ${(memory.buffer.byteLength / 2 ** 30).toFixed(1)} GiB`);
+    keeper.close();
+});
+
+test('a keeper whose segments lie past 4 GiB of a memory64 keeps each body where it put it:'
+    + ' read there, dropped and its room given back, placed again', async()=>{
+    // The keeper's pages from just past 4 GiB: every body's place is past it.
+    const { memory } = newMemory({ bytes: 2 * F, most: 2 * G4 });
+    const identity = openIdentities({ memory, at: Math.ceil(pagesAccountBytes(64) / 64) * 64,
+        count: 4, boundMs: 5 }).join();
+    const pages = openPages({ memory, at: 0, first: G4 / F + 2, count: 64, identity });
+    const keeper = await openKeeper({ budget: 2 << 20, segmentBytes: 1 << 16, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = createReader({ shared: keeper.shared, keeper: {
+        reserve: keeper.reserve, raise: name=>keeper.raise(name),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        drop: name=>{
+            keeper.drop(name);
+        } } });
+    const body = (/** @type {number} */ seed)=>Uint8Array.from({ length: 3000 }, (_, i)=>(i + seed) & 255);
+    for (let round = 0; round < 3; round++)
+    {
+        for (let k = 0; k < 8; k++)
+        {
+            assert.equal(reader.put(`b/${k}`, body(k + round)), true);
+        }
+        for (let k = 0; k < 8; k++)
+        {
+            assert.deepEqual(reader.with(`b/${k}`, (/** @type {Uint8Array} */ view)=>{
+                assert.ok(view.byteOffset > G4, `body ${k} at ${view.byteOffset}, past 4 GiB`);
+                return view.slice();
+            }), body(k + round), `body ${k} read where it was put`);
+            reader.drop(`b/${k}`);
+        }
+        keeper.sweep();
+    }
+    assert.equal(keeper.under('b/').bodies, 0, 'every body dropped, its room given back');
     keeper.close();
 });
 

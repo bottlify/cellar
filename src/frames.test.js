@@ -1112,3 +1112,82 @@ test('a space that wants pages ended, or its thread gone: its want and its word 
     assert.equal(hostPages.figures().held, a.space.figures().held,
         'a\'s count made again from its words by its repair');
 });
+
+test('an unmap of one frame settles in the pages it gave, whatever the RAM: its loads the same'
+    + ' over 16 pages of RAM as over 256', async()=>{
+    /** @param {number} ram */
+    const loadsOfAnUnmap = async ram=>{
+        const s = await spaceOf(64, ram);
+        assert.equal(s.space.map(0, 8 * 65536), 'ok');
+        for (let frame = 0; frame < 8; frame++)
+        {
+            s.write(frame * 65536, 1);
+        }
+        const load = Atomics.load;
+        let loads = 0;
+        /** @type {any} */ (Atomics).load = (/** @type {any[]} */ ...args)=>{
+            loads++;
+            return /** @type {any} */ (load)(...args);
+        };
+        try
+        {
+            s.space.unmap(3 * 65536, 65536);
+        }
+        finally
+        {
+            Atomics.load = load;
+        }
+        s.keeper.close();
+        return loads;
+    };
+    const small = await loadsOfAnUnmap(16);
+    const large = await loadsOfAnUnmap(256);
+    assert.ok(large < small + 64, `${small} loads over 16 pages, ${large} over 256`);
+});
+
+test('a page given back again while another settle takes it off the pages waiting stays among'
+    + ' them: given once its quiet comes, never lost', async()=>{
+    const s = await spaceOf(4, 1);
+    const other = openSpace(s.memory, 4, 1, keeperFile(s.keeper)).space;
+    const executor = s.quiet.join();
+    const length = framesBytes(4, s.pages.count) / 4;
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(0, 1);
+    s.quiet.enter(executor);
+    assert.equal(s.space.unmap(0, F), true);
+    s.quiet.leave(executor);
+    const and = Atomics.and;
+    let raced = false;
+    // The settle has given the page back and takes it off the pages waiting: another
+    // opening takes the one page of RAM, writes it and gives it back inside a section.
+    /** @type {any} */ (Atomics).and = (/** @type {any[]} */ ...args)=>{
+        if (!raced && args[0].length === length)
+        {
+            raced = true;
+            Atomics.and = and;
+            s.quiet.enter(executor);
+            assert.equal(other.map(F, F), 'ok');
+            s.write(F, 2);
+            assert.equal(other.unmap(F, F), true);
+        }
+        return /** @type {any} */ (and)(...args);
+    };
+    try
+    {
+        s.space.settle();
+    }
+    finally
+    {
+        Atomics.and = and;
+    }
+    assert.ok(raced, 'the settle took a page off the pages waiting');
+    s.quiet.leave(executor);
+    for (let k = 0; k < 3; k++)
+    {
+        s.space.settle();
+        other.settle();
+    }
+    assert.equal(s.space.figures().giving, 0, 'the page given back');
+    assert.equal(s.taken(), 0);
+    s.keeper.close();
+});

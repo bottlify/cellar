@@ -42,8 +42,8 @@ Little-endian 32-bit words. A request is five words, then the name in UTF-8, exa
 | own | 4 | | | | the kind of names |
 | release | 5 | bodies held | | | the owner's prefix |
 | room | 6 | units of 4 KiB wanted ([account](account.md)) | | | none |
-| evict | 7 | the page's offset in the pages shared | its length | flags: 0, or 8 for this run only | the page's |
-| restore | 8 | the offset it is read to | its length | | the body's |
+| evict | 7 | the page's place in the pages shared, in grains of 512 bytes (`placeWord`) | its length | flags: 0, or 8 for this run only | the page's |
+| restore | 8 | the place it is read to, in grains | its length | | the body's |
 | cool | 9 | | | | the body's: cold now (`coolNow`) |
 | drop under | 10 | | | | a prefix: every body under it goes, whoever put it (`Keeper.release`, a reader's `dropPrefix`) |
 
@@ -53,7 +53,7 @@ An answer is five words, the first its status:
 
 | Status | | Words after |
 | ---: | --- | --- |
-| 0 | ok | reserve: id, segment, offset (in the memory, as an unsigned word), mark; own: the prefix's byte count, then its bytes; release and drop under: bodies, bytes (low, high), waiting |
+| 0 | ok | reserve: id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its bytes; release and drop under: bodies, bytes (low, high), waiting |
 | 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
 | -1 | unknown op | the byte count of what is said, then its text |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |

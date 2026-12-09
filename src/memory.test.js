@@ -130,7 +130,7 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         // An older layout's head: refused, naming both.
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
-        assert.throws(()=>openMemory(run.memory), /layout 0, 32-bit, and this Cellar reads layout 2/);
+        assert.throws(()=>openMemory(run.memory), /layout 0, 32-bit, and this Cellar reads layout 3/);
         head[1] = 1;
         other.close();
         run.close();
@@ -183,6 +183,228 @@ test('ranges placed small and large share the pages, are given back, and nothing
     assert.throws(()=>run.give(bigAt), /no range placed/);
     assert.equal(run.figures().pages.free, before);
     assert.equal(run.figures().places.small.used, 0);
+    run.close();
+});
+
+test('a place reaching is charged the pages its writes reach, not its length: cork\'s tables'
+    + ' over a 16 GiB space, 29 MiB long, cost what they were reached to', async()=>{
+    const tables = 29 * MIB;
+    const run = await createMemory({ memory: { hot: 64 * MIB, reserve: 32 * MIB }, threads: 4 });
+    assert.equal(run.reserve, 32 * MIB);
+    const free = ()=>run.figures().pages.free;
+    const before = free();
+    const at = run.place(tables, { reaching: true });
+    assert.ok(at >= run.hot, 'in the room past the RAM');
+    assert.equal(free(), before, 'nothing charged by its place');
+    const bytes = new Uint8Array(run.memory.buffer);
+    assert.equal(bytes.length >= at + tables, true, 'the memory reaches the whole of it');
+    assert.equal(bytes[at + tables - 1], 0, 'zeros where nothing was reached');
+    // A guest's few mapped regions: its flags' bytes for them, the last page's too.
+    run.reach(at, 0, 100);
+    run.reach(at, 3 * 65536 + 10, 5 * 65536 + 1);
+    run.reach(at, tables - 4, tables);
+    run.reach(at, 1, 2);
+    const reached = 1 + 3 + 1;
+    assert.equal(free(), before - reached, 'a page of the RAM for each page reached, once');
+    assert.deepEqual([run.figures().places.runBytes, run.figures().places.reservedBytes],
+        [reached * 65536, tables], 'the report says both');
+    // Reached on another thread: the same pages, charged once.
+    const other = openMemory(run.memory);
+    other.reach(at, 0, 6 * 65536);
+    assert.equal(free(), before - reached - 2, 'pages 1 and 2 of it charged by the other');
+    // The other read a page unreached as this thread reached it: its charge goes back.
+    const seen = other.pages.charged;
+    other.pages.charged = ()=>false;
+    other.reach(at, 0, 65536);
+    other.pages.charged = seen;
+    assert.equal(free(), before - reached - 2, 'a page reached by two at once charged once');
+    bytes.fill(5, at, at + 6 * 65536);
+    run.give(at);
+    assert.equal(free(), before, 'its charge given back with it');
+    assert.equal(run.figures().places.reservedBytes, 0);
+    const again = run.place(tables, { reaching: true });
+    assert.equal(again, at, 'its room placed again');
+    assert.equal(new Uint8Array(run.memory.buffer).subarray(at, at + 6 * 65536).some(b=>b !== 0),
+        false, 'the pages reached before are zeros');
+    // The plain place of the same table: charged whole.
+    const plain = run.place(tables);
+    assert.equal(free(), before - tables / 65536);
+    run.give(plain);
+    other.close();
+    run.close();
+});
+
+test('a place reaching and its reach refused out of their rules: no reserve, no such range,'
+    + ' bytes outside it, no page of the RAM left to charge', async()=>{
+    await assert.rejects(createMemory({ memory: { hot: 8 * GIB, reserve: 9 * GIB } }),
+        /past the most addresses, 16 GiB/);
+    await assert.rejects(createMemory({ memory: { hot: 8 * MIB, reserve: 0.5 } }),
+        /a reserve's bytes/);
+    const none = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    assert.equal(none.reserve, 0);
+    assert.throws(()=>none.place(65536, { reaching: true }), /no room for 65536 bytes reserved/);
+    assert.throws(()=>none.place(65536, { reaching: /** @type {any} */ (1) }), /reaching of 1: a boolean/);
+    none.close();
+    const run = await createMemory({ memory: { hot: 8 * MIB, reserve: 1000 }, threads: 4 });
+    assert.equal(run.reserve, 65536, 'rounded up to a page');
+    const small = run.place(64, { reaching: true });
+    assert.ok(small >= run.hot, 'a small one reaching is a page of the room');
+    assert.throws(()=>run.place(64, { reaching: true }), /no room/);
+    assert.throws(()=>run.reach(small, 0, 65537), /bytes 0 to 65537 of a range of 65536/);
+    assert.throws(()=>run.reach(small, 5, 5), /bytes 5 to 5/);
+    const plain = run.place(MIB);
+    assert.throws(()=>run.reach(plain, 0, 1), /no range placed reaching at/);
+    assert.throws(()=>run.reach(small + 65536, 0, 1), /no range placed reaching at/);
+    // Every page of the RAM taken: the reach is refused, nothing charged.
+    const taken = [];
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        taken.push(page.page);
+    }
+    assert.throws(()=>run.reach(small, 0, 1), /no room to reach byte 0 of the range at/);
+    assert.equal(run.figures().places.runBytes, MIB, 'the plain run alone');
+    run.pages.give(taken.pop() ?? 0);
+    run.reach(small, 0, 1);
+    for (const page of taken)
+    {
+        run.pages.give(page);
+    }
+    run.give(small);
+    run.give(plain);
+    run.close();
+    await assert.rejects(createMemory({ memory: { hot: 3 * GIB, reserve: 2 * GIB } })
+        .then(big=>{
+            const address = big.address;
+            big.close();
+            throw new Error(address);
+        }), /^Error: i64$/, 'addresses past 4 GiB: a memory64');
+});
+
+test('a thread said gone gives back its places reaching and their charges', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB, reserve: 4 * MIB }, threads: 4 });
+    const free = ()=>run.figures().pages.free;
+    const before = free();
+    const gone = openMemory(run.memory);
+    const at = gone.place(2 * MIB, { reaching: true });
+    gone.reach(at, 0, 3 * 65536);
+    assert.equal(free(), before - 3);
+    run.identities.gone(gone.identity.id);
+    assert.equal(free(), before, 'every charge given back');
+    assert.equal(run.place(2 * MIB, { reaching: true }), at, 'and its room');
+    run.close();
+});
+
+test('a reach stopped at any step on a thread then said gone: each page charged once or not at'
+    + ' all, and no page of the RAM held for one not charged, however often', async()=>{
+    const names = /** @type {const} */ (['load', 'store', 'or', 'and', 'compareExchange',
+        'exchange', 'add', 'sub']);
+    /** @type {Record<string, Function>} */
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    const stop = new Error('stopped');
+    const run = await createMemory({ memory: { hot: 16 * MIB, reserve: MIB }, threads: 8 });
+    const free = ()=>run.figures().pages.free;
+    const before = free();
+    const at = run.place(MIB, { reaching: true });
+    let steps;
+    for (let last = 1; ; last++)
+    {
+        const thread = openMemory(run.memory);
+        let step = 0;
+        for (const name of names)
+        {
+            /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+                if (args[0].buffer === run.memory.buffer && ++step === last)
+                {
+                    throw stop;
+                }
+                return real[name](...args);
+            };
+        }
+        let done = false;
+        try
+        {
+            thread.reach(at, 0, 1);
+            done = true;
+        }
+        catch (e){
+            assert.equal(e, stop);
+        }
+        finally
+        {
+            Object.assign(Atomics, real);
+        }
+        run.identities.gone(thread.identity.id);
+        const charged = run.figures().places.runBytes / 65536;
+        assert.equal(free(), before - charged, `stopped at step ${last}: a page held for each`
+            + ' page charged');
+        if (done)
+        {
+            steps = last;
+            break;
+        }
+    }
+    assert.ok(steps > 3, `stopped at each of ${steps} steps`);
+    run.reach(at, 0, 1);
+    assert.equal(free(), before - 1, 'charged once, however many stopped on it');
+    run.give(at);
+    assert.equal(free(), before);
+    run.close();
+});
+
+test('a reach that finds the RAM full as another thread charges the same page with its last'
+    + ' free page is not refused: the page is charged, once', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, reserve: MIB }, threads: 4 });
+    const other = openMemory(run.memory);
+    const at = run.place(MIB, { reaching: true });
+    const taken = [];
+    while (run.pages.free() > 1)
+    {
+        taken.push(/** @type {{ page: number }} */ (run.pages.take()).page);
+    }
+    // The other looked, found the page not charged yet, and asks for a page as this
+    // thread charges it with the last one.
+    const take = other.pages.take;
+    other.pages.take = ()=>{
+        other.pages.take = take;
+        run.reach(at, 0, 1);
+        return take();
+    };
+    other.reach(at, 0, 1);
+    assert.equal(run.figures().places.runBytes, 65536, 'charged once');
+    assert.equal(run.pages.free(), 0);
+    run.give(at);
+    for (const page of taken)
+    {
+        run.pages.give(page);
+    }
+    other.close();
+    run.close();
+});
+
+test('a keeper whose root lies past 2 GiB: its readers open, its close ends it, and the next'
+    + ' opens', async()=>{
+    const run = await createMemory({ memory: { hot: 3 * GIB }, threads: 4 });
+    // The pages below 2 GiB taken: the keeper's arena takes its root above them.
+    const below = run.pages.takeRun(2 * GIB / 65536 - run.pages.first);
+    assert.ok(below !== null);
+    for (let round = 0; round < 2; round++)
+    {
+        const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
+        assert.ok(keeper.shared.root >= 2 * GIB, `round ${round}: a root past 2 GiB`);
+        const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper
+            .raise(name), raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
+            keeper.drop(name);
+        } };
+        const reader = run.reader(calls);
+        assert.equal(reader.put('a', bodyOf(100, round)), true);
+        assert.equal(reader.with('a', body=>body.length), 100);
+        reader.close();
+        keeper.close();
+    }
+    for (let page = below.page; page < below.page + 2 * GIB / 65536 - run.pages.first; page++)
+    {
+        run.pages.give(page);
+    }
     run.close();
 });
 

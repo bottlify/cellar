@@ -50,6 +50,13 @@ test('a value stored where it happens is what a reader picks up, by name', ()=>{
     assert.deepEqual(reader.all(), [{ turns: 7, boosts: 0 }, { turns: 0, boosts: 9 }]);
     assert.deepEqual(reader.row(1), { turns: 0, boosts: 9 });
     assert.equal(reader.get(1, 1), 9);
+    // A column of any name is the row's own: `__proto__` assigned would set its prototype.
+    const odd = openTable(createTableMemory({ rows: 1, columns: ['__proto__', 'x'] }));
+    odd.set(0, 0, 5);
+    const row = odd.row(0);
+    assert.deepEqual(Object.keys(row), ['__proto__', 'x']);
+    assert.equal(Object.getOwnPropertyDescriptor(row, '__proto__')?.value, 5);
+    assert.equal(Object.getPrototypeOf(row), Object.prototype);
 });
 
 test('a ring of rows reads oldest first once it has lapped', ()=>{
@@ -346,6 +353,9 @@ test('a counting column only grows, and an add to it makes nothing', async()=>{
     table.add(0, 1, 3);
     assert.equal(table.get(0, 1), 2 ** 32 + 2, 'across the carry into its high word');
     assert.throws(()=>table.add(0, 1, -1), RangeError, 'a count never comes down');
+    // Refused whatever it rounds to, on the plain path as past a carry.
+    assert.throws(()=>table.add(0, 2, -0.25), RangeError, 'nor by a fraction below 0');
+    assert.throws(()=>table.add(0, 2, Number.NaN), RangeError);
     assert.throws(()=>table.set(0, 1, 5), TypeError, 'nor is it set');
     assert.equal(table.get(0, 0), -7, 'the other columns as before');
     assert.deepEqual(table.row(0), { id: -7, bytes: 2 ** 32 + 2, writes: 0 });

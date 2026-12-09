@@ -46,7 +46,7 @@ import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
-import { memoryKind } from './memory64.js';
+import { isShared, memoryKind } from './memory64.js';
 import { lockOwned } from './identity.js';
 import { reaches, viewReaching, zero } from './bytes.js';
 
@@ -176,7 +176,16 @@ const BUSY_WAIT_MS = 30_000;
  * @param {number} count @param {number} pageCount
  */
 export const framesBytes = (count, pageCount)=>(D_AT + chunksOf(count)
-    + pageCount * PAGE_WORDS) * 4;
+    + pageCount * PAGE_WORDS + waitingWords(pageCount)) * 4;
+
+/**
+ * The words of the set of the pages that wait for quiet - given back, or their
+ * frame being put out - over `pageCount` pages: a bit a page, then a bit a word
+ * of those. A walk of the pages waiting looks at these, not at every page.
+ *
+ * @param {number} pageCount
+ */
+const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount / 1024);
 
 /**
  * What a fault, a map or a view comes to: `ok` - done, access again (a fault's
@@ -239,7 +248,7 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
     // Quiet's words over the memory, or over its buffer: that one, or one it
     // had before it grew, whose words read the same.
     if (quiet.memory !== memory && quiet.memory !== memory.buffer
-        && (!(quiet.memory instanceof SharedArrayBuffer)
+        && (!isShared(quiet.memory)
             || !reaches(memory, quiet.at + quiet.bytes)
             || Atomics.load(new Int32Array(quiet.memory, quiet.at, 2), 1)
                 !== Atomics.load(new Int32Array(memory.buffer, quiet.at, 2), 1)))
@@ -311,6 +320,63 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     const chunks = chunksOf(count);
     const DIR = D_AT;
     const PAGES_AT = D_AT + chunks - pages.first * PAGE_WORDS;
+    /** The pages waiting for quiet (`waitingWords`): a bit a page, then a bit a word of them. */
+    const WAITING_AT = D_AT + chunks + ram * PAGE_WORDS;
+    const WAITING_WORDS_AT = WAITING_AT + Math.ceil(ram / 32);
+    const WAITING_ABOVE = Math.ceil(ram / 1024);
+    /**
+     * Page `page` waits for quiet: its bit set, then its word's. Set where it
+     * starts to (given back, its frame put out), taken off by the walk that finds
+     * it waits no more; a repair sets those it finds waiting again.
+     *
+     * @param {number} page
+     */
+    const waiting = page=>{
+        const index = page - pages.first;
+        Atomics.or(words, WAITING_AT + (index >>> 5), 1 << (index & 31));
+        Atomics.or(words, WAITING_WORDS_AT + (index >>> 10), 1 << ((index >>> 5) & 31));
+    };
+    /**
+     * Page `page` waits no more: its bit cleared, and its word's where none of its
+     * pages waits - looked at again after, so a page another thread set meanwhile
+     * keeps its word's bit.
+     *
+     * @param {number} page
+     */
+    const waitsNoMore = page=>{
+        const index = page - pages.first;
+        const word = WAITING_AT + (index >>> 5);
+        const bit = 1 << (index & 31);
+        if ((Atomics.and(words, word, ~bit) & ~bit) === 0)
+        {
+            const above = WAITING_WORDS_AT + (index >>> 10);
+            const its = 1 << ((index >>> 5) & 31);
+            Atomics.and(words, above, ~its);
+            if (Atomics.load(words, word) !== 0)
+            {
+                Atomics.or(words, above, its);
+            }
+        }
+    };
+    /**
+     * Each page waiting for quiet handed to `each`, the lowest first: the words
+     * of the set with a page in it only.
+     *
+     * @param {(page: number) => void} each
+     */
+    const eachWaiting = each=>{
+        for (let above = 0; above < WAITING_ABOVE; above++)
+        {
+            for (let its = Atomics.load(words, WAITING_WORDS_AT + above); its !== 0; its &= its - 1)
+            {
+                const w = above * 32 + 31 - Math.clz32(its & -its);
+                for (let bits = Atomics.load(words, WAITING_AT + w); bits !== 0; bits &= bits - 1)
+                {
+                    each(pages.first + w * 32 + 31 - Math.clz32(bits & -bits));
+                }
+            }
+        }
+    };
     /**
      * The account's pages the frames' state and table lie in: each taken and
      * placed (the account's PLACED word, not a frame's page), recorded by no
@@ -596,6 +662,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         // Its ticket first, its record last: a thread that ends between leaves the
         // page recorded either way (`repair`).
         Atomics.store(words, pw(page, P_GIVE), quiet.ticket());
+        waiting(page);
         Atomics.add(words, H_GIVING, 1);
         own(page, -1);
     };
@@ -683,6 +750,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         // The ticket after the entry is stored: who enters later sees it unmapped.
         put(frame, F_TICKET, quiet.ticket());
         kindTo(frame, EVICTING);
+        waiting(get(frame, F_PAGE));
         count1('evictions');
         return true;
     };
@@ -844,6 +912,55 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     /** The room bell's count when this space last answered `later` for want of pages. */
     let roomSeen = 0;
 
+    // The pages `settlePage` gave in the walk under way: no closure a settle.
+    let gave = 0;
+    /**
+     * Page `page`, waiting for quiet, settled where its quiet came: given back to
+     * the account, or its frame written out; taken off the pages waiting where it
+     * waits no more.
+     *
+     * @param {number} page
+     */
+    const settlePage = page=>{
+        const ticket = Atomics.load(words, pw(page, P_GIVE));
+        if (ticket > 0 && quiet.passed(ticket))
+        {
+            // The giver named in the word while it gives: one that ends between
+            // is finished by `gone`, never lost.
+            lock();
+            if (Atomics.compareExchange(words, pw(page, P_GIVE), ticket, -id) === ticket)
+            {
+                pages.give(page);
+                Atomics.store(words, pw(page, P_GIVE), 0);
+                Atomics.sub(words, H_GIVING, 1);
+                gave++;
+            }
+            unlock();
+        }
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        if (pageFile !== null && frame >= 0 && flagless(frame) === EVICTING
+            && quiet.passed(get(frame, F_TICKET)))
+        {
+            writeOut(frame);
+        }
+        // Taken off first, looked at after: a page given back again or put out
+        // meanwhile stored its wait before its mark, so the look sees it, or its
+        // mark comes after this one went - and it is marked again here.
+        if (!waitsForQuiet(page))
+        {
+            waitsNoMore(page);
+            if (waitsForQuiet(page))
+            {
+                waiting(page);
+            }
+        }
+    };
+    /** Whether page `page` waits for quiet: given back, or its frame put out. @param {number} page */
+    const waitsForQuiet = page=>{
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        return Atomics.load(words, pw(page, P_GIVE)) !== 0
+            || (frame >= 0 && flagless(frame) === EVICTING);
+    };
     /**
      * Does the work that waited for quiet and may be done now, whichever thread asked
      * for it: pages given back, and - where this thread has a page file - frames
@@ -852,43 +969,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const settle = ()=>{
         answerDemand();
-        if (Atomics.load(words, H_GIVING) > 0)
+        // The pages waiting for quiet walked, not the RAM's: an unmap of one frame
+        // settles in what it gave.
+        if (Atomics.load(words, H_GIVING) > 0 || (pageFile !== null && inState(EVICTING) > 0))
         {
-            let gave = 0;
-            for (let page = pages.first; page < pages.first + ram; page++)
-            {
-                const ticket = Atomics.load(words, pw(page, P_GIVE));
-                if (ticket > 0 && quiet.passed(ticket))
-                {
-                    // The giver named in the word while it gives: one that ends between
-                    // is finished by `gone`, never lost.
-                    lock();
-                    if (Atomics.compareExchange(words, pw(page, P_GIVE), ticket, -id) === ticket)
-                    {
-                        pages.give(page);
-                        Atomics.store(words, pw(page, P_GIVE), 0);
-                        Atomics.sub(words, H_GIVING, 1);
-                        gave++;
-                    }
-                    unlock();
-                }
-            }
+            gave = 0;
+            eachWaiting(settlePage);
             // A space that waits for pages another gives is woken, not spun.
             if (gave > 0 && pages.demand() > 0)
             {
                 pages.ringRoom();
-            }
-        }
-        if (pageFile !== null && inState(EVICTING) > 0)
-        {
-            for (let page = pages.first; page < pages.first + ram; page++)
-            {
-                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-                if (frame >= 0 && flagless(frame) === EVICTING
-                    && quiet.passed(get(frame, F_TICKET)))
-                {
-                    writeOut(frame);
-                }
             }
         }
         return Atomics.load(words, H_GIVING) + inState(EVICTING);
@@ -1397,14 +1487,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     /**
      * The threads that hold back the oldest work waiting for quiet (`Quiet.holders`):
      * none where nothing waits. A wait that never ends names its thread here. Walks
-     * the RAM's pages, only where work waits.
+     * the pages waiting for quiet.
      */
     const heldBy = ()=>{
         let oldest = 0;
         if (Atomics.load(words, H_GIVING) > 0 || inState(EVICTING) > 0)
         {
-            for (let page = pages.first; page < pages.first + ram; page++)
-            {
+            eachWaiting(page=>{
                 const giving = Atomics.load(words, pw(page, P_GIVE));
                 const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
                 const evicting = frame >= 0 && flagless(frame) === EVICTING
@@ -1415,7 +1504,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     oldest = ticket === 0 ? oldest : oldest === 0 ? ticket
                         : quiet.older(oldest, ticket);
                 }
-            }
+            });
         }
         return oldest === 0 ? [] : quiet.holders(oldest);
     };
@@ -1623,10 +1712,19 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         kinds.forEach((one, kind)=>Atomics.store(words, K_AT + kind, one));
         Atomics.store(words, H_PINNED, pinned);
         Atomics.store(words, H_PINS, pins);
+        // The count of the pages given back made again, and every page waiting for
+        // quiet marked so (one marked meanwhile by another stays so; one marked
+        // that waits no more is taken off by the next walk).
         let giving = 0;
         for (let page = pages.first; page < pages.first + ram; page++)
         {
-            giving += Atomics.load(words, pw(page, P_GIVE)) !== 0 ? 1 : 0;
+            const given = Atomics.load(words, pw(page, P_GIVE)) !== 0;
+            const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+            giving += given ? 1 : 0;
+            if (given || (frame >= 0 && flagless(frame) === EVICTING))
+            {
+                waiting(page);
+            }
         }
         Atomics.store(words, H_GIVING, giving);
         // The seams of the chunks walked, and of the frame before each.

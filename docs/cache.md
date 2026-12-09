@@ -77,7 +77,7 @@ An idle hot body goes by the Keeper's `coldAfterMs`: to the disk, or away when i
 
 A take of the account asks for room once (`makeRoom`), and is made whole or refused. The counts tell which refusal it was: past the limit or the kind's ceiling asks nothing (`roomAsked` stays), and a take the bodies that can leave cannot cover even all gone is `roomRefused`, `roomFreedBytes` saying what was given back ([Account](account.md#reading-a-refusal)). It weighs the records to choose what goes, so its time grows with the index. Packing the names, flushing every changed pack, reclaiming disk room and compaction's part are not under the pass's budget, and `save` and `close` walk the index. A sweep's own bound is 16 Ki records and 4 MiB cooled, with the rest of its work outside it.
 
-`KeeperCalls.reserve(name, length, flags, place)` answers true with the whole placement written into the caller's `place`, an `Int32Array` of `PLACE_WORDS` words (`P_ID`, `P_SEGMENT`, `P_OFFSET`, `P_MARK`), or false where room was refused: a Reader hands the same `place` to every reserve, so a reservation makes no object on either side. The mark identifies the particular reservation.
+`KeeperCalls.reserve(name, length, flags, place)` answers true with the whole placement written into the caller's `place`, an `Int32Array` of `PLACE_WORDS` words (`P_ID`, `P_SEGMENT`, `P_OFFSET` - the body's place in grains of 512 bytes, which `wordPlace` reads - and `P_MARK`), or false where room was refused: a Reader hands the same `place` to every reserve, so a reservation makes no object on either side. The mark identifies the particular reservation.
 
 ## Disk policies
 

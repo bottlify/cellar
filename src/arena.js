@@ -82,7 +82,9 @@ export function createArena({ bytes = WASM_PAGE, most }){
      * after the other: each pair apart from its neighbours, two that touch
      * made one. A list walked from the start: the keeper's own workloads keep
      * 5 to 10 ranges free at most (the cache bench, the concurrency, moving and
-     * pager gates, the workloads bench), so no tree pays.
+     * pager gates, the workloads bench), so no tree pays. What it costs where a
+     * host's ranges cut the memory up: 2 000 takes and gives of 8 KiB, 1.8 ms
+     * with 256 ranges free, 45 ms with 8 192 (an outside audit, 2026-12-07).
      *
      * @type {number[]}
      */

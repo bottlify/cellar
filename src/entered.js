@@ -43,7 +43,8 @@
  */
 
 import { placeOfId } from './identity.js';
-import { H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, RETIRED_LAST, R_STATE } from './shared.js';
+import { H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, RETIRED_LAST, R_STATE, wordAt }
+    from './shared.js';
 
 /** An entry's states, above the record's bits; 0 is a free entry. */
 const HELD = 1;
@@ -302,7 +303,9 @@ export function openEntries(index, { at, places, slots }){
  * How a reader holds records past a call: through its entries where it has an
  * identity (`enter` answers the entry, -1 where the record is not hot;
  * `adopt` one entered already), the thread's repair given to its identities;
- * else the record's count alone.
+ * else the record's count, and what it is inside counted here. Either way a
+ * close leaves every record it is still inside and enters none again, and a
+ * leave after it is refused.
  *
  * @param {ReturnType<typeof import('./shared.js').viewIndex>} index
  * @param {import('./identity.js').Identity} [identity]
@@ -310,14 +313,62 @@ export function openEntries(index, { at, places, slots }){
 export function readerEntries(index, identity){
     if (identity === undefined)
     {
+        /** The records this reader is inside, by record: how many times. @type {Map<number, number>} */
+        const inside = new Map();
+        let closed = false;
+        let refused = 0;
+        /** An enter or an adopt of `record` counted. @param {number} record */
+        const into = record=>{
+            inside.set(record, (inside.get(record) ?? 0) + 1);
+            return 0;
+        };
+        const open = ()=>{
+            if (closed)
+            {
+                throw new Error('cache: this reader is closed');
+            }
+        };
         return {
             /** @param {number} record */
-            enter: record=>(index.enter(record) ? 0 : -1),
-            adopt: /** @type {(record: number) => number} */ (()=>0),
+            enter: record=>{
+                open();
+                return index.enter(record) ? into(record) : -1;
+            },
+            /** @param {number} record */
+            adopt: record=>{
+                open();
+                return into(record);
+            },
             /** @param {number} entry @param {number} record */
-            leave: (entry, record)=>index.leave(record),
-            close(){},
-            refused: ()=>0,
+            leave: (entry, record)=>{
+                const times = inside.get(record);
+                if (times === undefined)
+                {
+                    refused++;
+                    return;
+                }
+                if (times === 1)
+                {
+                    inside.delete(record);
+                }
+                else
+                {
+                    inside.set(record, times - 1);
+                }
+                index.leave(record);
+            },
+            close(){
+                closed = true;
+                for (const [record, times] of inside)
+                {
+                    for (let k = 0; k < times; k++)
+                    {
+                        index.leave(record);
+                    }
+                }
+                inside.clear();
+            },
+            refused: ()=>refused,
         };
     }
     if (typeof identity?.check !== 'function')
@@ -325,7 +376,7 @@ export function readerEntries(index, identity){
         throw new TypeError('cache: a reader\'s identity is not one (identity.js\'s join)');
     }
     const header = index.header;
-    const at = header[H_ENTRIES];
+    const at = wordAt(header[H_ENTRIES]);
     if (at === 0)
     {
         throw new TypeError('cache: a reader with an identity needs the keeper made with'

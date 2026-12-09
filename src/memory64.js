@@ -115,6 +115,15 @@ export function adoptMemory(memory, kind){
 }
 
 /**
+ * Whether `buffer` is a `SharedArrayBuffer`: false, never a `ReferenceError`,
+ * where the host has none (a page not cross-origin isolated).
+ *
+ * @param {unknown} buffer @returns {buffer is SharedArrayBuffer}
+ */
+export const isShared = buffer=>typeof SharedArrayBuffer === 'function'
+    && buffer instanceof SharedArrayBuffer;
+
+/**
  * `memory`'s kind on this thread: as made or adopted here; a memory neither is a
  * memory32, as every memory made before memory64 was.
  *

@@ -65,6 +65,9 @@ const PLACE_BITS = 12;
 const PLACE_MASK = (1 << PLACE_BITS) - 1;
 const GENERATION_MASK = 0x7ffff;
 
+/** The most places a table of identities has: a word a place sized by it holds any thread's. */
+export const MOST_PLACES = PLACE_MASK;
+
 /**
  * An id's place in its table, 1 to its count: the index of a primitive's own
  * word for the thread (its quiet slot, its journal writer's word).
@@ -111,9 +114,11 @@ export const openEnd = (words, at, counter, identity, what)=>{
     const busy = at + 1;
     const mine = identity !== undefined ? identity.id
         : -((Atomics.add(words, counter, 1) & 0x3fffffff) + 1);
+    /** @type {number} */
+    let held;
     for (;;)
     {
-        const held = Atomics.load(words, at);
+        held = Atomics.load(words, at);
         if (held !== 0 && !(held > 0 && identity !== undefined && identity.identities.freed(held)))
         {
             throw new Error(`${what} is open already, by ${held > 0 ? `identity ${held}`
@@ -121,12 +126,11 @@ export const openEnd = (words, at, counter, identity, what)=>{
         }
         if (Atomics.compareExchange(words, at, held, mine) === held)
         {
-            if (held > 0)
+            if (held > 0 && identity !== undefined)
             {
                 // The old holder's call under way, waited out as gone waits: it saw
                 // the word still its own before this took it, or sees it is not.
-                identity?.identities.left(()=>Atomics.load(words, busy) === held);
-                Atomics.compareExchange(words, busy, held, 0);
+                leftEnd(words, at, held, identity.identities);
             }
             break;
         }
@@ -144,19 +148,26 @@ export const openEnd = (words, at, counter, identity, what)=>{
             {
                 return;
             }
-            try
+            // Said inside first, its fence and the end looked at after: a gone
+            // fences, then reads this word, and a take-over takes the end, then
+            // reads it - one of the two sees the other. Marked from free only: a
+            // mark there already is a former owner's, fenced, taken over only by
+            // the owner once it has seen the end is its own, never by the former.
+            for (let was = Atomics.compareExchange(words, busy, 0, mine); was !== 0 && was !== mine;
+                was = Atomics.compareExchange(words, busy, was, mine))
             {
-                identity.check();
-                Atomics.store(words, busy, mine);
-                if (Atomics.load(words, at) !== mine)
+                if (identity.fenced() || Atomics.load(words, at) !== mine)
                 {
-                    Atomics.store(words, busy, 0);
+                    depth = 0;
                     throw new Fenced(mine);
                 }
             }
-            catch (e){
+            if (identity.fenced() || Atomics.load(words, at) !== mine)
+            {
+                // Its own mark cleared, never the owner's after it.
+                Atomics.compareExchange(words, busy, mine, 0);
                 depth = 0;
-                throw e;
+                throw new Fenced(mine);
             }
         },
         /**
@@ -175,9 +186,9 @@ export const openEnd = (words, at, counter, identity, what)=>{
         },
         /** Out of the call `enter` began. */
         leave(){
-            if (!plain && --depth === 0)
+            if (!plain && depth > 0 && --depth === 0)
             {
-                Atomics.store(words, busy, 0);
+                Atomics.compareExchange(words, busy, mine, 0);
             }
         },
         /** The end free again, where this opening still holds it. */
@@ -186,7 +197,23 @@ export const openEnd = (words, at, counter, identity, what)=>{
         },
         /** Whether this opening still holds the end: not where it was taken over. */
         holds: ()=>Atomics.load(words, at) === mine,
+        /** The identity said gone this opening took the end from, 0 where it was free. */
+        took: held > 0 ? held : 0,
     };
+};
+
+/**
+ * A call identity `id` was inside on end `at` (`openEnd`'s, its word after
+ * holding the identity while inside) waited out, `GONE_BOUND_MS` at most, and
+ * the word cleared: what a take-over of the end and a repair of `id` wait for
+ * before they go on from the words.
+ *
+ * @param {Int32Array} words @param {number} at @param {number} id
+ * @param {Identities} identities
+ */
+export const leftEnd = (words, at, id, identities)=>{
+    identities.left(()=>Atomics.load(words, at + 1) === id);
+    Atomics.compareExchange(words, at + 1, id, 0);
 };
 
 /** What an entry point of a fenced identity throws: the thread was said gone. */
@@ -318,8 +345,35 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
     };
     /** Whether `word` is of `id`'s generation. @param {number} word @param {number} id */
     const ofId = (word, id)=>((word >>> 2) & GENERATION_MASK) === id >>> PLACE_BITS;
-    /** The repairs known here, each with the id of the opening that gave it. @type {[number, (id: number) => void][]} */
-    const repairs = [];
+    /**
+     * The repairs known here, each with the id of the opening that gave it: those
+     * asked to run first (the newest of them first), then the rest in the order
+     * given. Sets, so that an opening's close takes its own off at once however
+     * many there are.
+     *
+     * @type {Set<[number, (id: number) => void]>}
+     */
+    const firstRepairs = new Set();
+    /** @type {Set<[number, (id: number) => void]>} */
+    const repairs = new Set();
+    /** The repairs known here, in the order a gone runs them. */
+    const repairsInOrder = ()=>[...firstRepairs].reverse().concat([...repairs]);
+    /** The repairs of the openings of `id` dropped: how many. @param {number} id */
+    const dropRepairsOf = id=>{
+        let dropped = 0;
+        for (const set of [firstRepairs, repairs])
+        {
+            for (const entry of set)
+            {
+                if (entry[0] === id)
+                {
+                    set.delete(entry);
+                    dropped++;
+                }
+            }
+        }
+        return dropped;
+    };
     /**
      * The repairs a gone that threw had run, by the id it was for: the next gone of
      * it runs the rest.
@@ -441,20 +495,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             }
             /** @type {[number, (id: number) => void]} */
             const entry = [owner, repair];
-            if (first)
-            {
-                repairs.unshift(entry);
-            }
-            else
-            {
-                repairs.push(entry);
-            }
+            const set = first ? firstRepairs : repairs;
+            set.add(entry);
             return ()=>{
-                const n = repairs.indexOf(entry);
-                if (n >= 0)
-                {
-                    repairs.splice(n, 1);
-                }
+                set.delete(entry);
             };
         },
         /**
@@ -466,15 +510,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          * @param {number} id
          */
         part(id){
-            let dropped = 0;
-            for (let n = repairs.length - 1; n >= 0; n--)
-            {
-                if (repairs[n][0] === id)
-                {
-                    repairs.splice(n, 1);
-                    dropped++;
-                }
-            }
+            const dropped = dropRepairsOf(id);
             const word = placeOf(id);
             const was = Atomics.load(words, word);
             if (ofId(was, id) && (was & STATES) === LIVE)
@@ -505,9 +541,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             cutShort.set(id, ran);
             // Over the repairs as the gone began: one taken off meanwhile (its opening
             // closed by another's repair) shifts none past, and is not run.
-            for (const entry of [...repairs])
+            for (const entry of repairsInOrder())
             {
-                if (entry[0] !== id && !ran.has(entry) && repairs.includes(entry))
+                if (entry[0] !== id && !ran.has(entry)
+                    && (repairs.has(entry) || firstRepairs.has(entry)))
                 {
                     entry[1](id);
                     ran.add(entry);
@@ -516,13 +553,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             cutShort.delete(id);
             // Its own openings here are finished with it: their repairs would
             // refuse at their fence when another id is said gone after.
-            for (let n = repairs.length - 1; n >= 0; n--)
-            {
-                if (repairs[n][0] === id)
-                {
-                    repairs.splice(n, 1);
-                }
-            }
+            dropRepairsOf(id);
             const word = placeOf(id);
             const was = Atomics.load(words, word);
             if (ofId(was, id) && (was & STATES) === FENCED)
@@ -580,7 +611,8 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             // `repairs`: those this thread's openings gave here and still hold, so an
             // opening never closed shows.
             return { live, fenced, fencedEver: Atomics.load(words, H_FENCED),
-                boundsReached: Atomics.load(words, H_BOUND), repairs: repairs.length };
+                boundsReached: Atomics.load(words, H_BOUND),
+                repairs: repairs.size + firstRepairs.size };
         },
     };
     return self;

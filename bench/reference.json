@@ -1,4 +1,4 @@
 {
-  "commit": "83a9e0e",
-  "reason": "the ring close check (83a9e0e) is slower on purpose: a commit racing the reader's close is read or refused, never lost; the names' epoch and counting add checks before it are the others it must make"
+  "commit": "c4cd5fa",
+  "reason": "1.4.1, the release 1.4.2 is judged against: the workloads speak 1.4's API (a ring made from { capacity }), which 83a9e0e, of 1.1, could not run, so the gate measured nothing from 1.4.0 on"
 }

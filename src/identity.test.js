@@ -182,3 +182,56 @@ test('a fenced thread opens no end: neither a free one nor one whose holder was 
     assert.equal(words[0], dead.id, 'the dead one\'s end not taken over by a zombie');
     openEnd(words, 0, 2, table.join(), 'an end');
 });
+
+test('an end\'s call says itself inside before it looks at its fence: a fence that lands just'
+    + ' before the word is written is seen, the call refused and the word cleared', ()=>{
+    const table = tableOf(4);
+    const words = new Int32Array(new SharedArrayBuffer(16));
+    const thread = table.join();
+    const end = openEnd(words, 0, 2, thread, 'an end');
+    const compareExchange = Atomics.compareExchange;
+    // The gone's fence between the thread's last look and its mark in the word:
+    // a thread that looked first would go on, the gone having read the word 0.
+    /** @type {any} */ (Atomics).compareExchange = (/** @type {any[]} */ ...args)=>{
+        if (args[0] === words && args[1] === 1 && args[3] === thread.id)
+        {
+            Atomics.compareExchange = compareExchange;
+            table.fence(thread.id);
+        }
+        return /** @type {any} */ (compareExchange)(...args);
+    };
+    try
+    {
+        assert.throws(()=>end.enter(), Fenced);
+    }
+    finally
+    {
+        Atomics.compareExchange = compareExchange;
+    }
+    assert.equal(words[1], 0, 'refused: not left inside');
+});
+
+test('a former owner of an end, fenced, that calls in while the owner after it is inside leaves'
+    + ' that owner said inside: it marks only a free word and clears only its own mark', ()=>{
+    const table = tableOf(4);
+    const words = new Int32Array(new SharedArrayBuffer(16));
+    const old = table.join();
+    const former = openEnd(words, 0, 2, old, 'an end');
+    table.gone(old.id);
+    const owner = table.join();
+    const now = openEnd(words, 0, 2, owner, 'an end');
+    now.enter();
+    assert.equal(words[1], owner.id);
+    assert.throws(()=>former.enter(), Fenced);
+    assert.equal(words[1], owner.id, 'the owner inside is still said inside');
+    now.leave();
+    assert.equal(words[1], 0);
+    // Its mark made while the word was free, and cleared: the owner enters after.
+    assert.throws(()=>former.enter(), Fenced);
+    assert.equal(words[1], 0);
+    now.enter();
+    assert.equal(words[1], owner.id);
+    former.leave();
+    assert.equal(words[1], owner.id, 'a leave of a call never entered clears nothing');
+    now.leave();
+});

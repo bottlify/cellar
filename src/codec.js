@@ -81,24 +81,27 @@ const loneSurrogate = text=>{
 const FULL = new Error('codec: the value runs past the room it was given');
 
 /**
- * The views last made of two buffers, the one used last first: a link encodes
- * into the ring it writes and decodes from the one it reads, by turns, and
- * each turn finds its view here.
+ * The view of each buffer the codec wrote or read, kept by the buffer: a link
+ * encodes into the ring it writes and decodes from the one it reads, by turns,
+ * and each turn finds its view here, making none. Held weakly: a buffer no one
+ * else holds - a caller's input, however large, shared or not - is collected
+ * with its view.
  *
- * @type {DataView}
+ * @type {WeakMap<ArrayBufferLike, DataView>}
  */
-let lastView = new DataView(new ArrayBuffer(0));
-let otherView = lastView;
-/** A view of all of `buffer`, one of the two last made where it is one of theirs. @param {ArrayBufferLike} buffer */
+const views = new WeakMap();
+/** The view of all of `buffer`, made once. @param {ArrayBufferLike} buffer */
 const viewOf = buffer=>{
-    if (lastView.buffer !== buffer)
+    let view = views.get(buffer);
+    if (view === undefined)
     {
-        const swapped = otherView;
-        otherView = lastView;
-        lastView = swapped.buffer === buffer ? swapped : new DataView(buffer);
+        view = new DataView(buffer);
+        views.set(buffer, view);
     }
-    return lastView;
+    return view;
 };
+/** A view of no buffer: where the decoder's view rests between calls. @type {DataView<ArrayBufferLike>} */
+const NO_VIEW = new DataView(new ArrayBuffer(0));
 
 /**
  * What the encoder writes into: a buffer of its own that grows, or a range of
@@ -380,7 +383,7 @@ const EMPTY = new Uint8Array(0);
 /** The decoder's place: the bytes, a view of their buffer, where they start in it, the next byte and the end. */
 /** @type {Uint8Array} */
 let bytes = EMPTY;
-let view = lastView;
+let view = NO_VIEW;
 let base = 0;
 let at = 0;
 let end = 0;
@@ -492,7 +495,10 @@ const take = ()=>{
  * @returns {any}
  */
 export function decodeValue(source, from = 0, to = source.length){
-    bytes = source;
+    // A plain array of the bytes: a subclass's slice (a Node.js Buffer's) is a
+    // view, and a byte array handed back would change with the input.
+    bytes = source.constructor === Uint8Array ? source
+        : new Uint8Array(source.buffer, source.byteOffset, source.length);
     view = viewOf(source.buffer);
     base = source.byteOffset;
     at = from;
@@ -510,6 +516,7 @@ export function decodeValue(source, from = 0, to = source.length){
     {
         // Nothing of the bytes kept past the call.
         bytes = EMPTY;
+        view = NO_VIEW;
     }
 }
 

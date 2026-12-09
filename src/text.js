@@ -16,6 +16,8 @@
  * in place, and decoded from a copy when it lies in shared memory.
  */
 
+import { isShared } from './memory64.js';
+
 /**
  * The decoder, made at the first text that is not ASCII: a module of Cellar
  * takes nothing from its host as it loads, so it loads where there is no
@@ -24,8 +26,6 @@
  * @type {TextDecoder | undefined}
  */
 let decoder;
-/** Whether shared memory exists here. */
-const SHARED = typeof SharedArrayBuffer === 'function';
 
 /**
  * Writes `text` as UTF-8 into `bytes` from `at`, as much as fits before
@@ -102,8 +102,10 @@ export const readText = (bytes, at, length)=>{
         if (bytes[n] >= 0x80)
         {
             const part = bytes.subarray(at, end);
-            decoder ??= new TextDecoder();
-            return decoder.decode(SHARED && bytes.buffer instanceof SharedArrayBuffer
+            // A byte-order mark is text like any other: stripped, "\uFEFFx" would
+            // come back "x", and two keys one.
+            decoder ??= new TextDecoder('utf-8', { ignoreBOM: true });
+            return decoder.decode(isShared(bytes.buffer)
                 ? part.slice() : part);
         }
     }

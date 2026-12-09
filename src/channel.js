@@ -41,6 +41,7 @@ import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
     waitForAsync as waitWordAsync } from './bell.js';
 import { bytesOf, placeIn } from './bytes.js';
 import { openEnd } from './identity.js';
+import { createQueue } from './queue.js';
 import { readText, writeText } from './text.js';
 
 /** A client's default bound on queued calls, in the channel's slots' bytes, as a Link side's. */
@@ -665,7 +666,7 @@ export function openClient(memory, options = {}){
             // Every answer still out fails with the pump: a closed channel
             // answers none of them.
             pumping = false;
-            for (const { timer, reject } of queued.splice(0))
+            for (const { timer, reject } of queued.takeAll())
             {
                 timer?.clear();
                 reject(e);
@@ -723,11 +724,13 @@ export function openClient(memory, options = {}){
      * request made after them, so a call is never overtaken by a later call
      * or ask; one whose time runs out first is taken back unsent.
      *
-     * @type {{ message: Uint8Array, reader: ReadAnswer<any>, resolve: (value: any) => void,
-     *     reject: (reason: any) => void, deadline: number, timeoutMs: number | undefined,
-     *     timer: ({ clear: () => void } | null) }[]}
+     * A call whose time runs out leaves it by its ticket (`queue.js`).
+     *
+     * @type {ReturnType<typeof createQueue<{ message: Uint8Array, reader: ReadAnswer<any>,
+     *     resolve: (value: any) => void, reject: (reason: any) => void, deadline: number,
+     *     timeoutMs: number | undefined, timer: ({ clear: () => void } | null) }>>}
      */
-    const queued = [];
+    const queued = createQueue();
     /**
      * The bytes the queue's copies will take in slots (`slotStride`), so that
      * a call of no bytes is held too: what `unsentLimit` bounds.
@@ -738,7 +741,8 @@ export function openClient(memory, options = {}){
         {
             // Taken off the queue once sent: one the channel refused stays to be
             // failed with the rest.
-            const { message, reader, resolve, reject, deadline, timeoutMs, timer } = queued[0];
+            const { message, reader, resolve, reject, deadline, timeoutMs, timer
+            } = /** @type {NonNullable<ReturnType<typeof queued.peek>>} */ (queued.peek());
             // The timer is a wake-up, not the decision: a call whose time ran
             // out while the event loop was held must not be written now.
             if (deadline !== Infinity && performance.now() >= deadline)
@@ -878,7 +882,7 @@ export function openClient(memory, options = {}){
                         + ` the ${unsentLimit} this client admits`);
                 }
                 const copied = Uint8Array.from(sendable(message));
-                /** @type {typeof queued[0]} */
+                /** @type {NonNullable<ReturnType<typeof queued.peek>>} */
                 const waiting = { message: copied, reader: readAnswer, resolve: IGNORED,
                     reject: IGNORED,
                     deadline, timeoutMs, timer: null };
@@ -887,17 +891,15 @@ export function openClient(memory, options = {}){
                     waiting.reject = reject;
                 });
                 queuedHeld += slotStride(copied.length);
-                queued.push(waiting);
+                const ticket = queued.push(waiting);
                 if (deadline !== Infinity)
                 {
                     waiting.timer = timerAt(deadline, ()=>{
-                        const at = queued.indexOf(waiting);
-                        if (at < 0)
+                        if (queued.remove(ticket) === undefined)
                         {
                             // Sent meanwhile: its taker's own time decides.
                             return;
                         }
-                        queued.splice(at, 1);
                         queuedHeld -= slotStride(waiting.message.length);
                         waiting.timer = null;
                         waiting.reject(new ChannelNotSent('call', `no room in ${timeoutMs} ms`));

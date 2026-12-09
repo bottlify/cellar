@@ -26,9 +26,10 @@
 import {
     COLD, F_HELD, F_NO_DISK, GONE, HOT, H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT,
-    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, R_TICK, WRITING,
+    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, R_TICK,
+    WRITING,
     checkName,
-    checkReserve, stateWord, viewIndex,
+    checkReserve, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readerEntries } from './entered.js';
@@ -156,11 +157,13 @@ export function createReader({ shared, keeper, identity }){
         held: 0,
     };
     /**
-     * The records kept here (`keep`) by name, an entry and an id a keep, the oldest first: a
-     * reader in each, which keeps it hot until `unkeep`. A name written anew while
-     * kept leads to a new record; the old one, retired, stays kept until let go of.
+     * The records kept here (`keep`) by name, an entry and an id a keep, the oldest first
+     * from `head`: a reader in each, which keeps it hot until `unkeep`. A name written
+     * anew while kept leads to a new record; the old one, retired, stays kept until let
+     * go of. Let go of from the head, the list cut only once half of it is behind it:
+     * many keeps of one name let go of in a row cost one each.
      *
-     * @type {Map<string, number[]>}
+     * @type {Map<string, { head: number, list: number[] }>}
      */
     const keeping = new Map();
 
@@ -262,7 +265,7 @@ export function createReader({ shared, keeper, identity }){
             }
             const words = index.words;
             const base = index.at(id);
-            readValue = read(viewOf(id, words[base + R_OFFSET] >>> 0, words[base + R_LENGTH]));
+            readValue = read(viewOf(id, wordPlace(words[base + R_OFFSET]), words[base + R_LENGTH]));
             index.stamp(id);
             if (typeof readValue?.then === 'function')
             {
@@ -481,7 +484,7 @@ export function createReader({ shared, keeper, identity }){
         places[slot + P_OFFSET] = places[GRANTED + P_OFFSET];
         places[slot + P_MARK] = places[GRANTED + P_MARK];
         writing.set(name, slot);
-        return viewOf(places[slot + P_ID], places[slot + P_OFFSET] >>> 0, length);
+        return viewOf(places[slot + P_ID], wordPlace(places[slot + P_OFFSET]), length);
     };
 
     /**
@@ -526,11 +529,11 @@ export function createReader({ shared, keeper, identity }){
                 const kept = keeping.get(name);
                 if (kept === undefined)
                 {
-                    keeping.set(name, [entry, found.id]);
+                    keeping.set(name, { head: 0, list: [entry, found.id] });
                 }
                 else
                 {
-                    kept.push(entry, found.id);
+                    kept.list.push(entry, found.id);
                 }
                 return HOT;
             }
@@ -732,7 +735,7 @@ export function createReader({ shared, keeper, identity }){
             }
             try
             {
-                const at = places[GRANTED + P_OFFSET] >>> 0;
+                const at = wordPlace(places[GRANTED + P_OFFSET]);
                 reach(at + taken.length).set(taken, at);
             }
             catch (e){
@@ -852,11 +855,18 @@ export function createReader({ shared, keeper, identity }){
             {
                 return false;
             }
-            const entry = /** @type {number} */ (kept.shift());
-            const id = /** @type {number} */ (kept.shift());
-            if (kept.length === 0)
+            const { list } = kept;
+            const entry = list[kept.head];
+            const id = list[kept.head + 1];
+            kept.head += 2;
+            if (kept.head === list.length)
             {
                 keeping.delete(name);
+            }
+            else if (kept.head * 2 > list.length)
+            {
+                list.splice(0, kept.head);
+                kept.head = 0;
             }
             entries.leave(entry, id);
             counts.unkept++;
@@ -876,6 +886,11 @@ export function createReader({ shared, keeper, identity }){
          */
         close(){
             holds.clear();
+            // The keeps let go of here count as let go of: `keeping` falls to 0.
+            for (const kept of keeping.values())
+            {
+                counts.unkept += (kept.list.length - kept.head) / 2;
+            }
             keeping.clear();
             entries.close();
         },

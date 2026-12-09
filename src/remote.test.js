@@ -20,6 +20,7 @@ import { createReader } from './reader.js';
 import { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 import { memoryDisk } from './disk.fixture.js';
+import { growMemory, newMemory } from './memory64.js';
 import { F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, P_SEGMENT,
     reserveFlags } from './shared.js';
 
@@ -377,3 +378,45 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
         }
     });
 }
+
+test('a page past 4 GiB of a memory64 is named on the wire, put out and read back where it lies',
+    async()=>{
+        const F = 65536;
+        const G4 = 2 ** 32;
+        const { memory } = newMemory({ bytes: 2 * F, most: 2 * G4 });
+        growMemory(memory, G4 / F + 2 - memory.buffer.byteLength / F);
+        /** @type {[string, number, number][]} */
+        const asked = [];
+        const channel = createChannel({ slots: 2, slotBytes: 64 });
+        const serving = serveKeeperChannel(channel, answerKeeper({ pages: memory, keeper: {
+            reserve: ()=>false, raise: ()=>false, drop: ()=>true, makeRoom: ()=>false,
+            evict: (name, view)=>{
+                asked.push([name, view.byteOffset, view[0]]);
+                return true;
+            },
+            restore: (name, view)=>{
+                asked.push([name, view.byteOffset, view.length]);
+                return true;
+            } } }));
+        const client = openKeeperClient(openClient(channel));
+        try
+        {
+            const high = G4 + F;
+            new Uint8Array(memory.buffer)[high] = 9;
+            assert.equal(client.evict('high', high, F), true);
+            assert.equal(client.restore('back', high, F), true);
+            assert.equal(client.evict('low', F, F), true);
+            assert.deepEqual(asked, [['high', high, 9], ['back', high, F], ['low', F, 0]]);
+            assert.throws(()=>client.evict('odd', high + 4, F), /no page/,
+                'a place off its grain is refused before it is sent');
+            // 2^32 grains: a word would name the memory's start.
+            assert.throws(()=>client.restore('far', 2 ** 41, F), /below 2199023255552/,
+                'a place past what a word names is refused before it is sent');
+            assert.equal(asked.length, 3, 'nothing asked of the keeper');
+        }
+        finally
+        {
+            serving.close();
+            await serving.ended;
+        }
+    });

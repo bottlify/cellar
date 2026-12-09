@@ -149,7 +149,7 @@
 
 import { ownWord, whole } from './bell.js';
 import { alignUp, placeIn } from './bytes.js';
-import { newBuffer } from './memory64.js';
+import { isShared, newBuffer } from './memory64.js';
 
 /** Control words. */
 const VERSION = 0;
@@ -467,7 +467,7 @@ class Sides {
      */
     constructor(buffer, maxRecord, identity){
         this.ownWord = typeof SharedArrayBuffer === 'function'
-            && buffer instanceof SharedArrayBuffer
+            && isShared(buffer)
             ? ownWord() : null;
         /** The longest record. */
         this.maxRecord = maxRecord;

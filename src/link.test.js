@@ -1858,3 +1858,39 @@ test('an opening refused at its first record holds neither its end nor its in-th
     again.close();
     other.close();
 });
+
+test('a side said gone while its handler awaits answers to nobody: its answer after the fence is'
+    + ' dropped as one on a closed ring is, never thrown into its thread', async()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+        count: 2 });
+    const here = identities.join();
+    const { a, b } = createLinkMemory();
+    /** @type {(value: number) => void} */
+    let settle = ()=>{};
+    const server = openLink(a, { work: { slow: ()=>new Promise(resolve=>{
+        settle = resolve;
+    }) } }, { identity: here });
+    const client = openLink(b);
+    const asked = client.call('work', 'slow', [], 200).catch(e=>e.name);
+    server.pump();
+    /** @type {unknown[]} */
+    const thrown = [];
+    const unhandled = (/** @type {unknown} */ e)=>{
+        thrown.push(e);
+    };
+    process.on('unhandledRejection', unhandled);
+    try
+    {
+        // The host says the thread gone (`run.end`): its handler goes on and answers.
+        identities.fence(here.id);
+        settle(7);
+        await new Promise(resolve=>setTimeout(resolve, 20));
+    }
+    finally
+    {
+        process.off('unhandledRejection', unhandled);
+    }
+    assert.deepEqual(thrown, [], 'nothing thrown into the thread');
+    assert.equal(await asked, 'LinkNotAnswered', 'the caller is told by its own time');
+    client.close();
+});

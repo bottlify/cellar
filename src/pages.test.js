@@ -41,6 +41,261 @@ test('pages from the bottom, single or in runs; the memory grows to the highest 
     assert.equal(memory.buffer.byteLength, 8 * PAGE_BYTES, 'never past what was given');
 });
 
+test('the room after the pages: no take reaches it, a reservation takes a run of it charged'
+    + ' nothing, each page charged a page of the account once and given it back with it, and'
+    + ' those charged zeroed for the next', ()=>{
+    // 30 pages and 40 of room: the straddling hint word holds both.
+    const memory = memoryOf(70);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 30,
+        room: 40 });
+    assert.equal(pages.room, 40);
+    assert.equal(pages.free(), 30, 'the room is not the account\'s');
+    assert.equal(pages.takeRun(31), null, 'no run of the pages runs on into the room');
+    assert.equal(pages.takeRun(30)?.page, 1);
+    assert.equal(pages.take(), null, 'the pages taken, a take finds none in the room');
+    assert.equal(pages.takeAt(31, 1), null, 'nor where it is asked for');
+    pages.give(29);
+    pages.give(30);
+    const at = pages.reserveRun(16);
+    assert.equal(at, 31, 'the room\'s first page');
+    assert.equal(pages.free(), 2, 'a reservation charges nothing');
+    assert.ok(memory.buffer.byteLength >= 47 * PAGE_BYTES, 'the memory reaches all of it');
+    assert.throws(()=>pages.charge(at), /no page of a range reserved in the room and placed/,
+        'not placed yet');
+    pages.placed(at, 16, -5);
+    assert.equal(pages.markOf(at + 15), -5);
+    assert.equal(pages.markOf(1), 0, 'a page placed with none');
+    assert.throws(()=>pages.charge(1), /no page of a range reserved/, 'a page of the account');
+    assert.deepEqual([pages.charge(at + 2), pages.charge(at + 2)], [true, false], 'charged once');
+    assert.deepEqual([pages.charged(at + 2), pages.charged(at + 3)], [true, false]);
+    assert.deepEqual([pages.free(), pages.markOf(29)], [1, -5], 'the charge: the range\'s');
+    assert.equal(pages.charge(at + 4), true);
+    assert.equal(pages.charge(at + 5), null, 'no page of the account left');
+    assert.equal(pages.charged(at + 5), false);
+    new Uint8Array(memory.buffer).fill(9, (at + 2) * PAGE_BYTES, (at + 3) * PAGE_BYTES);
+    // Written though never charged: what a reservation leaves as it is.
+    new Uint8Array(memory.buffer).fill(8, (at + 3) * PAGE_BYTES, (at + 3) * PAGE_BYTES + 4);
+    for (let page = at + 15; page >= at; page--)
+    {
+        assert.equal(pages.uncharge(page), page === at + 2 || page === at + 4 ? 1 : 0);
+        assert.equal(pages.retake(page, -5), true);
+        pages.give(page);
+    }
+    assert.equal(pages.free(), 2, 'every charge given back');
+    assert.equal(pages.reserveRun(16), at, 'the same run again');
+    const bytes = new Uint8Array(memory.buffer);
+    assert.equal(bytes.subarray((at + 2) * PAGE_BYTES, (at + 3) * PAGE_BYTES).some(b=>b !== 0),
+        false, 'the page charged before zeroed');
+    assert.equal(pages.charged(at + 2), false, 'and charged no more');
+    assert.equal(bytes[(at + 3) * PAGE_BYTES], 8, 'a page never charged is not written');
+    assert.equal(pages.reserveRun(25), null, 'no run that long left in the room');
+    assert.equal(pages.reserveRun(24), at + 16);
+    assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 30,
+        room: 39 }), /40 pages of room, not 39/, 'opened again with another room');
+});
+
+test('a charge refused for want of a page leaves its room page as it was: the next reservation'
+    + ' zeroes no page nothing was charged for', ()=>{
+    const memory = memoryOf(12);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4, room: 8 });
+    assert.equal(pages.takeRun(4)?.page, 1, 'every page of the account taken');
+    const at = /** @type {number} */ (pages.reserveRun(8));
+    pages.placed(at, 8, -3);
+    const bytes = new Uint8Array(memory.buffer);
+    for (let page = at; page < at + 8; page++)
+    {
+        assert.equal(pages.charge(page), null, 'no page to charge it');
+        // A mark where nothing was charged: what a reservation must leave as it is.
+        bytes[page * PAGE_BYTES] = 7;
+    }
+    for (let page = at + 7; page >= at; page--)
+    {
+        assert.equal(pages.uncharge(page), 0);
+        assert.equal(pages.retake(page, -3), true);
+        pages.give(page);
+    }
+    assert.equal(pages.reserveRun(8), at);
+    const left = new Uint8Array(memory.buffer);
+    for (let page = at; page < at + 8; page++)
+    {
+        assert.equal(left[page * PAGE_BYTES], 7, `page ${page - at} not zeroed`);
+    }
+});
+
+test('a charge another opening makes as the last page of the account goes is not refused:'
+    + ' the page is charged once, by it', ()=>{
+    const memory = memoryOf(4);
+    const one = openPages({ identity: identity(), memory, at: 0, first: 1, count: 2, room: 2 });
+    const two = openPages({ identity: identity(), memory, at: 0, first: 1, count: 2, room: 2 });
+    assert.equal(one.take()?.page, 1);
+    const at = one.reserveRun(2);
+    assert.equal(at, 3);
+    one.placed(at, 2, -7);
+    // The other looked, found it uncharged, and found no free page: this one took the last.
+    const take = two.take;
+    two.take = ()=>{
+        assert.equal(one.charge(at), true);
+        return take();
+    };
+    assert.equal(two.charge(at), false, 'charged already: not refused');
+    assert.equal(one.free(), 0, 'one page for it');
+    two.take = take;
+    two.close();
+    one.close();
+});
+
+test('two openings charging one page at once, each with a page of its own taken: one charge is'
+    + ' recorded, the other page given back', ()=>{
+    const memory = memoryOf(8);
+    const one = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4, room: 4 });
+    const two = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4, room: 4 });
+    const at = /** @type {number} */ (one.reserveRun(2));
+    one.placed(at, 2, -7);
+    // The other took its page, looked at the record and found none: this one charges
+    // the page between that look and its write.
+    const take = two.take;
+    let taken = false;
+    two.take = ()=>{
+        taken = true;
+        return take();
+    };
+    const { load, compareExchange } = Atomics;
+    /**
+     * The record's view, by its length (the room's 4 pages): the memory grew to the
+     * page taken, so its buffer is no longer the one `memory.buffer` was.
+     *
+     * @param {Int32Array} words
+     */
+    const between = words=>{
+        if (taken && words.length === 4)
+        {
+            taken = false;
+            assert.equal(one.charge(at), true);
+        }
+    };
+    /** @param {Int32Array} words @param {number} index */
+    const looked = (words, index)=>{
+        const answer = load(words, index);
+        between(words);
+        return answer;
+    };
+    /** @param {Int32Array} words @param {number} index @param {number} was @param {number} next */
+    const wrote = (words, index, was, next)=>{
+        between(words);
+        return compareExchange(words, index, was, next);
+    };
+    Atomics.load = /** @type {any} */ (looked);
+    Atomics.compareExchange = /** @type {any} */ (wrote);
+    try
+    {
+        assert.equal(two.charge(at), false, 'charged already: its page given back');
+    }
+    finally
+    {
+        Object.assign(Atomics, { load, compareExchange });
+        two.take = take;
+    }
+    assert.equal(one.free(), 3, 'one page for it');
+    assert.equal(one.uncharge(at), 1);
+    assert.equal(one.free(), 4, 'and none left behind');
+    two.close();
+    one.close();
+});
+
+test('an opening stopped at any step of a charge, said gone: the room page charged once or not'
+    + ' at all, no page of the account held for nothing, and its give leaves none taken', ()=>{
+    const names = /** @type {const} */ (['load', 'store', 'or', 'and', 'compareExchange',
+        'exchange', 'add', 'sub']);
+    /** @type {Record<string, Function>} */
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    const stop = new Error('stopped');
+    let stopped = 0;
+    for (let at = 1; ; at++)
+    {
+        const memory = new WebAssembly.Memory({ initial: 9, maximum: 9, shared: true });
+        const table = tableOf(4);
+        const pages = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 4,
+            room: 4 });
+        const ended = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 4,
+            room: 4 });
+        const room = /** @type {number} */ (pages.reserveRun(4));
+        pages.placed(room, 4, -9);
+        // Its own page's charge, then the steps of another's, the `at`-th of them its last.
+        let step = 0;
+        for (const name of names)
+        {
+            /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+                if (args[0].buffer === memory.buffer && ++step === at)
+                {
+                    throw stop;
+                }
+                return real[name](...args);
+            };
+        }
+        let done = false;
+        try
+        {
+            done = ended.charge(room + 1) === true;
+        }
+        catch (e){
+            assert.equal(e, stop);
+        }
+        finally
+        {
+            Object.assign(Atomics, real);
+        }
+        stopped += done ? 0 : 1;
+        table.gone(ended.id);
+        const charged = pages.charged(room + 1) ? 1 : 0;
+        assert.equal(pages.free(), 4 - charged, `stopped at step ${at}: a page held for each`
+            + ' page charged, no more');
+        assert.equal(pages.figures().unplaced, 0, `stopped at step ${at}: none left taken`);
+        // Charged, by the stopped one or now: written, as its holder may.
+        const wasCharged = charged === 1;
+        assert.notEqual(pages.charge(room + 1), null);
+        new Uint8Array(memory.buffer)[(room + 1) * PAGE_BYTES] = 5;
+        assert.equal(pages.free(), 3, `stopped at step ${at}: charged again, one page held`);
+        for (let page = room + 3; page >= room; page--)
+        {
+            pages.uncharge(page);
+            assert.equal(pages.retake(page, -9), true);
+            pages.give(page);
+        }
+        assert.equal(pages.free(), 4, `stopped at step ${at}: every page back`);
+        assert.equal(pages.reserveRun(4), room);
+        assert.equal(new Uint8Array(memory.buffer)[(room + 1) * PAGE_BYTES], 0,
+            `stopped at step ${at}${wasCharged ? ', its page charged' : ''}: a page charged`
+            + ' is zeroed for the next');
+        if (done)
+        {
+            break;
+        }
+    }
+    assert.ok(stopped > 3, `a charge stopped at each of its ${stopped} steps`);
+});
+
+test('a gone said again after its place was joined by another leaves the other\'s pages'
+    + ' taken and not placed counted right', ()=>{
+    const memory = memoryOf(8);
+    const table = tableOf(2);
+    const pages = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 8 });
+    const gone = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 8 });
+    gone.take();
+    assert.equal(pages.figures().unplaced, 1);
+    table.gone(gone.id);
+    assert.equal(pages.figures().unplaced, 0);
+    const next = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 8 });
+    assert.equal(next.id & 0xfff, gone.id & 0xfff, 'the same place, joined again');
+    const taken = next.take();
+    assert.equal(pages.figures().unplaced, 1);
+    table.gone(gone.id);
+    assert.equal(pages.figures().unplaced, 1, 'the other\'s page still counted');
+    next.placed(/** @type {{ page: number }} */ (taken).page);
+    assert.equal(pages.figures().unplaced, 0);
+    next.close();
+    pages.close();
+});
+
 test('an opening whose thread sees the memory as it was before another grew it grows it only to'
     + ' the page it takes, and zeroes a page given before where it lies', ()=>{
     const memory = memoryOf(64);
@@ -174,7 +429,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes(12), (11 + 2 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes(12), (12 + 2 * 64 + 2 + 12) * 4,
         'head, two words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -476,7 +731,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes(8, 2), (11 + 2 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes(8, 2), (12 + 2 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes(8, 2, 40), (12 + 2 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });
     assert.equal(pages.spaces, 2);
@@ -572,7 +829,7 @@ test('an ended space is charged or held by no call: commit, commitNow, hold and 
     pages.endSpace(space);
     const words = new Int32Array(memory.buffer);
     /** The space's word and the account's charge. */
-    const state = ()=>[Atomics.load(words, 11 + space), pages.figures().committed];
+    const state = ()=>[Atomics.load(words, 12 + space), pages.figures().committed];
     assert.deepEqual(state(), [0, 0], 'ended');
     assert.equal(pages.commit(space, 1), false);
     pages.commitNow(space, 4);
@@ -697,4 +954,58 @@ test('an arena\'s extend that cannot place what it took gives it back; a keeper 
     const figures = keeper.figures();
     assert.equal(figures.segmentBytes, PAGE_BYTES, 'a segment of 16 KiB holds its page');
     keeper.close();
+});
+
+test('a run aligned coarser than a page starts on a page that is aligned already: one free page'
+    + ' so aligned is enough, no slack around it asked for', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 6 });
+    for (let k = 0; k < 6; k++)
+    {
+        assert.notEqual(pages.take(), null);
+    }
+    pages.give(4);
+    const arena = pageArena(memory, pages);
+    assert.equal(arena.take(PAGE_BYTES, 2 * PAGE_BYTES), 4 * PAGE_BYTES, 'page 4, two-aligned');
+    pages.give(3);
+    assert.equal(arena.take(PAGE_BYTES, 2 * PAGE_BYTES), -1, 'page 3 is not two-aligned');
+    assert.equal(pages.takeRun(1, 4), null);
+    assert.deepEqual(pages.takeRun(1, 3)?.page, 3);
+});
+
+test('the gone of one opening leaves the pages another took and places meanwhile counted right:'
+    + ' a repair moves only the count of the opening it repairs', ()=>{
+    const memory = memoryOf(8);
+    const table = tableOf(4);
+    const a = table.join();
+    const b = table.join();
+    const pagesA = openPages({ identity: a, memory, at: 0, first: 1, count: 6 });
+    // B's opening the one that repairs A: a second would count again after.
+    const pagesB = openPages({ identity: b, memory, at: 0, first: 1, count: 6 });
+    assert.notEqual(pagesA.take(), null);
+    const taken = /** @type {{ page: number }} */ (pagesB.take());
+    assert.equal(pagesB.figures().unplaced, 2);
+    const load = Atomics.load;
+    // B places its page the moment the repair of A has looked at it, and
+    // looked again: its word read in the takers, a word a page (their view on the
+    // grown memory's buffer), as far as a repair reads it.
+    let seen = 0;
+    /** @type {any} */ (Atomics).load = (/** @type {any[]} */ ...args)=>{
+        const word = /** @type {any} */ (load)(...args);
+        if (word === b.id && args[0].length === 6 && ++seen === 2)
+        {
+            Atomics.load = load;
+            pagesB.placed(taken.page);
+        }
+        return word;
+    };
+    try
+    {
+        table.gone(a.id);
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+    assert.equal(pagesB.figures().unplaced, 0, 'A\'s given back, B\'s placed: none unplaced');
 });

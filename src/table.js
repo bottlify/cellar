@@ -43,6 +43,7 @@
  */
 
 import { alignUp, placeIn } from './bytes.js';
+import { setOwn } from './codec.js';
 
 const USED = 0;
 const WRITTEN = 1;
@@ -230,7 +231,8 @@ export function openTable(memory){
     const addCount = (low, column, amount)=>{
         const sum = words[low] + Math.round(amount);
         // Below the top high part a sum that does not carry stays within 2^53.
-        if (sum >= words[low] && sum <= 0xffffffff && words[low + 1] < HIGH_MOST)
+        // A negative amount refused here as in `carry`, whatever it rounds to.
+        if (amount >= 0 && sum >= words[low] && sum <= 0xffffffff && words[low + 1] < HIGH_MOST)
         {
             words[low] = sum;
             return;
@@ -291,7 +293,7 @@ export function openTable(memory){
         const out = {};
         for (let column = 0; column < width; column++)
         {
-            out[columns[column]] = get(at, column);
+            setOwn(out, columns[column], get(at, column));
         }
         return out;
     };
