@@ -18,7 +18,7 @@
 
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import { createMemory } from './memory.js';
 import { openRing, ringMemoryAt } from './ring.js';
 import { framesBytes, openFrames } from './frames.js';
@@ -308,6 +308,43 @@ test('a worker\'s place and reach, the RAM full of a space\'s frames, are given 
         await new Promise(resolve=>setTimeout(resolve, 200));
         run.give(kept);
         assert.equal(await holding, kept, 'the pages given back, taken at the deadline');
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+    }
+    finally
+    {
+        await run.end(one.worker);
+        await serving.catch(()=>{});
+    }
+    space.close({ end: true });
+    await keeper.close();
+    run.close();
+});
+
+test('a place and a reach on a thread that may not block, the RAM full of a space\'s frames,'
+    + ' refuse at once, naming why, asking nothing; where the thread may wait, the same are'
+    + ' given pages', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * 2 ** 20, reserve: 2 ** 20 },
+        threads: 8 });
+    const reaching = run.place(4 * 65536, { reaching: true });
+    const one = started();
+    const { link } = await run.attach(one.worker);
+    const serving = link.serve();
+    const { keeper, space } = await fullOfFrames(run);
+    try
+    {
+        // A space's own want of others, which the refusals leave as it is.
+        run.pages.want(3);
+        const refusal = /; this thread may not wait for the spaces of frames to give pages$/;
+        // Past a quarter of the small ranges' segment: a run of whole pages.
+        assert.throws(()=>asOnAPage(()=>run.place(5 * 65536)), refusal);
+        assert.throws(()=>asOnAPage(()=>run.reach(reaching, 0, 65536)), refusal);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [3, 0],
+            'nothing asked, the space\'s want left');
+        assert.equal(run.pages.charged(reaching / 65536), false);
+        run.pages.met(3);
+        // The same on a thread that may wait: given pages once the space's slow path runs.
+        assert.ok(await settlingUntil(link.call('worker', 'hold', [5 * 65536]), space) > 0);
+        assert.ok(await settlingUntil(link.call('worker', 'reach', [reaching, 0, 65536]), space));
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
     }
     finally

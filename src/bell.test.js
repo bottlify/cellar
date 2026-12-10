@@ -4,7 +4,7 @@
  * See LICENSE for details
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,
@@ -422,18 +422,8 @@ test('a thread says whether it may block: a worker may, one whose Atomics.wait t
             worker.once('error', reject);
         });
         assert.equal(there, true);
-        const wait = Atomics.wait;
-        Atomics.wait = ()=>{
-            throw new TypeError('Atomics.wait cannot be called in this context');
-        };
-        try
-        {
-            assert.equal(mayWait(), false, 'a page\'s own thread, cross-origin isolated');
-        }
-        finally
-        {
-            Atomics.wait = wait;
-        }
+        assert.equal(asOnAPage(mayWait), false, 'a page\'s own thread, cross-origin isolated');
+        assert.equal(mayWait(), true, 'put back');
         const shared = globalThis.SharedArrayBuffer;
         // @ts-ignore - removed for the test, put back below
         delete globalThis.SharedArrayBuffer;

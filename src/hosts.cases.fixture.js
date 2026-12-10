@@ -440,6 +440,66 @@ export const hostCases = {
         return blocked === want ? { said } : { said,
             fail: `a blocking wait here ended "${blocked}", not "${want}"` };
     },
+    async ['where the thread may not block, a wait for a name throws and its async form answers,'
+        + ' and a place asks no space for room; where it may, both wait'](){
+        /** @type {string[]} */
+        const said = [];
+        /** What `call` threw, or that it did not. @param {() => unknown} call */
+        const thrown = call=>{
+            try
+            {
+                return `answered ${String(call())}`;
+            }
+            catch (e){
+                return /** @type {Error} */ (e).message;
+            }
+        };
+        const { reader } = await cacheOf({});
+        const waited = thrown(()=>reader.waitFor('never', 20));
+        setTimeout(()=>reader.put('late', bodyOf(10, 1)), 10);
+        const late = await reader.waitForAsync('late', 5000);
+        said.push(`waitFor: ${waited}; waitForAsync: ${late}`);
+        const wantWait = PAGE ? 'cache: this thread may not block for a name (`waitForAsync`)'
+            : 'answered false';
+        if (waited !== wantWait || late !== true)
+        {
+            return { said, fail: `waitFor "${waited}", not "${wantWait}"; waitForAsync ${late}` };
+        }
+        // Every page of the RAM taken, a space's frames said to hold one: no room but a
+        // space's to give.
+        const run = await createMemory({ memory: { hot: 8 * 2 ** 20 }, threads: 4 });
+        const taken = [];
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            taken.push(page.page);
+        }
+        const space = run.pages.joinSpace();
+        run.pages.hold(space, 1);
+        try
+        {
+            const placed = thrown(()=>run.place(5 * 65536));
+            const left = [run.pages.demand(), run.pages.takersDemand()];
+            said.push(`a place: ${placed}; demand left ${left.join(', ')}`);
+            const wantPlace = PAGE ? 'this thread may not wait for the spaces of frames'
+                : 'none given in 1000 ms';
+            if (!placed.includes(wantPlace) || left.some(n=>n !== 0))
+            {
+                return { said, fail: `a place said "${placed}", not "${wantPlace}", and left`
+                    + ` ${left.join(', ')}` };
+            }
+            return { said };
+        }
+        finally
+        {
+            run.pages.hold(space, -1);
+            run.pages.endSpace(space);
+            for (const page of taken)
+            {
+                run.pages.give(page);
+            }
+            run.close();
+        }
+    },
     async ['frames over a keeper on OPFS: a space larger than its RAM written, put out, read'
         + ' back whole beside a second reader, the reader terminated and said gone'](){
         const opfs = await opfsDirectory('cellar-frames');

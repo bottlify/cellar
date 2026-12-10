@@ -14,7 +14,7 @@
  * a name this thread commits.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { bodyOf, cacheOf, controlOf } from './cache.fixture.js';
@@ -296,6 +296,26 @@ test('a remote reader waits for a name another thread commits: another name\'s c
         assert.deepEqual((await other.run('waitFor', { name: 'block/8', timeoutMs: 100 })).found,
             false);
         assert.ok(performance.now() - before >= 99, 'waited its time');
+    }
+    finally
+    {
+        await other.end();
+    }
+});
+
+test('a thread that may not block waits for a name another thread commits with waitForAsync;'
+    + ' its waitFor throws', async()=>{
+    const other = await across('channel');
+    try
+    {
+        await asOnAPage(async()=>{
+            assert.throws(()=>other.cache.reader.waitFor('block/9', 5000), /`waitForAsync`/);
+            const waiting = other.cache.reader.waitForAsync('block/9', 10_000);
+            const put = await other.run('put', { name: 'block/9', length: 100, seed: 9 });
+            assert.equal(put.put, true, 'committed in the worker');
+            assert.equal(await waiting, true);
+            assert.equal(await other.cache.reader.waitForAsync('block/10', 50), false);
+        });
     }
     finally
     {

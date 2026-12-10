@@ -28,6 +28,37 @@ const limited = (name, options, fn)=>(typeof options === 'function'
     ? nodeTest(name, { timeout: TEST_TIMEOUT_MS }, options)
     : nodeTest(name, { timeout: TEST_TIMEOUT_MS, ...options }, fn));
 
+/**
+ * `work` run as on a page's own thread, where `mayWait()` is false: `Atomics.wait`
+ * throws what a cross-origin isolated page's does, put back once `work` (or the
+ * promise it answers) settles.
+ *
+ * @template T @param {() => T} work @returns {T}
+ */
+export const asOnAPage = work=>{
+    const wait = Atomics.wait;
+    Atomics.wait = ()=>{
+        throw new TypeError('Atomics.wait cannot be called in this context');
+    };
+    let answer;
+    try
+    {
+        answer = work();
+    }
+    catch (e){
+        Atomics.wait = wait;
+        throw e;
+    }
+    if (typeof (/** @type {any} */ (answer))?.then !== 'function')
+    {
+        Atomics.wait = wait;
+        return answer;
+    }
+    return /** @type {T} */ (/** @type {any} */ (answer).finally(()=>{
+        Atomics.wait = wait;
+    }));
+};
+
 export const test = Object.assign(limited, { before: nodeTest.before, after: nodeTest.after,
     beforeEach: nodeTest.beforeEach, afterEach: nodeTest.afterEach, skip: nodeTest.skip,
     todo: nodeTest.todo });

@@ -9,7 +9,7 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
@@ -17,7 +17,8 @@ import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
-    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_LET_GO, H_NAMES,
+    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_COMMITS,
+    H_COMMIT_SLEEPS, H_LET_GO, H_NAMES,
     H_TABLE_GENERATION,
     H_TICK, MOVING, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
@@ -1487,4 +1488,24 @@ test('a wait for a name answers once a body of it is committed, a commit of anot
     since = performance.now();
     assert.equal(await page, true);
     assert.ok(performance.now() - since < 2000, 'woken by the page put out');
+});
+
+test('on a thread that may not block a wait for a name throws, naming waitForAsync, and sleeps on'
+    + ' nothing; waitForAsync there answers once the name is committed, and false on a timeout',
+async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    const header = viewIndex(keeper.shared).header;
+    const commits = Atomics.load(header, H_COMMITS);
+    assert.throws(()=>asOnAPage(()=>reader.waitFor('late', 5000)),
+        /^Error: cache: this thread may not block for a name \(`waitForAsync`\)$/);
+    assert.deepEqual([Atomics.load(header, H_COMMIT_SLEEPS), Atomics.load(header, H_COMMITS)],
+        [0, commits], 'no sleeper counted, the word not moved');
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(asOnAPage(()=>reader.waitFor('here', 5000)), true, 'there: no wait asked');
+    await asOnAPage(async()=>{
+        assert.equal(await reader.waitForAsync('never', 30), false);
+        setTimeout(()=>reader.put('late', bodyOf(10, 2)), 20);
+        assert.equal(await reader.waitForAsync('late', 5000), true);
+    });
+    assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0);
 });
