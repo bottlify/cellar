@@ -48,7 +48,7 @@
  * joined that one place since.
  */
 
-import { mayWait, pause, sharedOnly, whole } from './bell.js';
+import { mayBlock, pause, sharedOnly, whole } from './bell.js';
 
 /** A place's states. */
 const FREE = 0;
@@ -460,7 +460,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          */
         left(holds, boundMs = bound){
             const until = performance.now() + boundMs;
-            const pauses = mayWait();
+            const pauses = mayBlock();
             while (holds())
             {
                 if (performance.now() > until)

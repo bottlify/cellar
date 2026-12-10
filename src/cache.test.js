@@ -16,6 +16,7 @@ import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
+import { CannotWait } from './bell.js';
 import {
     F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_COMMITS,
     H_COMMIT_SLEEPS, H_LET_GO, H_NAMES,
@@ -1496,8 +1497,9 @@ async()=>{
     const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
     const header = viewIndex(keeper.shared).header;
     const commits = Atomics.load(header, H_COMMITS);
-    assert.throws(()=>asOnAPage(()=>reader.waitFor('late', 5000)),
-        /^Error: cache: this thread may not block for a name \(`waitForAsync`\)$/);
+    assert.throws(()=>asOnAPage(()=>reader.waitFor('late', 5000)), (/** @type {any} */ e)=>e
+        instanceof CannotWait && e.message === 'cache: a wait for a name: this thread may not'
+        + ' block (a page\'s own thread); use `waitForAsync`');
     assert.deepEqual([Atomics.load(header, H_COMMIT_SLEEPS), Atomics.load(header, H_COMMITS)],
         [0, commits], 'no sleeper counted, the word not moved');
     reader.put('here', bodyOf(10, 1));

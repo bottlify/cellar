@@ -34,7 +34,7 @@ import {
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readerEntries } from './entered.js';
-import { deadlineOf, mayWait, waitFor, waitForAsync } from './bell.js';
+import { CannotWait, deadlineOf, mayBlock, waitFor, waitForAsync } from './bell.js';
 
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
@@ -592,9 +592,9 @@ export function createReader({ shared, keeper, identity }){
             for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
                 seen = Atomics.load(index.header, H_COMMITS))
             {
-                if (!mayWait())
+                if (!mayBlock())
                 {
-                    throw new Error('cache: this thread may not block for a name (`waitForAsync`)');
+                    throw new CannotWait('cache: a wait for a name', '`waitForAsync`');
                 }
                 if (waitFor(index.header, H_COMMITS, seen, H_COMMIT_SLEEPS, deadline)
                     === 'timed-out')

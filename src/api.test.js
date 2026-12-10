@@ -26,7 +26,7 @@ const ROOT = [
     'RUN_HOLDER',
     'RingClosed', 'SPIN_MS', 'accountBytes', 'answerKeeper', 'createAccountMemory',
     'createArena', 'createChannel',
-    'createDoorbell',
+    'createDoorbell', 'CannotWait',
     'createJournalMemory', 'createLinkMemory', 'createReader', 'createRingMemory', 'createSpin',
     'createTableMemory', 'deadlineOf', 'grainsOf', 'keeperWords', 'linkCarrier', 'mayWait',
     'memoryBytes',

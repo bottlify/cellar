@@ -34,8 +34,8 @@ export { memoryBytes, reserveFlags } from './shared.js';
 export { RunBroken, createMemory, joined, openMemory } from './memory.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,
     createChannel, openClient, openServer } from './channel.js';
-export { SPIN_MS, createDoorbell, createSpin, deadlineOf, doorbellBytes, mayWait, openDoorbell,
-    publish, ring, wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
+export { CannotWait, SPIN_MS, createDoorbell, createSpin, deadlineOf, doorbellBytes, mayWait,
+    openDoorbell, publish, ring, wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
 export { RingClosed, createRingMemory, openByteRing, openRing, ringBytes, ringMemoryAt }
     from './ring.js';
 export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, linkBytes,

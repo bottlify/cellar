@@ -319,6 +319,43 @@ export function mayWait(){
     }
 }
 
+/** The `Atomics.wait` this thread was last asked of, and its answer (`mayBlock`). */
+let askedOf = /** @type {Function | null} */ (null);
+let blocks = false;
+/**
+ * `mayWait()`, asked once a thread and kept: asked again only where `Atomics.wait`
+ * is another function than the one it was asked of (a host, or a test as a page's
+ * own thread, that replaced it). A load and a compare where it is kept.
+ *
+ * @returns {boolean}
+ */
+export const mayBlock = ()=>{
+    if (askedOf !== Atomics.wait)
+    {
+        askedOf = Atomics.wait;
+        blocks = mayWait();
+    }
+    return blocks;
+};
+
+/**
+ * A wait that would block on a thread that may not (a page's own): the one error
+ * of every blocking wait of Cellar there, before the wait counts itself asleep.
+ * Its message names what was waited for and what to use instead.
+ */
+export class CannotWait extends Error {
+    /**
+     * @param {string} [what]  what was waited for
+     * @param {string} [instead]  what the caller uses instead
+     */
+    constructor(what = 'bell: a blocking wait on a shared word',
+        instead = 'its async form, or a worker')
+    {
+        super(`${what}: this thread may not block (a page's own thread); use ${instead}`);
+        this.name = 'CannotWait';
+    }
+}
+
 /**
  * What this thread serves while it blocks (`whileWaiting`), and how long it
  * sleeps between two turns of it.
@@ -458,6 +495,12 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
         {
             return 'timed-out';
         }
+        // Asked before it serves or counts itself asleep: a thread that may not
+        // block leaves no sleeper and runs nothing for a wait it cannot make.
+        if (!mayBlock())
+        {
+            throw new CannotWait();
+        }
         const hook = serving.running ? null : serving.hook;
         if (hook !== null)
         {
@@ -487,7 +530,6 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
-                // Throws on a thread that may not block, a page's own.
                 Atomics.wait(words, bell, rung, left === Infinity ? undefined : left);
             }
         }

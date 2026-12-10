@@ -10,7 +10,7 @@
  * generation; a zombie of the old one refused everywhere.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Fenced, GONE_BOUND_MS, identitiesBytes, openEnd, openIdentities, placeOfId }
     from './identity.js';
@@ -235,3 +235,14 @@ test('a former owner of an end, fenced, that calls in while the owner after it i
     assert.equal(words[1], owner.id, 'a leave of a call never entered clears nothing');
     now.leave();
 });
+
+test('where the thread may not block, a wait for a fenced thread to leave spins with no pause',
+    ()=>{
+        const table = tableOf(1);
+        let inside = 2000;
+        assert.equal(asOnAPage(()=>table.left(()=>inside-- > 0)), true,
+            'left, and no pause asked of a thread that may not block');
+        const started = performance.now();
+        assert.equal(asOnAPage(()=>table.left(()=>true, 20)), false);
+        assert.ok(performance.now() - started >= 20, 'the bound kept, spinning');
+    });

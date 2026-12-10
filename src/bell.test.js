@@ -7,8 +7,8 @@
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,
-    openDoorbell, publish,
+import { CannotWait, createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait,
+    nextLooks, openDoorbell, publish,
     waitFor, waitForAsync, wake, whileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
@@ -115,7 +115,8 @@ test('a wait whose sleep throws (a thread that may not block) takes itself off t
     };
     try
     {
-        assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), TypeError);
+        assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), CannotWait,
+            'Cellar\'s error, not the engine\'s');
     }
     finally
     {

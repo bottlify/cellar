@@ -84,7 +84,7 @@
  * a begin of a lend that is not there answers -1 and is counted.
  */
 
-import { deadlineOf, waitFor, wake, whole } from './bell.js';
+import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
 import { alignUp, placeIn, viewReaching } from './bytes.js';
 import { buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
@@ -803,6 +803,22 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             index(slot, addressOf(words, s), words[s + LENGTH]);
         }
     }
+    /** Whether a lend is being read by a borrower still live: a close would wait for it. */
+    const readsOut = ()=>{
+        const borrower = Atomics.load(words, BORROWER);
+        if (borrower === 0 || !sides.identities.live(borrower))
+        {
+            return false;
+        }
+        for (let slot = 0; slot < slots; slot++)
+        {
+            if (beingRead(Atomics.load(words, slotOf(slot) + STATE)))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     // Whether the claim under way is inside (`enter`): from its first store on,
     // so a claim that changes nothing says nothing.
     let claiming = false;
@@ -902,6 +918,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         // its unsent batch sent first, so a lend not sent is never waited on.
         if (state === READING || state === LENT)
         {
+            // Where it may not block, refused before the batch is sent: no wait follows.
+            if (!mayBlock())
+            {
+                const why = state === LENT ? 'lent with no room' : 'being read';
+                throw new CannotWait(`lending: a claim of ${lent} bytes at ${from}, its lend`
+                    + ` ${why}`, 'a claim from a thread that may block; the range is not to be'
+                    + ' written');
+            }
             write();
             if (state === LENT)
             {
@@ -1117,6 +1141,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * reuse what it lent once this returns. Calls after it throw.
          */
         close(){
+            check();
+            // A lend being read by a borrower still live is waited out: where this thread
+            // may not block, refused before anything changes, for a close that may.
+            if (!mayBlock() && readsOut())
+            {
+                throw new CannotWait('lending: a lender\'s close with lends being read',
+                    'its close from a thread that may block');
+            }
             enter();
             try
             {

@@ -29,6 +29,8 @@ import { bodyOf, cacheOf } from './cache.fixture.js';
 import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
 import { createMemory } from './memory.js';
+import { createArena } from './arena.js';
+import { createLendingMemory, lendingBytes, openLender } from './lending.js';
 import { openRing, ringMemoryAt } from './ring.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
@@ -436,12 +438,13 @@ export const hostCases = {
             blocked = `throws ${/** @type {Error} */ (e).name}`;
         }
         said.push(`a blocking wait here: ${blocked}`);
-        const want = PAGE ? 'throws TypeError' : 'timed-out';
+        const want = PAGE ? 'throws CannotWait' : 'timed-out';
         return blocked === want ? { said } : { said,
             fail: `a blocking wait here ended "${blocked}", not "${want}"` };
     },
     async ['where the thread may not block, a wait for a name throws and its async form answers,'
-        + ' and a place asks no space for room; where it may, both wait'](){
+        + ' a place asks no space for room and a claim throws CannotWait sending nothing; where'
+        + ' it may, all three wait'](){
         /** @type {string[]} */
         const said = [];
         /** What `call` threw, or that it did not. @param {() => unknown} call */
@@ -459,8 +462,8 @@ export const hostCases = {
         setTimeout(()=>reader.put('late', bodyOf(10, 1)), 10);
         const late = await reader.waitForAsync('late', 5000);
         said.push(`waitFor: ${waited}; waitForAsync: ${late}`);
-        const wantWait = PAGE ? 'cache: this thread may not block for a name (`waitForAsync`)'
-            : 'answered false';
+        const wantWait = PAGE ? 'cache: a wait for a name: this thread may not block (a page\'s'
+            + ' own thread); use `waitForAsync`' : 'answered false';
         if (waited !== wantWait || late !== true)
         {
             return { said, fail: `waitFor "${waited}", not "${wantWait}"; waitForAsync ${late}` };
@@ -486,6 +489,36 @@ export const hostCases = {
             {
                 return { said, fail: `a place said "${placed}", not "${wantPlace}", and left`
                     + ` ${left.join(', ')}` };
+            }
+            // A claim of a lend lent with no room: here CannotWait, nothing sent; where
+            // the thread may block, its batch sent and the read waited for to its limit.
+            const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
+            const lending = createLendingMemory({ memory: arena.memory, slots: 4, stash: 4096,
+                at: arena.take(lendingBytes({ slots: 4, stash: 4096 }), 64) });
+            const ids = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+                count: 2 });
+            let sent = 0;
+            const lender = openLender(lending, { base: 0 }, { identity: ids.join(),
+                waitLimitMs: 30, beforeWait: ()=>{
+                    sent++;
+                } });
+            const from = arena.take(4096, 64);
+            const lend = lender.lend(from, 64, { stash: false });
+            let claimed = 'returned';
+            try
+            {
+                lender.claim(from, 64);
+            }
+            catch (e){
+                claimed = /** @type {Error} */ (e).name;
+            }
+            said.push(`a claim of a lend with no room: ${claimed}, ${sent} batch sent`);
+            const wantClaim = PAGE ? ['CannotWait', 0] : ['LendTimedOut', 1];
+            lender.withdraw(lend);
+            if (claimed !== wantClaim[0] || sent !== wantClaim[1])
+            {
+                return { said, fail: `a claim ended ${claimed} with ${sent} sent, not`
+                    + ` ${wantClaim.join(' with ')}` };
             }
             return { said };
         }

@@ -42,7 +42,7 @@
  * outlived a free, a remap or a cancel do nothing.
  */
 
-import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { CannotWait, deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
@@ -458,7 +458,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     {
         throw new RangeError('frames: the table is no view of the memory as it is now');
     }
-    const canWait = mayWait();
     /**
      * This opening's id, its pages' opening's (`Pages.id`): what its lock holds, its
      * busy frames say and its pages taken and not placed say, so one `gone` reaches
@@ -1155,7 +1154,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @param {number} frame @param {number} state @returns {FrameAnswer}
      */
     const waitBusy = (frame, state)=>{
-        if (!canWait)
+        if (!mayBlock())
         {
             count1('later');
             return 'later';
@@ -2592,11 +2591,24 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          */
         waitRoom(timeoutMs){
             check();
+            if (!mayBlock())
+            {
+                throw new CannotWait('frames: a wait for room', 'a worker for the space\'s'
+                    + ' thread, or the call made again later');
+            }
             pages.waitRoom(roomSeen, timeoutMs);
         },
 
         close({ end = false } = {}){
             check();
+            // A thread that may not block ends no space whose gives would wait for quiet
+            // - some wait now, or a thread is inside a section a give's ticket would
+            // wait on - and changes nothing: a close from one that may does it all.
+            if (end && !mayBlock() && (settle() > 0 || quiet.holders(quiet.ticket()).length > 0))
+            {
+                throw new CannotWait('frames: a space\'s end with gives waiting for quiet',
+                    'its close from a thread that may block');
+            }
             if (end)
             {
                 // Every frame let go of with nothing written, its page given back and

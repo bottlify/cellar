@@ -47,7 +47,7 @@
  * the hints and counts made again from the words.
  */
 
-import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory } from './memory64.js';
 import { lockOwned } from './identity.js';
@@ -907,7 +907,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 throw new RangeError(`${refused()}; no space of frames holds a page to give`);
             }
-            if (!mayWait())
+            if (!mayBlock())
             {
                 throw new RangeError(`${refused()}; this thread may not wait for the spaces`
                     + ' of frames to give pages');

@@ -10,6 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { BELLS, CLOSED_WORD, COUNTS, ChannelClosed, ChannelFailed, ChannelNotAnswered,
     ChannelNotSent,
     createChannel, openClient, openServer } from './channel.js';
+import { CannotWait } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { tableOf } from './identity.fixture.js';
 
@@ -332,7 +333,7 @@ test('an ask whose wait throws (a thread that may not block) leaves its request 
     };
     try
     {
-        assert.throws(()=>client.ask([1]), TypeError);
+        assert.throws(()=>client.ask([1]), CannotWait, 'Cellar\'s error, not the engine\'s');
     }
     finally
     {

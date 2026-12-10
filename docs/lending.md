@@ -7,10 +7,10 @@ One thread lends a range of the one memory to another, which reads it later wher
 | The borrower | The claim |
 | --- | --- |
 | has not begun | copies the bytes into a stash both sides see and points the lend there; the lender writes at once |
-| is reading | waits until the read is done, serving what the thread serves meanwhile ([`whileWaiting`](bell.md#serving-while-waiting)); past its limit it throws `LendTimedOut`, counted, and the range must not be written |
+| is reading | waits until the read is done, serving what the thread serves meanwhile ([`whileWaiting`](bell.md#serving-while-waiting)); past its limit it throws `LendTimedOut`, counted, and the range must not be written; on a thread that may not block (a page's own) it throws `CannotWait` at once, and the range must not be written either |
 | is done | nothing |
 
-So neither side waits on the other for longer than a read, and never on a lend not yet sent: a lend's room in the stash is taken when it is lent. A lend with no room (`lend(address, length, { stash: false })`, for a batch larger than the stash) is waited for from its lend on, as one being read is; before such a wait the claim calls the lender's `beforeWait`, so the caller sends its unsent batch first - the lend waited on among it.
+So neither side waits on the other for longer than a read, and never on a lend not yet sent: a lend's room in the stash is taken when it is lent. A lend with no room (`lend(address, length, { stash: false })`, for a batch larger than the stash) is waited for from its lend on, as one being read is; before such a wait the claim calls the lender's `beforeWait`, so the caller sends its unsent batch first - the lend waited on among it. On a thread that may not block, a claim that would wait throws `CannotWait` before `beforeWait` (no wait follows, so nothing needs sending), and the range must not be written.
 
 ## Example
 
@@ -54,7 +54,7 @@ What `lend` answers names the lend: its slot and its number there, the slot's ow
 | `withdraw(lend)` | The lender's: a lend not being read taken back, counted in `figures().dropped`; a `begin` of it after finds it lost. False where it is being read or done. |
 | `borrow(lend, use)` | `begin`, `use(bytes, offset, length, at)` for each piece - one, but for a frame space whose pages do not follow one another - then `done`. `use` made once makes the borrow make nothing. |
 | `gone(id)` | The lender's or the borrower's identity said gone (below); `identities.gone(id)` runs it. |
-| `close()` | The side ends of its own, never refusing (below). |
+| `close()` | The side ends of its own, never refusing but for a lender's on a thread that may not block with a lend being read (below). |
 | `figures()` | Lends out (`outstanding`), `lent`, `refused`, `stashed`, claims that `waited`, waits past their limit (`timedOut`), begins of lends not there (`lostBegins`), lends `withdrawn` by a close, lends `dropped` by `withdraw`, `stashFree` (the stash less the rooms of lends out). A lend never claimed nor done shows as out. |
 
 A lend with no room is told by its slot's room word, 0 while it is out: `withdraw`, `done`, `settled`, a side said gone and a close treat it as any lend, `figures().stashFree` counts no room for it, and a claim waits where it would stash. `withdraw` called in `beforeWait` takes such a lend back with nothing waited for; a borrower said gone while the claim waits marks it done and lets the claim go.
@@ -86,7 +86,7 @@ Then the next lender gives back what is done; on taking the side it marks done w
 
 ## A side that closes
 
-A side that ends while its thread goes on (a Direct3D root that ends) closes, and `close()` never refuses:
+A side that ends while its thread goes on (a Direct3D root that ends) closes, and `close()` never refuses - but a lender's close on a thread that may not block (a page's own) with a lend being read by a borrower still live: it would have to wait, so it throws `CannotWait` before it changes anything, and a close from a thread that may block does the whole job. One with nothing being read closes on any thread:
 
 | A lend still out | The lender's close |
 | --- | --- |

@@ -13,14 +13,14 @@
  * done.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
 import { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
     openLender } from './lending.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { whileWaiting } from './bell.js';
+import { CannotWait, whileWaiting } from './bell.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
 import { spaceOf } from './frames.fixture.js';
 import { tableOf } from './identity.fixture.js';
@@ -1091,4 +1091,83 @@ test('a lend with no room: a wait past the limit is LendTimedOut, counted; withd
     assert.equal(lender.lend(from + 4096, 64), -1);
     assert.ok(lender.lend(from + 4096, 64, { stash: false }) >= 0, 'lent with no room');
     assert.equal(lender.withdraw(full), true);
+});
+
+/** A refusal of Cellar's for a thread that may not block, not the engine's. @param {any} e */
+const cannotWait = e=>e instanceof CannotWait && /this thread may not block/.test(e.message);
+
+test('where the thread may not block, a claim that would wait throws CannotWait and sends nothing;'
+    + ' the lends are as they were', ()=>{
+    const { from, lenderOf, borrower } = lendingOf(8, 4096);
+    let asked = 0;
+    const lender = lenderOf({}, 10_000, ()=>{
+        asked++;
+    });
+    const reading = lender.lend(from, 64);
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    const unsent = lender.lend(from + 64, 64, { stash: false });
+    assert.throws(()=>asOnAPage(()=>lender.claim(from, 64)), (/** @type {any} */ e)=>
+        cannotWait(e) && /a claim of 64 bytes at \d+, its lend being read/.test(e.message));
+    assert.throws(()=>asOnAPage(()=>lender.claim(from + 64, 64)), (/** @type {any} */ e)=>
+        cannotWait(e) && /its lend lent with no room/.test(e.message));
+    assert.equal(asked, 0, 'beforeWait not called: no wait follows');
+    assert.deepEqual([lender.settled(reading), lender.settled(unsent)], [false, false]);
+    assert.deepEqual([lender.figures().waited, lender.figures().outstanding], [0, 2]);
+    // A claim with nothing to wait for goes on there: a lend not begun is stashed.
+    const stashed = lender.lend(from + 128, 64);
+    asOnAPage(()=>lender.claim(from + 128, 64));
+    assert.equal(lender.figures().stashed, 1);
+    borrower.done(reading);
+    assert.equal(lender.withdraw(unsent), true);
+    assert.equal(lender.withdraw(stashed), true);
+});
+
+test('where the thread may not block, a lender\'s close with a lend being read throws CannotWait'
+    + ' and changes nothing; one with nothing being read closes there; a close from a thread that'
+    + ' may block waits the read out on its worker', async()=>{
+    const { lending, from, lenderOf, ids, table } = lendingOf(8, 4096);
+    const idle = lenderOf();
+    idle.lend(from, 64);
+    asOnAPage(()=>idle.close());
+    assert.equal(idle.figures().withdrawn, 1, 'nothing being read: withdrawn, closed');
+    const lender = lenderOf();
+    const reading = lender.lend(from, 64);
+    const waiting = lender.lend(from + 64, 64);
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openBorrower, openIdentities })=>{
+            const identity = openIdentities(workerData.ids).join();
+            const borrower = openBorrower(workerData.lending, {}, { identity });
+            borrower.begin(workerData.lend);
+            parentPort.once('message', ()=>{
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+                borrower.done(workerData.lend);
+            });
+            parentPort.postMessage(identity.id);
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { lending, lend: reading, ids,
+        url: new URL('./index.js', import.meta.url).href } });
+    const id = /** @type {number} */ (await new Promise(resolve=>worker.once('message',
+        resolve)));
+    try
+    {
+        const before = lender.figures();
+        assert.throws(()=>asOnAPage(()=>lender.close()), (/** @type {any} */ e)=>cannotWait(e)
+            && /a lender's close with lends being read/.test(e.message));
+        assert.deepEqual(lender.figures(), before, 'nothing changed');
+        assert.equal(lender.settled(waiting), false, 'the lend not begun not withdrawn');
+        // Still open: it lends and claims as before.
+        assert.ok(lender.lend(from + 128, 64) >= 0);
+        worker.postMessage('read');
+        const started = performance.now();
+        lender.close();
+        assert.ok(performance.now() - started >= 50, 'waited the read out');
+        assert.equal(lender.figures().withdrawn, 3, 'the two not begun withdrawn, the idle\'s too');
+        assert.equal(lender.figures().outstanding, 0);
+    }
+    finally
+    {
+        await worker.terminate();
+        table.gone(id);
+    }
 });

@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
 import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
     openSpace, readByte, spaceOf, writeByte,
@@ -24,7 +24,7 @@ import { MOST_PINS, framesBytes, openFrames } from './frames.js';
 import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
-import { whileWaiting } from './bell.js';
+import { CannotWait, whileWaiting } from './bell.js';
 import { GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
@@ -1221,4 +1221,54 @@ test('a page given back again while another settle takes it off the pages waitin
     assert.equal(s.space.figures().giving, 0, 'the page given back');
     assert.equal(s.taken(), 0);
     s.keeper.close();
+});
+
+/** A refusal of Cellar's for a thread that may not block, not the engine's. @param {any} e */
+const cannotWait = e=>e instanceof CannotWait && /this thread may not block/.test(e.message);
+
+test('where the thread may not block, a frame another opening reads back answers later, counted,'
+    + ' and a wait for room throws CannotWait', async()=>{
+    const s = await spaceOf(8, 6);
+    const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+        { stop: { at: 'pages.placed' } }).space;
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(F + 5, 9);
+    assert.equal(s.space.evictNow(F, F), 1);
+    assert.throws(()=>dead.fault(1), STOPPED, 'stopped reading frame 1 back');
+    const later = s.space.figures().later;
+    assert.equal(asOnAPage(()=>s.space.fault(1)), 'later', 'not waited for');
+    assert.equal(s.space.figures().later, later + 1);
+    assert.equal(s.space.figures().waitTimedOut, 0);
+    assert.throws(()=>asOnAPage(()=>s.space.waitRoom(10)), (/** @type {any} */ e)=>cannotWait(e)
+        && /^frames: a wait for room/.test(e.message));
+    s.space.gone(dead.id);
+    assert.equal(s.read(F + 5), 9);
+    whole(s, 'after the opening stopped reading back');
+});
+
+test('where the thread may not block, a space\'s end whose gives would wait for quiet throws'
+    + ' CannotWait and changes nothing, done whole by a close that may block; one with nothing'
+    + ' to wait for ends there', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(5, 7);
+    // Another thread inside a section: a give's ticket would wait for it.
+    const other = openSpace(s.memory, 8, 6, null);
+    const slot = other.quiet.join();
+    other.quiet.enter(slot);
+    const before = s.space.figures();
+    assert.throws(()=>asOnAPage(()=>s.space.close({ end: true })), (/** @type {any} */ e)=>
+        cannotWait(e) && /^frames: a space's end with gives waiting for quiet/.test(e.message));
+    assert.deepEqual([s.space.figures().backed, s.space.figures().resident],
+        [before.backed, before.resident], 'nothing let go of');
+    assert.equal(s.read(5), 7, 'its frames as they were');
+    assert.equal(s.space.map(4 * F, F), 'ok', 'still open');
+    other.quiet.leave(slot);
+    s.space.close({ end: true });
+    assert.equal(s.pages.figures().committed, 0, 'ended: nothing charged');
+    const idle = await spaceOf(8, 6);
+    assert.equal(idle.space.map(0, 3 * F), 'ok');
+    asOnAPage(()=>idle.space.close({ end: true }));
+    assert.equal(idle.pages.figures().committed, 0, 'nothing to wait for: ended there');
+    assert.equal(idle.pages.free(), idle.pages.count);
 });
