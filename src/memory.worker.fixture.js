@@ -9,14 +9,16 @@
  * from then on talks over the link alone - places a ring and fills it, asks the
  * run back - while the host's own messages go on around it: those it is sent it
  * keeps, in order, and answers them when asked; attaches a worker of its own
- * (`child`); places and reaches ranges where the RAM is full of frames (`hold`,
- * `reach`). In a browser or under node;
+ * (`child`), opens a second link through its object's `link` (`second`); places
+ * and reaches ranges where the RAM is full of frames (`hold`, `reach`). In a
+ * browser or under node;
  * under node, `workerData` may say `role: 'throws'`, a worker that ends before
  * it joins, or give `timeoutMs`, for a worker no run attaches.
  */
 
 import { joined } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
+import { createLinkMemory, linkBytes } from './link.js';
 
 // Asked for at once, not awaited: the host's listener is added in the same turn
 // as joined()'s, before any message is dispatched.
@@ -55,6 +57,28 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
         here.reach(at, from, to);
         return true;
     },
+    /**
+     * A second link opened here through the object's `link`, beside the parent: both
+     * its sides, one asking the other, then both closed. What the asking side heard.
+     */
+    async second(){
+        const at = here.place(linkBytes({ capacity: 4096 }));
+        const ends = createLinkMemory({ capacity: 4096, memory: here.memory, at });
+        const answering = here.link(ends.a, { side: { plus: (/** @type {number} */ n)=>n + 1 } });
+        const asking = here.link(ends.b);
+        const serving = [answering.serve(), asking.serve()];
+        try
+        {
+            return await asking.call('side', 'plus', [41]);
+        }
+        finally
+        {
+            asking.close();
+            answering.close();
+            await Promise.allSettled(serving);
+            here.give(at);
+        }
+    },
     /** A ring placed here, `count` records written to it: its place. @param {number} count */
     ring(count){
         const at = here.place(ringBytes({ capacity: 4096 }));
@@ -67,7 +91,7 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
     },
     /** The run asked back, at depth: its answer plus one. @param {number} value */
     async askBack(value){
-        return await here.link.call('run', 'twice', [value]) + 1;
+        return await here.parent.call('run', 'twice', [value]) + 1;
     },
     extra: ()=>here.extra,
     /** A text sent on the port the host moved with attach. @param {string} text */
@@ -113,7 +137,7 @@ try
 {
     here = await joining;
     port.send('worker after');
-    await here.link.serve();
+    await here.parent.serve();
 }
 catch (e){
     port.send({ failed: /** @type {Error} */ (e).message });

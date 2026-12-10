@@ -171,6 +171,27 @@ test('a worker that joined attaches a worker of its own, and the two talk over t
         run.close();
     });
 
+test('a worker that joined opens a second link through its object\'s link(), its parent link'
+    + ' beside it', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * 2 ** 20 }, threads: 4 });
+    const before = run.figures();
+    const one = started();
+    const { link } = await run.attach(one.worker);
+    const serving = link.serve();
+    try
+    {
+        assert.equal(await link.call('worker', 'second', []), 42);
+        assert.equal(await link.call('worker', 'extra', []), undefined, 'the parent link still');
+    }
+    finally
+    {
+        await run.end(one.worker);
+        await serving.catch(()=>{});
+    }
+    assert.equal(run.figures().places.small.used, before.places.small.used, 'every range back');
+    run.close();
+});
+
 test('a worker no run attached says what it waited for; one that ends first is refused',
     async()=>{
         const alone = started({ timeoutMs: 200 });

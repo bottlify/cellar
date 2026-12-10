@@ -250,7 +250,7 @@ export const hostCases = {
         }
     },
     async ['a worker that joined attaches a worker of its own: the two talk over that link,'
-        + ' and the child goes with its end'](){
+        + ' it opens a second link of its own, and the child goes with its end'](){
         /** @type {string[]} */
         const said = [];
         const url = new URL('./memory.worker.fixture.js', import.meta.url);
@@ -271,6 +271,12 @@ export const hostCases = {
                 return { said, fail: `the child answered ${JSON.stringify(child)}` };
             }
             said.push('the child joined the worker that attached it; a call each way answered');
+            const second = await link.call('worker', 'second', []);
+            if (second !== 42)
+            {
+                return { said, fail: `a second link of the worker's answered ${second}` };
+            }
+            said.push('the worker opened a second link through its object\'s link()');
             await run.end(worker);
             await serving.catch(()=>{});
             const after = run.figures();

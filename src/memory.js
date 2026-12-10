@@ -664,19 +664,6 @@ function handleOf(memory, directory, identities, identity, pages){
     const unrepair = identities.onGone(identity.id, reclaim, true);
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
-    /**
-     * A side of a link opened with this thread's identity, closed at `close()`: `link`
-     * and `attach` both, so a joined worker's handle, whose `link` is its Link, attaches.
-     *
-     * @param {import('./link.js').LinkEnd} end @param {import('./link.js').Handlers} [handlers]
-     * @param {Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>} [options]
-     */
-    const openSide = (end, handlers, options)=>{
-        open();
-        const link = openLink(end, handlers, { ...options, identity });
-        opened.add(link);
-        return link;
-    };
 
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
@@ -998,7 +985,10 @@ function handleOf(memory, directory, identities, identity, pages){
          * @param {Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>} [options]
          */
         link(end, handlers, options){
-            return openSide(end, handlers, options);
+            open();
+            const link = openLink(end, handlers, { ...options, identity });
+            opened.add(link);
+            return link;
         },
 
         /**
@@ -1125,7 +1115,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 seen = bell.seen();
                 at = self.place(linkBytes(shape));
                 const ends = createLinkMemory({ ...shape, memory, at });
-                link = openSide(ends.a, handlers, calls);
+                link = self.link(ends.a, handlers, calls);
                 workers.set(worker, end);
                 listening = true;
                 if (node)
@@ -1335,17 +1325,19 @@ const joinings = new WeakMap();
 
 /**
  * This worker's part of the run, as `attach` hands it: the memory opened with the
- * place taken for it, its side of the link (answering with `handlers` and
- * `calls`), and the host's `extra`. Listens for the one message `attach` posts
- * and for nothing else: every other message goes to the host's own listeners as
- * though this were not there, and the attach message reaches none added after this
- * call - so a worker calls it before it adds its own. Throws where no attach came
+ * place taken for it, its side of the link to the thread that attached it
+ * (`parent`, answering with `handlers` and `calls`), and the host's `extra`; its
+ * `link` the method every thread's object has. Listens for the one message
+ * `attach` posts and for nothing else: every other message goes to the host's own
+ * listeners as though this were not there, and the attach message reaches none
+ * added after this call - so a worker calls it before it adds its own. Throws where no attach came
  * in `timeoutMs`.
  *
  * @param {{ handlers?: import('./link.js').Handlers,
  *     calls?: Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>,
  *     timeoutMs?: number }} [options]
- * @returns {Promise<MemoryHandle & { extra: any, link: import('./link.js').Link }>}
+ * @returns {Promise<MemoryHandle
+ *     & { extra: any, parent: import('./link.js').Link }>}
  */
 export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
     const port = workerPort();
@@ -1365,9 +1357,9 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
             try
             {
                 here = openMemory(envelope.memory, { id: envelope.id });
-                const link = here.link(envelope.link, handlers, calls);
+                const parent = here.link(envelope.link, handlers, calls);
                 joinings.get(here)();
-                resolve(Object.assign(here, { extra: envelope.extra, link }));
+                resolve(Object.assign(here, { extra: envelope.extra, parent }));
             }
             catch (e){
                 // What it opened is given back: its place, its pages, its link.

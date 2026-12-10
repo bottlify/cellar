@@ -127,7 +127,7 @@ object:
 | `account(name)` | An account named in `createMemory({ accounts })`, its words in the head. |
 | `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own, as the page it starts (its arena's ranges are whole pages), so a root anywhere in 16 GiB reads back as a root. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
 | `reader(calls)` | A reader of that keeper on this thread, with this thread's identity. |
-| `link(end, handlers, options)` | A side of a link opened with this thread's identity. On a joined worker's object `link` is the Link `attach` made, not this method. |
+| `link(end, handlers, options)` | A side of a link opened with this thread's identity, on every thread's object, a joined worker's too. |
 | `attach(worker, options)`, `end(worker)` | A worker handed its part of the run; see [Workers](#workers). |
 | `figures()` | One report for the whole memory: sizes, pages, commit, identities, places, accounts, keeper, workers. |
 | `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - then parts its identity. An attach still waiting fails as ended. Every step runs, whatever another throws, a fenced thread's close included: the thread's own `Fenced` ends its step alone, and every other failure (a worker's end that met a lock held, a give refused) is thrown after the last step, all of them in one `AggregateError` - a close is never half done, and no failure is silent. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and `close()` answers how many such repairs it dropped (0 where none) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. The `AggregateError` a close throws carries that count as its `dropped`. A close runs once: one called again after its `AggregateError` answers 0 and does not try a failed step again - what that step held is the thread's `gone`'s to repair. After it, `place`, `give`, `link`, `attach` and `openKeeper` throw: the thread closed it. |
@@ -148,11 +148,11 @@ it; its key (`@bottlify/cellar attach`) is no host's. In the worker,
 `await joined({ handlers, calls })` takes that message, opens the memory with the place taken for
 it, opens its side of the link, and rings a word of the head that `attach` waits on - a word, not a
 reply, so nothing in the host's messages answers for it. `attach` answers `{ id, link }`: the
-worker's id and this thread's side of the link; `here.link` is the worker's, and `here.extra` what
-the host sent. From then on the two talk over the link (value calls and word calls, [Link](link.md));
-the message `attach` posts is the only one the program sends. On that object `link` is the Link,
-not the method that opens one; the worker attaches workers of its own all the same, each over a
-link `attach` opens.
+worker's id and this thread's side of the link; `here.parent` is the worker's, and `here.extra`
+what the host sent. From then on the two talk over the link (value calls and word calls, [Link](link.md));
+the message `attach` posts is the only one the program sends. `here.link` stays the method that
+opens a side of a link, as on every thread's object: the worker opens links of its own and attaches
+workers of its own, each over a link `attach` opens.
 
 `joined()` listens for that message only, and lets every other message go to the host's own
 listeners as though it were not there, in order. The attach message reaches none added after

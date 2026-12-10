@@ -71,11 +71,11 @@ import { joined } from '@bottlify/cellar';
 
 const here = await joined({
     handlers: { math: { sum: async values=>{
-        await here.link.call('page', 'log', [`summing ${values.length}`]);
+        await here.parent.call('page', 'log', [`summing ${values.length}`]);
         return values.reduce((a, b)=>a + b, 0);
     } } },
 });
-here.link.serve();
+here.parent.serve();
 ```
 
 `run.end(worker)` terminates the worker and says it gone: what it held in the memory comes back. Under node a worker's exit does that by itself. See [Memory](docs/memory.md#workers) and [Link](docs/link.md); for one thread asking another many small requests, [Channel](docs/channel.md).
