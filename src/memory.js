@@ -664,6 +664,19 @@ function handleOf(memory, directory, identities, identity, pages){
     const unrepair = identities.onGone(identity.id, reclaim, true);
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
+    /**
+     * A side of a link opened with this thread's identity, closed at `close()`: `link`
+     * and `attach` both, so a joined worker's handle, whose `link` is its Link, attaches.
+     *
+     * @param {import('./link.js').LinkEnd} end @param {import('./link.js').Handlers} [handlers]
+     * @param {Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>} [options]
+     */
+    const openSide = (end, handlers, options)=>{
+        open();
+        const link = openLink(end, handlers, { ...options, identity });
+        opened.add(link);
+        return link;
+    };
 
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
@@ -980,10 +993,7 @@ function handleOf(memory, directory, identities, identity, pages){
          * @param {Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>} [options]
          */
         link(end, handlers, options){
-            open();
-            const link = openLink(end, handlers, { ...options, identity });
-            opened.add(link);
-            return link;
+            return openSide(end, handlers, options);
         },
 
         /**
@@ -1110,7 +1120,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 seen = bell.seen();
                 at = self.place(linkBytes(shape));
                 const ends = createLinkMemory({ ...shape, memory, at });
-                link = self.link(ends.a, handlers, calls);
+                link = openSide(ends.a, handlers, calls);
                 workers.set(worker, end);
                 listening = true;
                 if (node)

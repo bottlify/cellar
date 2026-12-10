@@ -8,7 +8,8 @@
  * A worker of a run (`memory.itest.js`): it takes its part with `joined()` and
  * from then on talks over the link alone - places a ring and fills it, asks the
  * run back - while the host's own messages go on around it: those it is sent it
- * keeps, in order, and answers them when asked. In a browser or under node;
+ * keeps, in order, and answers them when asked; attaches a worker of its own
+ * (`child`). In a browser or under node;
  * under node, `workerData` may say `role: 'throws'`, a worker that ends before
  * it joins, or give `timeoutMs`, for a worker no run attaches.
  */
@@ -61,6 +62,28 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
     portSend(text){
         /** @type {any} */ (here.extra).port.postMessage(text);
         return true;
+    },
+    /**
+     * A worker of its own attached from here, a joined worker's handle: what the
+     * child was handed, and its call back here at depth, then the child ended.
+     */
+    async child(){
+        const worker = node === undefined
+            ? new Worker(import.meta.url, { type: 'module' })
+            : new node.Worker(new URL(import.meta.url));
+        const { link } = await here.attach(worker, { extra: { name: 'child' },
+            handlers: { run: { twice: (/** @type {number} */ value)=>2 * value } } });
+        const serving = link.serve();
+        try
+        {
+            return { extra: await link.call('worker', 'extra', []),
+                asked: await link.call('worker', 'askBack', [5]) };
+        }
+        finally
+        {
+            await here.end(worker);
+            await serving.catch(()=>{});
+        }
     },
 } } });
 // The host's own messages: added after joined(), as a worker does.

@@ -10,7 +10,8 @@
  * placed and a ring a worker placed; one is terminated and is said gone by its
  * end alone, its places back; the other is ended by `end`. The host's own
  * messages sent around the one `attach` posts arrive, both ways, in order and
- * without it. A worker no run attached, and one that ends before it joins, are
+ * without it. A worker that joined attaches one of its own. A worker no run
+ * attached, and one that ends before it joins, are
  * refused by name.
  */
 
@@ -140,6 +141,29 @@ test('two workers attached talk over the memory alone; one terminated is gone by
     assert.equal(after.pages.free, before.pages.free);
     run.close();
 });
+
+test('a worker that joined attaches a worker of its own, and the two talk over that link',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 32 * 2 ** 20 }, threads: 8 });
+        const before = run.figures();
+        const one = started();
+        const { link } = await run.attach(one.worker, { extra: { name: 'one' } });
+        const serving = link.serve();
+        try
+        {
+            assert.deepEqual(await link.call('worker', 'child', []),
+                { extra: { name: 'child' }, asked: 11 });
+        }
+        finally
+        {
+            await run.end(one.worker);
+            await serving.catch(()=>{});
+        }
+        const after = run.figures();
+        assert.equal(after.identities.live, 1, 'the child said gone with its parent');
+        assert.equal(after.places.small.used, before.places.small.used, 'every range back');
+        run.close();
+    });
 
 test('a worker no run attached says what it waited for; one that ends first is refused',
     async()=>{

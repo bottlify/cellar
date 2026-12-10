@@ -249,6 +249,45 @@ export const hostCases = {
             await worker.terminate();
         }
     },
+    async ['a worker that joined attaches a worker of its own: the two talk over that link,'
+        + ' and the child goes with its end'](){
+        /** @type {string[]} */
+        const said = [];
+        const url = new URL('./memory.worker.fixture.js', import.meta.url);
+        const inNode = typeof process === 'object' && typeof window !== 'object'
+            && typeof (/** @type {any} */ (globalThis).WorkerGlobalScope) === 'undefined';
+        /** @type {any} */
+        const worker = inNode ? new (await import('node:worker_threads')).Worker(url)
+            : new Worker(url, { type: 'module' });
+        const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+        const before = run.figures();
+        try
+        {
+            const { link } = await run.attach(worker, { extra: { name: 'one' } });
+            const serving = link.serve();
+            const child = await link.call('worker', 'child', []);
+            if (child?.extra?.name !== 'child' || child?.asked !== 11)
+            {
+                return { said, fail: `the child answered ${JSON.stringify(child)}` };
+            }
+            said.push('the child joined the worker that attached it; a call each way answered');
+            await run.end(worker);
+            await serving.catch(()=>{});
+            const after = run.figures();
+            if (after.identities.live !== 1 || after.places.small.used !== before.places.small.used)
+            {
+                return { said, fail: `after end: ${after.identities.live} live,`
+                    + ` ${after.places.small.used} bytes placed` };
+            }
+            said.push('both gone: their identities and ranges back');
+            return { said };
+        }
+        finally
+        {
+            run.close();
+            await worker.terminate();
+        }
+    },
     async ['a link between this thread and a worker: value calls both ways by name, small,'
         + ' past the room tried and in parts, and a word call, each checked by value; the'
         + ' worker terminated mid-call, its calls fail as closed and it is said gone'](){
