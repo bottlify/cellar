@@ -60,7 +60,9 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
  * @param {{ debug?: boolean, stop?: { at: string, nth?: number }, boundMs?: number,
- *     limit?: number }} [options]  `limit`: the account's commit limit, in frames
+ *     limit?: number, before?: { at: string, run: () => void } }} [options]  `limit`: the
+ *     account's commit limit, in frames; `before`: run at the entry of every call `at`
+ *     names, as another thread would act there (a race made exact)
  *     `boundMs`: the repairs' wait (5 ms: a test's openings stop for good); `stop`: the
  *     call (`pages.placed`, `quiet.ticket`, `file.evict`...) at whose `nth` time (1st by
  *     default) the opening stops for good, as a thread terminated at that call's entry
@@ -83,6 +85,7 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
     const stop = options.stop;
+    const before = options.before;
     let calls = 0;
     /**
      * `object` with each of its functions stopping where `stop` says; itself where
@@ -91,9 +94,13 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
      *
      * @template {object} T @param {T} object @param {string} name @returns {T}
      */
-    const stopping = (object, name)=>(stop === undefined ? object : /** @type {T} */ (Object.fromEntries(
-        Object.entries(object).map(([key, value])=>[key, typeof value !== 'function' ? value
-            : (/** @type {unknown[]} */ ...args)=>{
+    const stopping = (object, name)=>(stop === undefined && before === undefined ? object
+        : /** @type {T} */ (Object.fromEntries(Object.entries(object).map(([key, value])=>[key,
+            typeof value !== 'function' ? value : (/** @type {unknown[]} */ ...args)=>{
+                if (before?.at === `${name}.${key}`)
+                {
+                    before.run();
+                }
                 if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
                 {
                     throw STOPPED;

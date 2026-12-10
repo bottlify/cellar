@@ -1246,29 +1246,67 @@ test('where the thread may not block, a frame another opening reads back answers
     whole(s, 'after the opening stopped reading back');
 });
 
-test('where the thread may not block, a space\'s end whose gives would wait for quiet throws'
-    + ' CannotWait and changes nothing, done whole by a close that may block; one with nothing'
-    + ' to wait for ends there', async()=>{
+test('where the thread may not block, a space\'s end whose gives wait for quiet is recorded under'
+    + ' way, never half done: a thread entering a section between the check and the gives holds'
+    + ' them, the next settle ends the space; one with nothing to wait for ends at once', async()=>{
     const s = await spaceOf(8, 6);
     assert.equal(s.space.map(0, 3 * F), 'ok');
     s.write(5, 7);
-    // Another thread inside a section: a give's ticket would wait for it.
+    // Another thread enters a section at the first ticket of the close's gives: the race
+    // made exact, the close's look past and its gives not yet taken.
     const other = openSpace(s.memory, 8, 6, null);
     const slot = other.quiet.join();
-    other.quiet.enter(slot);
-    const before = s.space.figures();
-    assert.throws(()=>asOnAPage(()=>s.space.close({ end: true })), (/** @type {any} */ e)=>
-        cannotWait(e) && /^frames: a space's end with gives waiting for quiet/.test(e.message));
-    assert.deepEqual([s.space.figures().backed, s.space.figures().resident],
-        [before.backed, before.resident], 'nothing let go of');
-    assert.equal(s.read(5), 7, 'its frames as they were');
-    assert.equal(s.space.map(4 * F, F), 'ok', 'still open');
+    let entered = false;
+    const enter = ()=>{
+        if (!entered)
+        {
+            entered = true;
+            other.quiet.enter(slot);
+        }
+    };
+    const closing = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+        { before: { at: 'quiet.ticket', run: enter } });
+    assert.equal(asOnAPage(()=>closing.space.close({ end: true })), false, 'under way');
+    assert.ok(entered, 'the section entered inside the close');
+    const ending = s.space.figures();
+    assert.deepEqual([ending.ending, ending.backed - ending.zero, ending.giving > 0],
+        [true, 0, true], 'every frame let go of, its gives waiting: nothing half done');
+    assert.equal(ending.pages.spaces, 1, 'the space not ended yet');
+    assert.throws(()=>s.space.map(4 * F, F), /the space is ending/);
+    assert.throws(()=>s.space.fault(0), /the space is ending/);
+    assert.equal(asOnAPage(()=>s.space.settle()), ending.giving, 'held by the section');
     other.quiet.leave(slot);
-    s.space.close({ end: true });
-    assert.equal(s.pages.figures().committed, 0, 'ended: nothing charged');
+    assert.equal(asOnAPage(()=>s.space.settle()), 0, 'the gives done: the end finished here');
+    assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+        s.pages.free()], [0, 0, s.pages.count], 'the space ended, every page back');
+    assert.equal(closing.space.figures().ending, false, 'its end no longer under way: done');
+    assert.throws(()=>s.space.map(0, F), /closed/, 'the opening that finished it is closed');
+    // The opening whose close began it closes again: the end done once, nothing given twice.
+    assert.equal(asOnAPage(()=>closing.space.close({ end: true })), true);
+    assert.deepEqual([s.pages.figures().spaces, s.pages.free()], [0, s.pages.count]);
+    // Nothing waits: ended at once there.
     const idle = await spaceOf(8, 6);
     assert.equal(idle.space.map(0, 3 * F), 'ok');
-    asOnAPage(()=>idle.space.close({ end: true }));
-    assert.equal(idle.pages.figures().committed, 0, 'nothing to wait for: ended there');
-    assert.equal(idle.pages.free(), idle.pages.count);
+    assert.equal(asOnAPage(()=>idle.space.close({ end: true })), true);
+    assert.deepEqual([idle.pages.figures().committed, idle.pages.free()],
+        [0, idle.pages.count]);
 });
+
+for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give'])
+{
+    test(`a space's end on a thread that may not block, stopped at ${at}: said gone, the space`
+        + ' whole, and ended by a close of another opening', async()=>{
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(0, 3 * F), 'ok');
+        s.write(F + 5, 9);
+        assert.equal(s.space.evictNow(F, F), 1, 'one frame on the disk: its copy dropped');
+        s.space.settle();
+        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { stop: { at } });
+        assert.throws(()=>asOnAPage(()=>dying.space.close({ end: true })), STOPPED);
+        s.identities.gone(dying.identity.id);
+        assert.equal(s.space.close({ end: true }), true, 'ended by the live opening');
+        assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+            s.pages.figures().unplaced, s.pages.free()], [0, 0, 0, s.pages.count],
+        `stopped at ${at}: no page held, the space ended`);
+    });
+}

@@ -121,8 +121,14 @@ const H_SPACE = 10;
 const H_WANT = 11;
 /** The most pages this space's frames may hold (`openFrames`'s `most`); 0 for no ceiling. */
 const H_MOST = 12;
+/**
+ * 1 while the space's end is under way - its frames let go of, gives still
+ * waiting for quiet - which the next settle that finds them done finishes, on
+ * any opening; 0 before (`close({ end })`).
+ */
+const H_ENDING = 13;
 /** The frames in each state, `K_AT + state`. */
-const K_AT = 13;
+const K_AT = 14;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
@@ -476,6 +482,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             throw new Error('frames: this opening is closed');
         }
     };
+    /**
+     * `check`, then a call that would back, map or move frames refused where the
+     * space's end is under way.
+     */
+    const live = ()=>{
+        check();
+        if (Atomics.load(words, H_ENDING) !== 0)
+        {
+            throw new Error('frames: the space is ending: a settle or a close ends it');
+        }
+    };
     /** @param {number} page @param {number} word */
     const pw = (page, word)=>PAGES_AT + page * PAGE_WORDS + word;
     /**
@@ -687,6 +704,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     let rangeCount = 0;
     /** @param {number} from @param {number} length */
     const rangeOf = (from, length)=>{
+        live();
         whole('frames', 'an address', from);
         whole('frames', 'a length', length, 1);
         if (from + length > count * FRAME_BYTES)
@@ -1000,7 +1018,44 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 pages.ringRoom();
             }
         }
-        return Atomics.load(words, H_GIVING) + inState(EVICTING);
+        const left = Atomics.load(words, H_GIVING) + inState(EVICTING);
+        // An end under way, its gives done: finished here, whichever opening settles.
+        if (left === 0 && Atomics.load(words, H_ENDING) === 1)
+        {
+            endNow();
+        }
+        return left;
+    };
+
+    /**
+     * The space's end, its frames let go of and their gives done: its want and its
+     * count off the account, then the pages under the state and the table, after
+     * which nothing here is read again; this opening closed. Once: the opening that
+     * takes the word from 1 does it.
+     */
+    const endNow = ()=>{
+        if (Atomics.compareExchange(words, H_ENDING, 1, 2) !== 1)
+        {
+            return;
+        }
+        pages.met(Atomics.exchange(words, H_WANT, 0));
+        pages.endSpace(space);
+        unrepair();
+        closed = true;
+        // The state pages, every frame's words, and those under the head and the table.
+        for (let chunk = 0; chunk < chunks; chunk++)
+        {
+            const page = Atomics.exchange(words, DIR + chunk, 0);
+            if (page !== 0)
+            {
+                Atomics.store(words, pw(page, P_OWNER), 0);
+                pages.give(page);
+            }
+        }
+        for (const page of underFrames)
+        {
+            pages.give(page);
+        }
     };
 
     /**
@@ -2159,7 +2214,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 throw new RangeError(`frames: no frame ${frame}`);
             }
-            check();
+            live();
             // One load: another space's want of pages is answered here first.
             if (pages.demand() !== 0)
             {
@@ -2569,19 +2624,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         },
 
         /**
-         * This opening ends of its own: its repair taken off its identity's table.
-         * What it mapped and the pages under it are the space's, as they were;
-         * pins are the host's to let go of, as at `gone` (`pinsAtGone`). Its
-         * pages' opening is the caller's to close after it. Calls after it throw.
-         * With `end`, the space ends with it - the host has closed or said gone
-         * every other opening of it: every frame let go of with nothing written
-         * (its page given back, its copy in the page file dropped), the gives
-         * that wait for quiet waited out, and last the account's pages the
-         * frames' state and table lie in given back. Never refuses.
-         *
-         * @param {{ end?: boolean }} [options]
-         */
-        /**
          * Waits, `timeoutMs` at most, for the pages this space was answered `later`
          * for while others' frames held them: until a space gives pages for the
          * demand (a bell, not a spin), serving meanwhile. Then the call that was
@@ -2599,52 +2641,59 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             pages.waitRoom(roomSeen, timeoutMs);
         },
 
+        /**
+         * This opening ends of its own: its repair taken off its identity's table.
+         * What it mapped and the pages under it are the space's, as they were;
+         * pins are the host's to let go of, as at `gone` (`pinsAtGone`). Its
+         * pages' opening is the caller's to close after it. Calls after it throw.
+         * With `end`, the space ends with it - the host has closed or said gone
+         * every other opening of it: every frame let go of with nothing written
+         * (its page given back, its copy in the page file dropped), the gives
+         * that wait for quiet waited out, and last the account's pages the
+         * frames' state and table lie in given back. Never refuses, never half
+         * done: where the thread may not block and gives still wait, the end is
+         * recorded as under way and answered false - the next settle that finds
+         * them done, on any opening, or a close again, finishes it, and until then
+         * a call that would back or move a frame is refused (`figures().ending`).
+         * True where it closed, and ended with `end`.
+         *
+         * @param {{ end?: boolean }} [options] @returns {boolean}
+         */
         close({ end = false } = {}){
             check();
-            // A thread that may not block ends no space whose gives would wait for quiet
-            // - some wait now, or a thread is inside a section a give's ticket would
-            // wait on - and changes nothing: a close from one that may does it all.
-            if (end && !mayBlock() && (settle() > 0 || quiet.holders(quiet.ticket()).length > 0))
+            if (!end)
             {
-                throw new CannotWait('frames: a space\'s end with gives waiting for quiet',
-                    'its close from a thread that may block');
-            }
-            if (end)
-            {
-                // Every frame let go of with nothing written, its page given back and
-                // its copy in the page file dropped; the gives that wait for quiet
-                // waited out, serving meanwhile; then the pages under the state and
-                // the table, after which nothing here is read again.
-                frames.discard(0, count * FRAME_BYTES);
-                while (settle() > 0)
-                {
-                    waitFor(words, H_GIVING, Atomics.load(words, H_GIVING), H_SLEEPS,
-                        deadlineOf(5));
-                }
-                // Its want and its count off the account: the space ends.
-                pages.met(Atomics.exchange(words, H_WANT, 0));
-                pages.endSpace(space);
                 unrepair();
                 closed = true;
-                // The state pages, every frame's words, and those under the head and
-                // the table.
-                for (let chunk = 0; chunk < chunks; chunk++)
-                {
-                    const page = Atomics.exchange(words, DIR + chunk, 0);
-                    if (page !== 0)
-                    {
-                        Atomics.store(words, pw(page, P_OWNER), 0);
-                        pages.give(page);
-                    }
-                }
-                for (const page of underFrames)
-                {
-                    pages.give(page);
-                }
-                return;
+                return true;
             }
-            unrepair();
-            closed = true;
+            // Every frame let go of with nothing written, its page given back and its
+            // copy in the page file dropped; then the end recorded, so whichever
+            // settle finds the gives done finishes it - this one at once where none
+            // waits. A second close of an end under way lets go of nothing more.
+            if (Atomics.load(words, H_ENDING) === 0)
+            {
+                frames.discard(0, count * FRAME_BYTES);
+                Atomics.compareExchange(words, H_ENDING, 0, 1);
+            }
+            // The gives that wait for quiet waited out, serving meanwhile; on a thread
+            // that may not block, left to the next settle or close: the end under way.
+            while (settle() > 0)
+            {
+                if (!mayBlock())
+                {
+                    return false;
+                }
+                waitFor(words, H_GIVING, Atomics.load(words, H_GIVING), H_SLEEPS,
+                    deadlineOf(5));
+            }
+            // Ended by another opening's settle: this one only closes.
+            if (!closed)
+            {
+                unrepair();
+                closed = true;
+            }
+            return true;
         },
 
         /**
@@ -2679,7 +2728,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
                 backed: inState(RESIDENT) + inState(EVICTING) + inState(WRITING) + inState(ON_DISK)
                     + inState(RESTORING) + inState(ZERO),
-                statePages,
+                statePages, ending: Atomics.load(words, H_ENDING) === 1,
                 heldBy: heldBy(), held: pages.heldBy(space),
                 wanted: Atomics.load(words, H_WANT), most: Atomics.load(words, H_MOST) || Infinity,
                 pages: pages.figures() };
