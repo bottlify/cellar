@@ -493,3 +493,17 @@ test('a blocking wait runs the thread\'s hook between its sleeps, never inside i
         whileWaiting(null);
     }
 });
+
+test('a wait on a word of memory not shared: a blocking one is Cellar\'s CannotWait, counting no'
+    + ' sleeper; one on the event loop answers what this thread moves', async()=>{
+    const words = new Int32Array(new ArrayBuffer(12));
+    assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), (/** @type {any} */ e)=>
+        e instanceof CannotWait && /its memory is not shared/.test(e.message));
+    assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, deadlineOf(1000)), CannotWait,
+        'after its spin too');
+    assert.equal(Atomics.load(words, SLEEPS), 0);
+    assert.equal(await waitForAsync(words, WORD, 0, SLEEPS, deadlineOf(20)), 'timed-out');
+    setTimeout(()=>publish(words, WORD, 1, SLEEPS), 5);
+    assert.equal(await waitForAsync(words, WORD, 0, SLEEPS, deadlineOf(5000)), 'woke');
+    assert.equal(Atomics.load(words, SLEEPS), 0);
+});

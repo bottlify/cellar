@@ -9,7 +9,7 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
-import { asOnAPage, test } from './test.fixture.js';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
@@ -1510,4 +1510,23 @@ async()=>{
         assert.equal(await reader.waitForAsync('late', 5000), true);
     });
     assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0);
+});
+
+test('a cache whose memory is not shared: a blocking wait for a name throws CannotWait at once,'
+    + ' as no other thread commits into it; waitForAsync answers a commit of this thread\'s',
+async()=>{
+    // A page that cannot share memory makes the cache in memory of its own.
+    const { reader, keeper } = await replacing(globalThis, 'SharedArrayBuffer', undefined,
+        ()=>cacheOf({}));
+    assert.equal(keeper.shared.memory.buffer instanceof SharedArrayBuffer, false);
+    const started = performance.now();
+    assert.throws(()=>reader.waitFor('late', 5000), (/** @type {any} */ e)=>e
+        instanceof CannotWait && /^cache: a wait for a name: its memory is not shared/
+        .test(e.message));
+    assert.ok(performance.now() - started < 1000, 'at once, not at its time');
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(reader.waitFor('here', 5000), true, 'there: no wait');
+    assert.equal(await reader.waitForAsync('never', 30), false);
+    setTimeout(()=>reader.put('late', bodyOf(10, 2)), 20);
+    assert.equal(await reader.waitForAsync('late', 5000), true);
 });

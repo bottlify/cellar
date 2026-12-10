@@ -34,7 +34,8 @@ import {
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readerEntries } from './entered.js';
-import { CannotWait, deadlineOf, mayBlock, waitFor, waitForAsync } from './bell.js';
+import { CannotWait, NOT_SHARED, deadlineOf, mayBlock, waitFor, waitForAsync } from './bell.js';
+import { isShared } from './memory64.js';
 
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
@@ -592,6 +593,12 @@ export function createReader({ shared, keeper, identity }){
             for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
                 seen = Atomics.load(index.header, H_COMMITS))
             {
+                // In memory not shared no other thread commits: a blocking wait is never met.
+                if (!isShared(index.header.buffer))
+                {
+                    throw new CannotWait('cache: a wait for a name', '`waitForAsync` for a commit'
+                        + ' of this thread\'s', NOT_SHARED);
+                }
                 if (!mayBlock())
                 {
                     throw new CannotWait('cache: a wait for a name', '`waitForAsync`');

@@ -339,22 +339,29 @@ export const mayBlock = ()=>{
 };
 
 /**
- * A wait that would block on a thread that may not (a page's own): the one error
- * of every blocking wait of Cellar there, before the wait counts itself asleep.
- * Its message names what was waited for and what to use instead.
+ * A wait that cannot be made: a blocking one on a thread that may not block (a
+ * page's own), or one on a word of memory that is not shared, which no other
+ * thread can move. The one error of every blocking wait of Cellar there, before
+ * the wait counts itself asleep. Its message names what was waited for, why it
+ * cannot be, and what to use instead.
  */
 export class CannotWait extends Error {
     /**
      * @param {string} [what]  what was waited for
      * @param {string} [instead]  what the caller uses instead
+     * @param {string} [why]  why it cannot wait
      */
     constructor(what = 'bell: a blocking wait on a shared word',
-        instead = 'its async form, or a worker')
+        instead = 'its async form, or a worker',
+        why = 'this thread may not block (a page\'s own thread)')
     {
-        super(`${what}: this thread may not block (a page's own thread); use ${instead}`);
+        super(`${what}: ${why}; use ${instead}`);
         this.name = 'CannotWait';
     }
 }
+
+/** Why a wait on a word of a memory not shared cannot be: nobody else moves it. */
+export const NOT_SHARED = 'its memory is not shared, so no other thread moves its word';
 
 /**
  * What this thread serves while it blocks (`whileWaiting`), and how long it
@@ -495,8 +502,12 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
         {
             return 'timed-out';
         }
-        // Asked before it serves or counts itself asleep: a thread that may not
-        // block leaves no sleeper and runs nothing for a wait it cannot make.
+        // Asked before it serves or counts itself asleep: a wait it cannot make
+        // leaves no sleeper and runs nothing.
+        if (!isShared(words.buffer))
+        {
+            throw new CannotWait('bell: a blocking wait on a word', 'shared memory', NOT_SHARED);
+        }
         if (!mayBlock())
         {
             throw new CannotWait();
@@ -645,8 +656,10 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
-                const waited = /** @type {any} */ (Atomics).waitAsync?.(words, bell, rung,
-                    left === Infinity ? undefined : left);
+                // A word of memory not shared only this thread moves, between turns:
+                // looked at again on a later turn, as where there is no waitAsync.
+                const waited = isShared(words.buffer) ? /** @type {any} */ (Atomics).waitAsync
+                    ?.(words, bell, rung, left === Infinity ? undefined : left) : undefined;
                 if (waited?.async || !waited)
                 {
                     hold();
