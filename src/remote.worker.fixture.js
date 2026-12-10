@@ -94,6 +94,9 @@ const parts = {
         const guest = openAccount(account, { room: client.room });
         return { taken: guest.take(bytes, 'guest'), report: guest.figures() };
     },
+    // A blocking wait for a name another thread commits: whether it came, and when.
+    waitFor: ({ name, timeoutMs })=>({ found: reader.waitFor(name, timeoutMs),
+        at: performance.timeOrigin + performance.now() }),
     // A blocking call after the keeper's side went.
     after: ()=>{
         try

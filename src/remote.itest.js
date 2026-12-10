@@ -9,8 +9,9 @@
  * committing and reading, raising a cold body, an owner's names given and
  * let go of, over a channel and over a link alike; every request out at once
  * past a channel's slots; the channel closed in the middle; a body of a
- * segment of its own placed from the worker; and a link's call answered
- * while the keeper's thread waits on the worker.
+ * segment of its own placed from the worker; a link's call answered
+ * while the keeper's thread waits on the worker; and a wait in the worker for
+ * a name this thread commits.
  */
 
 import { test } from './test.fixture.js';
@@ -268,6 +269,33 @@ test('over a link, a keeper call the worker makes while the keeper\'s thread'
         const place = link.ask('worker', 'reserveNow', ['nested'], 10_000);
         assert.equal(place.segment, 0);
         assert.equal(other.cache.keeper.under('nested').bodies, 1);
+    }
+    finally
+    {
+        await other.end();
+    }
+});
+
+test('a remote reader waits for a name another thread commits: another name\'s commit only'
+    + ' wakes it to look again, and a wait whose time runs out answers false', async()=>{
+    const other = await across('channel');
+    try
+    {
+        other.send('waitFor', { name: 'block/7', timeoutMs: 10_000 });
+        // The worker asleep on the commit word before either commit.
+        await new Promise(resolve=>setTimeout(resolve, 50));
+        assert.equal(other.cache.reader.put('block/6', bodyOf(100, 6)), true);
+        await new Promise(resolve=>setTimeout(resolve, 50));
+        const committed = performance.timeOrigin + performance.now();
+        assert.equal(other.cache.reader.put('block/7', bodyOf(100, 7)), true);
+        const said = await other.next();
+        assert.equal(said.said.found, true);
+        assert.ok(said.said.at >= committed, 'answered after its own name\'s commit, not before');
+        assert.ok(said.said.at - committed < 2000, 'woken by it, not by its time running out');
+        const before = performance.now();
+        assert.deepEqual((await other.run('waitFor', { name: 'block/8', timeoutMs: 100 })).found,
+            false);
+        assert.ok(performance.now() - before >= 99, 'waited its time');
     }
     finally
     {

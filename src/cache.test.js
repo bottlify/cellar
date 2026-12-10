@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { crashDisk } from './disk.fixture.js';
+import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
 import {
     F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_LET_GO, H_NAMES,
@@ -1452,4 +1452,39 @@ test('a keeper\'s disk bound: an only copy that would pass it stays hot, counted
         keeper.close();
     }
     await assert.rejects(cacheOf({ diskBytes: -1 }), /a disk of -1 bytes at most/);
+});
+
+test('a wait for a name answers once a body of it is committed, a commit of another name only'
+    + ' a look again; a wait whose time runs out answers false', async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(reader.waitFor('here', 0), true, 'there already: no wait');
+    const before = performance.now();
+    assert.equal(reader.waitFor('never', 40), false);
+    assert.ok(performance.now() - before >= 39, 'waited its time');
+    assert.equal(await reader.waitForAsync('never', 20), false);
+    let answered = false;
+    const waiting = reader.waitForAsync('late', 5000).then(found=>{
+        answered = true;
+        return found;
+    });
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    reader.put('other', bodyOf(10, 2));
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    assert.equal(answered, false, 'another name\'s commit: looked again, not there');
+    const view = reader.reserve('late', 10);
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    assert.equal(answered, false, 'reserved and not committed: not there');
+    view?.fill(3);
+    reader.commit('late');
+    // Woken by the commit: a wait that ran its time out looks again and finds it too.
+    let since = performance.now();
+    assert.equal(await waiting, true);
+    assert.ok(performance.now() - since < 2000, 'woken by the commit');
+    // A page the keeper put out is a body of its name too.
+    const page = reader.waitForAsync('frames/1', 5000);
+    assert.equal(keeper.evict('frames/1', bodyOf(65536, 4)), true);
+    since = performance.now();
+    assert.equal(await page, true);
+    assert.ok(performance.now() - since < 2000, 'woken by the page put out');
 });

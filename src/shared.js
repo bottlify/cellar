@@ -42,6 +42,7 @@
  */
 
 import { GRAIN } from './buddy.js';
+import { wake } from './bell.js';
 import { reaches } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
@@ -97,8 +98,16 @@ export const H_ENTRY_SLOTS = 11;
  * unsigned (`wordAt`).
  */
 export const H_NAMES_AT = 12;
+/**
+ * Counted up at each body a name is given (a writer's commit, a page the keeper
+ * put out), and beside it the waits asleep on it (`bell.js`): a thread that waits
+ * for a name not there yet (`Reader.waitFor`) sleeps on it, and a commit notifies
+ * only where one sleeps.
+ */
+export const H_COMMITS = 13;
+export const H_COMMIT_SLEEPS = 14;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430d03;
+export const CACHE_LAYOUT = 0x43430d04;
 /** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
 export const ROOT_RECORDS = HEADER_WORDS;
 /** The root's words, and its bytes. */
@@ -725,6 +734,11 @@ export function viewIndex(place){
             }
         },
         letGoOf,
+        /** A name was given a body: the commit word counted, its sleepers woken. */
+        committed: ()=>{
+            Atomics.add(header, H_COMMITS, 1);
+            wake(header, H_COMMITS, H_COMMIT_SLEEPS);
+        },
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),
         /** The names' epoch now (`H_NAMES_EPOCH`): odd while the keeper packs them. */

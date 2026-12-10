@@ -7,12 +7,13 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 What is new, in short:
 
 - **A place and a reach ask the frames for room.** A RAM full of frames - cold ones included, that could go to the page file - refused a large `place` and a `reach` at once (`RangeError`), so a translator's tables could not be reached and a process could not map memory under load. Every taker of pages that is not a space now takes through one path (`pages.withRoom`): where no page is free and a space's frames hold pages, it adds what the account lacks to the demand once, as the takers' part of it, and on a thread that may wait waits on the room bell, a second at most, serving meanwhile; it takes its part off the demand after. A space gives for the takers' part past its share, at its own next slow path. Refused - no space holds a page, the thread may not wait, or the second ran out - it throws as before, saying which, and leaves no demand behind. The keeper's arena does not wait: it makes room from its own bodies ([Memory](docs/memory.md#room-from-the-frames)).
+- **A wait for a body by name.** A thread whose `FrameSource.fill` answered `'later'` could not wait for the block it needed: `with(name, read, { wait: true })` waits for a body cold or being moved, and a name not committed yet was a miss at once. `reader.waitFor(name, timeoutMs)` waits until the name has a body that a writer on any thread commits meanwhile, true, or false where the time ran out; `waitForAsync` is the same on the event loop. The index's head has a word every commit counts up, with a count of its sleepers, so a commit notifies only where one waits; a reader of a remote keeper waits the same way ([Cache](docs/cache.md#reading)).
 
 Fixed from 1.4.3:
 
 - A worker that had joined could not `attach` a worker of its own: its object's `link` was the Link `attach` made, laid over the method `attach` opened its own link with, and the call failed with `self.link is not a function`. `attach` opens its link through the object's own opener.
 
-**If you used 1.4.3:** the pages' account keeps the takers' part of the demand in a word of its head that was unused, so every thread of a run uses 1.5.0.
+**If you used 1.4.3:** the pages' account keeps the takers' part of the demand in a word of its head that was unused, and a cache's index is of a new layout (`CACHE_LAYOUT`, two words of its head for the commit word), so every thread of a run uses 1.5.0; what is on the disk is read as before.
 
 ## 1.4.3 - 2026-12-09
 

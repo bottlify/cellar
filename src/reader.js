@@ -24,7 +24,8 @@
  */
 
 import {
-    COLD, F_HELD, F_NO_DISK, GONE, HOT, H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
+    COLD, F_HELD, F_NO_DISK, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_TICK, MOVING, PLACE_WORDS,
+    P_ID, P_MARK, P_OFFSET,
     P_SEGMENT,
     RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, R_TICK,
     WRITING,
@@ -33,6 +34,7 @@ import {
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readerEntries } from './entered.js';
+import { deadlineOf, mayWait, waitFor, waitForAsync } from './bell.js';
 
 /**
  * What the reader asks the keeper: `reserve`, `raise` and `drop` answer at
@@ -427,6 +429,7 @@ export function createReader({ shared, keeper, identity }){
             {
                 index.letGoOf(id);
             }
+            index.committed();
         }
         return ended !== LATE;
     };
@@ -570,6 +573,56 @@ export function createReader({ shared, keeper, identity }){
             }
             const found = lookUp(name);
             return found === undefined ? null : whereIs(found, name.length) ?? null;
+        },
+
+        /**
+         * Waits, `timeoutMs` at most, until `name` has a body - hot, cold or being
+         * moved: one a writer on any thread committed meanwhile (a block still on
+         * its way when a source's `fill` answered `'later'`). True where it has, false
+         * where the time ran out first. Looks, and where the name is not there sleeps
+         * on the index's commit word until a commit moves it, then looks again: a
+         * commit of another name costs a look. Blocks, serving meanwhile, on a thread
+         * that may (`mayWait()`); `waitForAsync` is the same on the event loop.
+         *
+         * @param {string} name @param {number} timeoutMs
+         */
+        waitFor(name, timeoutMs){
+            checkName(name);
+            const deadline = deadlineOf(timeoutMs);
+            for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
+                seen = Atomics.load(index.header, H_COMMITS))
+            {
+                if (!mayWait())
+                {
+                    throw new Error('cache: this thread may not block for a name (`waitForAsync`)');
+                }
+                if (waitFor(index.header, H_COMMITS, seen, H_COMMIT_SLEEPS, deadline)
+                    === 'timed-out')
+                {
+                    return self.look(name) !== null;
+                }
+            }
+            return true;
+        },
+
+        /**
+         * `waitFor` without blocking the thread: a promise of the same answer.
+         *
+         * @param {string} name @param {number} timeoutMs @returns {Promise<boolean>}
+         */
+        async waitForAsync(name, timeoutMs){
+            checkName(name);
+            const deadline = deadlineOf(timeoutMs);
+            for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
+                seen = Atomics.load(index.header, H_COMMITS))
+            {
+                if (await waitForAsync(index.header, H_COMMITS, seen, H_COMMIT_SLEEPS, deadline)
+                    === 'timed-out')
+                {
+                    return self.look(name) !== null;
+                }
+            }
+            return true;
         },
 
         /**

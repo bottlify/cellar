@@ -3148,6 +3148,7 @@ export async function openKeeper(options){
                     {
                         counts.deadDiskBytes += views[rest].length;
                     }
+                    index.committed();
                     return out;
                 }
                 set(id, R_SEGMENT, -1);
@@ -3164,6 +3165,7 @@ export async function openKeeper(options){
                 counts.pagesOutBytes += views[i].length;
                 out++;
             }
+            index.committed();
         }
         return out;
     };
