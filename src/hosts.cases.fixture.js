@@ -18,7 +18,7 @@
  * thread has no part in (no OPFS under node, none on a page's own thread).
  */
 
-import { createDoorbell, mayWait, openDoorbell } from './bell.js';
+import { createDoorbell, mayWait, openDoorbell, whileWaiting } from './bell.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { createLinkMemory, openLink } from './link.js';
 import { FRAME_BYTES, placeOf } from './frame-table.js';
@@ -30,7 +30,7 @@ import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
 import { createMemory } from './memory.js';
 import { createArena } from './arena.js';
-import { createLendingMemory, lendingBytes, openLender } from './lending.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { openRing, ringMemoryAt } from './ring.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
@@ -532,6 +532,86 @@ export const hostCases = {
             }
             run.close();
         }
+    },
+    async ['where the thread may not block, a lender\'s close with a read in progress throws'
+        + ' CannotWait and changes nothing, and a space\'s end held by a section is under way,'
+        + ' finished by a settle; where it may, both wait it out'](){
+        /** @type {string[]} */
+        const said = [];
+        // A lend being read by a borrower of this thread: on a thread that may block, the
+        // close's wait serves the borrower's done.
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
+        const lending = createLendingMemory({ memory: arena.memory, slots: 4, stash: 4096,
+            at: arena.take(lendingBytes({ slots: 4, stash: 4096 }), 64) });
+        const ids = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0,
+            count: 2 });
+        const lender = openLender(lending, { base: 0 }, { identity: ids.join() });
+        const borrower = openBorrower(lending, { base: 0 }, { identity: ids.join() });
+        const from = arena.take(4096, 64);
+        const reading = lender.lend(from, 64);
+        const waiting = lender.lend(from + 64, 64);
+        borrower.begin(reading);
+        let closed = 'closed';
+        whileWaiting(()=>borrower.done(reading));
+        try
+        {
+            lender.close();
+        }
+        catch (e){
+            closed = /** @type {Error} */ (e).name;
+        }
+        finally
+        {
+            whileWaiting(null);
+        }
+        const unchanged = lender.figures().withdrawn === 0 && !lender.settled(waiting);
+        said.push(`a lender's close with a read in progress: ${closed}${PAGE && unchanged
+            ? ', nothing changed' : ''}`);
+        if (closed !== (PAGE ? 'CannotWait' : 'closed') || (PAGE && !unchanged))
+        {
+            return { said, fail: `the close ended ${closed}, ${unchanged ? '' : 'not '}unchanged` };
+        }
+        // A space's end whose gives a section holds: under way here, or waited out.
+        const memory = memoryFor(8, 6);
+        const s = openSpace(memory, 8, 6, null);
+        closeTable(s.table);
+        const other = openSpace(memory, 8, 6, null);
+        const slot = other.quiet.join();
+        s.space.map(0, 3 * FRAME_BYTES);
+        other.quiet.enter(slot);
+        whileWaiting(()=>{
+            if (other.quiet.inside(slot))
+            {
+                other.quiet.leave(slot);
+            }
+        });
+        /** @type {boolean | string} */
+        let ended;
+        try
+        {
+            ended = s.space.close({ end: true });
+        }
+        catch (e){
+            ended = /** @type {Error} */ (e).name;
+        }
+        finally
+        {
+            whileWaiting(null);
+        }
+        const ending = PAGE && s.space.figures().ending;
+        if (PAGE && other.quiet.inside(slot))
+        {
+            other.quiet.leave(slot);
+        }
+        const left = PAGE ? s.space.settle() : 0;
+        said.push(`a space's end held by a section: ${ended}${PAGE ? `, under way ${ending},`
+            + ` settled ${left}` : ''}; ${s.pages.free()} of ${s.pages.count} pages free`);
+        if (ended !== !PAGE || (PAGE && !ending) || left !== 0
+            || s.pages.free() !== s.pages.count)
+        {
+            return { said, fail: 'the space\'s end not as asked' };
+        }
+        return { said };
     },
     async ['frames over a keeper on OPFS: a space larger than its RAM written, put out, read'
         + ' back whole beside a second reader, the reader terminated and said gone'](){
