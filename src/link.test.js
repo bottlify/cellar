@@ -5,7 +5,7 @@
  */
 
 import { afterEach } from 'node:test';
-import { test } from './test.fixture.js';
+import { asOnAPage, clockStopped, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
@@ -932,28 +932,20 @@ test('a call in place refused by a side that cannot block brings its failure who
 test('what a side that cannot block holds for a reader that does not read is counted at its most',
     ()=>{
         // Unbounded until measured: the most held is what a bound would be set by.
-        const { a } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
-        const wait = Atomics.wait;
-        Atomics.wait = ()=>{
-            throw new TypeError('a page does not block');
-        };
-        let link;
-        try
-        {
-            link = openLink(a);
-        }
-        finally
-        {
-            Atomics.wait = wait;
-        }
-        for (let i = 0; i < 10; i++)
-        {
-            link.call('sink', 'take', ['x'.repeat(300)]).catch(()=>{});
-        }
-        const { unsentBytesPeak, waitingPeak } = link.figures();
-        assert.ok(unsentBytesPeak >= 9 * 300, `${unsentBytesPeak} bytes held at the most`);
-        assert.equal(waitingPeak, 10);
-        link.close();
+        // Every call as on a page's own thread: a side asks whether it may block at
+        // each send, not once at its opening.
+        asOnAPage(()=>{
+            const { a } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
+            const link = openLink(a);
+            for (let i = 0; i < 10; i++)
+            {
+                link.call('sink', 'take', ['x'.repeat(300)]).catch(()=>{});
+            }
+            const { unsentBytesPeak, waitingPeak } = link.figures();
+            assert.ok(unsentBytesPeak >= 9 * 300, `${unsentBytesPeak} bytes held at the most`);
+            assert.equal(waitingPeak, 10);
+            link.close();
+        });
     });
 
 test('a side that cannot block refuses a call past its bounds as not sent, and keeps the rest',
@@ -961,47 +953,37 @@ test('a side that cannot block refuses a call past its bounds as not sent, and k
         // A reader that stopped reading: past the bytes held for it, and past
         // the calls waiting, a new call is not made - LinkNotSent, counted -
         // and the calls admitted before it are still the side's, unrefused.
-        const { a, b } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
-        const wait = Atomics.wait;
-        Atomics.wait = ()=>{
-            throw new TypeError('a page does not block');
-        };
-        let bytes;
-        let calls;
-        try
-        {
-            bytes = openLink(a, {}, { unsentLimit: 1000 });
-            calls = openLink(b, {}, { waitingLimit: 2 });
-        }
-        finally
-        {
-            Atomics.wait = wait;
-        }
-        /** @type {Promise<unknown>[]} */
-        const admitted = [];
-        let refused = null;
-        for (let i = 0; i < 10 && refused === null; i++)
-        {
-            const made = bytes.call('sink', 'take', ['x'.repeat(300)]);
-            admitted.push(made);
-            refused = await Promise.race([made.then(()=>null, e=>e),
-                new Promise(resolve=>setTimeout(()=>resolve(null), 5))]);
-        }
-        assert.ok(refused instanceof LinkNotSent, `${refused}: refused as not sent`);
-        assert.match(String(refused.message), /the 1000 this side admits/);
-        assert.equal(bytes.figures().refused, 1);
-        assert.ok(bytes.figures().unsentBytesPeak < 1000 + 400,
-            'never held past its bound and one record');
-        assert.equal(bytes.figures().waitingPeak, admitted.length - 1,
-            'the calls before it still wait');
+        // Every call as on a page's own thread, its opening and its sends alike.
+        await asOnAPage(async()=>{
+            const { a, b } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
+            const bytes = openLink(a, {}, { unsentLimit: 1000 });
+            const calls = openLink(b, {}, { waitingLimit: 2 });
+            /** @type {Promise<unknown>[]} */
+            const admitted = [];
+            let refused = null;
+            for (let i = 0; i < 10 && refused === null; i++)
+            {
+                const made = bytes.call('sink', 'take', ['x'.repeat(300)]);
+                admitted.push(made);
+                refused = await Promise.race([made.then(()=>null, e=>e),
+                    new Promise(resolve=>setTimeout(()=>resolve(null), 5))]);
+            }
+            assert.ok(refused instanceof LinkNotSent, `${refused}: refused as not sent`);
+            assert.match(String(refused.message), /the 1000 this side admits/);
+            assert.equal(bytes.figures().refused, 1);
+            assert.ok(bytes.figures().unsentBytesPeak < 1000 + 400,
+                'never held past its bound and one record');
+            assert.equal(bytes.figures().waitingPeak, admitted.length - 1,
+                'the calls before it still wait');
 
-        calls.call('sink', 'take', [1]).catch(()=>{});
-        calls.call('sink', 'take', [2]).catch(()=>{});
-        await assert.rejects(calls.call('sink', 'take', [3]), (/** @type {any} */ e)=>
-            e instanceof LinkNotSent && /2 calls wait for their answers/.test(e.message));
-        assert.equal(calls.figures().refused, 1);
-        bytes.close();
-        calls.close();
+            calls.call('sink', 'take', [1]).catch(()=>{});
+            calls.call('sink', 'take', [2]).catch(()=>{});
+            await assert.rejects(calls.call('sink', 'take', [3]), (/** @type {any} */ e)=>
+                e instanceof LinkNotSent && /2 calls wait for their answers/.test(e.message));
+            assert.equal(calls.figures().refused, 1);
+            bytes.close();
+            calls.close();
+        });
     });
 
 test('an ask with no room to send in its time fails unsent, and the other side never runs it',
@@ -1046,24 +1028,16 @@ test('a call whose time runs out before any of it went is LinkNotSent', async()=
     // A page's own thread with the ring full of an earlier call: the next
     // waits unsent, and its time takes it back before the other side can run it.
     const { a } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
-    const wait = Atomics.wait;
-    Atomics.wait = ()=>{ throw new TypeError('a page does not block'); };
-    let link;
-    try
-    {
-        link = open(a);
-    }
-    finally
-    {
-        Atomics.wait = wait;
-    }
-    const first = link.call('sink', 'take', ['y'.repeat(200)]);
-    first.catch(()=>{});
-    const pending = link.call('sink', 'take', ['x'.repeat(200)], 5);
-    const outcome = await settledIn(pending, 100);
-    assert.ok(outcome instanceof LinkNotSent, `${outcome}: refused as not sent`);
-    assert.match(String(outcome.message), /no room to send it in 5 ms/);
-    link.close();
+    await asOnAPage(async()=>{
+        const link = open(a);
+        const first = link.call('sink', 'take', ['y'.repeat(200)]);
+        first.catch(()=>{});
+        const pending = link.call('sink', 'take', ['x'.repeat(200)], 5);
+        const outcome = await settledIn(pending, 100);
+        assert.ok(outcome instanceof LinkNotSent, `${outcome}: refused as not sent`);
+        assert.match(String(outcome.message), /no room to send it in 5 ms/);
+        link.close();
+    });
 });
 
 test('a call that went and was not answered in time fails as not answered, its answer dropped',
@@ -1138,42 +1112,34 @@ test('a call in place answered in its time is answered, its timer cleared', asyn
 
 test('a record whose time ran out while queued is taken back at the next pump, not sent', async()=>{
     const { a, b } = createLinkMemory({ capacity: 256, words: 1, slots: 1 });
-    const wait = Atomics.wait;
-    Atomics.wait = ()=>{ throw new TypeError('a page does not block'); };
-    let asking;
-    let serving;
-    let taken = 0;
-    try
-    {
-        asking = open(a);
-        serving = open(b, { sink: { take: ()=>{ taken++; return 1; } } });
-    }
-    finally
-    {
-        Atomics.wait = wait;
-    }
-    const first = asking.call('sink', 'take', ['y'.repeat(200)]);
-    const second = asking.call('sink', 'take', ['x'.repeat(200)], 5);
-    // No wait at all, and no room: not sent, with no event loop turn.
-    const third = asking.call('sink', 'take', ['z'.repeat(200)], 0);
-    // The loop is held past the second's time; its timer cannot run.
-    const until = performance.now() + 20;
-    while (performance.now() < until)
-    {
-        // hold
-    }
-    // The first record is longer than the ring: two parts go, the third waits
-    // for room. The second stays behind it, and its time passes.
-    serving.pump();
-    asking.pump();
-    serving.pump();
-    asking.pump();
-    const outcome = await second.then(()=>'made', e=>e);
-    const noWait = await third.then(()=>'made', e=>e);
-    assert.ok(outcome instanceof LinkNotSent, `${outcome}: not sent`);
-    assert.ok(noWait instanceof LinkNotSent, `${noWait}: a time of 0 waits for nothing`);
-    assert.equal(taken, 1, 'the second was never run by the other side');
-    assert.equal(await first, 1);
+    // As on a page's own thread throughout: a side asks at each call, not once.
+    await asOnAPage(async()=>{
+        let taken = 0;
+        const asking = open(a);
+        const serving = open(b, { sink: { take: ()=>{ taken++; return 1; } } });
+        const first = asking.call('sink', 'take', ['y'.repeat(200)]);
+        const second = asking.call('sink', 'take', ['x'.repeat(200)], 5);
+        // No wait at all, and no room: not sent, with no event loop turn.
+        const third = asking.call('sink', 'take', ['z'.repeat(200)], 0);
+        // The loop is held past the second's time; its timer cannot run.
+        const until = performance.now() + 20;
+        while (performance.now() < until)
+        {
+            // hold
+        }
+        // The first record is longer than the ring: two parts go, the third waits
+        // for room. The second stays behind it, and its time passes.
+        serving.pump();
+        asking.pump();
+        serving.pump();
+        asking.pump();
+        const outcome = await second.then(()=>'made', e=>e);
+        const noWait = await third.then(()=>'made', e=>e);
+        assert.ok(outcome instanceof LinkNotSent, `${outcome}: not sent`);
+        assert.ok(noWait instanceof LinkNotSent, `${noWait}: a time of 0 waits for nothing`);
+        assert.equal(taken, 1, 'the second was never run by the other side');
+        assert.equal(await first, 1);
+    });
 });
 
 test('a link deadline outside its domain is refused by ask, call and callBytes', async()=>{
@@ -1299,40 +1265,33 @@ test('a closed side its owner keeps holds nothing of its calls: records unsent, 
         const collect = ()=>session.post('HeapProfiler.collectGarbage');
         // A page's own thread: what does not fit waits unsent, nobody reading.
         const { a } = createLinkMemory({ capacity: 1024, words: 2, slots: 1 });
-        const wait = Atomics.wait;
-        Atomics.wait = ()=>{ throw new TypeError('a page does not block'); };
-        let link;
-        try
-        {
-            link = openLink(a);
-        }
-        finally
-        {
-            Atomics.wait = wait;
-        }
-        await collect();
-        const before = process.memoryUsage().arrayBuffers;
-        const big = 'z'.repeat(8 << 20);
-        const calls = [link.call('sink', 'take', [big]), link.call('sink', 'take', [big])];
-        // The reader is held by the side alone.
-        const readerHeld = (()=>{
-            const reader = (/** @type {Uint8Array} */ answer)=>answer[0];
-            calls.push(link.callBytes([1], reader));
-            return new WeakRef(reader);
-        })();
-        for (const call of calls)
-        {
-            call.catch(()=>{});
-        }
-        link.close();
-        await Promise.allSettled(calls);
-        calls.length = 0;
-        await collect();
-        const held = process.memoryUsage().arrayBuffers - before;
-        assert.ok(held < 1 << 20, `${held} bytes of records still held by the closed side`);
-        assert.equal(readerHeld.deref(), undefined, 'the call in place\'s reader let go');
-        assert.ok(link.closed());
-        session.disconnect();
+        // As on a page's own thread throughout: a side asks at each call, not once.
+        await asOnAPage(async()=>{
+            const link = openLink(a);
+            await collect();
+            const before = process.memoryUsage().arrayBuffers;
+            const big = 'z'.repeat(8 << 20);
+            const calls = [link.call('sink', 'take', [big]), link.call('sink', 'take', [big])];
+            // The reader is held by the side alone.
+            const readerHeld = (()=>{
+                const reader = (/** @type {Uint8Array} */ answer)=>answer[0];
+                calls.push(link.callBytes([1], reader));
+                return new WeakRef(reader);
+            })();
+            for (const call of calls)
+            {
+                call.catch(()=>{});
+            }
+            link.close();
+            await Promise.allSettled(calls);
+            calls.length = 0;
+            await collect();
+            const held = process.memoryUsage().arrayBuffers - before;
+            assert.ok(held < 1 << 20, `${held} bytes of records still held by the closed side`);
+            assert.equal(readerHeld.deref(), undefined, 'the call in place\'s reader let go');
+            assert.ok(link.closed());
+            session.disconnect();
+        });
     });
 
 test('one serve owns a side: a second while it runs is refused, and the side ends with it',
@@ -1357,55 +1316,49 @@ test('a serve asleep on a still bell wakes for records left unsent, and keeps on
     + ' bell, not one a turn', async()=>{
     const { a, b } = createLinkMemory({ capacity: 1024, words: 1, slots: 1 });
     // A page's side: what does not fit waits unsent, and serve waits for room.
-    const wait = Atomics.wait;
-    Atomics.wait = ()=>{ throw new TypeError('a page does not block'); };
-    let link;
-    try
-    {
-        link = openLink(a);
-    }
-    finally
-    {
-        Atomics.wait = wait;
-    }
-    const bell = a.in.bell;
-    const sleepers = ()=>Atomics.load(new Int32Array(bell.buffer), bell.index + 1);
-    // The other side reads every call and answers none: room comes, the bell never rings.
-    const reading = kept(new Worker(`
-        const { workerData, parentPort } = require('node:worker_threads');
-        import(workerData.module).then(({ openLink })=>{
-            const link = openLink(workerData.end, { sink: { take: ()=>new Promise(()=>{}) } });
-            const turn = ()=>{
-                link.pump();
-                setTimeout(turn, 1);
-            };
-            turn();
-            parentPort.postMessage('reading');
-        });`, { eval: true, workerData: { module: LINK, end: b } }));
-    await new Promise(resolve=>reading.once('message', resolve));
-    const serving = link.serve();
-    try
-    {
-        // Forty calls, within the side's unsent bound; the ring holds three at a time.
-        const calls = Array.from({ length: 40 }, ()=>link.call('sink', 'take', ['x'.repeat(300)]));
-        for (const call of calls)
+    // As on a page's own thread throughout: a side asks at each call, not once.
+    await asOnAPage(async()=>{
+        const link = openLink(a);
+        const bell = a.in.bell;
+        const sleepers = ()=>Atomics.load(new Int32Array(bell.buffer), bell.index + 1);
+        // The other side reads every call and answers none: room comes, the bell never rings.
+        const reading = kept(new Worker(`
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.module).then(({ openLink })=>{
+                const link = openLink(workerData.end, { sink: { take: ()=>new Promise(()=>{}) } });
+                const turn = ()=>{
+                    link.pump();
+                    setTimeout(turn, 1);
+                };
+                turn();
+                parentPort.postMessage('reading');
+            });`, { eval: true, workerData: { module: LINK, end: b } }));
+        await new Promise(resolve=>reading.once('message', resolve));
+        const serving = link.serve();
+        try
         {
-            call.catch(()=>{});
+            // Forty calls, within the side's unsent bound; the ring holds three at a time.
+            const calls = Array.from({ length: 40 },
+                ()=>link.call('sink', 'take', ['x'.repeat(300)]));
+            for (const call of calls)
+            {
+                call.catch(()=>{});
+            }
+            for (let i = 0; i < 400 && link.figures().sent < 41; i++)
+            {
+                await new Promise(resolve=>setTimeout(resolve, 5));
+            }
+            // Forty records and the name they call by, sent once before them.
+            assert.equal(link.figures().sent, 41, 'every call went, its serve woken for the room');
+            assert.ok(sleepers() <= 1, `${sleepers()} waits asleep on a bell that never rang`);
         }
-        for (let i = 0; i < 400 && link.figures().sent < 41; i++)
+        finally
         {
-            await new Promise(resolve=>setTimeout(resolve, 5));
+            link.close();
+            await serving;
+            await reading.terminate();
         }
-        // Forty records and the name they call by, sent once before them.
-        assert.equal(link.figures().sent, 41, 'every call went, its serve woken for the room');
-        assert.ok(sleepers() <= 1, `${sleepers()} waits asleep on a bell that never rang`);
-    }
-    finally
-    {
-        link.close();
-        await serving;
-        await reading.terminate();
-    }
+    });
 });
 
 test('a serve whose bell rings turn after turn while room never comes holds no more for it, however'
@@ -1416,44 +1369,37 @@ test('a serve whose bell rings turn after turn while room never comes holds no m
     const collect = ()=>session.post('HeapProfiler.collectGarbage');
     const { a } = createLinkMemory({ capacity: 1024, words: 1, slots: 1 });
     // A page's side with a record left unsent: nobody reads its ring.
-    const wait = Atomics.wait;
-    Atomics.wait = ()=>{ throw new TypeError('a page does not block'); };
-    let link;
-    try
-    {
-        link = openLink(a);
-    }
-    finally
-    {
-        Atomics.wait = wait;
-    }
-    link.call('sink', 'take', ['x'.repeat(4000)]).catch(()=>{});
-    const serving = link.serve();
-    const ringing = openDoorbell(a.in.bell);
-    /** @param {number} count */
-    const turns = async count=>{
-        for (let i = 0; i < count; i++)
+    // As on a page's own thread throughout: a side asks at each call, not once.
+    await asOnAPage(async()=>{
+        const link = openLink(a);
+        link.call('sink', 'take', ['x'.repeat(4000)]).catch(()=>{});
+        const serving = link.serve();
+        const ringing = openDoorbell(a.in.bell);
+        /** @param {number} count */
+        const turns = async count=>{
+            for (let i = 0; i < count; i++)
+            {
+                ringing.ring();
+                await new Promise(resolve=>setImmediate(resolve));
+            }
+        };
+        try
         {
-            ringing.ring();
-            await new Promise(resolve=>setImmediate(resolve));
+            await turns(2000);
+            await collect();
+            const before = process.memoryUsage().heapUsed;
+            await turns(50_000);
+            await collect();
+            const grown = process.memoryUsage().heapUsed - before;
+            assert.ok(grown < 2 << 20, `${grown} bytes more after 50000 turns`);
         }
-    };
-    try
-    {
-        await turns(2000);
-        await collect();
-        const before = process.memoryUsage().heapUsed;
-        await turns(50_000);
-        await collect();
-        const grown = process.memoryUsage().heapUsed - before;
-        assert.ok(grown < 2 << 20, `${grown} bytes more after 50000 turns`);
-    }
-    finally
-    {
-        link.close();
-        await serving;
-        session.disconnect();
-    }
+        finally
+        {
+            link.close();
+            await serving;
+            session.disconnect();
+        }
+    });
 });
 
 test('a side that sees the other close fails its calls closed, by its own pump as by serve',
@@ -1606,8 +1552,13 @@ test('a blocking call whose wait for room ended past its time is not sent, thoug
     let skew = 0;
     performance.now = ()=>base + skew;
     let waits = 0;
-    // The wait for room sleeps past the call's time, and room comes as it ends.
-    Atomics.wait = ()=>{
+    // The wait for room sleeps past the call's time, and room comes as it ends. The
+    // thread asked whether it may block (a wait of 0 ms, `mayWait`) answers as a worker.
+    Atomics.wait = (/** @type {unknown[]} */ ...args)=>{
+        if (args[3] === 0)
+        {
+            return 'timed-out';
+        }
         waits++;
         reading.drain(()=>{});
         skew += 1000;
@@ -1894,3 +1845,40 @@ test('a side said gone while its handler awaits answers to nobody: its answer af
     assert.equal(await asked, 'LinkNotAnswered', 'the caller is told by its own time');
     client.close();
 });
+
+test('on a page\'s own thread a call in place with every slot out is refused, not waited for;'
+    + ' asked at the call, not at the opening', async()=>{
+    const { b } = createLinkMemory({ words: 1, slots: 1 });
+    const asking = openLink(b);
+    await asOnAPage(async()=>{
+        asking.callBytes([1, 0, 0, 0], answer=>answer[0]).catch(()=>{});
+        await assert.rejects(async()=>asking.callBytes([2, 0, 0, 0], answer=>answer[0]),
+            /^Error: link: a call in place: every call in place is out \(1\)$/);
+        asking.close();
+    });
+});
+
+test('a side served on a page\'s own thread does not look for the next call: it never blocks',
+    async()=>{
+        const { a, b } = createLinkMemory();
+        // Opened where the thread may block: what counts is the thread a turn runs on.
+        const served = openLink(a, { math: { twice: (/** @type {number} */ n)=>2 * n } });
+        const asking = openLink(b);
+        // The clock stopped: a look for the next call would reach its sleep, as on a
+        // machine whose look ends before its time.
+        await asOnAPage(()=>clockStopped(async()=>{
+            const serving = served.serve();
+            const answers = asking.serve();
+            const ended = serving.then(()=>{
+                throw new Error('the served side ended');
+            });
+            for (let n = 0; n < 3; n++)
+            {
+                assert.equal(await Promise.race([asking.call('math', 'twice', [n]), ended]),
+                    2 * n);
+            }
+            served.close();
+            await serving;
+            await answers;
+        }));
+    });

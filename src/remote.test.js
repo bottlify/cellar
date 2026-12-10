@@ -11,7 +11,7 @@
  * done for it.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, clockStopped, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { cacheOf, placeOf } from './cache.fixture.js';
 import { createChannel, openClient } from './channel.js';
@@ -420,3 +420,26 @@ test('a page past 4 GiB of a memory64 is named on the wire, put out and read bac
             await serving.ended;
         }
     });
+
+test('a keeper served on a page\'s own thread does not look for the next request: it never'
+    + ' blocks, and answers each on its event loop', async()=>{
+    const cache = await cacheOf({ disk: memoryDisk() });
+    // The clock stopped: a look for the next request would reach its sleep, as on a
+    // machine whose look ends before its time.
+    // Opened where the thread may block: what counts is the thread a turn runs on.
+    const memory = createChannel({ slots: 4, slotBytes: 512 });
+    const serving = serveKeeperChannel(memory, answerKeeper({ keeper: cache.keeper }));
+    const client = openKeeperClient(openClient(memory));
+    await asOnAPage(()=>clockStopped(async()=>{
+        const ended = serving.ended.then(()=>{
+            throw new Error('the serving ended');
+        });
+        for (let n = 0; n < 3; n++)
+        {
+            const place = await Promise.race([client.reserveLater(`p/${n}`, 64, 0), ended]);
+            assert.ok(place !== null, `request ${n} answered`);
+        }
+        serving.close();
+        await serving.ended;
+    }));
+});

@@ -29,34 +29,53 @@ const limited = (name, options, fn)=>(typeof options === 'function'
     : nodeTest(name, { timeout: TEST_TIMEOUT_MS, ...options }, fn));
 
 /**
- * `work` run as on a page's own thread, where `mayWait()` is false: `Atomics.wait`
- * throws what a cross-origin isolated page's does, put back once `work` (or the
+ * `work` run with `object[key]` replaced by `value`, put back once `work` (or the
  * promise it answers) settles.
  *
- * @template T @param {() => T} work @returns {T}
+ * @template T @param {any} object @param {string} key @param {unknown} value
+ * @param {() => T} work @returns {T}
  */
-export const asOnAPage = work=>{
-    const wait = Atomics.wait;
-    Atomics.wait = ()=>{
-        throw new TypeError('Atomics.wait cannot be called in this context');
-    };
+export const replacing = (object, key, value, work)=>{
+    const was = object[key];
+    object[key] = value;
     let answer;
     try
     {
         answer = work();
     }
     catch (e){
-        Atomics.wait = wait;
+        object[key] = was;
         throw e;
     }
     if (typeof (/** @type {any} */ (answer))?.then !== 'function')
     {
-        Atomics.wait = wait;
+        object[key] = was;
         return answer;
     }
     return /** @type {T} */ (/** @type {any} */ (answer).finally(()=>{
-        Atomics.wait = wait;
+        object[key] = was;
     }));
+};
+
+/**
+ * `work` run as on a page's own thread, where `mayWait()` is false: `Atomics.wait`
+ * throws what a cross-origin isolated page's does.
+ *
+ * @template T @param {() => T} work @returns {T}
+ */
+export const asOnAPage = work=>replacing(Atomics, 'wait', ()=>{
+    throw new TypeError('Atomics.wait cannot be called in this context');
+}, work);
+
+/**
+ * `work` run with `performance.now` stopped where it is: a wait's deadline never
+ * comes, so a wait that would sleep past its look does, however fast the look.
+ *
+ * @template T @param {() => T} work @returns {T}
+ */
+export const clockStopped = work=>{
+    const now = performance.now();
+    return replacing(performance, 'now', ()=>now, work);
 };
 
 export const test = Object.assign(limited, { before: nodeTest.before, after: nodeTest.after,

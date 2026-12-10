@@ -58,7 +58,7 @@
  */
 
 import { ACCOUNT_UNIT } from './account.js';
-import { SPIN_MS, mayWait } from './bell.js';
+import { SPIN_MS, mayBlock } from './bell.js';
 import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
@@ -302,7 +302,6 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
  */
 export function serveKeeperChannel(memory, answer){
     const server = openServer(memory);
-    const canBlock = mayWait();
     const room = 4096;
     const out = /** @type {Lying} */ (lyingOf(new Uint8Array(room)));
     /** The answers' views, by length. @type {Uint8Array[]} */
@@ -322,7 +321,7 @@ export function serveKeeperChannel(memory, answer){
                 // A reader that asked one thing asks the next straight after:
                 // looked for briefly, as a link's serving does, where this
                 // thread may block; then waited for on the event loop.
-                if (await server.serveAsync(handle) > 0 && canBlock)
+                if (await server.serveAsync(handle) > 0 && mayBlock())
                 {
                     while (server.serve(handle, { timeoutMs: SPIN_MS }) > 0)
                     {

@@ -39,7 +39,7 @@
  * of this thread serves that side in place, which only it can do then.
  */
 
-import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayWait,
+import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere } from './bell.js';
 import { decodeValue, encodeInto, encodeValue, setOwn } from './codec.js';
 import { bytesOf, placeIn } from './bytes.js';
@@ -460,7 +460,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const waiting = new Map();
     /** The deadline of each timed value call, by id: cleared when it settles. */
     const timers = createTimers();
-    const canBlock = mayWait();
 
     /**
      * Records not yet written whole, in order, and how far into the first its
@@ -672,7 +671,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0 });
         unsentBytes += record.length;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
-        flush(canBlock && unsent.length === 1);
+        flush(mayBlock() && unsent.length === 1);
         // A serve asleep has to wait for room for it now: its bell is its one wait.
         if (unsent.length > 0 && state.looping)
         {
@@ -1478,7 +1477,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 return slot;
             }
-            if (owners[slot] !== LATER || !canBlock)
+            if (owners[slot] !== LATER || !mayBlock())
             {
                 throw new Error(`link: ${what}: every call in place is out (${slots})`);
             }
@@ -1710,7 +1709,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             // A side that asked one thing asks the next straight after;
             // the page's own thread does not look for it.
-            if (handled > 0 && canBlock && bell.wait(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
+            if (handled > 0 && mayBlock() && bell.wait(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
             {
                 continue;
             }
