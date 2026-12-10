@@ -2,6 +2,18 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced`. A name is added only with a reason, and a name that exists is not removed or changed in meaning without a major version - with three exceptions: 1.1.0, which by the owner's decision of 2026-11-29 changes the 1.0.0 API where its design was wrong rather than keep it beside a second form; 1.2.0, which by the owner's decision of 2026-11-30 puts the whole cache in one memory and drops the calls that handed its pieces around; and 1.4.0, which by the owner's decision of 2026-12-06 changes the 1.3.0 API where the right design needs it - never only for convenience: a journal's writer table, the stale-buffer rule's export, and what a close does. 1.4.2 is a fourth, and a patch: what was found after 1.4.1 was closed went into the next version, by the owner's rule, and with it `lend`'s answer (a lend's slot and number, past an int32), `P_OFFSET` in grains, and the shared layouts - so a range such as `~1.4.1` took it as a fix while a host that kept a lend's answer in 32 bits cut it. From 1.4.3 on, a change of what a name means or answers is a minor version at least, never a patch, so such a range never takes it; a patch adds names and fixes behaviour against its contract. A shared layout (the memory's head, a primitive's words) may change in any version: every thread of a run uses one version (the [README](README.md#install)).
 
+## 1.5.0 - not released
+
+What is new, in short:
+
+- **A place and a reach ask the frames for room.** A RAM full of frames - cold ones included, that could go to the page file - refused a large `place` and a `reach` at once (`RangeError`), so a translator's tables could not be reached and a process could not map memory under load. Every taker of pages that is not a space now takes through one path (`pages.withRoom`): where no page is free and a space's frames hold pages, it adds what the account lacks to the demand once, as the takers' part of it, and on a thread that may wait waits on the room bell, a second at most, serving meanwhile; it takes its part off the demand after. A space gives for the takers' part past its share, at its own next slow path. Refused - no space holds a page, the thread may not wait, or the second ran out - it throws as before, saying which, and leaves no demand behind. The keeper's arena does not wait: it makes room from its own bodies ([Memory](docs/memory.md#room-from-the-frames)).
+
+Fixed from 1.4.3:
+
+- A worker that had joined could not `attach` a worker of its own: its object's `link` was the Link `attach` made, laid over the method `attach` opened its own link with, and the call failed with `self.link is not a function`. `attach` opens its link through the object's own opener.
+
+**If you used 1.4.3:** the pages' account keeps the takers' part of the demand in a word of its head that was unused, so every thread of a run uses 1.5.0.
+
 ## 1.4.3 - 2026-12-09
 
 What is new, in short:

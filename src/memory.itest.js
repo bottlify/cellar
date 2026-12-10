@@ -12,7 +12,8 @@
  * messages sent around the one `attach` posts arrive, both ways, in order and
  * without it. A worker that joined attaches one of its own. A worker no run
  * attached, and one that ends before it joins, are
- * refused by name.
+ * refused by name. A place and a reach of a worker, the RAM full of a space's
+ * frames, are given pages once that space's slow path runs.
  */
 
 import assert from 'node:assert/strict';
@@ -20,6 +21,11 @@ import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { createMemory } from './memory.js';
 import { openRing, ringMemoryAt } from './ring.js';
+import { framesBytes, openFrames } from './frames.js';
+import { openQuiet, quietBytes } from './quiet.js';
+import { openKeeper } from './keeper.js';
+import { memoryDisk } from './disk.fixture.js';
+import { closeTable, keeperFile } from './frames-space.fixture.js';
 
 const WORKER = new URL('./memory.worker.fixture.js', import.meta.url);
 
@@ -198,3 +204,88 @@ test('a worker whose link fails to open after its memory did gives its place bac
         assert.equal(run.figures().identities.live, before);
         run.close();
     });
+
+/**
+ * A space of frames over the run's own pages, its state, table, quiet and null
+ * frame in ranges placed there, its page file a keeper on a memory of its own;
+ * its frames mapped until no page of the RAM is free.
+ *
+ * @param {Awaited<ReturnType<typeof createMemory>>} run
+ */
+const fullOfFrames = async run=>{
+    const FRAMES = 1024;
+    const keeper = await openKeeper({ budget: 16 * 2 ** 20, segmentBytes: 1 << 16,
+        disk: memoryDisk() });
+    await keeper.ready();
+    const nullFrame = run.place(65536);
+    const tableAt = run.place(FRAMES * 4);
+    const table = new Uint32Array(run.memory.buffer, tableAt, FRAMES);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes(8)), slots: 8,
+        identity: run.identity });
+    const space = openFrames({ memory: run.memory, table,
+        at: run.place(framesBytes(FRAMES, run.pages.count)), nullFrame, pages: run.pages, quiet,
+        pageFile: keeperFile(keeper) });
+    let frame = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(space.map(frame++ * 65536, 65536), 'ok');
+    }
+    return { keeper, space, frames: frame };
+};
+
+/**
+ * `call`'s answer, this thread running the space's slow path (`settle`) until it comes.
+ *
+ * @template T @param {Promise<T>} call @param {import('./frames.js').Frames} space
+ * @returns {Promise<T>}
+ */
+const settlingUntil = async(call, space)=>{
+    let done = false;
+    const answered = call.finally(()=>{
+        done = true;
+    });
+    await until(()=>{
+        space.settle();
+        return done;
+    }, 'the call answered');
+    return answered;
+};
+
+test('a worker\'s place and reach, the RAM full of a space\'s frames, are given pages once that'
+    + ' space\'s slow path runs: its coldest put out to the page file, no demand left', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * 2 ** 20, reserve: 2 ** 20 },
+        threads: 8 });
+    const reaching = run.place(4 * 65536, { reaching: true });
+    const one = started();
+    const { link } = await run.attach(one.worker);
+    const serving = link.serve();
+    const { keeper, space } = await fullOfFrames(run);
+    try
+    {
+        assert.equal(run.pages.free(), 0);
+        // Past a quarter of the small ranges' segment: a run of whole pages.
+        const at = await settlingUntil(link.call('worker', 'hold', [5 * 65536]), space);
+        assert.ok(at > 0, 'placed');
+        assert.ok(await settlingUntil(link.call('worker', 'reach', [reaching, 0, 65536]), space));
+        assert.equal(run.pages.charged(reaching / 65536), true);
+        assert.ok(space.figures().gaveForDemand >= 6, 'its frames gave for both');
+        assert.ok(space.figures().pagesOut >= 6, 'put out to the page file');
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        // The space's thread never runs its slow path: the wait runs out, and asks no more.
+        await assert.rejects(link.call('worker', 'reach', [reaching, 65536, 2 * 65536]),
+            /no room to reach byte 65536 .*; 1 pages asked of the spaces of frames, none given in/);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        await assert.rejects(link.call('worker', 'hold', [5 * 65536]),
+            /no room for 327680 bytes.*; 5 pages asked of the spaces of frames, none given in/);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+    }
+    finally
+    {
+        await run.end(one.worker);
+        await serving.catch(()=>{});
+    }
+    space.close({ end: true });
+    await keeper.close();
+    run.close();
+});

@@ -47,7 +47,7 @@
  * the hints and counts made again from the words.
  */
 
-import { deadlineOf, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { deadlineOf, mayWait, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory } from './memory64.js';
 import { lockOwned } from './identity.js';
@@ -66,6 +66,13 @@ const H_COUNT = 1;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
+/**
+ * Of the demand, the part takers that are no space want (`withRoom`: a place, a
+ * reach): a space gives for it past its share, as the run's own pages come before
+ * any frame. Never more than the demand, so a taker that ended with its want in it
+ * is met with the demand.
+ */
+const H_TAKERS = 5;
 /**
  * The spaces of frames on the account (`openFrames`): the pages they want and
  * did not find, summed; the bell rung as a space gives pages for the demand,
@@ -95,6 +102,8 @@ const H_SPACE_AT = 12;
 const SPACES = 64;
 /** A page's word once its taker placed it. */
 const PLACED = -1;
+/** How long a taker that is no space waits for the spaces of frames to give it pages. */
+const ROOM_MS = 1000;
 
 /**
  * The bytes the account of `count` pages and `room` pages of address room after
@@ -167,6 +176,15 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  * @property {(pages: number) => void} want  a space adds the pages it did not find
  * @property {(pages: number) => number} met  pages taken off the demand, never past 0:
  *     how many
+ * @property {() => number} takersDemand  of the demand, what takers that are no space want
+ *     (`withRoom`), which a space gives for past its share
+ * @property {<T>(wanted: number, take: () => (T | null), refused: () => string) => T}
+ *     withRoom  `take()`'s answer, the one way a taker that is no space takes pages (a
+ *     place, a reach): where it answers null and a space's frames hold pages, the
+ *     `wanted` pages the account lacks added to the demand once, and on a thread that
+ *     may wait, `take` made again each time the room bell rings, a second at most; the
+ *     demand taken off after. Throws a RangeError, `refused()` and why, where it is
+ *     still null
  * @property {() => number} joinSpace  a space made: its word, or throws where every space the
  *     account has words for (`openPages`'s `spaces`) is open
  * @property {number} spaces  how many spaces of frames the account has words for
@@ -346,6 +364,26 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         room);
     const id = identity.id;
     let closed = false;
+    /**
+     * Head word `word` lowered by `by`, never past 0: how much.
+     *
+     * @param {number} word @param {number} by
+     */
+    const lower = (word, by)=>{
+        if (!(by > 0))
+        {
+            return 0;
+        }
+        for (let was = Atomics.load(head, word); was > 0; was = Atomics.load(head, word))
+        {
+            const taken = Math.min(was, by);
+            if (Atomics.compareExchange(head, word, was, was - taken) === was)
+            {
+                return taken;
+            }
+        }
+        return 0;
+    };
     /** Its fence, then whether this opening was closed: every call's first. */
     const check = ()=>{
         identity.check();
@@ -851,16 +889,60 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             Atomics.add(head, H_DEMAND, wanted);
         },
         met: given=>{
-            for (let was = Atomics.load(head, H_DEMAND); was > 0;
-                was = Atomics.load(head, H_DEMAND))
+            const taken = lower(H_DEMAND, given);
+            lower(H_TAKERS, Atomics.load(head, H_TAKERS) - Atomics.load(head, H_DEMAND));
+            return taken;
+        },
+        takersDemand: ()=>Atomics.load(head, H_TAKERS),
+        withRoom(wanted, take, refused){
+            check();
+            const got = take();
+            if (got !== null)
             {
-                const taken = Math.min(was, given);
-                if (Atomics.compareExchange(head, H_DEMAND, was, was - taken) === was)
+                return got;
+            }
+            // Asked only where a space could give and this thread waits for it: a demand
+            // nobody takes would have the spaces evict for nothing.
+            if (self.heldByOthers(-1) === 0)
+            {
+                throw new RangeError(`${refused()}; no space of frames holds a page to give`);
+            }
+            if (!mayWait())
+            {
+                throw new RangeError(`${refused()}; this thread may not wait for the spaces`
+                    + ' of frames to give pages');
+            }
+            // A run not found among enough pages free asks its whole length: pages
+            // given may make one.
+            const free = self.free();
+            const asked = wanted > free ? wanted - free : wanted;
+            Atomics.add(head, H_DEMAND, asked);
+            Atomics.add(head, H_TAKERS, asked);
+            const deadline = deadlineOf(ROOM_MS);
+            try
+            {
+                // The bell read before each take: pages given between are seen by it.
+                for (;;)
                 {
-                    return taken;
+                    const seen = Atomics.load(head, H_ROOM);
+                    const again = take();
+                    if (again !== null)
+                    {
+                        return again;
+                    }
+                    if (waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, deadline) === 'timed-out')
+                    {
+                        break;
+                    }
                 }
             }
-            return 0;
+            finally
+            {
+                lower(H_TAKERS, asked);
+                self.met(asked);
+            }
+            throw new RangeError(`${refused()}; ${asked} pages asked of the spaces of frames,`
+                + ` none given in ${ROOM_MS} ms`);
         },
         joinSpace: ()=>{
             for (let space = 0; space < spaces; space++)

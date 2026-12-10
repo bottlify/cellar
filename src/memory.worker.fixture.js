@@ -9,7 +9,8 @@
  * from then on talks over the link alone - places a ring and fills it, asks the
  * run back - while the host's own messages go on around it: those it is sent it
  * keeps, in order, and answers them when asked; attaches a worker of its own
- * (`child`). In a browser or under node;
+ * (`child`); places and reaches ranges where the RAM is full of frames (`hold`,
+ * `reach`). In a browser or under node;
  * under node, `workerData` may say `role: 'throws'`, a worker that ends before
  * it joins, or give `timeoutMs`, for a worker no run attaches.
  */
@@ -42,6 +43,17 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
         const at = here.place(bytes);
         here.give(at);
         return at;
+    },
+    /** A range of `bytes` placed here and kept: its place. @param {number} bytes */
+    hold: bytes=>here.place(bytes),
+    /**
+     * Bytes `[from, to)` of a range placed reaching, reached here.
+     *
+     * @param {number} at @param {number} from @param {number} to
+     */
+    reach(at, from, to){
+        here.reach(at, from, to);
+        return true;
     },
     /** A ring placed here, `count` records written to it: its place. @param {number} count */
     ring(count){

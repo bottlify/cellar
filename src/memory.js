@@ -714,7 +714,9 @@ function handleOf(memory, directory, identities, identity, pages){
          * a quarter of it or less, else a run of whole pages. Its bytes are zeros, and
          * this thread's `memory.buffer` reaches it, so a view made over it here at once
          * holds however another thread grew the memory; a thread it is handed to
-         * makes its view with `bufferReaching`. Throws where there is no room.
+         * makes its view with `bufferReaching`. Where no run is free and spaces of
+         * frames hold pages, asks them for room and waits (`Pages.withRoom`); throws
+         * where there is still none.
          *
          * `reaching`: a run of whole pages reserved in the address room past the RAM
          * (`reserve`), charged nothing until its holder says a part of it reached
@@ -755,15 +757,16 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             const length = Math.ceil(bytes / PAGE_BYTES);
             const reserved = reaching ? pages.reserveRun(length) : null;
-            const run = !reaching ? pages.takeRun(length)
-                : reserved === null ? null : { page: reserved, given: [] };
-            if (run === null)
+            if (reaching && reserved === null)
             {
-                throw new RangeError(reaching ? `memory: no room for ${bytes} bytes reserved in`
-                    + ` the ${gib(self.reserve)} of address room past the RAM, none free in a run`
-                    + ' that long' : `memory: no room for ${bytes} bytes: ${pages.free()} pages`
-                    + ' free, none in a run that long');
+                throw new RangeError(`memory: no room for ${bytes} bytes reserved in the`
+                    + ` ${gib(self.reserve)} of address room past the RAM, none free in a run`
+                    + ' that long');
             }
+            // The address room is no frame's to give back: only the RAM's pages wait.
+            const run = reserved !== null ? { page: reserved, given: [] }
+                : pages.withRoom(length, ()=>pages.takeRun(length), ()=>`memory: no room for`
+                    + ` ${bytes} bytes: ${pages.free()} pages free, none in a run that long`);
             // Recorded with its owner (the owner word last) before its pages are
             // placed: at every instant either the pages' words (taken by this id:
             // `pages.gone`) or the record (`reclaim`) say whose the run is.
@@ -821,8 +824,9 @@ function handleOf(memory, directory, identities, identity, pages){
          * to be written: each of its pages not reached before charged a page of the
          * RAM's account, which the range holds until it is given back. Any thread
          * that holds the range reaches it; one page reached by two at once is charged
-         * once. Throws where `at` is no such range, or the account has no free page
-         * (the pages before the one it stopped at charged).
+         * once. A page the account lacks is asked of the spaces of frames as a place's
+         * run is (`Pages.withRoom`). Throws where `at` is no such range, or the account
+         * has still no free page (the pages before the one it stopped at charged).
          *
          * @param {number} at @param {number} from @param {number} to
          */
@@ -845,10 +849,11 @@ function handleOf(memory, directory, identities, identity, pages){
             for (let page = first + Math.floor(from / PAGE_BYTES);
                 page < first + Math.ceil(to / PAGE_BYTES); page++)
             {
-                if (!pages.charged(page) && pages.charge(page) === null)
+                if (!pages.charged(page))
                 {
-                    throw new RangeError(`memory: no room to reach byte ${(page - first)
-                        * PAGE_BYTES} of the range at ${at}: ${pages.free()} pages free`);
+                    pages.withRoom(1, ()=>pages.charge(page), ()=>`memory: no room to reach`
+                        + ` byte ${(page - first) * PAGE_BYTES} of the range at ${at}:`
+                        + ` ${pages.free()} pages free`);
                 }
             }
         },

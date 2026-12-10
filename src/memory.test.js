@@ -261,7 +261,8 @@ test('a place reaching and its reach refused out of their rules: no reserve, no 
     {
         taken.push(page.page);
     }
-    assert.throws(()=>run.reach(small, 0, 1), /no room to reach byte 0 of the range at/);
+    assert.throws(()=>run.reach(small, 0, 1),
+        /no room to reach byte 0 of the range at .*; no space of frames holds a page to give/);
     assert.equal(run.figures().places.runBytes, MIB, 'the plain run alone');
     run.pages.give(taken.pop() ?? 0);
     run.reach(small, 0, 1);

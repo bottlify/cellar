@@ -891,8 +891,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     let answering = false;
     /**
      * The account's demand answered from this space, where any is and its frames
-     * hold more than its share: its own coldest frames evicted through its clock -
-     * the normal path - and what it began taken off the demand. One load where
+     * hold more than its share, or a taker that is no space waits: its own coldest
+     * frames evicted through its clock - the normal path - and what it began taken
+     * off the demand. One load where
      * none is: every slow path of every space reads it first. Never another
      * space's words; a space whose threads all sleep gives nothing.
      */
@@ -901,7 +902,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         {
             return;
         }
-        const over = pages.heldBy(space) - pages.share();
+        // A taker that is no space (a place, a reach) is given for past any share: the
+        // run's own pages come before a frame's.
+        const held = pages.heldBy(space);
+        const over = Math.max(held - pages.share(), Math.min(held, pages.takersDemand()));
         if (over <= 0)
         {
             return;

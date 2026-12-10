@@ -1009,3 +1009,36 @@ test('the gone of one opening leaves the pages another took and places meanwhile
     }
     assert.equal(pagesB.figures().unplaced, 0, 'A\'s given back, B\'s placed: none unplaced');
 });
+
+test('a taker that is no space asks the demand once, its own part of it off after; the'
+    + ' takers\' part never more than the demand, so one gone with its want in it is met', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const refused = ()=>'no page';
+    assert.equal(pages.withRoom(1, ()=>pages.take(), refused)?.page, 1, 'a page free: taken');
+    while (pages.take() !== null)
+    {
+        // Every page taken.
+    }
+    assert.throws(()=>pages.withRoom(1, ()=>pages.take(), refused),
+        /^RangeError: no page; no space of frames holds a page to give$/);
+    assert.equal(pages.demand(), 0, 'nothing asked where no space could give');
+    // A space holding pages, wanting 5 of others itself: the taker's wait runs out.
+    const space = pages.joinSpace();
+    pages.hold(space, 4);
+    pages.want(5);
+    const started = performance.now();
+    assert.throws(()=>pages.withRoom(2, ()=>pages.take(), refused),
+        /^RangeError: no page; 2 pages asked of the spaces of frames, none given in 1000 ms$/);
+    assert.ok(performance.now() - started >= 990, 'waited its second');
+    assert.deepEqual([pages.demand(), pages.takersDemand()], [5, 0], 'the space\'s want stays');
+    // A taker's part left behind, as its thread ended in the wait leaves it: the demand
+    // and the takers' word (the account's sixth) moved as `withRoom` moves them.
+    pages.want(3);
+    Atomics.add(new Int32Array(memory.buffer, 0, 8), 5, 3);
+    assert.equal(pages.takersDemand(), 3);
+    assert.equal(pages.met(7), 7);
+    assert.deepEqual([pages.demand(), pages.takersDemand()], [1, 1]);
+    assert.equal(pages.met(4), 1);
+    assert.deepEqual([pages.demand(), pages.takersDemand()], [0, 0]);
+});
