@@ -1042,3 +1042,42 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     assert.equal(pages.met(4), 1);
     assert.deepEqual([pages.demand(), pages.takersDemand()], [0, 0]);
 });
+
+test('a run not found among enough pages free asks the spaces its whole length; one short of'
+    + ' pages free asks what it lacks', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    while (pages.take() !== null)
+    {
+        // Every page taken.
+    }
+    const space = pages.joinSpace();
+    pages.hold(space, 4);
+    // Pages 1, 3 and 5 free: three pages, no run of two.
+    for (const page of [1, 3, 5])
+    {
+        pages.give(page);
+    }
+    /**
+     * The demand each take of a run of `length` saw, the first before the ask; the
+     * refusal saying `said` pages asked.
+     *
+     * @param {number} length @param {number} said
+     */
+    const asked = (length, said)=>{
+        /** @type {number[]} */
+        const seen = [];
+        assert.throws(()=>pages.withRoom(length, ()=>{
+            seen.push(pages.demand());
+            return pages.takeRun(length);
+        }, ()=>'no run'), new RegExp(`^RangeError: no run; ${said} pages asked`));
+        return seen;
+    };
+    const fragmented = asked(3, 3);
+    assert.equal(fragmented[0], 0, 'nothing asked before the first take');
+    assert.ok(fragmented.length > 1 && fragmented.slice(1).every(demand=>demand === 3),
+        'the whole run asked: 3');
+    const short = asked(5, 2);
+    assert.ok(short.slice(1).every(demand=>demand === 2), 'what it lacks asked: 5 - 3');
+    assert.equal(pages.demand(), 0);
+});

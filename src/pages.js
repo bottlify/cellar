@@ -922,6 +922,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             try
             {
                 // The bell read before each take: pages given between are seen by it.
+                // Taken once more past the deadline: a page given back with no ring (a
+                // give of another range) is free all the same.
+                let late = false;
                 for (;;)
                 {
                     const seen = Atomics.load(head, H_ROOM);
@@ -930,10 +933,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     {
                         return again;
                     }
-                    if (waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, deadline) === 'timed-out')
+                    if (late)
                     {
                         break;
                     }
+                    late = waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, deadline) === 'timed-out';
                 }
             }
             finally

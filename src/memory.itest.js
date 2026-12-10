@@ -281,6 +281,8 @@ test('a worker\'s place and reach, the RAM full of a space\'s frames, are given 
     const one = started();
     const { link } = await run.attach(one.worker);
     const serving = link.serve();
+    // Past a quarter of the small ranges' segment: a run, given back during a wait.
+    const kept = run.place(5 * 65536);
     const { keeper, space } = await fullOfFrames(run);
     try
     {
@@ -299,6 +301,13 @@ test('a worker\'s place and reach, the RAM full of a space\'s frames, are given 
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
         await assert.rejects(link.call('worker', 'hold', [5 * 65536]),
             /no room for 327680 bytes.*; 5 pages asked of the spaces of frames, none given in/);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        // A range given back during the wait rings no bell: taken once more at the
+        // deadline, the place is given it, not refused.
+        const holding = link.call('worker', 'hold', [5 * 65536]);
+        await new Promise(resolve=>setTimeout(resolve, 200));
+        run.give(kept);
+        assert.equal(await holding, kept, 'the pages given back, taken at the deadline');
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
     }
     finally
