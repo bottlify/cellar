@@ -189,8 +189,10 @@ whoever owns the account says which pages it keeps: through `placed` as it recor
 through `recorded(page)` when `gone` asks - a page the dead thread took that the owner records
 (the frames pass the pages their own words record) is kept, the rest go back. A taker that does
 neither loses its pages to a `gone` of its id. A page placed that is to be given back is taken
-again first (`retake(page)`: placed to the giver's id), so a giver that ends before it gives it
-leaves it its own, which its `gone` gives back. `gone` makes the hints and the counts again from
+again first (`retake(page, mark)`: placed to the giver's id), so a giver that ends before it gives it
+leaves it its own, which its `gone` gives back; `retake(page)` with no mark takes back a page placed
+with none, for an owner whose own record says the page is its (a space's state page, by its page
+word). `gone` makes the hints and the counts again from
 the words. `figures()` says, from counters, who holds the lock, how many locks were broken and
 pages given back, and how many pages are taken and not placed now. That last count is made again
 by `gone` while other threads may be taking pages: it can be off by the takes made meanwhile,

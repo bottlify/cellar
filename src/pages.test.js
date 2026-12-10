@@ -1081,3 +1081,24 @@ test('a run not found among enough pages free asks the spaces its whole length; 
     assert.ok(short.slice(1).every(demand=>demand === 2), 'what it lacks asked: 5 - 3');
     assert.equal(pages.demand(), 0);
 });
+
+test('a page placed with no mark is taken back by retake with none: one marked, taken or free is'
+    + ' not, nothing changed', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const plain = /** @type {{ page: number }} */ (pages.take()).page;
+    const marked = /** @type {{ page: number }} */ (pages.take()).page;
+    const taken = /** @type {{ page: number }} */ (pages.take()).page;
+    pages.placed(plain);
+    pages.placed(marked, 1, -5);
+    assert.equal(pages.retake(marked), false, 'placed with a mark: another owner\'s');
+    assert.equal(pages.retake(taken), false, 'taken, not placed');
+    assert.equal(pages.retake(7), false, 'free');
+    assert.equal(pages.markOf(marked), -5);
+    assert.equal(pages.retake(plain), true);
+    assert.equal(pages.takerOf(plain), pages.id, 'this opening\'s again: its gone gives it back');
+    for (const page of [plain, marked, taken])
+    {
+        pages.give(page);
+    }
+});

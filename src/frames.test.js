@@ -971,10 +971,13 @@ async()=>{
         + Math.ceil(32 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: hostPages,
     quiet: openQuiet({ memory: s.memory, at: layoutOf(32, ram).quietAt, slots: SLOTS,
         identity: host }), pageFile: keeperFile(s.keeper), prefix: 'p0/' });
-    ending.close({ end: true });
+    assert.equal(ending.close({ end: true }), true);
+    // The pages under a's head and table are the host's: placed still, given back by it.
     for (let page = a.meta; page < a.meta + s.metaPages; page++)
     {
-        assert.equal(hostPages.taken(page), false, `page ${page} of a's state given back last`);
+        assert.ok(hostPages.taken(page) && hostPages.takerOf(page) === 0,
+            `page ${page} under a's state the host's still`);
+        hostPages.give(page);
     }
     assert.equal(s.keeper.under('p0/').bodies, 0, 'a\'s copies in the page file dropped');
     for (let frame = 0; frame < 5; frame++)
@@ -1292,16 +1295,19 @@ test('where the thread may not block, a space\'s end whose gives wait for quiet 
         [0, idle.pages.count]);
 });
 
-for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give'])
+for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give', 'pages.give#2',
+    'pages.met', 'pages.endSpace', 'pages.retake', 'pages.give#3'])
 {
     test(`a space's end on a thread that may not block, stopped at ${at}: said gone, the space`
-        + ' whole, and ended by a close of another opening', async()=>{
+        + ' whole, and ended by a close of another opening, every step done once', async()=>{
         const s = await spaceOf(8, 6);
         assert.equal(s.space.map(0, 3 * F), 'ok');
         s.write(F + 5, 9);
         assert.equal(s.space.evictNow(F, F), 1, 'one frame on the disk: its copy dropped');
         s.space.settle();
-        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { stop: { at } });
+        const [call, nth] = at.split('#');
+        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+            { stop: { at: call, nth: Number(nth ?? 1) } });
         assert.throws(()=>asOnAPage(()=>dying.space.close({ end: true })), STOPPED);
         s.identities.gone(dying.identity.id);
         assert.equal(s.space.close({ end: true }), true, 'ended by the live opening');

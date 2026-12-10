@@ -255,7 +255,7 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  * frames' state `[at, at + bytes)` over the table, the pages' account or
  * quiet's words. The state and the table may lie in pages the account handed
  * out - each process of a run keeps its own there - checked once the state can
- * be read (`underFrames`). A host's mistake here would otherwise corrupt
+ * be read (the pages under them). A host's mistake here would otherwise corrupt
  * another part's bytes in silence; checked once, at open.
  *
  * @param {WebAssembly.Memory} memory @param {ArrayBufferView} table
@@ -404,9 +404,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * placed (the account's PLACED word, not a frame's page), recorded by no
      * frame of this space - so the clock, a room made, a repair and a discard,
      * which walk only the pages a frame records, never touch one - or refused,
-     * the page named. Given back only at the space's end (`close({ end })`).
+     * the page named. Never given back here: the host's, once the space ended.
      */
-    const underFrames = /** @type {number[]} */ ([]);
     for (const [name, from, length] of /** @type {[string, number, number][]} */ ([
         ['the frames\' state', at, framesBytes(count, ram)],
         ['the frame table', table.buffer === memory.buffer || table.buffer === words.buffer
@@ -426,10 +425,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 throw new RangeError(`frames: page ${page} under ${name} is a frame's of this`
                     + ' space');
-            }
-            if (!underFrames.includes(page))
-            {
-                underFrames.push(page);
             }
         }
     }
@@ -1029,33 +1024,36 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
 
     /**
      * The space's end, its frames let go of and their gives done: its want and its
-     * count off the account, then the pages under the state and the table, after
-     * which nothing here is read again; this opening closed. Once: the opening that
-     * takes the word from 1 does it.
+     * count off the account, the state pages back, then the end said done; this
+     * opening closed. Each step is done again by whoever runs it next - the want
+     * taken by an exchange, the account's word set free, each state page taken again
+     * before its record is cleared - so an opening stopped inside leaves the end to
+     * the next settle or close. The pages under the head and the table are the
+     * host's, which took and placed them: it gives them back once the space ended, as
+     * nothing here could record a give of the pages its own record lies in.
      */
     const endNow = ()=>{
-        if (Atomics.compareExchange(words, H_ENDING, 1, 2) !== 1)
-        {
-            return;
-        }
         pages.met(Atomics.exchange(words, H_WANT, 0));
         pages.endSpace(space);
-        unrepair();
-        closed = true;
-        // The state pages, every frame's words, and those under the head and the table.
-        for (let chunk = 0; chunk < chunks; chunk++)
+        // The state pages found by their page words, each taken again, its word cleared,
+        // then given: one stopped before its word is cleared is placed again by the
+        // repair (the frames record it) and given by the next end; after, it is the
+        // account's to give back, as a page its taker never placed.
+        for (let page = pages.first; page < pages.first + ram; page++)
         {
-            const page = Atomics.exchange(words, DIR + chunk, 0);
-            if (page !== 0)
+            if (Atomics.load(words, pw(page, P_OWNER)) < 0 && pages.retake(page))
             {
                 Atomics.store(words, pw(page, P_OWNER), 0);
                 pages.give(page);
             }
         }
-        for (const page of underFrames)
+        for (let chunk = 0; chunk < chunks; chunk++)
         {
-            pages.give(page);
+            Atomics.store(words, DIR + chunk, 0);
         }
+        Atomics.compareExchange(words, H_ENDING, 1, 2);
+        unrepair();
+        closed = true;
     };
 
     /**

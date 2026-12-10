@@ -161,10 +161,12 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     longer given back if this opening is said gone; throws for one this opening did not
  *     take. `mark` (-2 or less) names whose placed pages they are, where an owner gives
  *     them back by it (`retake`): a memory's run its slot's; the rest -1, placed
- * @property {(page: number, mark: number) => boolean} retake  page `page`, placed with
+ * @property {(page: number, mark?: number) => boolean} retake  page `page`, placed with
  *     `mark`, taken again by this opening, as its giving back begins: a thread that ends
  *     before it gives it leaves it its own, which its `gone` gives back; false, nothing
- *     changed, for one not placed with that mark - another owner's
+ *     changed, for one not placed with that mark - another owner's. With no mark, a page
+ *     placed with none, for an owner whose own record says the page is its (a space's
+ *     state page, by its page word)
  * @property {(id: number, recorded?: (page: number) => boolean) => number} gone  another
  *     opening's thread ended: the grow lock it held broken, and the pages it took and had
  *     not placed given back (how many) - but those `recorded` says the account's owner
@@ -842,10 +844,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         retake(page, mark){
             check();
-            markWord(mark);
+            // No mark given: a page placed with none (an owner's own record says whose);
+            // -1 named as a mark is no mark's size, refused.
+            const was = mark === undefined ? PLACED : markWord(mark);
             const index = whole('pages', 'a page', page) - first;
             if (!(index >= 0 && index < total)
-                || Atomics.compareExchange(takers, index, mark, id) !== mark)
+                || Atomics.compareExchange(takers, index, was, id) !== was)
             {
                 return false;
             }

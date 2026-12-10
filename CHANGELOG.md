@@ -20,6 +20,7 @@ Fixed from 1.4.3:
 
 - A blocking wait on a thread that may not block throws `CannotWait`, not a `TypeError`; a lender's close with a lend being read throws it there instead of closing.
 - A frames opening's `close` answers whether it closed: `close({ end: true })` answers `false` where the end is under way; the frames' head has a word more (`framesBytes`).
+- A space's end no longer gives back the pages under its head and its table: they are the host's, which placed them, to give back once the space ended (a run's `give` of the range, or its `close`). An end stopped part way is finished by the next settle or close, every step once.
 - A worker's link to the thread that attached it is `here.parent`, not `here.link`: `here.link` is the method that opens a side of a link, as on every thread's object.
 
 ## 1.4.3 - 2026-12-09
