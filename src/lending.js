@@ -16,7 +16,9 @@
  * there; one it is reading waits the read out, serving what this thread
  * serves while it waits (`whileWaiting`); one it has read is done. So neither
  * side waits on the other for longer than a read, and never on a lend not yet
- * sent: a lend's room in the stash is taken at the lend.
+ * sent: a lend's room in the stash is taken at the lend. A lend with no room
+ * (`stash: false`, a batch larger than the stash) is waited for from its lend on,
+ * and the lender's `beforeWait` sends what it has not sent before such a wait.
  *
  * Everything lies in one range of the one memory (an arena's, or a keeper's
  * reservation; `lendingBytes` says how long): a head of counts, the lends'
@@ -135,8 +137,9 @@ const LENDING_LAYOUT = 0x4c454e46;
 /**
  * A slot's words: its state word, the range (its address in two words, low and
  * high: a frame space reaches 64 GiB; its length in one, a lend no longer than
- * the stash), its room in the stash plus one (0 for none) and the room's bytes,
- * whether pinned. A free slot keeps its room for the next lend of a length it
+ * the stash but one with no room), its room in the stash plus one (0 for none: a
+ * lend out with none was lent with none) and the room's bytes, whether pinned. A
+ * free slot keeps its room for the next lend of a length it
  * holds, so a lend makes no change to the stash's lists; the rooms of free slots
  * go back to the lists where a lend finds no room.
  */
@@ -472,7 +475,7 @@ function openSides(lending, source, identity, side){
                     if (state !== FREE && state !== DONE)
                     {
                         outstanding++;
-                        held += words[s + ROOM_BYTES];
+                        held += words[s + ROOM] > 0 ? words[s + ROOM_BYTES] : 0;
                     }
                 }
             }
@@ -507,10 +510,14 @@ function openSides(lending, source, identity, side){
  * The lending side: one thread.
  *
  * @param {LendingMemory} lending @param {LendSource} source
- * @param {{ identity: import('./identity.js').Identity, waitLimitMs?: number }} options
- *     `identity`: this thread's, whose fence every call checks
+ * @param {{ identity: import('./identity.js').Identity, waitLimitMs?: number,
+ *     beforeWait?: () => void }} options  `identity`: this thread's, whose fence every call
+ *     checks; `beforeWait`: called before a claim waits for a lend with no room still lent,
+ *     so the caller sends what it has not sent yet - that lend among it
  */
-export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
+export function openLender(lending, source, { identity, waitLimitMs = 10_000,
+    beforeWait = ()=>{} })
+{
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, pieceOf, bytesNow, check, enter, leave } = sides;
@@ -868,7 +875,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
         {
             return;
         }
-        if (state === LENT)
+        // A lend out with no room is one lent with none (`stash: false`).
+        if (state === LENT && words[s + ROOM] > 0)
         {
             // The bytes first, the state after: a borrower that finds it
             // stashed finds them whole.
@@ -890,25 +898,26 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
             }
             state = was & STATE_BITS;
         }
-        if (state === READING)
+        // A lend with no room is waited for from its lend on, as one being read is:
+        // its unsent batch sent first, so a lend not sent is never waited on.
+        if (state === READING || state === LENT)
         {
             write();
+            if (state === LENT)
+            {
+                beforeWait();
+            }
             Atomics.add(words, WAITED, 1);
             const deadline = deadlineOf(waitLimitMs);
-            while (state === READING)
+            while (state === READING || state === LENT)
             {
-                const read = lendNumber | READING;
-                const waited = waitFor(words, s + STATE, read, SLEEPS, deadline);
-                if (waited === 'timed-out')
-                {
-                    state = Atomics.load(words, s + STATE) & STATE_BITS;
-                    if (state === READING)
-                    {
-                        Atomics.add(words, TIMED_OUT, 1);
-                        throw new LendTimedOut(from, lent, waitLimitMs);
-                    }
-                }
+                const waited = waitFor(words, s + STATE, lendNumber | state, SLEEPS, deadline);
                 state = Atomics.load(words, s + STATE) & STATE_BITS;
+                if (waited === 'timed-out' && (state === READING || state === LENT))
+                {
+                    Atomics.add(words, TIMED_OUT, 1);
+                    throw new LendTimedOut(from, lent, waitLimitMs);
+                }
             }
         }
         if (state === DONE && words[s + PINNED] !== 0)
@@ -926,10 +935,19 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
          * frames would not pin: then the caller copies. A lend left unread holds
          * its own slot and room only. Makes nothing.
          *
-         * @param {number} address @param {number} length
+         * `stash: false`: no room, the length not bounded by the stash - a claim of it
+         * still lent waits for its read, after `beforeWait`, as one being read is
+         * waited for: for a batch of lends larger than the stash.
+         *
+         * @param {number} address @param {number} length @param {{ stash?: boolean }} [options]
          */
-        lend(address, length){
-            whole('lending', 'a length', length, 1, stash);
+        lend(address, length, options){
+            const roomed = options?.stash ?? true;
+            if (typeof roomed !== 'boolean')
+            {
+                throw new TypeError(`lending: a lend's stash of ${String(roomed)}: a boolean`);
+            }
+            whole('lending', 'a length', length, 1, roomed ? stash : 0x7fffffff);
             endWithin(address, length);
             enter();
             try
@@ -959,7 +977,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
                 let fresh = slot < 0;
                 slot = fresh ? freeSlot() : slot;
                 const grains = grainsOf(length);
-                let room = slot < 0 ? -1 : roomIn(slot, grains);
+                let room = slot < 0 ? -1 : roomed ? roomIn(slot, grains) : 0;
                 if (room < 0)
                 {
                 // Short of a slot or a room: every lend done given back, and every
@@ -968,13 +986,19 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000 }){
                     giveRooms();
                     slot = freeSlot();
                     fresh = true;
-                    room = slot < 0 ? -1 : roomIn(slot, grains);
+                    room = slot < 0 ? -1 : roomed ? roomIn(slot, grains) : 0;
                     if (room < 0)
                     {
                         return refuse();
                     }
                 }
                 const s = slotOf(slot);
+                // A lend with no room holds none - what tells it so: one its slot kept
+                // goes back to the lists.
+                if (!roomed)
+                {
+                    giveRoom(s);
+                }
                 if (space !== null && space.pin(address, length) !== 'ok')
                 {
                     return refuse();

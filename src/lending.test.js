@@ -42,10 +42,15 @@ export const lendingOf = (slots, stash, data = 1 << 16)=>{
     // A side these tests stop stops for good: a repair waits 5 ms for it, not
     // the second a live thread is given.
     const table = openIdentities({ ...ids, boundMs: 5 });
-    /** A lender as a thread of its own. @param {LendSource} [source] @param {number} [waitLimitMs] */
-    const lenderOf = (source = {}, waitLimitMs = 10_000)=>{
+    /**
+     * A lender as a thread of its own.
+     *
+     * @param {LendSource} [source] @param {number} [waitLimitMs] @param {() => void} [beforeWait]
+     */
+    const lenderOf = (source = {}, waitLimitMs = 10_000, beforeWait = undefined)=>{
         const identity = table.join();
-        return named(openLender(lending, source, { identity, waitLimitMs }), identity.id);
+        return named(openLender(lending, source, { identity, waitLimitMs, beforeWait }),
+            identity.id);
     };
     /** A borrower as a thread of its own. @param {LendSource} [source] */
     const borrowerOf = (source = {})=>{
@@ -977,4 +982,113 @@ test('a lend\'s answer stays its own: a lend read and done is not the one lent n
         assert.equal(borrower.begin(out), IN_PLACE, 'the one out is read');
         borrower.done(out);
     }
+});
+
+test('a lend with no room: no stash taken, longer than the stash; a claim of it still lent sends'
+    + ' the batch first (beforeWait), then waits for the borrower\'s done on its thread', async()=>{
+    const { lending, from, bytes, lenderOf, ids, table } = lendingOf(8, 4096, 1 << 16);
+    fill(bytes(), from, 10_000, 5);
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openBorrower, openIdentities })=>{
+            const identity = openIdentities(workerData.ids).join();
+            const borrower = openBorrower(workerData.lending, {}, { identity });
+            parentPort.on('message', lend=>{
+                let sum = 0;
+                borrower.borrow(lend, (bytes, offset, length)=>{
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+                    for (let k = 0; k < length; k++) sum = (sum * 31 + bytes[offset + k]) >>> 0;
+                });
+                parentPort.postMessage({ id: identity.id, sum });
+            });
+            parentPort.postMessage({ ready: true });
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { lending, ids,
+        url: new URL('./index.js', import.meta.url).href } });
+    await new Promise(resolve=>worker.once('message', resolve));
+    const answer = new Promise(resolve=>worker.once('message', resolve));
+    /** @type {number[]} */
+    const unsent = [];
+    let sent = 0;
+    const lender = lenderOf({}, 10_000, ()=>{
+        // The batch the claim's wait would otherwise wait on, sent now.
+        for (const lend of unsent.splice(0))
+        {
+            worker.postMessage(lend);
+            sent++;
+        }
+    });
+    assert.throws(()=>lender.lend(from, 10_000), /a length 10000, not an integer from 1 to 4096/);
+    const lend = lender.lend(from, 10_000, { stash: false });
+    assert.ok(lend >= 0);
+    assert.equal(lender.figures().stashFree, 4096, 'no room taken');
+    unsent.push(lend);
+    const started = performance.now();
+    lender.claim(from + 9_000, 1);
+    assert.equal(sent, 1, 'sent before the wait');
+    assert.ok(performance.now() - started >= 90, 'waited for the read');
+    assert.equal(lender.settled(lend), true);
+    fill(bytes(), from, 10_000, 6);
+    const read = /** @type {{ id: number, sum: number }} */ (await answer);
+    let sum = 0;
+    for (const byte of expected(10_000, 5))
+    {
+        sum = (sum * 31 + byte) >>> 0;
+    }
+    assert.equal(read.sum, sum, 'read as lent');
+    assert.deepEqual([lender.figures().waited, lender.figures().stashed], [1, 0]);
+    await worker.terminate();
+    table.gone(read.id);
+});
+
+test('a lend with no room: a wait past the limit is LendTimedOut, counted; withdraw and a'
+    + ' borrower said gone let the waiting lender go', ()=>{
+    const { from, lenderOf, borrowerOf, table } = lendingOf(8, 4096);
+    let asked = 0;
+    /** @type {() => void} */
+    let hook = ()=>{};
+    const lender = lenderOf({}, 100, ()=>{
+        asked++;
+        hook();
+    });
+    // A slot that kept a room lends with none: the room goes back to the lists.
+    assert.equal(lender.withdraw(lender.lend(from, 64)), true);
+    const lost = lender.lend(from, 64, { stash: false });
+    assert.equal(lender.figures().stashFree, 4096);
+    assert.throws(()=>lender.claim(from, 64), LendTimedOut);
+    assert.deepEqual([asked, lender.figures().timedOut], [1, 1]);
+    // Taken back before the wait: withdrawn in the hook, so nothing is waited for.
+    hook = ()=>assert.equal(lender.withdraw(lost), true);
+    lender.claim(from, 64);
+    assert.deepEqual([asked, lender.figures().dropped, lender.figures().timedOut], [2, 2, 1]);
+    // A borrower reading it said gone in the wait: its lends done, the lender let go.
+    const borrower = borrowerOf();
+    const reading = lender.lend(from, 64, { stash: false });
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    whileWaiting(()=>table.gone(idOf(borrower)));
+    try
+    {
+        lender.claim(from, 64);
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
+    assert.equal(asked, 2, 'being read: sent already, nothing asked');
+    assert.equal(lender.settled(reading), true);
+    // Not begun, its borrower said gone: let go of the same.
+    const next = borrowerOf();
+    const waiting = lender.lend(from, 64, { stash: false });
+    hook = ()=>table.gone(idOf(next));
+    lender.claim(from, 64);
+    assert.equal(lender.settled(waiting), true);
+    assert.equal(lender.figures().outstanding, 0);
+    assert.throws(()=>lender.lend(from, 64, /** @type {any} */ ({ stash: 0 })),
+        /a lend's stash of 0: a boolean/);
+    // The stash full: a lend with a room refused, one with none lent.
+    const full = lender.lend(from, 4096);
+    assert.equal(lender.figures().stashFree, 0);
+    assert.equal(lender.lend(from + 4096, 64), -1);
+    assert.ok(lender.lend(from + 4096, 64, { stash: false }) >= 0, 'lent with no room');
+    assert.equal(lender.withdraw(full), true);
 });

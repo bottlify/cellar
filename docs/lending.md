@@ -10,7 +10,7 @@ One thread lends a range of the one memory to another, which reads it later wher
 | is reading | waits until the read is done, serving what the thread serves meanwhile ([`whileWaiting`](bell.md#serving-while-waiting)); past its limit it throws `LendTimedOut`, counted, and the range must not be written |
 | is done | nothing |
 
-So neither side waits on the other for longer than a read, and never on a lend not yet sent: a lend's room in the stash is taken when it is lent.
+So neither side waits on the other for longer than a read, and never on a lend not yet sent: a lend's room in the stash is taken when it is lent. A lend with no room (`lend(address, length, { stash: false })`, for a batch larger than the stash) is waited for from its lend on, as one being read is; before such a wait the claim calls the lender's `beforeWait`, so the caller sends its unsent batch first - the lend waited on among it.
 
 ## Example
 
@@ -21,8 +21,11 @@ const lending = createLendingMemory({ memory: arena.memory, at: arena.take(bytes
     slots: 4096, stash: 16 << 20 });
 
 // the lender's thread: guest memory at `base`, or a frame space ({ space })
-const lender = openLender(lending, { base }, { identity });   // this thread's: identities.join()
+const lender = openLender(lending, { base }, { identity,      // this thread's: identities.join()
+    beforeWait: ()=>flush() });                 // sends the batch before a claim waits on it
 const lend = lender.lend(address, length);      // -1: refused, counted - copy instead
+// a texture larger than the stash: no room, a claim waits for its read
+const big = lender.lend(address, length, { stash: false });
 if (lend >= 0) send({ lend, address, length });
 // ... later, before anything here lets the program write there again:
 lender.claim(address, length);
@@ -43,8 +46,8 @@ What `lend` answers names the lend: its slot and its number there, the slot's ow
 
 | Call | What it does |
 | --- | --- |
-| `lend(address, length)` | A slot, its stash room taken; a range of a frame space pinned. What names the lend (an integer of 0 or more, below 2^49), or -1 and counted where no slot, no room or no pin. Makes nothing. |
-| `claim(address, length)` | Every lend the range overlaps made safe to write over (the table above). It looks only at the lends that can reach into the range: the lender indexes each lend at the size of its length's class c, in the bucket of 2^(c + 1) addresses it starts in, so one reaching into the range starts in the range's buckets of its class or the one before; a claim looks at those for each class in use, or at the class's lends where they are fewer. Makes nothing. |
+| `lend(address, length, { stash })` | A slot, its stash room taken; a range of a frame space pinned. What names the lend (an integer of 0 or more, below 2^49), or -1 and counted where no slot, no room or no pin. With `stash: false`, no room: the length up to 2^31 - 1 whatever the stash, a room its slot kept given back to the lists, and a claim of it still lent waits for its read as for one being read (after `beforeWait`); refused only where no slot or no pin. Makes nothing. |
+| `claim(address, length)` | Every lend the range overlaps made safe to write over (the table above; a lend with no room still lent is waited for, `beforeWait` called first, `LendTimedOut` past the limit). It looks only at the lends that can reach into the range: the lender indexes each lend at the size of its length's class c, in the bucket of 2^(c + 1) addresses it starts in, so one reaching into the range starts in the range's buckets of its class or the one before; a claim looks at those for each class in use, or at the class's lends where they are fewer. Makes nothing. |
 | `settled(lend)` | The lender's: whether the borrower is finished with the lend (read and done, withdrawn, or given back). One load: no claim, no copy, nothing waited for - what a lender asks before each write it would otherwise claim for. |
 | `begin(lend)` | Where the bytes lie: an offset of the memory in the stash, whole; `IN_PLACE`, where they were lent; -1, counted, where the lend is not there. |
 | `done(lend)` | The lend read; a claim waiting on it woken; its slot and room the lender's to give back, whatever lends before it are still out. |
@@ -53,6 +56,8 @@ What `lend` answers names the lend: its slot and its number there, the slot's ow
 | `gone(id)` | The lender's or the borrower's identity said gone (below); `identities.gone(id)` runs it. |
 | `close()` | The side ends of its own, never refusing (below). |
 | `figures()` | Lends out (`outstanding`), `lent`, `refused`, `stashed`, claims that `waited`, waits past their limit (`timedOut`), begins of lends not there (`lostBegins`), lends `withdrawn` by a close, lends `dropped` by `withdraw`, `stashFree` (the stash less the rooms of lends out). A lend never claimed nor done shows as out. |
+
+A lend with no room is told by its slot's room word, 0 while it is out: `withdraw`, `done`, `settled`, a side said gone and a close treat it as any lend, `figures().stashFree` counts no room for it, and a claim waits where it would stash. `withdraw` called in `beforeWait` takes such a lend back with nothing waited for; a borrower said gone while the claim waits marks it done and lets the claim go.
 
 A slot's state moves LENT -> READING -> DONE on the borrower's side, or LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or LENT or STASHED -> DONE when it is withdrawn; one compareExchange on each side decides which, on a word that holds the state and the lend's number in its slot.
 
