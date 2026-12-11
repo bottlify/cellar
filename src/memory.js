@@ -41,7 +41,8 @@
  */
 
 import { alignUp, viewReaching, zero } from './bytes.js';
-import { Fenced, identitiesBytes, lockOwned, openIdentities } from './identity.js';
+import { Fenced, breakOwned, identitiesBytes, lockOwned, openIdentities, unlockOwned }
+    from './identity.js';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
@@ -403,9 +404,6 @@ function handleOf(memory, directory, identities, identity, pages){
     const lock = ()=>{
         lockOwned(head, H_LOCK, identity, reclaim, 'memory places');
     };
-    const unlock = ()=>{
-        Atomics.store(head, H_LOCK, 0);
-    };
 
     /**
      * Gives back the range at `at`, whoever placed it; false where none is placed there.
@@ -491,7 +489,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -527,7 +525,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -580,8 +578,7 @@ function handleOf(memory, directory, identities, identity, pages){
     const reclaim = id=>{
         // Inside the lock (a place, a give, a keeper's claim): waited out a bounded
         // time, as a gone waits, then broken.
-        identities.left(()=>Atomics.load(head, H_LOCK) === id);
-        Atomics.compareExchange(head, H_LOCK, id, 0);
+        breakOwned(head, H_LOCK, id, identities);
         // A keeper it was opening or had open, and did not close: its pages given
         // back, then its root freed - in that order, so that no keeper opened
         // after takes pages its end would give. Under the lock its claim is made
@@ -597,7 +594,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
         lock();
         try
@@ -635,7 +632,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -655,7 +652,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
         if (!given)
         {
@@ -742,7 +739,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
                 finally
                 {
-                    unlock();
+                    unlockOwned(head, H_LOCK, identity);
                 }
             }
             const length = Math.ceil(bytes / PAGE_BYTES);
@@ -779,7 +776,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
                 finally
                 {
-                    unlock();
+                    unlockOwned(head, H_LOCK, identity);
                 }
             }
             finally

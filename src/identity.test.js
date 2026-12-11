@@ -297,10 +297,11 @@ test('an owned lock: taken free, let go of by its holder only; one held by a thr
     lockOwned(words, 0, d, null, 'a lock');
     assert.equal(words[0], d.id);
     assert.equal(unlockOwned(words, 0, d), true);
-    // breakOwned: the holder fenced, waited out, the word cleared; nothing where it holds none.
+    // breakOwned: the holder waited out, the word cleared; nothing where it holds none. It
+    // fences nothing: its caller fenced the holder.
     lockOwned(words, 0, a, null, 'a lock');
     assert.equal(breakOwned(words, 0, a.id, table), true);
-    assert.equal(table.live(a.id), false, 'fenced first');
+    assert.equal(table.live(a.id), true, 'not fenced by it');
     assert.equal(breakOwned(words, 0, a.id, table), false);
     assert.equal(words[0], 0);
 });

@@ -26,7 +26,7 @@ import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
 import { CannotWait, whileWaiting } from './bell.js';
-import { GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
+import { Fenced, GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
 
@@ -1608,4 +1608,26 @@ test('a maker stopped between taking its space word and recording it leaves that
     assert.equal(free(), host.pages.spaces - 1, 'the open freed it and took one of its own');
     assert.equal(next.space.close({ end: true }), true);
     assert.equal(free(), host.pages.spaces, 'every word free');
+});
+
+test('a thread fenced inside the frames\' lock, broken free of it and the lock taken by another,'
+    + ' lets go of nobody\'s lock as its section unwinds', async()=>{
+    const s = await spaceOf(8, 6);
+    const x = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    const lockAt = layoutOf(8, 6).stateAt / 4 + 1;
+    const words = new Int32Array(s.memory.buffer);
+    // Inside its unmap's section, at the ticket of a page given back once quiet: said gone,
+    // its lock broken and taken by X meanwhile, as another thread's repair and take would.
+    const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at: 'quiet.ticket',
+        run: ()=>{
+            assert.equal(Atomics.load(words, lockAt), o.identity.id, 'inside the lock');
+            s.identities.fence(o.identity.id);
+            Atomics.store(words, lockAt, x.identity.id);
+        } } });
+    assert.equal(o.space.map(2 * F, F), 'ok');
+    assert.throws(()=>o.space.unmap(2 * F, F), Fenced);
+    assert.equal(Atomics.load(words, lockAt), x.identity.id, 'X\'s lock still X\'s');
+    Atomics.store(words, lockAt, 0);
+    s.identities.gone(o.identity.id);
+    whole(s, 'the zombie said gone');
 });

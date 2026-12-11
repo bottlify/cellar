@@ -50,7 +50,7 @@
 import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory } from './memory64.js';
-import { lockOwned } from './identity.js';
+import { breakOwned, lockOwned, unlockOwned } from './identity.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
@@ -498,8 +498,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      */
     const breakLock = opening=>{
         identity.identities.fence(opening);
-        identity.identities.left(()=>Atomics.load(head, H_LOCK) === opening);
-        if (Atomics.compareExchange(head, H_LOCK, opening, 0) === opening)
+        if (breakOwned(head, H_LOCK, opening, identity.identities))
         {
             Atomics.add(head, H_BROKEN, 1);
         }
@@ -512,9 +511,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      */
     const lockAccount = ()=>{
         lockOwned(head, H_LOCK, identity, breakLock, 'pages');
-    };
-    const unlockAccount = ()=>{
-        Atomics.store(head, H_LOCK, 0);
     };
     /**
      * The memory made to hold pages up to index `end` (exclusive), grown under the
@@ -544,7 +540,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         finally
         {
-            unlockAccount();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -1032,7 +1028,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     space = epoch * spaces + place;
                 }
             }
-            unlockAccount();
+            unlockOwned(head, H_LOCK, identity);
             if (space < 0)
             {
                 throw new RangeError(`pages: all ${spaces} spaces of frames the account has`
@@ -1073,7 +1069,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 Atomics.store(head, charge, 0);
                 Atomics.store(head, spaceWord(space), 0);
             }
-            unlockAccount();
+            unlockOwned(head, H_LOCK, identity);
         },
         commit: (space, frames)=>{
             // The space and the count checked before the lock is taken: a throw inside
@@ -1093,7 +1089,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 Atomics.add(head, charge, frames);
             }
-            unlockAccount();
+            unlockOwned(head, H_LOCK, identity);
             return within;
         },
         uncommit: (space, frames)=>{
@@ -1128,7 +1124,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 Atomics.store(head, charge, frames);
             }
-            unlockAccount();
+            unlockOwned(head, H_LOCK, identity);
         },
         get limit(){
             return Atomics.load(head, H_COMMIT_LIMIT);

@@ -284,16 +284,18 @@ export const unlockOwned = (words, index, identity)=>Atomics.compareExchange(wor
     identity.id, 0) === identity.id;
 
 /**
- * The lock of word `index` broken where `holder`, a thread said gone, holds it:
- * the holder fenced, waited for while it still holds it (`GONE_BOUND_MS` at
- * most, as a repair waits for a thread inside a call), then the word cleared
- * where it is still the holder's. Whether it broke it: a repair counts that.
+ * The lock of word `index` broken where `holder`, a thread fenced or said gone,
+ * holds it: waited for while it still holds it (`GONE_BOUND_MS` at most, as a
+ * repair waits for a thread inside a call), then the word cleared where it is
+ * still the holder's. Whether it broke it: a repair counts that. It fences
+ * nothing: a repair's caller fenced the holder (`gone` does, and `lockOwned`
+ * meets only a holder not live), and a thread giving back its own (a close)
+ * holds no lock to break.
  *
  * @param {Int32Array} words @param {number} index @param {number} holder
  * @param {Identities} identities
  */
 export const breakOwned = (words, index, holder, identities)=>{
-    identities.fence(holder);
     identities.left(()=>Atomics.load(words, index) === holder);
     return Atomics.compareExchange(words, index, holder, 0) === holder;
 };

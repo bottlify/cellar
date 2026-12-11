@@ -17,7 +17,7 @@ import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { openKeeper } from './keeper.js';
-import { LockHeld } from './identity.js';
+import { Fenced, LockHeld } from './identity.js';
 import { createReader } from './reader.js';
 import { identity, idsWhere, tableOf } from './identity.fixture.js';
 
@@ -1274,4 +1274,48 @@ test('a space ended is named by no call again: an end again, a commit, a give ba
     assert.equal(pages.commit(next, 1), true, 'the next space charged as one open');
     pages.endSpace(next);
     assert.deepEqual([pages.figures().spaces, pages.figures().committed], [0, 0]);
+});
+
+test('a gone of a live opening fences it first: refused from its next call on, its lock broken'
+    + ' and counted', ()=>{
+    const memory = memoryOf(8);
+    // A thread stopped for good: its repair waits 5 ms for it, not the bound.
+    const table = tableOf(4, 5);
+    const pages = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 6 });
+    const other = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 6 });
+    // Its grow lock held as a thread inside a grow holds it.
+    Atomics.store(new Int32Array(memory.buffer), 0, other.id);
+    assert.equal(pages.gone(other.id), 0);
+    assert.throws(()=>other.take(), Fenced);
+    assert.deepEqual([pages.figures().lockedBy, pages.figures().locksBroken], [0, 1]);
+});
+
+test('a thread fenced inside a grow, broken free of the account\'s lock and the lock taken by'
+    + ' another, lets go of nobody\'s lock', ()=>{
+    const memory = memoryOf(8);
+    const table = tableOf(4, 5);
+    const pages = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 6,
+        room: 2 });
+    const other = openPages({ identity: table.join(), memory, at: 0, first: 1, count: 6,
+        room: 2 });
+    const lock = new Int32Array(memory.buffer, 0, 1);
+    const grow = memory.grow.bind(memory);
+    // A grow of 0 asks the length; the grow of a page is made under the account's lock.
+    memory.grow = (/** @type {number} */ delta)=>{
+        if (delta > 0)
+        {
+            assert.equal(Atomics.load(lock, 0), pages.id, 'inside the account\'s lock');
+            table.fence(pages.id);
+            Atomics.store(lock, 0, other.id);
+        }
+        return grow(delta);
+    };
+    try
+    {
+        pages.take();
+    }
+    catch (e){
+        assert.ok(e instanceof Fenced, String(e));
+    }
+    assert.equal(Atomics.load(lock, 0), other.id, 'the other\'s lock still its own');
 });
