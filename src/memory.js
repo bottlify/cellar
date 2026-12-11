@@ -1232,7 +1232,10 @@ function handleOf(memory, directory, identities, identity, pages){
          * @returns {number}
          */
         close(){
-            if (closed)
+            // Closed, unless it stopped at a worker's end not done (its repair met a lock
+            // held): the next close resumes there, and only once every worker's end is
+            // done gives back this thread's ranges and parts.
+            if (closed && workers.size === 0)
             {
                 return 0;
             }
@@ -1262,6 +1265,14 @@ function handleOf(memory, directory, identities, identity, pages){
             for (const end of [...workers.values()])
             {
                 run(()=>end('the memory was closed'));
+            }
+            // A worker's end not done holds its link's range: nothing given back yet, the
+            // close under way, and the next resumes it.
+            if (workers.size > 0 && !identity.fenced())
+            {
+                throw new AggregateError(failed, `memory: a close stopped at ${workers.size}`
+                    + ` worker's end not done, resumed by the next close: ${failed.map(e=>(
+                        e instanceof Error ? e.message : String(e))).join('; ')}`);
             }
             const all = [...opened];
             opened.clear();

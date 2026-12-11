@@ -840,6 +840,7 @@ test('a close runs every step whatever one throws, and throws what failed after 
     assert.ok(thrown.errors.length === 1 && thrown.errors[0] instanceof LockHeld);
     assert.match(thrown.message, /1 of its steps failed: LockHeld: a link: the lock is held/);
     assert.equal(here.identities.figures().repairs, 0, 'every repair taken off: it parted');
+    assert.equal(here.close(), 0, 'a close again answers 0 and tries no step again');
     assert.equal(run.figures().pages.free, free, 'its run and its keeper\'s pages given back');
     const keeper = await run.openKeeper();
     assert.equal(typeof keeper.figures().reserved, 'number', 'the keeper\'s root cleared');
@@ -1122,4 +1123,37 @@ async()=>{
     oldOther.close();
     await freshServing;
     run.close();
+});
+
+test('a close whose worker\'s end meets a lock held stops before it gives back any range, says'
+    + ' so, and the next close resumes the end and finishes', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const before = holder.figures();
+    const worker = { postMessage: ()=>undefined, terminate: ()=>undefined, on: ()=>undefined,
+        off: ()=>undefined };
+    const attaching = run.attach(worker, { timeoutMs: 5000 }).catch(e=>e);
+    const at = run.place(4096);
+    // The places' lock, word 7 of the head, held by a live thread.
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    assert.throws(()=>run.close(), (/** @type {any} */ e)=>e instanceof AggregateError
+        && /a close stopped at 1 worker's end not done/.test(e.message)
+        && /stopped at its repair/.test(e.message));
+    Atomics.store(lock, 7, 0);
+    const stopped = holder.figures();
+    assert.equal(stopped.places.runs, before.places.runs + 1, 'the link\'s range kept');
+    assert.equal(stopped.places.small.used, before.places.small.used + 4096,
+        'and the thread\'s own range');
+    assert.equal(stopped.identities.live, before.identities.live, 'the thread not parted');
+    assert.throws(()=>run.place(4096), /this thread closed it/, 'closed meanwhile');
+    assert.equal(run.close(), 0, 'resumed and finished');
+    const after = holder.figures();
+    assert.deepEqual([after.places.runs, after.places.small.used, after.identities.live],
+        [before.places.runs, before.places.small.used, before.identities.live - 1],
+        'every range back, the thread parted');
+    assert.match(String(await attaching), /ended before it joined/);
+    assert.equal(run.close(), 0, 'a close done is done');
+    assert.throws(()=>run.give(at), /this thread closed it/);
+    holder.close();
 });
