@@ -1516,3 +1516,29 @@ test('a map whose pages, taken one at a time, meet the grow lock held by a live 
     assert.equal(s.space.map(4 * F, 2 * F), 'ok');
     whole(s, 'after the map');
 });
+
+test('an unmap whose charge given back meets the account\'s lock held by a live thread throws'
+    + ' LockHeld with the frames\' lock let go of', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    const account = new Int32Array(s.memory.buffer, 0, 1);
+    Atomics.store(account, 0, s.identities.join().id);
+    assert.throws(()=>s.space.unmap(0, 2 * F), LockHeld);
+    assert.equal(s.space.figures().lockedBy, 0, 'the frames\' lock free');
+    Atomics.store(account, 0, 0);
+    assert.equal(s.space.map(4 * F, F), 'ok', 'the space goes on');
+});
+
+test('every section of the frames runs under `locked`: no bare lock() or unlock() past it',
+    async()=>{
+        const { readFile } = await import('node:fs/promises');
+        const source = await readFile(new URL('./frames.js', import.meta.url), 'utf8');
+        const body = source.slice(source.indexOf('const locked = (work, a, b, c)=>{'));
+        const definition = body.slice(0, body.indexOf('\n    };') + 7);
+        const rest = source.replace(definition, '');
+        assert.deepEqual([...definition.matchAll(/\b(un)?lock\(\);/g)].length, 2,
+            'locked takes and lets go of the lock');
+        const bare = rest.split('\n').map((line, at)=>[at + 1, line])
+            .filter(([, line])=>/(^|[^.\w])(un)?lock\(\);/.test(/** @type {string} */ (line)));
+        assert.deepEqual(bare, [], 'a section with a bare lock()/unlock()');
+    });
