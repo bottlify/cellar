@@ -36,7 +36,7 @@ Every primitive's memory is made the same way: in a range of one shared memory g
 | --- | --- | --- |
 | `PLACE_WORDS`, `P_ID`, `P_SEGMENT`, `P_OFFSET`, `P_MARK`, `PLACE_GRAIN`, `placeWord`, `wordPlace` | The words a keeper's `reserve` writes its placement into, for one called directly (a keeper served by hand); `P_OFFSET` is the body's place in grains of `PLACE_GRAIN` (512) bytes, so a word reaches past 4 GiB: `wordPlace` reads it, `placeWord` makes it | [Cache](cache.md) |
 | `readSaved`, `INDEX_FILES`, `packFile` | The saved index read without opening a keeper, and the names of its files | [Cache](cache.md) |
-| `encodeValue`, `encodeInto`, `decodeValue` | The values a link carries, as bytes: of their own (with room for a head), written into a range given (a ring's room, -1 where they run past it), read from a range where they lie; with a place (a link's), views of its memory by range and bytes lent through its stash, and with none a view of shared memory refused | [Link](link.md) |
+| `encodeValue`, `encodeInto`, `decodeValue` | The values a link carries - typed arrays of every kind, `DataView`s, `ArrayBuffer`s, errors, `Map`s and `Set`s among them - as bytes: of their own (with room for a head), written into a range given (a ring's room, -1 where they run past it), read from a range where they lie; with a place (a link's), views of its memory by range and bytes lent through its stash, and with none a view of shared memory refused | [Link](link.md) |
 | `textOf` | UTF-8 bytes read as text, `textOf(bytes)`: the text the remote keeper and links carry names in | this page |
 
 ## Figures

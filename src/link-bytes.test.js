@@ -302,3 +302,41 @@ test('a serve asleep with bytes waiting for room in the stash wakes when the oth
     side.close();
     await served;
 });
+
+test('a typed array of any kind past the threshold is lent as its kind, kept by its view; an'
+    + ' answer\'s comes back its own, of its kind; a failure crosses of its built-in kind',
+async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    /** @type {any[]} */
+    const seen = [];
+    /** @type {any} */
+    let other;
+    other = open(b, { t: {
+        m: (/** @type {any} */ v)=>{
+            seen.push(v);
+            other.keep(v);
+            return v;
+        },
+        fail: ()=>{
+            throw Object.assign(/** @type {any} */ (new TypeError('bad')), { code: 3 });
+        },
+    } });
+    const side = open(a, {});
+    const values = Float64Array.from({ length: 1000 }, (_, k)=>k / 8);
+    const back = await callNow(side, other, 'm', [values]);
+    assert.ok(seen[0] instanceof Float64Array && seen[0].buffer === a.memory, 'lent, its kind');
+    assert.deepEqual(back, values);
+    assert.ok(back instanceof Float64Array && !(back.buffer instanceof SharedArrayBuffer));
+    assert.equal(other.figures().kept, 1, 'kept by its own view');
+    assert.equal(other.giveBack(seen[0]), true);
+    const data = new DataView(new ArrayBuffer(4096));
+    data.setFloat32(100, 1.5, true);
+    await callNow(side, other, 'm', [data]);
+    assert.ok(seen[1] instanceof DataView && seen[1].getFloat32(100, true) === 1.5);
+    // An ArrayBuffer comes back one of its own: copied, never a view of the stash.
+    await callNow(side, other, 'm', [new ArrayBuffer(5000)]);
+    assert.ok(seen[2] instanceof ArrayBuffer && seen[2].byteLength === 5000);
+    const failed = await callNow(side, other, 'fail', []).then(()=>null, e=>e);
+    assert.ok(failed instanceof TypeError);
+    assert.deepEqual([failed.message, /** @type {any} */ (failed).code], ['bad', 3]);
+});

@@ -11,9 +11,18 @@
  * something read - and a ring carries bytes. JSON would do for the first two
  * and not for the third, and structured clone is not something a ring can
  * call, so this is the encoding a call across a ring uses: undefined, null,
- * booleans, numbers, strings, byte arrays, and arrays and plain objects of
+ * booleans, numbers, strings, typed arrays of every kind, `DataView`s and
+ * `ArrayBuffer`s, errors, and arrays, plain objects, `Map`s and `Set`s of
  * those. Anything else is refused when written rather than arriving as
  * something it was not.
+ *
+ * A value is written as a tree: no cycle is followed - one is refused as
+ * nested past 64 - and a value met twice is written twice, coming back as two.
+ * A `Map` and a `Set` keep their order. An error keeps its built-in kind
+ * (`TypeError`, ..., `AggregateError` with its errors; a class of a program's
+ * own is the built-in it extends), its message, its cause and its own
+ * enumerable properties - not its stack, which names the other thread's
+ * frames, and is made again where it is read.
  *
  * Integers that fit 32 bits take five bytes and every other number nine;
  * a string is its UTF-8 bytes after their count - or, holding a surrogate
@@ -47,26 +56,57 @@ const UNITS = 10;
 const RANGE = 11;
 /** Bytes lent through the place's stash: their kind, their count and the lend, a float. */
 const LENT = 12;
+/** A `Map`: its count, then each key and value; a `Set`: its count, then each value. */
+const MAP = 13;
+const SET = 14;
+/**
+ * An error: its kind (`ERRORS`), its message, whether a cause follows and the
+ * cause, an `AggregateError`'s errors, then its own enumerable properties as an
+ * object's entries.
+ */
+const ERROR = 15;
+/** The kinds of error, by number: each kept where it is the nearest built-in. */
+const ERRORS = [AggregateError, EvalError, RangeError, ReferenceError, SyntaxError, TypeError,
+    URIError, Error];
+/** An `ArrayBuffer`'s kind among the bytes': no view. */
+const BUFFER_KIND = 12;
 
 /**
  * The kinds of view a range or a lend says, by their number: a subclass (a
  * Node.js `Buffer`) is its base's kind.
  *
- * @type {readonly (new (buffer: ArrayBufferLike, at: number, length: number) =>
- *     ArrayBufferView)[]}
+ * @type {readonly (ViewKind | null)[]}
  */
 const KINDS = [Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
-    Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView];
+    Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView,
+    // An `ArrayBuffer`'s place (`BUFFER_KIND`), then `Float16Array` where the platform has one.
+    ...[null, /** @type {any} */ (globalThis).Float16Array ?? null]];
 /** The number of `view`'s kind. @param {ArrayBufferView} view */
 const kindOf = view=>{
     for (let kind = 0; kind < KINDS.length; kind++)
     {
-        if (view instanceof KINDS[kind])
+        const Kind = KINDS[kind];
+        if (Kind !== null && view instanceof Kind)
         {
             return kind;
         }
     }
     throw new Error(`codec: a ${Object.prototype.toString.call(view)} cannot cross`);
+};
+/**
+ * The constructor of view kind `kind`, checked: a kind this platform has none of
+ * (a `Float16Array` from a newer one) is a codec error.
+ *
+ * @param {number} kind @param {number} length  the bytes, whole items of it
+ */
+const kindNamed = (kind, length)=>{
+    const Kind = kind === BUFFER_KIND ? null : KINDS[kind];
+    if (Kind === null || Kind === undefined || length % unitOf(kind) !== 0)
+    {
+        throw new Error(`codec: bytes of kind ${kind}, ${length} of them, read as no view`
+            + ' this platform has');
+    }
+    return Kind;
 };
 /**
  * Whether shared `view` crosses as its range (`CodecPlace.ranged`); with no
@@ -83,7 +123,7 @@ const ranged = view=>{
     return place.ranged(view);
 };
 /** The bytes an item of kind `kind` takes. @param {number} kind */
-const unitOf = kind=>/** @type {any} */ (KINDS[kind]).BYTES_PER_ELEMENT ?? 1;
+const unitOf = kind=>/** @type {any} */ (KINDS[kind])?.BYTES_PER_ELEMENT ?? 1;
 
 /**
  * Where bytes cross by where they lie (a link's two ends): the shared memory
@@ -92,15 +132,17 @@ const unitOf = kind=>/** @type {any} */ (KINDS[kind]).BYTES_PER_ELEMENT ?? 1;
  * view of shared memory crosses as its range, or (false) as bytes - those the
  * place handed on itself, a view of its stash - and throws for one it cannot
  * name. `lend` lends `bytes` and answers the lend, its float written at `at` of
- * what is written; `take` answers the bytes of a lend, `length` long, as the
- * end hands them on (a view of its stash, or its own copy). `copied` counts the
- * bytes copied into what is written.
+ * what is written; `take` answers the bytes of a lend, `length` long, as a view
+ * of `Kind` (`unit` bytes an item) the end hands on (of its stash, or its own
+ * copy). `copied` counts the bytes copied into what is written.
  *
  * @typedef {{ memory: { buffer: ArrayBufferLike }, lendFrom: number, lendTo: number,
  *     copied: number, ranged: (view: ArrayBufferView) => boolean,
  *     lend: (bytes: Uint8Array, at: number) => number,
- *     take: (lend: number, length: number) => Uint8Array }} CodecPlace
+ *     take: (lend: number, length: number, Kind: ViewKind, unit: number) => ArrayBufferView
+ *     }} CodecPlace
  */
+/** @typedef {new (buffer: ArrayBufferLike, at: number, length: number) => ArrayBufferView} ViewKind */
 /**
  * The place of the encode or decode under way, null for none. Set by each
  * call before it reads or writes, so a nested call (a getter's) sets its own.
@@ -375,24 +417,75 @@ function put(out, value, depth){
         out.f64(value.byteOffset);
         out.f64(value.byteLength);
     }
-    else if (value instanceof Uint8Array)
+    else if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
     {
-        if (place !== null && value.length >= place.lendFrom && value.length <= place.lendTo)
+        // An ArrayBuffer comes back one of its own, which no view of the stash is:
+        // always copied.
+        const kind = ArrayBuffer.isView(value) ? kindOf(value) : BUFFER_KIND;
+        const raw = value instanceof Uint8Array ? value : kind === BUFFER_KIND
+            ? new Uint8Array(/** @type {ArrayBuffer} */ (value))
+            : new Uint8Array(/** @type {ArrayBufferView} */ (value).buffer,
+                /** @type {ArrayBufferView} */ (value).byteOffset, value.byteLength);
+        if (place !== null && kind !== BUFFER_KIND && raw.length >= place.lendFrom
+            && raw.length <= place.lendTo)
         {
             out.u8(LENT);
-            out.u8(0);
-            out.u32(value.length);
-            out.f64(place.lend(value, out.end()));
+            out.u8(kind);
+            out.u32(raw.length);
+            out.f64(place.lend(raw, out.end()));
         }
         else
         {
             if (place !== null)
             {
-                place.copied += value.length;
+                place.copied += raw.length;
             }
             out.u8(BYTES);
-            out.u32(value.length);
-            out.raw(value);
+            out.u8(kind);
+            out.u32(raw.length);
+            out.raw(raw);
+        }
+    }
+    else if (value instanceof Map || value instanceof Set)
+    {
+        out.u8(value instanceof Map ? MAP : SET);
+        out.u32(value.size);
+        for (const entry of value)
+        {
+            if (value instanceof Map)
+            {
+                put(out, entry[0], depth + 1);
+                put(out, entry[1], depth + 1);
+            }
+            else
+            {
+                put(out, entry, depth + 1);
+            }
+        }
+    }
+    else if (value instanceof Error)
+    {
+        const kind = ERRORS.findIndex(Kind=>value instanceof Kind);
+        out.u8(ERROR);
+        out.u8(kind);
+        put(out, value.message, depth + 1);
+        const caused = Object.hasOwn(value, 'cause');
+        out.u8(caused ? 1 : 0);
+        if (caused)
+        {
+            put(out, value.cause, depth + 1);
+        }
+        if (value instanceof AggregateError)
+        {
+            put(out, value.errors, depth + 1);
+        }
+        const record = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (value));
+        const keys = Object.keys(value).filter(key=>key !== 'cause');
+        out.u32(keys.length);
+        for (let i = 0; i < keys.length; i++)
+        {
+            put(out, keys[i], depth + 1);
+            put(out, record[keys[i]], depth + 1);
         }
     }
     else if (Array.isArray(value))
@@ -418,7 +511,8 @@ function put(out, value, depth){
     }
     else
     {
-        throw new Error(`codec: a ${Object.prototype.toString.call(value)} cannot cross`);
+        throw new Error(`codec: a ${Object.prototype.toString.call(value)} cannot cross`
+            + (isShared(value) ? ': a view of it does, where the link names it' : ''));
     }
 }
 
@@ -553,11 +647,57 @@ const take = ()=>{
             return text;
         }
         case BYTES: {
+            left(tag, 1);
+            const kind = bytes[at++];
             const length = lengthOf(tag, 1);
             // Its own copy, the contract: not a view of bytes that are the link's.
             const copy = bytes.slice(at, at + length);
             at += length;
-            return copy;
+            return kind === 0 ? copy : kind === BUFFER_KIND ? copy.buffer
+                : new (kindNamed(kind, length))(copy.buffer, 0, length / unitOf(kind));
+        }
+        case MAP:
+        case SET: {
+            // Each entry a tag byte at least, a map's two.
+            const length = lengthOf(tag, tag === MAP ? 2 : 1);
+            const made = tag === MAP ? new Map() : new Set();
+            for (let i = 0; i < length; i++)
+            {
+                if (made instanceof Map)
+                {
+                    made.set(take(), take());
+                }
+                else
+                {
+                    made.add(take());
+                }
+            }
+            return made;
+        }
+        case ERROR: {
+            left(tag, 1);
+            const kind = bytes[at++];
+            const Kind = ERRORS[kind];
+            const message = take();
+            left(tag, 1);
+            const options = bytes[at++] === 1 ? { cause: take() } : undefined;
+            if (Kind === undefined || typeof message !== 'string')
+            {
+                throw new Error(`codec: an error of kind ${kind}, read as none`);
+            }
+            const error = Kind === AggregateError ? new AggregateError(take(), message, options)
+                : new /** @type {ErrorConstructor} */ (Kind)(message, options);
+            const length = lengthOf(tag, 2);
+            for (let i = 0; i < length; i++)
+            {
+                const key = take();
+                if (typeof key !== 'string')
+                {
+                    throw new Error(`codec: an error's key is a ${typeof key}, not a string`);
+                }
+                setOwn(/** @type {any} */ (error), key, take());
+            }
+            return error;
         }
         case RANGE: {
             left(tag, 17);
@@ -565,13 +705,13 @@ const take = ()=>{
             const offset = view.getFloat64(base + at + 1, true);
             const length = view.getFloat64(base + at + 9, true);
             at += 17;
-            if (place === null || kind >= KINDS.length || length % unitOf(kind) !== 0)
+            if (place === null)
             {
-                throw new Error(`codec: a range of kind ${kind}, ${length} bytes, read`
-                    + ` ${place === null ? 'with no memory to view' : 'as no view'}`);
+                throw new Error(`codec: a range of kind ${kind}, ${length} bytes, read with no`
+                    + ' memory to view');
             }
-            return new KINDS[kind](bufferReaching(place.memory, offset + length), offset,
-                length / unitOf(kind));
+            return new (kindNamed(kind, length))(bufferReaching(place.memory, offset + length),
+                offset, length / unitOf(kind));
         }
         case LENT: {
             left(tag, 13);
@@ -579,12 +719,11 @@ const take = ()=>{
             const length = view.getUint32(base + at + 1, true);
             const lend = view.getFloat64(base + at + 5, true);
             at += 13;
-            if (place === null || kind !== 0)
+            if (place === null)
             {
-                throw new Error(`codec: bytes lent of kind ${kind}, read`
-                    + ` ${place === null ? 'with no stash' : 'as no view'}`);
+                throw new Error(`codec: bytes lent of kind ${kind}, read with no stash`);
             }
-            return place.take(lend, length);
+            return place.take(lend, length, kindNamed(kind, length), unitOf(kind));
         }
         case ARRAY: {
             // Each element a tag byte at least.

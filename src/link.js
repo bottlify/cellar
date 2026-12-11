@@ -256,28 +256,37 @@ export class LinkClosed extends Error {
 }
 
 /**
- * A failure as a value: its message and whatever it says of itself - a code
- * the caller tells failures apart by, what a read was missing - so the side
- * that called throws what the other side threw, not only its text.
+ * A failure as it crosses (`codec.js`'s error): the error itself, its kind,
+ * message, cause and what it says of itself - a code the caller tells failures
+ * apart by, what a read was missing - so the side that called throws what the
+ * other side threw; where some of that cannot cross, an `Error` of its message
+ * and the rest. A throw of no error is an `Error` of its text.
  *
  * @param {unknown} e
  */
 const failureOf = e=>{
     if (!(e instanceof Error))
     {
-        return { message: String(e) };
+        return new Error(String(e));
     }
-    /** @type {Record<string, unknown>} */
-    const told = { message: e.message };
+    try
+    {
+        encodeValue(e);
+        return e;
+    }
+    catch {
+        // What cannot cross is left behind: the message still does.
+    }
+    const told = new Error(e.message);
     for (const [name, value] of Object.entries(e))
     {
         try
         {
             encodeValue(value);
-            setOwn(told, name, value);
+            setOwn(/** @type {any} */ (told), name, value);
         }
         catch {
-            // What cannot cross is left behind: the message still does.
+            // Left behind, as above.
         }
     }
     return told;
@@ -293,15 +302,6 @@ const callName = (target, method)=>`${target}.${method}`;
  */
 const saidOf = (what, method)=>(method === undefined ? what : callName(what, method));
 
-/** The failure `failureOf` made, an Error again. @param {any} failure */
-const errorOf = ({ message, ...said })=>{
-    const error = new Error(message);
-    for (const [name, value] of Object.entries(said))
-    {
-        setOwn(/** @type {any} */ (error), name, value);
-    }
-    return error;
-};
 
 /**
  * One side of a link's memory: the ring it writes, the ring it reads (its
@@ -606,20 +606,25 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             pendingNow.push(at, bytes.slice());
             return -1;
         },
-        /** @param {number} lend @param {number} length */
-        take: (lend, length)=>{
+        /**
+         * @param {number} lend @param {number} length
+         * @param {import('./codec.js').ViewKind} Kind @param {number} unit
+         */
+        take: (lend, length, Kind, unit)=>{
             const at = borrower.begin(lend);
             if (at < 0)
             {
                 throw new Error(`link: ${length} bytes lent, gone before they were read`);
             }
-            const view = new Uint8Array(bufferReaching(memory, at + length), at, length);
+            const buffer = bufferReaching(memory, at + length);
             if (copying)
             {
-                const copy = view.slice();
+                const copy = new Uint8Array(buffer, at, length).slice();
                 giveBackLend(lend);
-                return copy;
+                return Kind === Uint8Array ? copy : new Kind(copy.buffer, 0, length / unit);
             }
+            // A room starts on a grain: a view of any kind lies aligned in it.
+            const view = new Kind(buffer, at, length / unit);
             (takenLends ??= []).push(lend);
             held.set(lend, READ);
             lendsOf.set(view, lend);
@@ -1525,7 +1530,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             else
             {
-                call.reject(errorOf(value));
+                call.reject(value);
             }
         }
     };
@@ -1712,9 +1717,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 pump();
             }
-            const failure = failures.get(n) ?? { message: 'link: a call in place failed' };
+            const failure = failures.get(n) ?? new Error('link: a call in place failed');
             failures.delete(n);
-            throw errorOf(failure);
+            throw failure;
         }
         const length = words[one.at + ANSWER_BYTES];
         if (one.answered.length !== length)
