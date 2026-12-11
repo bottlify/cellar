@@ -8,7 +8,7 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
-import { INDEX_FILES, readSaved } from './keeper.js';
+import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
 import { createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { bodyOf, cacheOf, openTestKeeper, placeOf } from './cache.fixture.js';
@@ -1525,6 +1525,36 @@ test('a pack let go of is reclaimed once its file is gone: until then, and where
     }
 });
 
+test('a pack let go of keeps its bytes counted on the disk until its file is gone: a slow removal'
+    + ' holds them meanwhile, a removal that fails for the run', async()=>{
+    for (const fails of [false, true])
+    {
+        const disk = crashDisk();
+        const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
+        reader.put('a', bodyOf(12 * KIB, 1));
+        step(150);
+        await settle();
+        reader.put('b', bodyOf(12 * KIB, 2));
+        step(150);
+        await settle();
+        reader.put('a', bodyOf(12 * KIB, 3));
+        if (fails)
+        {
+            disk.failing.remove.add('pack-0');
+        }
+        /** What the pack files on the disk hold. */
+        const files = ()=>[...disk.current()].filter(([name])=>name.startsWith('pack-'))
+            .reduce((sum, [, bytes])=>sum + bytes.length, 0);
+        keeper.save();
+        assert.equal(keeper.figures().going, 1, 'its removal not done yet');
+        assert.equal(keeper.figures().diskBytes, files(), 'its bytes counted while its file is');
+        await settle();
+        assert.equal(keeper.figures().diskBytes, files(), fails ? 'kept: the file is there'
+            : 'given back with the file');
+        assert.equal(disk.current().has('pack-0'), fails);
+    }
+});
+
 test('a pack whose only copy cannot be read is set aside: compaction tries it once, not at every'
     + ' sweep, and a raise still tries its body', async()=>{
     const disk = crashDisk();
@@ -2827,4 +2857,39 @@ test('a body dropped while it is read, on its way to the disk, is no more of it 
         assert.ok(keeper.figures().deadDiskBytes <= dead + WAY.length,
             `its way given up once: ${keeper.figures().deadDiskBytes - dead} bytes dead`);
     });
+});
+
+test('a keeper whose open fails gives back every range it took of the host\'s memory: a disk'
+    + ' that does not open, a memory with no room for the index', async()=>{
+    for (const fails of ['disk', 'room'])
+    {
+        const host = createArena({ most: 64 * MIB });
+        let out = 0;
+        let takes = 0;
+        const memory = { ...host, memory: host.memory,
+            take: (/** @type {number} */ bytes, /** @type {number | undefined} */ align)=>{
+                // The fifth take of each open, the readers' entries: no room.
+                if (fails === 'room' && ++takes % 5 === 0)
+                {
+                    return -1;
+                }
+                const at = host.take(bytes, align);
+                out += at >= 0 ? 1 : 0;
+                return at;
+            },
+            give: (/** @type {number} */ at, /** @type {number} */ bytes)=>{
+                out--;
+                host.give(at, bytes);
+            } };
+        const disk = { ...memoryDisk(), open: async()=>{
+            throw new Error('the disk does not open');
+        } };
+        for (let attempt = 0; attempt < 3; attempt++)
+        {
+            await assert.rejects(openKeeper({ budget: MIB, memory, readers: { places: 4,
+                slots: 4 }, ...fails === 'disk' ? { disk } : {} }),
+            fails === 'disk' ? /the disk does not open/ : /no room for the index/);
+            assert.equal(out, 0, `${fails}, attempt ${attempt}: every range given back`);
+        }
+    }
 });

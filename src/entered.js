@@ -24,7 +24,9 @@
  * An entry is the record it names, the state of the entry, and the low bits of
  * its thread's generation: a thread that joins the place again never writes an
  * entry an earlier thread's could be taken for, so a zombie's late leave finds
- * its entry gone and is refused, never counted twice.
+ * its entry gone and is refused, never counted twice. Every reader of the
+ * identity claims entries of the place in their word's one step, and each keeps
+ * one ready (held, record bits 0) to write its next hold into.
  *
  *     generation (9 bits) | state (2 bits) | record + 1 (21 bits)
  *
@@ -146,8 +148,10 @@ export function openEntries(index, { at, places, slots }){
                 }
                 continue;
             }
-            // Its own leave, late, is refused by this exchange; this one by its.
-            if (Atomics.compareExchange(words, base + slot, entry, 0) === entry)
+            // Its own leave, late, is refused by this exchange; this one by its. An
+            // entry kept ready, of no record, is only freed.
+            if (Atomics.compareExchange(words, base + slot, entry, 0) === entry
+                && (entry & RECORD_MASK) !== 0)
             {
                 const record = (entry & RECORD_MASK) - 1;
                 if (Atomics.sub(index.cover(record), index.at(record) + R_STATE, 1)
@@ -161,8 +165,10 @@ export function openEntries(index, { at, places, slots }){
     };
 
     /**
-     * One reader's entries: `identity`'s place. An entry its place's earlier
-     * thread left undecided stays out of use.
+     * One reader's entries: `identity`'s place, which every reader of the identity
+     * shares - an entry is claimed in its word's one step, so two never take one -
+     * and of them those this opening holds, which its close leaves. An entry its
+     * place's earlier thread left undecided stays out of use.
      *
      * @param {import('./identity.js').Identity} identity
      */
@@ -175,18 +181,108 @@ export function openEntries(index, { at, places, slots }){
         }
         const base = HEAD_WORDS + (place - 1) * slots;
         const generation = generationOf(identity.id);
-        /** The entries free here, a stack. */
+        /** The entries seen free here, a stack: a hint, each claimed by its word. */
         const free = new Int32Array(slots);
         let top = 0;
-        for (let slot = slots - 1; slot >= 0; slot--)
-        {
-            if (Atomics.load(words, base + slot) === 0)
+        /** The entries free now, looked for where the stack ran out: another reader's may be. */
+        const seeFree = ()=>{
+            for (let slot = slots - 1; slot >= 0; slot--)
             {
-                free[top++] = slot;
+                if (Atomics.load(words, base + slot) === 0)
+                {
+                    free[top++] = slot;
+                }
             }
-        }
+        };
+        /** 1 for an entry this opening holds, the one kept ready too: what its close leaves. */
+        const mine = new Uint8Array(slots);
+        /**
+         * An entry free claimed as `entry` in its word's one step, this opening's: its
+         * slot, -1 where every entry of the place is in use.
+         *
+         * @param {number} entry
+         */
+        const claim = entry=>{
+            for (let looked = false; ;)
+            {
+                while (top > 0)
+                {
+                    const slot = free[--top];
+                    if (Atomics.compareExchange(words, base + slot, 0, entry) === 0)
+                    {
+                        mine[slot] = 1;
+                        return slot;
+                    }
+                }
+                if (looked)
+                {
+                    return -1;
+                }
+                looked = true;
+                seeFree();
+            }
+        };
+        /**
+         * An entry this opening keeps ready, held for no record: the next hold is written
+         * into it with a plain store, so a read that counted itself in its record (`adopt`)
+         * writes its entry with no step between that another reader of the identity could
+         * take it in. Claimed after an entry is written, outside its steps.
+         */
+        const SPARE = entryOf(generation, HELD, -1);
+        let ready = -1;
+        const keepReady = ()=>{
+            if (ready < 0 && !identity.fenced())
+            {
+                ready = claim(SPARE);
+            }
+        };
+        /**
+         * `entry` written into an entry of this opening's, the one kept ready where there
+         * is one: its slot. Throws where this thread was said gone, the reader is closed,
+         * or every entry of the place is in use.
+         *
+         * @param {number} entry
+         */
+        const write = entry=>{
+            identity.check();
+            if (closed)
+            {
+                throw new Error('cache: this reader is closed');
+            }
+            let slot = ready;
+            ready = -1;
+            if (slot >= 0)
+            {
+                words[base + slot] = entry;
+            }
+            else if ((slot = claim(entry)) < 0)
+            {
+                throw new RangeError(`cache: this reader holds ${slots} records,`
+                    + ' every entry its place has (openKeeper readers.slots)');
+            }
+            return slot;
+        };
+        /**
+         * Entry `slot` let go of: kept ready where none is, else free.
+         *
+         * @param {number} slot
+         */
+        const unclaim = slot=>{
+            // Plain: a repair that reads it entering or leaving still waits for it.
+            if (ready < 0 && !closed)
+            {
+                words[base + slot] = SPARE;
+                ready = slot;
+                return;
+            }
+            words[base + slot] = 0;
+            mine[slot] = 0;
+            free[top++] = slot;
+        };
         let refused = 0;
         let closed = false;
+        seeFree();
+        keepReady();
         return {
             /**
              * Enters record `record`, its entry written first: the entry, or -1
@@ -196,28 +292,17 @@ export function openEntries(index, { at, places, slots }){
              * @param {number} record
              */
             enter(record){
-                identity.check();
-                if (closed)
-                {
-                    throw new Error('cache: this reader is closed');
-                }
-                if (top === 0)
-                {
-                    throw new RangeError(`cache: this reader holds ${slots} records,`
-                        + ' every entry its place has (openKeeper readers.slots)');
-                }
-                const slot = free[--top];
                 const entering = entryOf(generation, ENTERING, record);
-                // Plain stores: the record's enter, an exchange, orders the
-                // first, and a repair waits for the second while it is half made.
-                words[base + slot] = entering;
+                // Plain stores past the claim: the record's enter, an exchange, orders
+                // the first, and a repair waits for the second while it is half made.
+                const slot = write(entering);
                 if (!index.enter(record))
                 {
-                    words[base + slot] = 0;
-                    free[top++] = slot;
+                    unclaim(slot);
                     return -1;
                 }
                 words[base + slot] = entering ^ ((ENTERING ^ HELD) << STATE_SHIFT);
+                keepReady();
                 return slot;
             },
             /**
@@ -228,18 +313,8 @@ export function openEntries(index, { at, places, slots }){
              * @param {number} record
              */
             adopt(record){
-                identity.check();
-                if (closed)
-                {
-                    throw new Error('cache: this reader is closed');
-                }
-                if (top === 0)
-                {
-                    throw new RangeError(`cache: this reader holds ${slots} records,`
-                        + ' every entry its place has (openKeeper readers.slots)');
-                }
-                const slot = free[--top];
-                words[base + slot] = entryOf(generation, HELD, record);
+                const slot = write(entryOf(generation, HELD, record));
+                keepReady();
                 return slot;
             },
             /**
@@ -259,9 +334,7 @@ export function openEntries(index, { at, places, slots }){
                     return;
                 }
                 const last = Atomics.sub(view, word, 1) === RETIRED_LAST;
-                // Plain: a repair that reads it leaving still waits for it.
-                words[base + slot] = 0;
-                free[top++] = slot;
+                unclaim(slot);
                 if (last)
                 {
                     index.letGoOf(record);
@@ -270,18 +343,26 @@ export function openEntries(index, { at, places, slots }){
             /** Leaves made after a repair took this thread out: a zombie's. */
             refused: ()=>refused,
             /**
-             * Leaves every record this thread is still inside - reads held until
-             * a promise settles, keeps - and enters none again: their own leaves,
-             * later, are refused. A close never refuses.
+             * Leaves every record this opening is still inside - reads held until
+             * a promise settles, keeps; another reader of its thread keeps its own -
+             * and enters none again: their own leaves, later, are refused. A close
+             * never refuses.
              */
             close(){
                 closed = true;
+                if (ready >= 0 && Atomics.compareExchange(words, base + ready, SPARE, 0) === SPARE)
+                {
+                    mine[ready] = 0;
+                }
+                ready = -1;
                 for (let slot = 0; slot < slots; slot++)
                 {
-                    const entry = Atomics.load(words, base + slot);
-                    if (entry !== 0 && entry !== UNDECIDED
-                        && ((entry >>> GENERATION_SHIFT) & GENERATION_MASK) === generation
-                        && (entry >>> STATE_SHIFT & 3) === HELD)
+                    // This opening's, unless a repair took it out (another generation's
+                    // may hold the word since).
+                    const entry = mine[slot] === 1 ? Atomics.load(words, base + slot) : 0;
+                    if (entry !== 0 && entry !== UNDECIDED && (entry >>> STATE_SHIFT & 3) === HELD
+                        && (entry & RECORD_MASK) !== 0
+                        && ((entry >>> GENERATION_SHIFT) & GENERATION_MASK) === generation)
                     {
                         this.leave(slot, (entry & RECORD_MASK) - 1);
                     }

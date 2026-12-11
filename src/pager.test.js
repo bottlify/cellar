@@ -425,3 +425,17 @@ test('a batch goes into what is left of the pack open when the next is not open 
     assert.equal(keeper.evictAll(names.slice(2), pages.slice(2)), 2);
     assert.equal(keeper.figures().deadDiskBytes, 0);
 });
+
+test('a batch with room on the disk for its first page alone puts out the first, the rest'
+    + ' left', async()=>{
+    const { keeper } = await cacheOf({ disk: memoryDisk(), diskBytes: 8 * KIB });
+    await keeper.ready();
+    assert.equal(keeper.evict('before', ramOf(4 * KIB)), true);
+    const ram = ramOf(8 * KIB).fill(5);
+    assert.equal(keeper.evictAll(['first', 'second'], [ram.subarray(0, 4 * KIB),
+        ram.subarray(4 * KIB)]), 1, 'the first out');
+    assert.equal(keeper.figures().diskBytes, 8 * KIB);
+    const back = ramOf(4 * KIB);
+    assert.equal(keeper.restore('first', back), true);
+    assert.deepEqual(back, ram.subarray(0, 4 * KIB));
+});

@@ -18,6 +18,7 @@ import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { bodyOf } from './cache.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 
@@ -1040,3 +1041,21 @@ test('a close that throws keeps on its error the count of repairs it dropped', a
     assert.equal(/** @type {any} */ (thrown).dropped, 0);
     run.close();
 });
+
+test('a keeper whose open fails on the memory gives back every page it took, and the next opens',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+        const free = run.pages.free();
+        const disk = { ...memoryDisk(), open: async()=>{
+            throw new Error('the disk does not open');
+        } };
+        for (let attempt = 0; attempt < 3; attempt++)
+        {
+            await assert.rejects(run.openKeeper({ disk }), /the disk does not open/);
+            assert.equal(run.pages.free(), free, `attempt ${attempt}: every page back`);
+        }
+        const keeper = await run.openKeeper({ disk: memoryDisk() });
+        keeper.close();
+        assert.equal(run.pages.free(), free);
+        run.close();
+    });

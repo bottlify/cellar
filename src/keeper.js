@@ -255,6 +255,43 @@ const IO_PIECE = 1 << 20;
  * @param {KeeperOptions} options
  */
 export async function openKeeper(options){
+    /**
+     * What the open takes of its memory - the account, the root, the tables, the
+     * names, the readers' entries - from its first take: all given back where it
+     * fails, so a host's memory keeps nothing for a keeper that never opened.
+     */
+    const taking = { arena: /** @type {import('./arena.js').Arena | null} */ (null),
+        ranges: /** @type {Map<number, number> | null} */ (new Map()) };
+    try
+    {
+        const keeper = await keeperOf(options, taking);
+        taking.ranges = null;
+        return keeper;
+    }
+    catch (e){
+        const failed = [e];
+        for (const [at, bytes] of taking.ranges ?? [])
+        {
+            try
+            {
+                taking.arena?.give(at, bytes);
+            }
+            catch (_e){
+                failed.push(_e);
+            }
+        }
+        throw failed.length === 1 ? e : new AggregateError(failed, 'cache: the keeper did not'
+            + ` open, and ${failed.length - 1} of the ranges it took were not given back`);
+    }
+}
+
+/**
+ * `openKeeper`'s work, each range it takes recorded in `taking` while it opens.
+ *
+ * @param {KeeperOptions} options
+ * @param {{ arena: import('./arena.js').Arena | null, ranges: Map<number, number> | null }} taking
+ */
+async function keeperOf(options, taking){
     const {
         segmentBytes = 16 * MIB, segmentAlign = RANGE_UNIT, packBytes = 64 * MIB, kind = 'cache',
         controlKind = 'control',
@@ -308,6 +345,7 @@ export async function openKeeper(options){
     /** The memory everything the keeper holds lies in. */
     const arena = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
+    taking.arena = arena;
     const holds = arena.holds ?? 0;
     if (!(holds === 0 || (Number.isInteger(holds) && holds >= UNIT && holds <= 2 ** 30
         && (holds & (holds - 1)) === 0)))
@@ -355,6 +393,7 @@ export async function openKeeper(options){
         {
             throw new RangeError('cache: the memory has no room for the account\'s words');
         }
+        taking.ranges?.set(at, accountBytes());
         controlTaken += heldOf(accountBytes());
         return createAccountMemory({ ...shape, memory: arena.memory, at });
     }
@@ -378,6 +417,7 @@ export async function openKeeper(options){
         {
             return -1;
         }
+        taking.ranges?.set(at, bytes);
         memoryBytes = viewReaching(memoryBytes, arena.memory, at + bytes);
         zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
@@ -387,6 +427,7 @@ export async function openKeeper(options){
     /** @param {number} at @param {number} bytes */
     const giveRange = (at, bytes)=>{
         arena.give(at, bytes);
+        taking.ranges?.delete(at);
         controlTaken -= heldOf(bytes);
     };
     const root = takeRange(ROOT_BYTES);
@@ -2695,8 +2736,10 @@ export async function openKeeper(options){
     /**
      * Lets go of pack `number`, which no record leads to and no index on the
      * disk names an only copy in: removed where the disk can (opened or not),
-     * else cut to nothing and flushed. It stays `going`, listed, until that
-     * is done; a disk that fails is counted, the file left to the next run.
+     * else cut to nothing and flushed. Out of what is written to at once; it
+     * stays `going`, listed, and its bytes counted on the disk until that is
+     * done, as its file still holds them; a disk that fails is counted, the
+     * file left to the next run.
      *
      * @param {number} number
      */
@@ -2707,7 +2750,6 @@ export async function openKeeper(options){
         const bytes = filled.get(number) ?? 0;
         packs.delete(number);
         live.delete(number);
-        unfill(number);
         durable.delete(number);
         setAside.delete(number);
         if (number === pack)
@@ -2719,6 +2761,7 @@ export async function openKeeper(options){
         /** The file is gone, or holds nothing: the next save need not list it. */
         const gone = ()=>{
             going.delete(number);
+            unfill(number);
             packsChanged = true;
             counts.reclaimedBytes += bytes;
         };
@@ -3100,13 +3143,14 @@ export async function openKeeper(options){
         let out = 0;
         while (out < views.length)
         {
-            // As many as one piece holds and the pack they go to: what is left
-            // of the open one where the first page fits there (the next may
-            // not be open yet), else a whole one; a page past either alone.
+            // As many as one piece holds, the pack they go to and the disk's bound:
+            // what is left of the open pack where the first page fits there (the
+            // next may not be open yet), else a whole one; a page past any alone,
+            // which `packFor` refuses where the disk has no room for it.
             const first = out;
             let last = first + 1;
             let bytes = views[first].length;
-            const bound = Math.min(IO_PIECE,
+            const bound = Math.min(IO_PIECE, diskBytes - onDiskBytes,
                 pack >= 0 && packTop + bytes <= packBytes ? packBytes - packTop : packBytes);
             while (last < views.length && bytes + views[last].length <= bound)
             {
@@ -3325,8 +3369,8 @@ export async function openKeeper(options){
         for (const [number, bytes] of filled)
         {
             const share = /** @type {number} */ (live.get(number)) / bytes;
-            if (number !== pack && !setAside.has(number) && bytes > 0 && share > 0
-                && share < COMPACT_LIVE
+            if (number !== pack && packs.has(number) && !setAside.has(number) && bytes > 0
+                && share > 0 && share < COMPACT_LIVE
                 && (emptiest < 0 || share < /** @type {number} */ (live.get(emptiest))
                     / /** @type {number} */ (filled.get(emptiest))))
             {
