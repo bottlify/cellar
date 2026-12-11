@@ -617,7 +617,7 @@ export function openRing(memory){
      * skips (0 where none), the count it begins at in `placedFrom`; -1 where
      * there is no room now. What runs past the end is put at the start, and
      * the tail it skips is spent: a record is always whole, so it is read in
-     * place. A part's place; a record's own `reserve` writes the same out.
+     * place.
      *
      * @param {number} length
      */
@@ -1148,22 +1148,15 @@ export function openRing(memory){
                 throw new RangeError(
                     `ring: a record of ${length} bytes is longer than ${maxRecord}`);
             }
-            // `placeFor`, written out: a call to it from here is not inlined
-            // past `write`'s other calls, and that call cost a record of 64
-            // bytes written and drained 3.5% (a median of 10 runs each, x86).
-            const written = load(WRITTEN);
-            const at = written & mask;
-            const tail = capacity - at;
-            const need = align + aligned(length);
-            const skip = tail < need ? tail : 0;
-            if (skip + need > capacity - ((written - load(READ)) >>> 0))
+            const skip = placeFor(length);
+            if (skip < 0)
             {
                 return -1;
             }
             reserved = length;
-            reservedFrom = written;
+            reservedFrom = placedFrom;
             reservedSkip = skip;
-            return ((at + skip) & mask) + align;
+            return (((placedFrom & mask) + skip) & mask) + align;
         },
 
         /**
