@@ -507,3 +507,22 @@ test('a wait on a word of memory not shared: a blocking one is Cellar\'s CannotW
     assert.equal(await waitForAsync(words, WORD, 0, SLEEPS, deadlineOf(5000)), 'woke');
     assert.equal(Atomics.load(words, SLEEPS), 0);
 });
+
+test('a wait on the event loop ended by its owner answers closed, off the count of sleepers at'
+    + ' once, and touches the doorbell no more', async()=>{
+    const memory = createDoorbell();
+    const bell = openDoorbell(memory);
+    const words = new Int32Array(memory.buffer);
+    const quit = { asleep: false, ended: false };
+    const waiting = bell.waitAsync(bell.seen(), undefined, quit);
+    assert.deepEqual([quit.asleep, words[memory.index + 1]], [true, 1], 'asleep, counted');
+    bell.quit(quit);
+    assert.equal(words[memory.index + 1], 0, 'off the count before the close returns');
+    // Its memory used again at once: what the wait sees after is not its.
+    words.fill(0);
+    words[memory.index + 1] = 5;
+    assert.equal(await waiting, 'closed');
+    assert.equal(words[memory.index + 1], 5, 'nothing written after the end');
+    bell.quit(quit);
+    assert.equal(words[memory.index + 1], 5, 'a second end does nothing');
+});

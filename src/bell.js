@@ -560,10 +560,11 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
  * @param {Int32Array} words @param {number} index @param {number} seen
  * @param {number} sleeps @param {number} [deadline] @param {number} [closed]
  * @param {number} [bell]  as `waitFor`'s
+ * @param {WaitQuit | null} [quit]  what its owner ends it by at once (`Doorbell.quit`)
  * @returns {Promise<WaitEnd>}
  */
 export function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
-    closed = -1, bell = index)
+    closed = -1, bell = index, quit = null)
 {
     // Not an async function: a wait that ends without sleeping - its word
     // moved, its deadline passed, its channel closed - answers a promise made
@@ -576,7 +577,7 @@ export function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
         checkTimes(deadline, 0);
         const first = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
         return typeof first === 'string' ? ENDED[first]
-            : sleptAsync(first, words, index, seen, sleeps, deadline, closed, bell);
+            : sleptAsync(first, words, index, seen, sleeps, deadline, closed, bell, quit);
     }
     catch (e){
         return Promise.reject(e);
@@ -597,19 +598,35 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
  *
  * @param {Promise<unknown>} sleeping @param {Int32Array} words @param {number} index
  * @param {number} seen @param {number} sleeps @param {number} deadline @param {number} closed
- * @param {number} bell
+ * @param {number} bell @param {WaitQuit | null} quit
  * @returns {Promise<WaitEnd>}
  */
-async function sleptAsync(sleeping, words, index, seen, sleeps, deadline, closed, bell){
+async function sleptAsync(sleeping, words, index, seen, sleeps, deadline, closed, bell, quit){
     for (;;)
     {
+        if (quit !== null)
+        {
+            quit.asleep = true;
+        }
         try
         {
             await sleeping;
         }
         finally
         {
-            awake(words, sleeps);
+            // Ended by its owner (`Doorbell.quit`): off the count already.
+            if (quit === null || !quit.ended)
+            {
+                awake(words, sleeps);
+            }
+        }
+        if (quit !== null)
+        {
+            quit.asleep = false;
+            if (quit.ended)
+            {
+                return 'closed';
+            }
         }
         const end = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
         if (typeof end === 'string')
@@ -815,19 +832,43 @@ export function openDoorbell(memory){
         wait: (seen, timeoutMs, spinMs)=>waitFor(words, at, seen, sleeps,
             deadlineOf(timeoutMs), spinMs ?? spin),
         /**
-         * The same on the event loop.
+         * The same on the event loop; with `quit`, one its owner can end at once.
          *
-         * @param {number} seen @param {number} [timeoutMs]
+         * @param {number} seen @param {number} [timeoutMs] @param {WaitQuit} [quit]
          * @returns {Promise<WaitEnd>}
          */
-        waitAsync: (seen, timeoutMs)=>waitForAsync(words, at, seen, sleeps,
-            deadlineOf(timeoutMs)),
+        waitAsync: (seen, timeoutMs, quit)=>waitForAsync(words, at, seen, sleeps,
+            deadlineOf(timeoutMs), -1, at, quit),
+        /**
+         * Ends at once the wait on the event loop made with `quit`, where it sleeps: rung
+         * awake, taken off the count of sleepers and its thread let go of here, so once
+         * this returns it reads and writes nothing of the doorbell's memory again - its
+         * owner may give that memory back. The wait answers `closed`.
+         *
+         * @param {WaitQuit} quit
+         */
+        quit: quit=>{
+            if (quit.asleep && !quit.ended)
+            {
+                ring(words, at, sleeps);
+                quit.ended = true;
+                awake(words, sleeps);
+            }
+        },
         /** Moves the count on and wakes the waits asleep on it. */
         ring: ()=>ring(words, at, sleeps),
     };
 }
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
+
+/**
+ * What a wait on the event loop is ended by at once (`Doorbell.quit`): whether it
+ * sleeps now, and whether it was ended. Made once by its owner, `ended` false again
+ * before each wait.
+ *
+ * @typedef {{ asleep: boolean, ended: boolean }} WaitQuit
+ */
 
 /**
  * The servers of this thread a blocking wait of the same thread would wait

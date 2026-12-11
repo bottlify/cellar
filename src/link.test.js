@@ -1882,3 +1882,110 @@ test('a side served on a page\'s own thread does not look for the next call: it 
             await answers;
         }));
     });
+
+test('a call made while a name is sent - from the hook after the send - names its own method:'
+    + ' each call runs its own', async()=>{
+    const { a, b } = createLinkMemory();
+    /** @type {string[]} */
+    const ran = [];
+    const server = open(a, { t: {
+        first: ()=>{
+            ran.push('first');
+            return 1;
+        },
+        second: ()=>{
+            ran.push('second');
+            return 2;
+        } } });
+    /** @type {Promise<any> | null} */
+    let nested = null;
+    let calling = false;
+    /** @type {import('./link.js').Link} */
+    let client;
+    client = open(b, {}, { afterSend: ()=>{
+        if (!calling)
+        {
+            calling = true;
+            nested = client.call('t', 'second', []);
+        }
+    } });
+    const first = client.call('t', 'first', []);
+    server.pump();
+    client.pump();
+    assert.deepEqual([await first, await nested], [1, 2]);
+    assert.deepEqual(ran.sort(), ['first', 'second']);
+});
+
+test('calls of a side taken over, before and after its reset, taken in one pump: each runs the'
+    + ' method its name stood for when it came', async()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0,
+        count: 4 });
+    const { a, b } = createLinkMemory();
+    /** @type {string[]} */
+    const ran = [];
+    const server = open(a, { t: {
+        old: ()=>{
+            ran.push('old');
+        },
+        new: ()=>{
+            ran.push('new');
+        } } });
+    const before = identities.join();
+    const first = openLink(b, {}, { identity: before });
+    first.call('t', 'old', []).catch(()=>{});
+    identities.gone(before.id);
+    const second = open(b, {}, { identity: identities.join() });
+    const answered = second.call('t', 'new', []);
+    server.pump();
+    assert.deepEqual(ran, ['old', 'new']);
+    second.pump();
+    await answered;
+});
+
+test('an answer an async handler cannot send fails the side - its serve, or its next pump -'
+    + ' and is never an unhandled rejection', async()=>{
+    /** @type {unknown[]} */
+    const unhandled = [];
+    const note = (/** @type {unknown} */ e)=>unhandled.push(e);
+    process.on('unhandledRejection', note);
+    try
+    {
+        // A failure whose every look throws another: neither it nor what replaces it crosses.
+        /** @returns {Error} */
+        const poison = ()=>Object.defineProperty(new Error('poison'), 'said', { enumerable: true,
+            get: ()=>{
+                throw poison();
+            } });
+        const handlers = { t: { m: async()=>{
+            throw poison();
+        } } };
+        {
+            const { a, b } = createLinkMemory();
+            const server = open(a, handlers);
+            const client = open(b, {});
+            const serving = server.serve().then(()=>'ended', e=>e);
+            const call = client.call('t', 'm', []).then(()=>'answered', e=>e);
+            const ended = await Promise.race([serving,
+                new Promise(resolve=>setTimeout(()=>resolve('still serving'), 2000))]);
+            assert.ok(ended instanceof Error && ended.message === 'poison', String(ended));
+            client.pump();
+            assert.ok(await call instanceof LinkClosed, 'the link ended for both sides');
+        }
+        {
+            const { a, b } = createLinkMemory();
+            const server = open(a, handlers);
+            const client = open(b, {});
+            client.call('t', 'm', []).catch(()=>{});
+            server.pump();
+            await new Promise(resolve=>setTimeout(resolve, 10));
+            assert.throws(()=>server.pump(), /^Error: poison$/, 'thrown by the next pump');
+            assert.doesNotThrow(()=>server.pump(), 'once');
+        }
+        await new Promise(resolve=>setTimeout(resolve, 10));
+        assert.deepEqual(unhandled, []);
+    }
+    finally
+    {
+        process.off('unhandledRejection', note);
+    }
+});

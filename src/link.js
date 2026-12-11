@@ -778,7 +778,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return known;
         }
-        const number = namesSent;
+        // Its number taken before the send: a call the send runs meanwhile (a hook
+        // after it, a handler a wait for room serves) names its own with the next.
+        const number = namesSent++;
         const epoch = nameEpoch;
         sendRecord(NAME, number, 0, [target, method]);
         // A reset taken while the name went (a send that waited for room pumps)
@@ -788,7 +790,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return number;
         }
-        namesSent++;
         if (methods === undefined)
         {
             methods = new Map();
@@ -828,6 +829,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} id @param {boolean} ok @param {any} value
      */
     const answer = (id, ok, value)=>{
+        // A handler that settles after its side let go of the link's memory answers
+        // nobody, and touches nothing of it: its owner may have given it back.
+        if (state.let)
+        {
+            return;
+        }
         try
         {
             try
@@ -852,15 +859,35 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
-    /** @param {number} id @param {number} name @param {any[]} args */
-    const dispatch = (id, name, args)=>{
+    /**
+     * Failures an answer met after its handler settled, off any pump: thrown by the
+     * side's next pump, as one met by an answer made in it is - a serve fails with
+     * it and ends the link - never left to the event loop as a rejection.
+     *
+     * @type {unknown[]}
+     */
+    const lateFailures = [];
+    /** @param {unknown} e */
+    const failedLate = e=>{
+        lateFailures.push(e);
+        if (!state.let)
+        {
+            bell.ring();
+        }
+    };
+
+    /**
+     * @param {number} id @param {[string, string] | number} named  the target and
+     *     method its name stood for when the call came, or the number of a name never sent
+     * @param {any[]} args
+     */
+    const dispatch = (id, named, args)=>{
         let result;
         try
         {
-            const named = names[name];
-            if (named === undefined)
+            if (typeof named === 'number')
             {
-                throw new Error(`link: a call names ${name}, a name never sent`);
+                throw new Error(`link: a call names ${named}, a name never sent`);
             }
             const target = named[0];
             const method = named[1];
@@ -878,7 +905,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (typeof result?.then === 'function')
         {
             result.then((/** @type {any} */ value)=>answer(id, true, value),
-                (/** @type {any} */ e)=>answer(id, false, e));
+                (/** @type {any} */ e)=>answer(id, false, e)).catch(failedLate);
             return;
         }
         answer(id, true, result);
@@ -905,7 +932,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const taken = [];
     let takenAt = 0;
     let takenEnd = 0;
-    /** @param {number} kind @param {number} first @param {number} second @param {any} value */
+    /** @param {number} kind @param {number} first @param {any} second @param {any} value */
     const keep = (kind, first, second, value)=>{
         taken[takenEnd] = kind;
         taken[takenEnd + 1] = first;
@@ -947,7 +974,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             nameEpoch++;
             return;
         }
-        keep(kind, first, second, value);
+        // A call keeps the name its number stands for now: a reset and names taken
+        // after it, before it is handled, are another opening's.
+        keep(kind, first, kind === CALL ? names[second] ?? second : second, value);
     };
     /**
      * A record where it lies in the ring, no view made of it (`drainAt`).
@@ -1260,6 +1289,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * How many there were.
      */
     const pumpIn = ()=>{
+        if (lateFailures.length > 0)
+        {
+            throw lateFailures.length === 1 ? lateFailures.pop() : new AggregateError(
+                lateFailures.splice(0), 'link: answers that could not be sent');
+        }
         flushUnlessClosed();
         // Closed looked at before the drain: a close seen first has every record
         // written before it in the drain after it. Looked at after, a last record
@@ -1331,7 +1365,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * Whether `serve` goes on, whether its loop runs, and whether the link is
      * closed: an object, so the loop reads what `close` wrote.
      */
-    const state = { serving: false, looping: false, closed: false, ended: false };
+    /**
+     * `let`: whether the side let go of the link's memory - its end released, nothing
+     * of it read or written from then on, as at its end or a close.
+     */
+    const state = { serving: false, looping: false, closed: false, ended: false, let: false };
     const closed = ()=>state.closed || inbound.closed();
     /**
      * The link stops for this side, the one way it does - closed here, seen
@@ -1345,10 +1383,18 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         withdraw();
         // A side taken over by another opening ends here alone: the link is the
         // new opening's, and a zombie's end or failure closes nothing of it.
-        if (guard.holds())
+        if (!state.let && guard.holds())
         {
             outbound.close();
             inbound.close();
+        }
+    };
+    /** The link's memory let go of, once: the end released, read and written no more. */
+    const letGo = ()=>{
+        if (!state.let)
+        {
+            state.let = true;
+            guard.release();
         }
     };
     /** The side's end, once: after `stop`, and after a serve's last read. */
@@ -1420,7 +1466,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * keeps a closed side keeps none of it.
      */
     const ended = ()=>{
-        guard.release();
+        letGo();
         for (const [id, call] of [...waiting])
         {
             waiting.delete(id);
@@ -1724,11 +1770,24 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // One wait on one word: what the other side sends, room it frees
             // for records still to send, and a record a call left unsent here
             // all ring this side's bell, so no wait is left behind for another.
-            await bell.waitAsync(seen);
+            // A close ends it at once (`quit`).
+            serveWait.ended = false;
+            await bell.waitAsync(seen, undefined, serveWait);
         }
-        // What the other side wrote before it was closed is still its word - for
-        // an opening that may still read it: a thread that closed its side and then
-        // parted, or was said gone, has no call left to answer.
+        // Closed here: the close read the last word and let go of the memory.
+        if (!state.let)
+        {
+            lastRead();
+        }
+    };
+    /** The serve's wait on its bell, which a close ends at once (`Doorbell.quit`). */
+    const serveWait = { asleep: false, ended: false };
+    /**
+     * What the other side wrote before it was closed is still its word - for an
+     * opening that may still read it: a thread that closed its side and then parted,
+     * or was said gone, has no call left to answer.
+     */
+    const lastRead = ()=>{
         try
         {
             guard.check();
@@ -2172,18 +2231,34 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 
         /**
          * Stops `serve`, and fails every call still waiting for an answer -
-         * once `serve` has read what the other side wrote last, where it runs.
+         * once what the other side wrote last is read, where a serve runs.
          * A call made after this fails at once, and so does one the other side
-         * makes or waits on: the link is closed for both.
+         * makes or waits on: the link is closed for both. Once it returns,
+         * nothing of this side reads or writes the link's memory - the serve's
+         * wait ended, an answer settled later dropped - so its owner may give
+         * the range back.
          */
         close(){
             // A side waiting for room to write to this one, or for its answer,
-            // ends now rather than at its own time; a serve running reads the
-            // other side's last word and ends the side as it leaves.
+            // ends now rather than at its own time; a serve running has its wait
+            // ended and the other side's last word read here, not on a later turn,
+            // and ends the side as it leaves.
             stop();
             if (!state.looping)
             {
                 endOnce();
+            }
+            else if (!state.let)
+            {
+                bell.quit(serveWait);
+                try
+                {
+                    lastRead();
+                }
+                finally
+                {
+                    letGo();
+                }
             }
         },
     };

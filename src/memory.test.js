@@ -19,7 +19,7 @@ import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { bodyOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
-import { createLinkMemory } from './link.js';
+import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 
 const MIB = 1 << 20;
@@ -1059,3 +1059,42 @@ test('a keeper whose open fails on the memory gives back every page it took, and
         assert.equal(run.pages.free(), free);
         run.close();
     });
+
+test('a link closed while its serve sleeps lets go of its range at the close: the range placed'
+    + ' again for a link of the same thread is that link\'s alone, and the old serve ends',
+async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const at = run.place(linkBytes());
+    const ends = createLinkMemory({ memory: run.memory, at });
+    /** @type {(value: string) => void} */
+    let settleOld = ()=>{};
+    const old = run.link(ends.a, { t: { m: ()=>'old', slow: ()=>new Promise(resolve=>{
+        settleOld = resolve;
+    }) } });
+    const oldOther = openLink(ends.b);
+    // A handler of the old side still running: its answer comes after the range is another's.
+    oldOther.call('t', 'slow', []).catch(()=>{});
+    const serving = old.serve().then(()=>'ended', e=>e);
+    await new Promise(resolve=>setTimeout(resolve, 5));
+    old.close();
+    run.give(at);
+    const again = run.place(linkBytes());
+    assert.equal(again, at, 'the same range');
+    const ends2 = createLinkMemory({ memory: run.memory, at: again });
+    const fresh = run.link(ends2.a, { t: { m: ()=>'new', slow: ()=>'new' } });
+    const other = openLink(ends2.b);
+    // Calls in the new link's ring before the old serve's next turn, the first of the old
+    // call's number.
+    const asked = [other.call('t', 'slow', [], 2000), other.call('t', 'm', [], 2000)];
+    settleOld('old');
+    assert.equal(await Promise.race([serving, new Promise(resolve=>setTimeout(()=>resolve(
+        'still serving'), 1000))]), 'ended', 'the old serve ended');
+    assert.equal(fresh.closed(), false, 'the new link left open');
+    const freshServing = fresh.serve();
+    assert.deepEqual(await Promise.all(asked), ['new', 'new'], 'answered by its own side');
+    fresh.close();
+    other.close();
+    oldOther.close();
+    await freshServing;
+    run.close();
+});
