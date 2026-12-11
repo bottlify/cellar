@@ -15,7 +15,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 | [Frames](docs/frames.md) | A virtual space whose addresses stay put over one memory: a frame table, frames trimmed to learn use, cold ones in the cache's page file and read back on the access that needs them; contents that may go with no write (`discard`, `offer`), and frames backed by a file, read on first touch (or answered `later` while its bytes are on their way) and the program's own once it makes them writable (`own`). |
 | [Remote keeper](docs/remote.md) | The cache's keeper from another thread: one binary protocol over a channel or a link. |
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
-| [Link](docs/link.md) | Calls both ways with values; a waiting side answers the other's calls meanwhile, and small word calls take turns in place. |
+| [Link](docs/link.md) | Calls both ways with values, or told with no answer; a waiting side answers the other's calls meanwhile, small word calls take turns in place, and bytes cross by where they lie - shared memory by its range, private bytes lent once. |
 | [Ring](docs/ring.md) | A bounded one-writer, one-reader stream of records or of bytes, with backpressure and in-place writing; a byte ring's reader never waits, so it runs in an AudioWorklet. |
 | [Lending](docs/lending.md) | A range lent to another thread and read there in place later; the lender claims it before writing it again, which stashes, waits or does nothing. |
 | [Journal](docs/journal.md) | One writer or many, many readers; older records are overwritten, a writer never waits for readers, and a reader is told what it lost. |
