@@ -100,6 +100,33 @@ const lendingOf = (stash, data)=>{
         borrower: lib.openBorrower(lending, {}, { identity: table.join() }) };
 };
 
+/**
+ * A space of `frames` frames over `ram` pages in one memory, its page file nobody's: the
+ * account, the identities, quiet, the table and the state in its first page, the null
+ * frame in the second.
+ *
+ * @param {number} frames @param {number} ram
+ */
+const spaceOf = (frames, ram)=>{
+    const F = lib.FRAME_BYTES;
+    const account = ram + Math.ceil(frames / 4096);
+    const idsAt = Math.ceil(lib.pagesAccountBytes(account) / 64) * 64;
+    const quietAt = idsAt + Math.ceil(lib.identitiesBytes(4) / 64) * 64;
+    const tableAt = quietAt + Math.ceil(lib.quietBytes(4) / 64) * 64;
+    const stateAt = tableAt + frames * 4;
+    const memory = new WebAssembly.Memory({ initial: 2, maximum: 2 + account, shared: true });
+    const identity = lib.openIdentities({ memory, at: idsAt, count: 4 }).join();
+    const pages = lib.openPages({ memory, at: 0, first: 2, count: account, identity });
+    const quiet = lib.openQuiet({ memory, at: quietAt, slots: 4, identity });
+    const table = new Uint32Array(memory.buffer, tableAt, frames);
+    for (let frame = 0; frame < frames; frame++)
+    {
+        lib.mapFrame(table, F, frame, -1);
+    }
+    return lib.openFrames({ memory, table, at: stateAt, nullFrame: F, pages, quiet,
+        pageFile: null });
+};
+
 /** @type {Record<string, () => Promise<number> | number>} */
 const workloads = {
     // A body put under names never written, into a cache with room.
@@ -232,6 +259,42 @@ const workloads = {
             account.take(4096, 'guest');
             account.give(4096, 'guest');
         });
+    },
+    // A host's write made its program's own where there is nothing to do, as nearly every
+    // write is: a frame no source backs, beside an image of 32 frames still clean (2 MiB).
+    // `own` where the tree has it - no lock taken where nothing is to change; where it has
+    // not (the reference), what a host did instead: a walk of each sourced range's set of
+    // clean frames for those the write reaches.
+    'frames own nothing to do': ()=>{
+        const F = lib.FRAME_BYTES;
+        const space = spaceOf(64, 64);
+        space.source(0, 32 * F, { fill: ()=>true, writable: ()=>false });
+        space.map(32 * F, 32 * F);
+        const sourced = new Map([[0, { end: 32, clean: new Set(Array.from({ length: 32 },
+            (_, k)=>k)) }]]);
+        const owns = typeof space.own === 'function';
+        let owned = 0;
+        const ns = timed(1_000_000, i=>{
+            const from = (32 + ((i * 7) & 31)) * F + (i & 4095);
+            if (owns)
+            {
+                owned += space.own(from, 16);
+                return;
+            }
+            const first = Math.floor(from / F);
+            const end = Math.ceil((from + 16) / F);
+            for (const range of sourced.values())
+            {
+                for (const frame of range.clean)
+                {
+                    if (frame >= first && frame < end)
+                    {
+                        owned++;
+                    }
+                }
+            }
+        });
+        return owned === 0 ? ns : NaN;
     },
     // A blocking ask of a server in a worker, answered from its slot.
     'channel ask round trip': async()=>{

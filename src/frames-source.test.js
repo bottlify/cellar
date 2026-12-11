@@ -15,8 +15,9 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_OUT } from './frame-table.js';
-import { closeTable, fileByte, fileSource, memoryFor, openSpace, keeperFile,
-    spaceOf } from './frames.fixture.js';
+import { closeTable, fileByte, fileSource, layoutOf, memoryFor, openSpace, keeperFile,
+    spaceOf, whole } from './frames.fixture.js';
+import { Fenced, LockHeld } from './identity.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 const F = FRAME_BYTES;
@@ -230,6 +231,117 @@ test('a clean frame its program makes its own keeps its writes: written out, rea
     // Frames no source's, or of none mapped: left as they are.
     assert.equal(s.space.map(8 * F, F), 'ok');
     assert.equal(s.space.own(8 * F, 4 * F), 0);
+});
+
+/**
+ * The frames' lock word of a space of `frames` frames over `ram` pages, laid out by the
+ * fixture: the head's second word.
+ *
+ * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
+ */
+const lockOf = (memory, frames, ram)=>({ words: new Int32Array(memory.buffer),
+    index: layoutOf(frames, ram).stateAt / 4 + 1 });
+
+test('own with nothing to do takes no lock: a range owned already, of no source, or unmapped'
+    + ' answers 0 while another thread holds the frames\' lock; one with a frame to make its own'
+    + ' takes it', async()=>{
+    const s = await spaceOf(16, 4);
+    const { source } = fileSource();
+    assert.equal(s.space.source(2 * F, 2 * F, source), 'ok');
+    assert.equal(s.space.map(8 * F, F), 'ok');
+    assert.equal(s.space.own(2 * F, F), 1);
+    // A live thread inside the lock, for longer than a call waits (the bound).
+    const x = openSpace(s.memory, 16, 4, keeperFile(s.keeper));
+    const { words, index } = lockOf(s.memory, 16, 4);
+    Atomics.store(words, index, x.identity.id);
+    const started = performance.now();
+    assert.equal(s.space.own(2 * F, F), 0, 'its own already');
+    assert.equal(s.space.own(8 * F, F), 0, 'no source\'s');
+    assert.equal(s.space.own(10 * F, 6 * F), 0, 'not mapped');
+    assert.equal(s.space.own(2 * F + 5, 3), 0, 'a few bytes of a frame owned');
+    assert.ok(performance.now() - started < 500, 'none waited for the lock');
+    assert.throws(()=>s.space.own(2 * F, 2 * F), LockHeld, 'frame 3 is to be made its own');
+    Atomics.store(words, index, 0);
+    assert.equal(s.space.own(2 * F, 2 * F), 1);
+    assert.equal(s.space.figures().owned, 2);
+});
+
+test('sourceOf: the source an address\'s frame is backed by, with its range, from the frames\''
+    + ' own records; null where none backs it', async()=>{
+    const s = await spaceOf(16, 4);
+    const one = fileSource().source;
+    const two = fileSource().source;
+    assert.equal(s.space.sourceOf(2 * F), null, 'not mapped');
+    assert.equal(s.space.source(2 * F, 3 * F, one), 'ok');
+    assert.equal(s.space.source(8 * F, F, two), 'ok');
+    assert.equal(s.space.map(10 * F, F), 'ok');
+    assert.deepEqual(s.space.sourceOf(3 * F + 7), { source: one, from: 2 * F, length: 3 * F });
+    assert.deepEqual(s.space.sourceOf(5 * F - 1), { source: one, from: 2 * F, length: 3 * F });
+    assert.equal(s.space.sourceOf(5 * F), null, 'past it');
+    assert.equal(s.space.sourceOf(8 * F)?.source, two);
+    assert.equal(s.space.sourceOf(10 * F), null, 'mapped, no source\'s');
+    // Owned, a frame is still its source's: filled from it until it is unmapped.
+    assert.equal(s.space.own(3 * F, F), 1);
+    assert.equal(s.space.sourceOf(3 * F)?.source, one);
+    // Another opening unmaps the range and maps it plain: its records say no source.
+    const x = openSpace(s.memory, 16, 4, keeperFile(s.keeper));
+    assert.equal(x.space.sourceOf(3 * F), null, 'an opening given no source knows none');
+    assert.equal(x.space.unmap(2 * F, 3 * F), true);
+    s.space.settle();
+    assert.equal(x.space.map(2 * F, 3 * F), 'ok');
+    assert.equal(s.space.sourceOf(3 * F), null, 'the frame is no source\'s now');
+    assert.throws(()=>s.space.sourceOf(16 * F), RangeError);
+    assert.throws(()=>s.space.sourceOf(-1), RangeError);
+});
+
+test('own racing another thread: a frame owned, unmapped or the caller said gone between the'
+    + ' look and the lock is looked at again under it', async()=>{
+    for (const meanwhile of ['owned', 'unmapped', 'gone'])
+    {
+        const s = await spaceOf(16, 4);
+        const { source } = fileSource();
+        assert.equal(s.space.source(2 * F, 2 * F, source), 'ok');
+        /** @type {() => void} */
+        let race = ()=>{};
+        // The race made exact: the lock met held by a thread said gone, its repair runs
+        // inside the take - after the look - and calls the account's gone, where the
+        // other thread acts.
+        const o = openSpace(s.memory, 16, 4, keeperFile(s.keeper),
+            { before: { at: 'pages.gone', run: ()=>race() } });
+        assert.equal(o.space.source(2 * F, 2 * F, source), 'ok');
+        const y = openSpace(s.memory, 16, 4, keeperFile(s.keeper));
+        const { words, index } = lockOf(s.memory, 16, 4);
+        Atomics.store(words, index, y.identity.id);
+        s.identities.fence(y.identity.id);
+        race = ()=>{
+            race = ()=>{};
+            if (meanwhile === 'owned')
+            {
+                assert.equal(s.space.own(2 * F, F), 1);
+            }
+            else if (meanwhile === 'unmapped')
+            {
+                assert.equal(s.space.unmap(2 * F, F), true);
+            }
+            else
+            {
+                s.identities.fence(o.identity.id);
+            }
+        };
+        if (meanwhile === 'gone')
+        {
+            assert.throws(()=>o.space.own(2 * F, F), Fenced);
+            s.identities.gone(o.identity.id);
+            assert.equal(s.space.own(2 * F, F), 1, 'left as it was: still clean');
+        }
+        else
+        {
+            assert.equal(o.space.own(2 * F, F), 0, `${meanwhile}: nothing left to make its own`);
+            assert.equal(s.space.figures().owned, meanwhile === 'owned' ? 1 : 0);
+        }
+        s.space.settle();
+        whole(s, meanwhile);
+    }
 });
 
 test('a frame made its own while it is filled, or before a fill that failed, is filled as its'
