@@ -97,8 +97,9 @@ the frames write out to.
 A frame is charged against `limit` when it becomes backed - mapped or given a source, all the
 frames of the call at once, before any has a page - and the charge is released when it is unmapped
 or its space ends; a fault never charges, as the frame it brings a page to was charged when it was
-backed. The account keeps the charge and the limit in its head (`H_COMMITTED`, `H_COMMIT_LIMIT`, in
-frames) and each space's own charge beside its word. A
+backed. The account keeps each space's charge beside its word and the limit (`H_COMMIT_LIMIT`, in
+frames) in its head; its own charge is the spaces' summed, and a charge given back is one step on its
+space's word, with no lock ([Commit](frames.md#commit)). A
 frame on the disk still counts: that is what the limit is for. `discard` and `offer` keep the
 charge, as `MEM_RESET` keeps commit: the frame stays backed, only its contents may go. A map or a
 source that would pass the limit answers `failed`, counted as `overCommit`, and maps nothing.

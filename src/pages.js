@@ -88,11 +88,12 @@ const H_ROOM_SLEEPS = 8;
 /**
  * The commit charge, as a system with a page file keeps it: the frames backed in
  * every space - mapped or given a source, resident or on the disk - each one page
- * of the hot memory or of the page file; and the limit it may not pass (the hot
- * memory and the page file's room), 0 for none. A space's own charge lies after
- * the spaces' words, the one record of it, which its repair makes again.
+ * of the hot memory or of the page file. Its words: one a space, after the spaces'
+ * words, the one record of that space's charge, which its repair makes again; the
+ * account's charge is their sum, never a word of its own (word 9 unused), so a
+ * charge given back is one step on its space's word. Then the limit it may not
+ * pass (the hot memory and the page file's room), 0 for none.
  */
-const H_COMMITTED = 9;
 const H_COMMIT_LIMIT = 10;
 /**
  * The pages of address room after the account's pages (`room`): ranges reserved
@@ -208,9 +209,10 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     `space` charged, where the charge stays within the limit; false, nothing charged,
  *     where it would pass it or the space has ended
  * @property {(space: number, frames: number) => void} uncommit  `frames` frames' charge
- *     given back
+ *     given back: one step on the space's word, never a wait nor a lock; nothing where
+ *     the space ended. The room bell rung after
  * @property {(space: number, frames: number) => void} commitNow  space `space`'s charge,
- *     said again (its repair, from its words), the account's moved with it
+ *     said again (its repair, from its words)
  * @property {number} limit  the most frames every space may back at once, the hot pages
  *     and the page file's room, in pages; 0 for none
  * @property {(limit: number) => void} setLimit  the commit limit set, in pages (its maker's,
@@ -312,6 +314,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return;
             }
         }
+    };
+    /** The account's charge: every space's, summed, one load a space. */
+    const committed = ()=>{
+        let sum = 0;
+        for (let space = 0; space < spaces; space++)
+        {
+            sum += Atomics.load(head, H_SPACE_AT + spaces + space);
+        }
+        return sum;
     };
     /** A count of frames charged, checked an int32 of 0 or more. @param {number} frames */
     const framesWhole = frames=>whole('pages', 'a count of frames', frames, 0, 2 ** 31 - 1);
@@ -1021,9 +1032,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const charge = chargeOf(space);
             // Under the lock, the charge off before the word is freed: a commit sees
             // the space open with its charge or ended with none, and a space that
-            // joins the word next finds no charge of the last.
+            // joins the word next finds no charge of the last. A give back meanwhile
+            // finds its word moved, looks again and finds the space ended.
             lockAccount();
-            Atomics.sub(head, H_COMMITTED, Atomics.exchange(head, charge, 0));
+            Atomics.store(head, charge, 0);
             Atomics.store(head, spaceWord(space), 0);
             unlockAccount();
         },
@@ -1034,40 +1046,50 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             framesWhole(frames);
             lockAccount();
             const most = Atomics.load(head, H_COMMIT_LIMIT);
-            const was = Atomics.load(head, H_COMMITTED);
+            // The commits one at a time, under the lock; a give back meanwhile only
+            // lowers a space's word, so a sum read before it is high, never low: the
+            // limit is never passed.
+            const was = committed();
             // A space ended is charged nothing: refused as past the limit is, under
             // the lock its frames may hold too (no throw inside it).
             const within = (most === 0 || was + frames <= most) && !ended(space);
             if (within)
             {
-                Atomics.store(head, H_COMMITTED, was + frames);
                 Atomics.add(head, charge, frames);
             }
             unlockAccount();
             return within;
         },
         uncommit: (space, frames)=>{
+            check();
             const charge = chargeOf(space);
             framesWhole(frames);
-            lockAccount();
-            Atomics.sub(head, H_COMMITTED, frames);
-            Atomics.sub(head, charge, frames);
-            unlockAccount();
+            // One step on the space's word, no lock: lowering a charge never passes the
+            // limit, so it never waits and never meets a lock held. Its space ended
+            // meanwhile (its word set to 0): nothing to give back.
+            for (let was = Atomics.load(head, charge); !ended(space);
+                was = Atomics.load(head, charge))
+            {
+                if (was < frames)
+                {
+                    throw new RangeError(`pages: space ${space} is charged ${was} frames, not`
+                        + ` ${frames} to give back`);
+                }
+                if (Atomics.compareExchange(head, charge, was, was - frames) === was)
+                {
+                    self.ringRoom();
+                    return;
+                }
+            }
         },
         commitNow: (space, frames)=>{
             const charge = chargeOf(space);
             framesWhole(frames);
+            // The space's charge from its words, under the account's lock as a commit
+            // adds to it; its give backs are its frames', which its repair holds the
+            // frames' lock against. An ended space keeps none.
             lockAccount();
-            // The space's charge from its words, the account's the spaces' summed: one
-            // that ended between its two stores left them apart, which this mends. An
-            // ended space keeps none.
             Atomics.store(head, charge, ended(space) ? 0 : frames);
-            let sum = 0;
-            for (let other = 0; other < spaces; other++)
-            {
-                sum += Atomics.load(head, H_SPACE_AT + spaces + other);
-            }
-            Atomics.store(head, H_COMMITTED, sum);
             unlockAccount();
         },
         get limit(){
@@ -1129,7 +1151,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 locksBroken: Atomics.load(head, H_BROKEN),
                 reclaimed: Atomics.load(head, H_RECLAIMED),
                 unplaced: unplacedNow, demand: Atomics.load(head, H_DEMAND),
-                spaces: open, held, committed: Atomics.load(head, H_COMMITTED),
+                spaces: open, held, committed: committed(),
                 limit: Atomics.load(head, H_COMMIT_LIMIT) };
         },
         taken: page=>page >= first && page < first + total

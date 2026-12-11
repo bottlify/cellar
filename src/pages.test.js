@@ -1132,3 +1132,104 @@ for (const [call, take] of /** @type {const} */ ([
         assert.notEqual(take(pages), null, 'once let go of, the same call takes');
     });
 }
+
+for (const race of ['an end of its space', 'a commit of another space'])
+{
+    test(`a charge given back with ${race} at every step of it: no word below 0, the limit never`
+        + ' passed, the charge the frames each space still backs', ()=>{
+        const names = /** @type {const} */ (['load', 'store', 'compareExchange', 'add', 'sub',
+            'exchange', 'or', 'and']);
+        /** @type {Record<string, Function>} */
+        const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+        for (let step = 1; ; step++)
+        {
+            const memory = memoryOf(8);
+            const giving = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+            const other = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+            giving.setLimit(9);
+            const mine = giving.joinSpace();
+            giving.joined(mine);
+            const theirs = other.joinSpace();
+            other.joined(theirs);
+            assert.equal(giving.commit(mine, 5), true);
+            assert.equal(other.commit(theirs, 3), true);
+            let calls = 0;
+            let raced = false;
+            let accepted = false;
+            let peak = 0;
+            for (const name of names)
+            {
+                /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+                    if (!raced && args[0].buffer === memory.buffer && ++calls === step)
+                    {
+                        raced = true;
+                        Object.assign(Atomics, real);
+                        if (race === 'an end of its space')
+                        {
+                            other.endSpace(mine);
+                        }
+                        else
+                        {
+                            // 9 at most: room for 3 once the 2 are given back, not before.
+                            accepted = other.commit(theirs, 3);
+                            peak = other.figures().committed;
+                        }
+                        for (const again of names)
+                        {
+                            /** @type {any} */ (Atomics)[again] = real[again];
+                        }
+                    }
+                    return real[name](...args);
+                };
+            }
+            try
+            {
+                giving.uncommit(mine, 2);
+            }
+            finally
+            {
+                Object.assign(Atomics, real);
+            }
+            if (!raced)
+            {
+                assert.ok(step > 1, 'the give back made no step to race');
+                break;
+            }
+            const said = `${race} at step ${step}`;
+            const words = new Int32Array(memory.buffer, 0, 12 + 2 * 64);
+            const charge = (/** @type {number} */ space)=>words[12 + 64 + space];
+            assert.ok(charge(mine) >= 0 && charge(theirs) >= 0, `${said}: no word below 0`);
+            const figures = giving.figures();
+            assert.ok(figures.committed <= 9 && peak <= 9, `${said}: the limit kept`);
+            if (race === 'an end of its space')
+            {
+                assert.deepEqual([charge(mine), charge(theirs), figures.committed], [0, 3, 3],
+                    `${said}: the ended space charged nothing`);
+            }
+            else
+            {
+                assert.deepEqual([charge(mine), charge(theirs)], [3, accepted ? 6 : 3], said);
+            }
+        }
+    });
+}
+
+test('a charge given back rings the room bell, with no lock taken; one too large, or by a thread'
+    + ' said gone, gives back nothing', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const holder = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    const space = pages.joinSpace();
+    pages.joined(space);
+    assert.equal(pages.commit(space, 4), true);
+    Atomics.store(new Int32Array(memory.buffer, 0, 1), 0, holder.id);
+    const seen = pages.roomSeen();
+    pages.uncommit(space, 3);
+    assert.notEqual(pages.roomSeen(), seen, 'rung');
+    assert.equal(pages.figures().committed, 1);
+    assert.throws(()=>pages.uncommit(space, 2), /space 0 is charged 1 frames, not 2 to give back/);
+    assert.equal(pages.figures().committed, 1, 'refused, nothing given back');
+    pages.identity.identities.fence(pages.id);
+    assert.throws(()=>pages.uncommit(space, 1), /said gone/, 'a thread said gone gives back nothing');
+    assert.equal(holder.figures().committed, 1);
+});

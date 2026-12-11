@@ -1517,16 +1517,21 @@ test('a map whose pages, taken one at a time, meet the grow lock held by a live 
     whole(s, 'after the map');
 });
 
-test('an unmap whose charge given back meets the account\'s lock held by a live thread throws'
-    + ' LockHeld with the frames\' lock let go of', async()=>{
+test('an unmap while a live thread holds the account\'s lock gives its charge back at once, never'
+    + ' waiting: the charge is the frames backed, the frames\' lock free', async()=>{
     const s = await spaceOf(8, 6);
-    assert.equal(s.space.map(0, 2 * F), 'ok');
+    assert.equal(s.space.map(0, 3 * F), 'ok');
     const account = new Int32Array(s.memory.buffer, 0, 1);
     Atomics.store(account, 0, s.identities.join().id);
-    assert.throws(()=>s.space.unmap(0, 2 * F), LockHeld);
+    const started = performance.now();
+    assert.equal(s.space.unmap(0, 2 * F), true);
+    assert.ok(performance.now() - started < 500, 'no wait for the lock');
+    assert.deepEqual([s.pages.figures().committed, s.space.figures().backed], [1, 1],
+        'the charge is the one frame still backed');
     assert.equal(s.space.figures().lockedBy, 0, 'the frames\' lock free');
     Atomics.store(account, 0, 0);
     assert.equal(s.space.map(4 * F, F), 'ok', 'the space goes on');
+    whole(s, 'after the unmap');
 });
 
 test('every section of the frames runs under `locked`: no bare lock() or unlock() past it',
