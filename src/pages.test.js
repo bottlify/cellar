@@ -17,6 +17,7 @@ import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { openKeeper } from './keeper.js';
+import { LockHeld } from './identity.js';
 import { createReader } from './reader.js';
 import { identity, idsWhere, tableOf } from './identity.fixture.js';
 
@@ -775,6 +776,7 @@ test('a space ending and a commit to it, whatever the order and wherever the end
             const ender = openPages({ identity: ids.join(), memory, at: 0, first: 1, count: 8 });
             const other = openPages({ identity: ids.join(), memory, at: 0, first: 1, count: 8 });
             const space = ender.joinSpace();
+            ender.joined(space);
             assert.equal(ender.commit(space, 3), true);
             // The ender stops after `stop` stores and exchanges to the account, as a
             // thread terminated there: what it holds stays held.
@@ -824,6 +826,7 @@ test('an ended space is charged or held by no call: commit, commitNow, hold and 
     const memory = memoryOf(8);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
     const space = pages.joinSpace();
+    pages.joined(space);
     pages.hold(space, 2);
     assert.equal(pages.commit(space, 3), true);
     pages.endSpace(space);
@@ -863,6 +866,7 @@ test('only endSpace ends a space: a hold or holdNow below nothing is a RangeErro
     const memory = memoryOf(8);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
     const space = pages.joinSpace();
+    pages.joined(space);
     pages.hold(space, 2);
     assert.throws(()=>pages.hold(space, -3), new RegExp(`space ${space} holds 2 pages, not -1`));
     assert.throws(()=>pages.holdNow(space, -1), new RegExp(`space ${space} holds 2 pages`));
@@ -879,6 +883,7 @@ test('a count held or charged is an int32: a fraction, Infinity or one past it i
     const memory = memoryOf(8);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
     const space = pages.joinSpace();
+    pages.joined(space);
     pages.hold(space, 2);
     for (const value of [1.5, Infinity, -Infinity, NaN, 2 ** 31])
     {
@@ -1025,6 +1030,7 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     assert.equal(pages.demand(), 0, 'nothing asked where no space could give');
     // A space holding pages, wanting 5 of others itself: the taker's wait runs out.
     const space = pages.joinSpace();
+    pages.joined(space);
     pages.hold(space, 4);
     pages.want(5);
     const started = performance.now();
@@ -1052,6 +1058,7 @@ test('a run not found among enough pages free asks the spaces its whole length; 
         // Every page taken.
     }
     const space = pages.joinSpace();
+    pages.joined(space);
     pages.hold(space, 4);
     // Pages 1, 3 and 5 free: three pages, no run of two.
     for (const page of [1, 3, 5])
@@ -1102,3 +1109,26 @@ test('a page placed with no mark is taken back by retake with none: one marked, 
         pages.give(page);
     }
 });
+
+for (const [call, take] of /** @type {const} */ ([
+    ['take', (/** @type {any} */ pages)=>pages.take()],
+    ['takeRun', (/** @type {any} */ pages)=>pages.takeRun(3)],
+    ['takeAt', (/** @type {any} */ pages)=>pages.takeAt(3, 2)],
+    ['reserveRun', (/** @type {any} */ pages)=>pages.reserveRun(2)],
+]))
+{
+    test(`a ${call} whose memory must grow while a live thread holds the grow lock throws`
+        + ' LockHeld and holds no page', ()=>{
+        const memory = memoryOf(8);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 6,
+            room: 2 });
+        const holder = openPages({ identity: identity(), memory, at: 0, first: 1, count: 6,
+            room: 2 });
+        const lock = new Int32Array(memory.buffer, 0, 1);
+        Atomics.store(lock, 0, holder.id);
+        assert.throws(()=>take(pages), LockHeld);
+        assert.deepEqual([pages.free(), pages.figures().unplaced], [6, 0], 'every page free');
+        Atomics.store(lock, 0, 0);
+        assert.notEqual(take(pages), null, 'once let go of, the same call takes');
+    });
+}

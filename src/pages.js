@@ -78,7 +78,9 @@ const H_TAKERS = 5;
  * did not find, summed; the bell rung as a space gives pages for the demand,
  * with its sleepers; then a word a space (as many as the account was made for), 0 where none, else
  * one more than the pages its frames hold - the one record of them, which only
- * that space moves (and its repair makes again), so no two words disagree.
+ * that space moves (and its repair makes again), so no two words disagree. While
+ * its head is being made, the word is its maker's id, negated (`joinSpace`), so
+ * one stopped before its head records it is found and the word freed (`unjoin`).
  */
 const H_DEMAND = 6;
 const H_ROOM = 7;
@@ -187,8 +189,15 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     may wait, `take` made again each time the room bell rings, a second at most; the
  *     demand taken off after. Throws a RangeError, `refused()` and why, where it is
  *     still null
- * @property {() => number} joinSpace  a space made: its word, or throws where every space the
- *     account has words for (`openPages`'s `spaces`) is open
+ * @property {() => number} joinSpace  a space being made: its word taken as this opening's
+ *     (its id, negated), or throws where every space the account has words for
+ *     (`openPages`'s `spaces`) is taken
+ * @property {(space: number) => void} joined  space `space`'s word, being made by any
+ *     opening, made a space's that holds nothing: its maker recorded it in its head,
+ *     whoever finishes the making
+ * @property {(opening: number) => number} unjoin  every word `opening` took as a space
+ *     being made freed (how many): what a maker stopped before it recorded its space
+ *     left
  * @property {number} spaces  how many spaces of frames the account has words for
  * @property {(space: number) => void} endSpace  a space ended: its word free again
  * @property {(space: number, delta: number) => void} hold  the pages space `space`'s frames
@@ -519,12 +528,23 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      */
     const claimRun = (start, length)=>{
         let claimed = 0;
-        while (claimed < length && claim(start + claimed))
+        /**
+         * The run answered: until then every page claimed goes back, whatever throws (a
+         * grow lock held, `LockHeld`), so a refused take holds none.
+         *
+         * @type {{ page: number, given: number[] } | null}
+         */
+        let run = null;
+        try
         {
-            claimed++;
-        }
-        if (claimed === length && holding(start + length))
-        {
+            while (claimed < length && claim(start + claimed))
+            {
+                claimed++;
+            }
+            if (!(claimed === length && holding(start + length)))
+            {
+                return claimed === length ? false : null;
+            }
             /** @type {number[]} */
             const given = [];
             for (let index = start; index < start + length; index++)
@@ -546,13 +566,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     Atomics.and(once, index >>> 5, ~(1 << (index & 31)));
                 }
             }
-            return { page: first + start, given };
+            run = { page: first + start, given };
+            return run;
         }
-        for (let index = start; index < start + claimed; index++)
+        finally
         {
-            unclaim(index);
+            if (run === null)
+            {
+                for (let index = start; index < start + claimed; index++)
+                {
+                    unclaim(index);
+                }
+            }
         }
-        return claimed === length ? false : null;
     };
     /**
      * The pages `opening` took and never placed given back, but those
@@ -690,12 +716,20 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     }
                     if (claim(free))
                     {
-                        if (!holding(free + 1))
+                        // Given back however the grow ends, a throw included.
+                        let held = false;
+                        try
                         {
-                            unclaim(free);
-                            return null;
+                            held = holding(free + 1);
                         }
-                        return { page: first + free, given: givenOnce(free) };
+                        finally
+                        {
+                            if (!held)
+                            {
+                                unclaim(free);
+                            }
+                        }
+                        return held ? { page: first + free, given: givenOnce(free) } : null;
                     }
                 }
             }
@@ -953,15 +987,35 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 + ` none given in ${ROOM_MS} ms`);
         },
         joinSpace: ()=>{
+            check();
             for (let space = 0; space < spaces; space++)
             {
-                if (Atomics.compareExchange(head, H_SPACE_AT + space, 0, 1) === 0)
+                if (Atomics.compareExchange(head, H_SPACE_AT + space, 0, -id) === 0)
                 {
                     return space;
                 }
             }
             throw new RangeError(`pages: all ${spaces} spaces of frames the account has words`
                 + ' for are open');
+        },
+        joined: space=>{
+            check();
+            const word = spaceWord(space);
+            const was = Atomics.load(head, word);
+            if (was < 0)
+            {
+                Atomics.compareExchange(head, word, was, 1);
+            }
+        },
+        unjoin: opening=>{
+            whole('pages', 'an opening', opening, 1, 2 ** 31 - 1);
+            let freed = 0;
+            for (let space = 0; space < spaces; space++)
+            {
+                freed += Atomics.compareExchange(head, H_SPACE_AT + space, -opening, 0)
+                    === -opening ? 1 : 0;
+            }
+            return freed;
         },
         endSpace: space=>{
             const charge = chargeOf(space);

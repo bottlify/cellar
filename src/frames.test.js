@@ -11,11 +11,12 @@
  */
 
 import assert from 'node:assert/strict';
-import { asOnAPage, test } from './test.fixture.js';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
-import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
-    openSpace, readByte, spaceOf, writeByte,
+import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, fileSource, keeperFile, layoutOf,
+    memoryFor, openSpace, readByte, spaceOf, writeByte,
     whole } from './frames.fixture.js';
+import { accountOf } from './frames-space.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
@@ -1316,3 +1317,202 @@ for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give', 'page
         `stopped at ${at}: no page held, the space ended`);
     });
 }
+
+test('a space\'s end with pins outstanding refuses before it changes anything; the pins'
+    + ' released, the close again ends it', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(F + 5, 9);
+    assert.equal(s.space.pin(F, F), 'ok');
+    const before = s.space.figures();
+    assert.throws(()=>s.space.close({ end: true }),
+        /^Error: frames: the space cannot end with 1 pins on its frames: release them/);
+    assert.deepEqual(s.space.figures(), before, 'nothing changed');
+    assert.equal(s.read(F + 5), 9, 'the opening still open, the frame still there');
+    assert.equal(s.space.release(F, F), true);
+    assert.equal(s.space.close({ end: true }), true);
+    assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed, s.pages.free()],
+        [0, 0, s.pages.count], 'ended, every page back');
+});
+
+for (const [call, back] of /** @type {const} */ ([
+    ['map', (/** @type {any} */ s)=>s.space.map(4 * F, 2 * F)],
+    ['source', (/** @type {any} */ s)=>s.space.source(4 * F, 2 * F, fileSource().source)],
+]))
+{
+    test(`a ${call} whose charge meets the account's lock held by a live thread throws`
+        + ' LockHeld, the frames\' lock let go of and every page it took given back', async()=>{
+        const s = await spaceOf(8, 6);
+        // The memory grown and the chunk's state page taken: only the charge takes the lock.
+        assert.equal(s.space.map(0, 4 * F), 'ok');
+        assert.equal(s.space.unmap(0, 4 * F), true);
+        const free = s.pages.free();
+        const account = new Int32Array(s.memory.buffer, 0, 1);
+        Atomics.store(account, 0, s.identities.join().id);
+        assert.throws(()=>back(s), LockHeld);
+        assert.deepEqual([s.space.figures().lockedBy, s.pages.figures().unplaced, s.pages.free()],
+            [0, 0, free], 'nothing held');
+        Atomics.store(account, 0, 0);
+        assert.equal(back(s), 'ok', 'once let go of, the same call goes on');
+        whole(s, `after the ${call}`);
+    });
+}
+
+test('a repair says the commit charge under the frames\' lock: a map another opening makes'
+    + ' after its walk is charged, not overwritten by the count it walked', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    assert.equal(dead.space.map(2 * F, F), 'ok');
+    const other = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    const gone = s.pages.gone;
+    let mapped = false;
+    // The repair's next step after its walk: another thread maps there.
+    replacing(s.pages, 'gone', (/** @type {[number, any]} */ ...args)=>{
+        if (!mapped)
+        {
+            mapped = true;
+            assert.equal(other.space.map(4 * F, 2 * F), 'ok');
+        }
+        return gone(...args);
+    }, ()=>s.space.gone(dead.identity.id));
+    assert.ok(mapped);
+    assert.equal(s.space.figures().backed, 5);
+    whole(s, 'the charge is every frame backed');
+});
+
+/**
+ * The parts of an opening of a space of `frames` over `ram` pages in `memory`, its
+ * frames not opened yet: `open()` opens them, making the head where it is not.
+ *
+ * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
+ */
+const partsOf = (memory, frames, ram)=>{
+    const { identitiesAt, quietAt, tableAt, stateAt } = layoutOf(frames, ram);
+    const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
+    const joined = identities.join();
+    const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: accountOf(frames, ram),
+        identity: joined });
+    const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity: joined });
+    const table = new Uint32Array(memory.buffer, tableAt, frames);
+    closeTable(table);
+    return { identities, identity: joined, pages, stateAt,
+        open: ()=>openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME, pages,
+            quiet }) };
+};
+
+/**
+ * Runs `work`, every change by Atomics from the `stop`-th on throwing, as a thread
+ * terminated there makes none: whether it was stopped.
+ *
+ * @param {number} stop @param {() => void} work
+ */
+const stoppedAfter = (stop, work)=>{
+    const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
+        'compareExchange']);
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    const STOP = new Error('stopped');
+    let changes = 0;
+    for (const name of names)
+    {
+        /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+            if (++changes >= stop)
+            {
+                throw STOP;
+            }
+            return real[name](...args);
+        };
+    }
+    try
+    {
+        work();
+        return false;
+    }
+    catch (e){
+        if (e !== STOP)
+        {
+            throw e;
+        }
+        return true;
+    }
+    finally
+    {
+        Object.assign(Atomics, real);
+    }
+};
+
+test('a space\'s head whose maker stopped after any change of its making, said gone, is made'
+    + ' by the next open: one space joined, no word left to the maker', ()=>{
+    for (let stop = 1; ; stop++)
+    {
+        const memory = memoryFor(8, 6);
+        const dying = partsOf(memory, 8, 6);
+        if (!stoppedAfter(stop, ()=>dying.open()))
+        {
+            assert.ok(stop > 1, 'the open made no change to stop after');
+            break;
+        }
+        const said = `stopped at change ${stop}`;
+        dying.identities.gone(dying.identity.id);
+        const next = openSpace(memory, 8, 6, null);
+        assert.equal(next.space.map(0, F), 'ok', said);
+        assert.equal(next.pages.figures().spaces, 1, `${said}: one space`);
+        assert.equal(next.pages.unjoin(dying.identity.id), 0, `${said}: none left joining`);
+        assert.equal(next.space.close({ end: true }), true, said);
+        assert.deepEqual([next.pages.figures().spaces, next.pages.free()],
+            [0, next.pages.count], `${said}: ended, every page back`);
+    }
+});
+
+test('an open that finds the head being made by a live thread is LockHeld within the bound,'
+    + ' and makes it once the maker is said gone', ()=>{
+    const memory = memoryFor(8, 6);
+    const dying = partsOf(memory, 8, 6);
+    // Its making's lock taken, the rest not done.
+    assert.ok(stoppedAfter(2, ()=>dying.open()));
+    const started = performance.now();
+    assert.throws(()=>openSpace(memory, 8, 6, null), LockHeld);
+    const waited = performance.now() - started;
+    assert.ok(waited >= GONE_BOUND_MS && waited < 3 * GONE_BOUND_MS,
+        `LockHeld after ${waited.toFixed(0)} ms`);
+    dying.identities.gone(dying.identity.id);
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.space.map(0, F), 'ok');
+    assert.deepEqual([next.pages.figures().spaces, next.space.figures().locksBroken], [1, 1]);
+});
+
+test('an open refused as every space of the account is taken leaves the head unmade, and the'
+    + ' next open makes it', ()=>{
+    const memory = memoryFor(8, 6);
+    const host = partsOf(memory, 8, 6);
+    const taken = Array.from({ length: host.pages.spaces }, ()=>host.pages.joinSpace());
+    assert.throws(()=>openSpace(memory, 8, 6, null), /all 64 spaces of frames/);
+    assert.equal(new Int32Array(memory.buffer, host.stateAt, 1)[0], 0, 'its count not said');
+    for (const space of taken)
+    {
+        host.pages.endSpace(space);
+    }
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.space.map(0, F), 'ok');
+    assert.equal(next.pages.figures().spaces, 1);
+});
+
+test('a map whose pages, taken one at a time, meet the grow lock held by a live thread throws'
+    + ' LockHeld and gives back the pages it took before', async()=>{
+    const s = await spaceOf(8, 6);
+    // Frames 0-3 and 6 on the account's pages 1-5 after the state page, the memory grown to
+    // them; frame 1's page a hole. Frames 4 and 5 find no run: one page, then one past the
+    // memory, which grows under the lock.
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    assert.equal(s.space.map(6 * F, F), 'ok');
+    assert.equal(s.space.unmap(F, F), true);
+    const free = s.pages.free();
+    const account = new Int32Array(s.memory.buffer, 0, 1);
+    Atomics.store(account, 0, s.identities.join().id);
+    assert.throws(()=>s.space.map(4 * F, 2 * F), LockHeld);
+    assert.deepEqual([s.space.figures().lockedBy, s.pages.figures().unplaced, s.pages.free()],
+        [0, 0, free], 'nothing held');
+    Atomics.store(account, 0, 0);
+    assert.equal(s.space.map(4 * F, 2 * F), 'ok');
+    whole(s, 'after the map');
+});

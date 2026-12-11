@@ -477,6 +477,7 @@ export const hostCases = {
             taken.push(page.page);
         }
         const space = run.pages.joinSpace();
+        run.pages.joined(space);
         run.pages.hold(space, 1);
         try
         {

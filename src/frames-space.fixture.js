@@ -103,15 +103,54 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
                 }
                 if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
                 {
+                    terminated = terminate();
                     throw STOPPED;
                 }
                 return value(...args);
             }]))));
-    const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
+    /** Atomics as they were, while a stop unwinds: nothing it runs on the way changes the memory. */
+    let terminated = /** @type {(() => void) | null} */ (null);
+    const opened = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
         pages: stopping(pages, 'pages'), quiet: stopping(quiet, 'quiet'),
         pageFile: pageFile && stopping(pageFile, 'file'), debug: options.debug });
+    // The call that stopped unwound, its `finally` blocks changing nothing: Atomics back.
+    const space = stop === undefined ? opened : /** @type {typeof opened} */ (
+        Object.fromEntries(Object.entries(opened).map(([key, value])=>[key,
+            typeof value !== 'function' ? value : (/** @type {any[]} */ ...args)=>{
+                try
+                {
+                    return value(...args);
+                }
+                finally
+                {
+                    terminated?.();
+                    terminated = null;
+                }
+            }])));
     return { identities, identity, pages, quiet, table, space };
 }
+
+/**
+ * Every change by Atomics throwing `STOPPED` from now on, as a thread terminated
+ * makes none (a view of the memory before it grew is of another buffer: all are
+ * refused), until the answer is called: Atomics as they were.
+ *
+ * @returns {() => void}
+ */
+const terminate = ()=>{
+    const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
+        'compareExchange']);
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    for (const name of names)
+    {
+        /** @type {any} */ (Atomics)[name] = ()=>{
+            throw STOPPED;
+        };
+    }
+    return ()=>{
+        Object.assign(Atomics, real);
+    };
+};
 
 /** What an opening told to stop throws where it stops (`openSpace`'s `stop`). */
 export const STOPPED = new Error('frames fixture: stopped here, as a thread terminated');
