@@ -42,7 +42,6 @@
  */
 
 import { GRAIN } from './buddy.js';
-import { wake } from './bell.js';
 import { reaches } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
@@ -99,10 +98,11 @@ export const H_ENTRY_SLOTS = 11;
  */
 export const H_NAMES_AT = 12;
 /**
- * Counted up at each body a name is given (a writer's commit, a page the keeper
- * put out), and beside it the waits asleep on it (`bell.js`): a thread that waits
- * for a name not there yet (`Reader.waitFor`) sleeps on it, and a commit notifies
- * only where one sleeps.
+ * Counted up at a body a name is given (a writer's commit, a page the keeper put
+ * out) while a wait for a name is counted beside it, and those waits: a thread that
+ * waits for a name not there yet (`Reader.waitFor`) counts itself before it looks,
+ * and sleeps on the word; a commit that finds none counted moves nothing, as the
+ * look of a wait counted after it sees the body.
  */
 export const H_COMMITS = 13;
 export const H_COMMIT_SLEEPS = 14;
@@ -734,10 +734,16 @@ export function viewIndex(place){
             }
         },
         letGoOf,
-        /** A name was given a body: the commit word counted, its sleepers woken. */
+        /**
+         * A name was given a body, its state stored: the commit word moved and its
+         * waits woken, where one is counted - one load where none is.
+         */
         committed: ()=>{
-            Atomics.add(header, H_COMMITS, 1);
-            wake(header, H_COMMITS, H_COMMIT_SLEEPS);
+            if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
+            {
+                Atomics.add(header, H_COMMITS, 1);
+                Atomics.notify(header, H_COMMITS);
+            }
         },
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),

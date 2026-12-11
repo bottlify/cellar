@@ -1530,3 +1530,35 @@ async()=>{
     setTimeout(()=>reader.put('late', bodyOf(10, 2)), 20);
     assert.equal(await reader.waitForAsync('late', 5000), true);
 });
+
+test('a commit between a wait\'s look and its sleep wakes it: the wait is counted before it looks,'
+    + ' and a commit with no wait counted moves no word', async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    const header = viewIndex(keeper.shared).header;
+    const commits = Atomics.load(header, H_COMMITS);
+    reader.put('alone', bodyOf(10, 1));
+    assert.equal(Atomics.load(header, H_COMMITS), commits, 'nobody waits: the word stays');
+    // The name committed just after the wait's look missed it, before it sleeps.
+    const look = reader.look;
+    let looks = 0;
+    reader.look = name=>{
+        const where = look(name);
+        if (name === 'race' && ++looks === 2)
+        {
+            reader.put('race', bodyOf(10, 2));
+        }
+        return where;
+    };
+    try
+    {
+        const started = performance.now();
+        assert.equal(reader.waitFor('race', 3000), true);
+        assert.ok(performance.now() - started < 1000, 'woken by the commit, not its time');
+        assert.equal(Atomics.load(header, H_COMMITS), commits + 1, 'the counted wait moved it');
+    }
+    finally
+    {
+        reader.look = look;
+    }
+    assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0, 'the count let go of');
+});
