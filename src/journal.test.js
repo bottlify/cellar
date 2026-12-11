@@ -8,7 +8,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { EPOCH_WORDS, HEAD_WORD, WRITTEN_WORD, createJournalMemory,
+import { EPOCH_WORDS, HEAD_WORD, SLEEPS_WORD, WRITTEN_WORD, createJournalMemory,
     openJournal } from './journal.js';
 
 /** @param {number} seed */
@@ -191,7 +191,8 @@ test('a writer lapping a record between any two loads of its read: the read answ
     }
 });
 
-test('the writer moves the count of bytes and loads it again before a word of a record changes, '
+test('the writer moves the count of bytes and loads a word (the count of waits) before a word of a'
+    + ' record changes, '
     + 'and the count of records after the last; a reader, its copy whole, stores a word of its own '
     + 'and then loads the count of bytes', ()=>{
     // What makes the check honest on a processor that reorders plain accesses
@@ -250,8 +251,8 @@ test('the writer moves the count of bytes and loads it again before a word of a 
             const ops = log.filter(entry=>entry.journal);
             assert.deepEqual([ops[0].op, ops[0].index], ['store', HEAD_WORD],
                 `commit ${n}: the count of bytes first`);
-            assert.deepEqual([ops[1].op, ops[1].index], ['load', HEAD_WORD],
-                `commit ${n}: loaded again at once`);
+            assert.deepEqual([ops[1].op, ops[1].index], ['load', SLEEPS_WORD],
+                `commit ${n}: the count of waits loaded at once`);
             assert.deepEqual(ops[1].changed, [],
                 `commit ${n}: no word of a record changed before the pair`);
             const written = ops.findIndex(entry=>entry.op === 'store'
