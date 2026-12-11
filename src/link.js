@@ -96,6 +96,11 @@ const NAME = 3;
  * which were the opening's before.
  */
 const RESET = 4;
+/**
+ * A call no one answers (`tell`): a call's record with no id, its name's number
+ * and its arguments; no waiting record, no answer.
+ */
+const TELL = 5;
 const RECORD_HEAD = 9;
 /** A record that did not read, kept with its error where it is taken. */
 const UNREADABLE = -1;
@@ -429,7 +434,8 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  * @param {Handlers} [handlers]
  * @param {{ words?: WordsHandler, spinMs?: number | (() => number), afterSend?: () => void,
  *     onAfterSendFailure?: (error: unknown) => void, unsentLimit?: number,
- *     waitingLimit?: number, identity?: import('./identity.js').Identity }}
+ *     waitingLimit?: number, identity?: import('./identity.js').Identity,
+ *     onTellFailure?: (error: unknown, target: string, method: string) => void }}
  *     [options]  identity: the opening thread's; a side is open once at a time, and one held
  *     by an identity said gone is taken over by the next opening (`openEnd`); with none, the
  *     side is held by this opening until the link ends. spinMs: how long a blocking wait
@@ -444,12 +450,15 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  *     waiting for answers, at which this side refuses a new call (one call is always
  *     admitted, however long),
  *     `LinkNotSent` (16 of its outbound ring, and 4096); answers are never refused.
+ *     onTellFailure: what is handed a handler's failure of a call told (`tell`), which has
+ *     nobody to answer; with none, it is thrown by the side's next pump, as an answer's
+ *     that could not be sent is.
  */
 export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afterSend,
     onAfterSendFailure = e=>{
         throw e;
     }, unsentLimit = UNSENT_RINGS * end.out.data.byteLength,
-    waitingLimit = WAITING_LIMIT, identity } = {})
+    waitingLimit = WAITING_LIMIT, identity, onTellFailure } = {})
 {
     checkBound('link', 'unsentLimit', unsentLimit);
     checkBound('link', 'waitingLimit', waitingLimit);
@@ -505,7 +514,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * slept; values lent through the stash and their bytes.
      */
     const counts = { sent: 0, woke: 0, slept: 0, afterSendFailures: 0, unsentBytesPeak: 0,
-        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0 };
+        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0 };
+    /** The last failure of a handler of a call told (`tell`), null for none. @type {unknown} */
+    let lastTellFailure = null;
     /** `afterSend`, after a send made: what it throws is its own failure, not the call's. */
     const told = ()=>{
         try
@@ -687,9 +698,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * is taken back; those that found no room are `pending`, each where its lend goes in the
      * record and a copy of the bytes, lent before any of the record goes.
      *
+     * A record whose sender awaits its going (`tellAsync`) has `settle`, called once it is
+     * all in the ring, or with the failure that ended it.
+     *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number,
      *     expire: (() => void) | null, fresh: boolean, lends: number[] | null,
-     *     pending: any[] | null }>>}
+     *     pending: any[] | null, settle: ((error?: unknown) => void) | null }>>}
      */
     const unsent = createQueue();
     let unsentAt = 0;
@@ -779,6 +793,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         for (const entry of unsent.takeAll())
         {
             withdrawLends(entry.lends);
+            entry.settle?.(new LinkClosed('a call told'));
         }
         unsentAt = 0;
         unsentBytes = 0;
@@ -932,6 +947,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 unsent.shift();
                 unsentBytes -= record.length;
                 unsentAt = 0;
+                entry.settle?.();
             }
         }
         catch (e){
@@ -963,15 +979,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {(() => void) | null} [expire]  what fails its caller if it is not begun by `until`
      * @param {number[] | null} [lends] @param {any[] | null} [pending]  its bytes in the stash,
      *     and those yet to be (`unsent`)
+     * @param {((error?: unknown) => void) | null} [settle]  where its sender awaits its going:
+     *     then it never blocks
      */
-    const send = (record, until = Infinity, expire = null, lends = null, pending = null)=>{
+    const send = (record, until = Infinity, expire = null, lends = null, pending = null,
+        settle = null)=>
+    {
         const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0, lends,
-            pending });
+            pending, settle });
         unsentBytes += record.length;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         try
         {
-            flush(mayBlock() && unsent.length === 1);
+            flush(settle === null && mayBlock() && unsent.length === 1);
         }
         catch (e){
             // A send that failed - its time ran out, or the other side, in this thread,
@@ -1002,9 +1022,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
      * @param {number} [until] @param {(() => void) | null} [expire]
+     * @param {((error?: unknown) => void) | null} [settle]  as `send`'s, for a record that waits
      * @returns {number}
      */
-    const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null)=>{
+    const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null,
+        settle = null)=>
+    {
         if (unsent.length === 0 && !flushing)
         {
             const room = Math.min(guess, outbound.maxRecord);
@@ -1089,7 +1112,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         const lends = lentNow.length > 0 ? lentNow.splice(0) : null;
         const pending = pendingNow.length > 0 ? pendingNow.splice(0) : null;
-        return send(record, until, expire, lends, pending);
+        return send(record, until, expire, lends, pending, settle);
     };
     /**
      * The calls' names this side sent, by target and method: their numbers.
@@ -1212,8 +1235,47 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * A call run and its answer sent: the handler's promise where it made one, its
-     * answer sent as it settles.
+     * A failure of a handler of a call told: counted, kept, and handed to the side's
+     * hook, or with none thrown by the next pump - never dropped.
+     *
+     * @param {unknown} e @param {[string, string] | number} named
+     */
+    const tellFailed = (e, named)=>{
+        counts.tellFailures++;
+        lastTellFailure = e;
+        if (onTellFailure === undefined)
+        {
+            failedLate(e);
+        }
+        else if (typeof named === 'number')
+        {
+            onTellFailure(e, '', String(named));
+        }
+        else
+        {
+            onTellFailure(e, named[0], named[1]);
+        }
+    };
+    /**
+     * Answers call `id` (`ok` false: with its failure), or with `id` -1, a call told,
+     * hands its failure on (`tellFailed`).
+     *
+     * @param {number} id @param {[string, string] | number} named @param {boolean} ok
+     * @param {any} value
+     */
+    const settleCall = (id, named, ok, value)=>{
+        if (id >= 0)
+        {
+            answer(id, ok, value);
+        }
+        else if (!ok)
+        {
+            tellFailed(value, named);
+        }
+    };
+    /**
+     * A call run and its answer sent - a call told (`id` -1) answers nobody: the
+     * handler's promise where it made one, its answer sent as it settles.
      *
      * @param {number} id @param {[string, string] | number} named  the target and
      *     method its name stood for when the call came, or the number of a name never sent
@@ -1242,17 +1304,26 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             result = handler(...args);
         }
         catch (e){
-            answer(id, false, e);
+            settleCall(id, named, false, e);
             return undefined;
         }
         if (typeof result?.then === 'function')
         {
-            return result.then((/** @type {any} */ value)=>answer(id, true, value),
-                (/** @type {any} */ e)=>answer(id, false, e)).catch(failedLate);
+            return settleWhen(result, id, named);
         }
-        answer(id, true, result);
+        settleCall(id, named, true, result);
         return undefined;
     };
+    /**
+     * A handler's promise settled as `dispatch`'s answer, apart from it: its closures
+     * capture what a call answered at once never makes a context for.
+     *
+     * @param {Promise<unknown>} result @param {number} id
+     * @param {[string, string] | number} named
+     */
+    const settleWhen = (result, id, named)=>result.then(
+        (/** @type {any} */ value)=>settleCall(id, named, true, value),
+        (/** @type {any} */ e)=>settleCall(id, named, false, e)).catch(failedLate);
     /**
      * The lends of a call's values given back but those its handler kept, once it
      * settled and its answer went - which may be those very bytes.
@@ -1318,14 +1389,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             throw new Error(`link: a record of ${length} bytes, shorter than its head`);
         }
         const kind = bytes[at];
-        if (kind > RESET)
+        if (kind > TELL)
         {
-            throw new Error(`link: no record is of kind ${kind} (the other side not 1.4?)`);
+            throw new Error(`link: no record is of kind ${kind} (the other side not 1.5?)`);
         }
         const first = wordAt(bytes, at + 1);
         const second = wordAt(bytes, at + 5);
         // A call's bytes lent are its handler's while it runs; any other's copied out.
-        copying = kind !== CALL;
+        copying = kind !== CALL && kind !== TELL;
         takenLends = null;
         let value;
         try
@@ -1337,7 +1408,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             takenLends = null;
             // Its head read, a call or an answer whose value does not decode (bytes lent by
             // a thread said gone) fails that call, not the link.
-            if (kind !== CALL && kind !== ANSWER)
+            if (kind !== CALL && kind !== TELL && kind !== ANSWER)
             {
                 throw e;
             }
@@ -1358,8 +1429,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         // A call keeps the name its number stands for now: a reset and names taken
         // after it, before it is handled, are another opening's.
-        keepTaken(kind, first, kind === CALL ? names[second] ?? second : second, value,
-            takenLends);
+        keepTaken(kind, first, kind === CALL || kind === TELL ? names[second] ?? second : second,
+            value, takenLends);
         takenLends = null;
     };
     /**
@@ -1408,18 +1479,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             throw value;
         }
-        if (kind === CALL)
+        if (kind === CALL || kind === TELL)
         {
+            const id = kind === CALL ? first : -1;
             if (lends === null)
             {
-                dispatch(first, second, value);
+                dispatch(id, second, value);
                 return;
             }
             // Given back however the handler ends, a throw of its answer's send included.
             let settling;
             try
             {
-                settling = dispatch(first, second, value);
+                settling = dispatch(id, second, value);
             }
             finally
             {
@@ -2129,6 +2201,24 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
+    /**
+     * Sends a call told: no id, no waiting record, so no bound on calls waiting refuses
+     * it, nor one on bytes unsent - it waits for room, never dropped. The ticket, -1
+     * where it went at once; a link closed is `LinkClosed`.
+     *
+     * @param {string} target @param {string} method @param {any[]} args
+     * @param {((error?: unknown) => void) | null} settle
+     */
+    const sendTell = (target, method, args, settle)=>{
+        try
+        {
+            return sendRecord(TELL, 0, nameOf(target, method), args, Infinity, null, settle);
+        }
+        catch (e){
+            throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
+        }
+    };
+
     /** The call `sendNow` sends, set just before its promise is made. */
     let callId = 0;
     let callTarget = '';
@@ -2285,12 +2375,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     /**
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
      * @param {number} [until] @param {(() => void) | null} [expire]
+     * @param {((error?: unknown) => void) | null} [settle]
      */
-    const sendRecord = (kind, first, second, value, until, expire)=>{
+    const sendRecord = (kind, first, second, value, until, expire, settle)=>{
         guard.enter();
         try
         {
-            return sendRecordIn(kind, first, second, value, until, expire);
+            return sendRecordIn(kind, first, second, value, until, expire, settle);
         }
         finally
         {
@@ -2412,6 +2503,45 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 return new Promise(sendNow);
             }
             return timedCall(id, target, method, args, timeoutMs);
+        },
+
+        /**
+         * Calls the other side with no answer: its handler runs, in order with this side's
+         * calls, and what it throws is the other side's (`onTellFailure`). No waiting
+         * record is kept, so no count refuses it: where the ring has no room it waits -
+         * blocking where the thread may block, serving meanwhile, and else kept for the
+         * next pump, as a call's send is. A link closed throws `LinkClosed`.
+         *
+         * @param {string} target @param {string} method @param {any[]} [args]
+         */
+        tell(target, method, args = []){
+            checkOpen(target, method);
+            sendTell(target, method, args, null);
+        },
+
+        /**
+         * `tell` that never blocks: a promise settled once the call is all in the ring -
+         * at once where there was room, else as the other side frees it - or failed with
+         * `LinkClosed` where the link closes first. What a sender that must not stop
+         * awaits for room, as a blocking `tell` waits.
+         *
+         * @param {string} target @param {string} method @param {any[]} [args]
+         * @returns {Promise<void>}
+         */
+        tellAsync(target, method, args = []){
+            return new Promise((resolve, reject)=>{
+                checkOpen(target, method);
+                if (sendTell(target, method, args, e=>(e === undefined ? resolve() : reject(e)))
+                    < 0)
+                {
+                    resolve();
+                }
+            });
+        },
+
+        /** The last failure of a handler of a call told, null for none. */
+        get lastTellFailure(){
+            return lastTellFailure;
         },
 
         /**
@@ -2686,12 +2816,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * most calls it had waiting for an answer, the calls it refused for being
          * past either bound (`LinkNotSent`); the values it lent through the stash and
          * their bytes, written once, and the bytes it copied into its ring, copied out
-         * again on the other side; the rooms its handlers keep; and what it asked with
-         * values, the most waited on first.
+         * again on the other side; the rooms its handlers keep; the failures of its handlers
+         * of calls told (`tell`); and what it asked with values, the most waited on first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
          *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
-         *     lentBytes: number, copiedBytes: number, kept: number, calls: number,
+         *     lentBytes: number, copiedBytes: number, kept: number, tellFailures: number,
+         *     calls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[] }}
          */

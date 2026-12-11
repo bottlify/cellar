@@ -1,0 +1,212 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * A call told (`tell`): no answer and no waiting record, so no count refuses
+ * it; a full ring makes it wait, never drop; its handler's failure is counted,
+ * kept and handed to the side's hook or thrown by its next pump; in order with
+ * the side's calls.
+ */
+
+import { afterEach } from 'node:test';
+import { asOnAPage, test } from './test.fixture.js';
+import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
+import { LinkClosed, createLinkMemory, openLink } from './link.js';
+
+/** @type {Set<{ terminate?: () => any, close?: () => any }>} */
+const left = new Set();
+afterEach(async()=>{
+    for (const each of left)
+    {
+        await (each.terminate?.() ?? each.close?.());
+    }
+    left.clear();
+});
+/** `openLink`, the side ended after the test. @type {typeof openLink} */
+const open = (end, handlers, options)=>{
+    const link = openLink(end, handlers, options);
+    left.add(link);
+    return link;
+};
+
+/**
+ * A worker serving `end`, its handlers noting each number told in order and
+ * answering what it noted.
+ *
+ * @param {import('./link.js').LinkEnd} end
+ */
+const noting = async end=>{
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            const got = [];
+            const link = openLink(workerData.end, { t: {
+                note: n=>{ got.push(n); },
+                call: n=>{ got.push(-n); return n; },
+                noted: ()=>({ count: got.length, ordered: got.every((n, k)=>Math.abs(n) === k) }),
+            } });
+            parentPort.postMessage('ready');
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+};
+
+test('a burst of calls told far past the waiting limit arrives in full and in order, calls among'
+    + ' them in their place', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    await noting(b);
+    const link = open(a, {}, { waitingLimit: 16 });
+    const count = 20_000;
+    for (let n = 0; n < count; n++)
+    {
+        if (n % 1000 === 999)
+        {
+            assert.equal(link.ask('t', 'call', [n]), n);
+        }
+        else
+        {
+            link.tell('t', 'note', [n]);
+        }
+    }
+    assert.deepEqual(link.ask('t', 'noted'), { count, ordered: true });
+    assert.equal(link.figures().refused, 0);
+});
+
+test('a full ring makes a sender that cannot block wait, never fail: what tellAsync hands back'
+    + ' settles once the call is in the ring', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    /** @type {number[]} */
+    const got = [];
+    const other = open(b, { t: { note: (/** @type {number} */ n)=>{
+        got.push(n);
+    } } });
+    const side = open(a, {}, { unsentLimit: 0, waitingLimit: 0 });
+    /** @type {Promise<void>[]} */
+    const sent = [];
+    const settled = { count: 0 };
+    asOnAPage(()=>{
+        for (let n = 0; n < 2000; n++)
+        {
+            sent.push(side.tellAsync('t', 'note', [n, 'x'.repeat(40)]).then(()=>{
+                settled.count++;
+            }));
+            side.tell('t', 'note', [-1, '']);
+        }
+    });
+    await Promise.resolve();
+    assert.ok(settled.count < 2000, 'the ring holds fewer: some wait');
+    for (let turns = 0; settled.count < 2000; turns++)
+    {
+        assert.ok(turns < 10_000, 'room comes as the other side reads');
+        other.pump();
+        asOnAPage(()=>side.pump());
+        await new Promise(resolve=>setImmediate(resolve));
+    }
+    other.pump();
+    await Promise.all(sent);
+    const told = got.filter(n=>n >= 0);
+    assert.equal(told.length, 2000);
+    assert.ok(told.every((n, k)=>n === k), 'in order');
+    assert.equal(got.length, 4000, 'none dropped');
+});
+
+test('a handler of a call told that throws or rejects is counted, kept and handed to the hook;'
+    + ' with no hook its next pump throws it, and a serve fails with it', async()=>{
+    const memory = createLinkMemory({ capacity: 1 << 12 });
+    /** @type {any[]} */
+    const hooked = [];
+    const boom = new Error('boom');
+    const other = open(memory.b, { t: { sync: ()=>{
+        throw boom;
+    }, later: async()=>{
+        throw new Error('later');
+    } } }, { onTellFailure: (e, target, method)=>hooked.push([e, target, method]) });
+    const side = open(memory.a, {});
+    side.tell('t', 'sync');
+    side.tell('t', 'later');
+    other.pump();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(hooked.map(([e, target, method])=>[e.message, target, method]),
+        [['boom', 't', 'sync'], ['later', 't', 'later']]);
+    assert.equal(other.figures().tellFailures, 2);
+    assert.equal(/** @type {Error} */ (other.lastTellFailure).message, 'later');
+
+    const bare = createLinkMemory({ capacity: 1 << 12 });
+    const quiet = open(bare.b, { t: { sync: ()=>{
+        throw boom;
+    }, ok: ()=>1 } });
+    const teller = open(bare.a, {});
+    teller.tell('t', 'sync');
+    teller.tell('t', 'ok');
+    quiet.pump();
+    assert.throws(()=>quiet.pump(), /boom/, 'thrown by the next pump');
+    assert.equal(quiet.figures().tellFailures, 1);
+    teller.tell('t', 'sync');
+    await assert.rejects(quiet.serve(), /boom/, 'a serve fails with it');
+});
+
+test('a call told on a closed link throws LinkClosed; one waiting for room when it closes fails'
+    + ' so', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    const other = open(b, { t: { note: ()=>{} } });
+    const side = open(a, {});
+    /** @type {Promise<void>[]} */
+    const waiting = [];
+    asOnAPage(()=>{
+        for (let n = 0; n < 200; n++)
+        {
+            waiting.push(side.tellAsync('t', 'note', ['x'.repeat(100)]));
+        }
+    });
+    other.close();
+    side.pump();
+    const ended = await Promise.allSettled(waiting);
+    assert.ok(ended.some(end=>end.status === 'rejected' && end.reason instanceof LinkClosed),
+        'those still waiting fail closed');
+    assert.throws(()=>side.tell('t', 'note'), LinkClosed);
+    await assert.rejects(side.tellAsync('t', 'note'), LinkClosed);
+});
+
+test('tellAsync never blocks, though its thread may: with the other side here and not pumping, it'
+    + ' leaves what has no room for the next pump, not served in place', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    /** @type {number[]} */
+    const got = [];
+    const other = open(b, { t: { note: (/** @type {number} */ n)=>{
+        got.push(n);
+    } } });
+    const side = open(a, {});
+    const sent = Array.from({ length: 500 },
+        (_, n)=>side.tellAsync('t', 'note', [n, 'x'.repeat(40)]));
+    assert.equal(got.length, 0, 'nothing served in place');
+    for (let turns = 0; got.length < 500; turns++)
+    {
+        assert.ok(turns < 1000);
+        other.pump();
+        side.pump();
+    }
+    await Promise.all(sent);
+});
+
+test('a call told hands its handler bytes lent, given back as it settles', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    /** @type {Uint8Array[]} */
+    const got = [];
+    const other = open(b, { t: { take: (/** @type {Uint8Array} */ bytes)=>{
+        got.push(bytes);
+    } } });
+    const side = open(a, {});
+    side.tell('t', 'take', [new Uint8Array(5000).fill(3)]);
+    other.pump();
+    side.tell('t', 'take', [new Uint8Array(5000).fill(4)]);
+    other.pump();
+    assert.equal(got[0].buffer, a.memory, 'read in the stash');
+    assert.equal(got[1].byteOffset, got[0].byteOffset, 'the first room given back, taken again');
+    assert.equal(got[1][0], 4);
+});

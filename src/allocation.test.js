@@ -160,10 +160,11 @@ test('a link\'s word call makes nothing; a call in place makes its promise; a va
     });
     // Written in place and read where they lie, no view made: the arguments and
     // the answer decoded as values, the waiting call's entry and its map's
-    // room, the promise - 544.0 to 545.9 bytes in ten runs on Node 24 beside four
-    // CPU hogs (the map's room grown in some), a constant, not a size; the bound that
-    // and `NOISE_BYTES`. A name made a call ("target.method", for its count) was 25 more.
-    assert.ok(valueCall - awaited < 547, `${valueCall.toFixed(1)} bytes a value call, an`
+    // room, the promise - 504.0 bytes in five runs on Node 24, a constant, not a
+    // size; the bound that and `NOISE_BYTES`. A name made a call ("target.method", for
+    // its count) was 25 more, and a context for the closures of a handler's promise,
+    // made where the handler answered at once, 40 (544.0 to 545.9 in 1.4.3).
+    assert.ok(valueCall - awaited < 507, `${valueCall.toFixed(1)} bytes a value call, an`
         + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
 });
 

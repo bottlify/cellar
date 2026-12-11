@@ -1736,13 +1736,13 @@ test('values of every size go in place or past the room tried, in order; names g
     assert.equal(caller.figures().sent, 200 + names + parts, `${names} names, ${parts} long`);
 });
 
-test('a record not of 1.4\'s wire is said unreadable, naming its kind', ()=>{
+test('a record not of 1.5\'s wire is said unreadable, naming its kind', ()=>{
     const { a, b } = createLinkMemory();
     const side = open(b, {});
     // What a 1.3 side wrote: a codec array, its first byte the array's tag.
     const ring = openRing(a.out);
     ring.write(Uint8Array.of(8, 0, 0, 0, 0, 0, 0, 0, 0, 0));
-    assert.throws(()=>side.pump(), /no record is of kind 8 \(the other side not 1\.4\?\)/);
+    assert.throws(()=>side.pump(), /no record is of kind 8 \(the other side not 1\.5\?\)/);
 });
 
 test('a serve whose side was closed, then its thread parted, ends without a refusal', async()=>{
