@@ -64,6 +64,11 @@ const CONTROL_WORDS = 8;
  * Version 3: a length word carries the flags of a record's parts.
  */
 const RING_LAYOUT = 0x524e4703;
+/**
+ * The same of a ring of records whose bodies lie at multiples of 8, not 4
+ * (`createRingMemory`'s `align`): a reader views 8-byte elements in place.
+ */
+const RING_LAYOUT_8 = RING_LAYOUT | 0x80;
 /** The same of a ring of bytes: a stream, no records (`openByteRing`). */
 const BYTES_LAYOUT = 0x524e4742;
 /** The word a writer waiting for room sleeps on, for a test of the close. */
@@ -93,12 +98,6 @@ const READ_PARTS = 2;
 
 /** No bytes: the buffer of no record gathered. */
 const NO_BYTES = new Uint8Array(0);
-
-/** Every record's length word and its bytes are kept aligned to this. */
-const ALIGN = 4;
-
-/** @param {number} n */
-const aligned = n=>alignUp(n, ALIGN);
 
 
 /**
@@ -159,7 +158,7 @@ export function ringMemoryAt(memory, at){
     const control = new Int32Array(buffer, at, CONTROL_WORDS);
     const layout = Atomics.load(control, LAYOUT);
     const size = Atomics.load(control, CAPACITY);
-    if (layout !== RING_LAYOUT && layout !== BYTES_LAYOUT
+    if (layout !== RING_LAYOUT && layout !== RING_LAYOUT_8 && layout !== BYTES_LAYOUT
         || at + HEAD_BYTES + size > buffer.byteLength)
     {
         throw new RangeError(`ring: no ring lies at ${at}`);
@@ -185,19 +184,26 @@ export function ringMemoryAt(memory, at){
  *     one word: none by default
  * @param {WebAssembly.Memory | SharedArrayBuffer} [options.memory]  where it is placed
  * @param {number} [options.at]  its byte there, a multiple of 64
+ * @param {4 | 8} [options.align]  where a ring of records' bodies lie, every part's too: at
+ *     multiples of 4, or of 8 for a reader that views 8-byte elements in place; a record
+ *     then pays a head of 8 bytes, not 4, and its length rounded up to 8
  * @returns {RingMemory}
  */
 export function createRingMemory({ capacity, mode = 'records', bell, roomBell = null, memory,
-    at } = /** @type {any} */ ({}))
+    at, align = 4 } = /** @type {any} */ ({}))
 {
     if (mode !== 'records' && mode !== 'bytes')
     {
         throw new RangeError(`ring: a ring of ${mode}`);
     }
+    if (align !== 4 && (align !== 8 || mode !== 'records'))
+    {
+        throw new RangeError(`ring: an alignment of ${align} for a ring of ${mode}`);
+    }
     const size = ringSize(capacity);
     const place = placeIn('ring', { memory, at }, HEAD_BYTES + size);
     const control = new Int32Array(place.buffer, place.at, CONTROL_WORDS);
-    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
+    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
         bell: bell ?? { buffer: place.buffer, index: place.at / 4 + CONTROL_WORDS }, roomBell };
@@ -209,16 +215,17 @@ export function createRingMemory({ capacity, mode = 'records', bell, roomBell = 
  * it, the writer's waits for room, and the close. One mechanism; each mode adds
  * the methods it has of its own.
  *
- * @param {RingMemory} memory @param {number} layout
+ * @param {RingMemory} memory @param {number} layout @param {number} [other]  a layout
+ *     also of this mode
  */
-function openSides(memory, layout){
+function openSides(memory, layout, other = layout){
     const control = memory.control instanceof Int32Array ? memory.control
         : new Int32Array(memory.control);
     const bytes = memory.data instanceof Uint8Array ? memory.data : new Uint8Array(memory.data);
     const capacity = bytes.length;
     // A control block of another ring, or memory that is none, would be read
     // as counts: a ring that holds nothing, or a wait for room that never ends.
-    if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout
+    if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout && control[LAYOUT] !== other
         || control[CAPACITY] !== capacity || capacity < 64 || (capacity & (capacity - 1)) !== 0)
     {
         throw new Error('ring: the memory is not a ring of this layout');
@@ -362,11 +369,19 @@ function openSides(memory, layout){
  * @param {RingMemory} memory
  */
 export function openRing(memory){
-    const sides = openSides(memory, RING_LAYOUT);
+    const sides = openSides(memory, RING_LAYOUT, RING_LAYOUT_8);
     const { control, bytes, capacity, mask, bell, load, roomSpin, freed } = sides;
     const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    /**
+     * Where every record's length word, every body and every part's body lie: at
+     * multiples of this, set when the ring was made. A record's head is as long,
+     * its length word first, so its body is aligned as its head is.
+     */
+    const align = control[LAYOUT] === RING_LAYOUT_8 ? 8 : 4;
+    /** @param {number} n */
+    const aligned = n=>alignUp(n, align);
     /** The longest record: one that fits however the ring is positioned. */
-    const maxRecord = capacity / 2 - ALIGN;
+    const maxRecord = capacity / 2 - align;
 
     /** The reader holds a record `peek` returned and has not released. */
     let peeked = false;
@@ -459,7 +474,7 @@ export function openRing(memory){
             }
             else if (partsIn === 0)
             {
-                freed(read + ALIGN + aligned(length));
+                freed(read + align + aligned(length));
                 cutCount += (head & MORE) === 0 ? 1 : 0;
                 continue;
             }
@@ -467,7 +482,7 @@ export function openRing(memory){
             partIn = length;
             partRead = read;
             partWay = way;
-            return at + ALIGN;
+            return at + align;
         }
     };
     /**
@@ -475,7 +490,7 @@ export function openRing(memory){
      * record it is of marked as being read until its last part.
      */
     const tookPart = ()=>{
-        freed(partRead + ALIGN + aligned(partIn));
+        freed(partRead + align + aligned(partIn));
         partsIn = partEnd === 'part' ? partWay : 0;
     };
     /**
@@ -558,7 +573,7 @@ export function openRing(memory){
         const written = load(WRITTEN);
         const free = capacity - ((written - load(READ)) >>> 0);
         const tail = capacity - (written & mask);
-        const need = ALIGN + aligned(length);
+        const need = align + aligned(length);
         const skip = tail < need ? tail : 0;
         if (skip + need > free)
         {
@@ -591,7 +606,7 @@ export function openRing(memory){
         words.setUint32((at + skip) & mask, head, true);
         // The record is published by the index, and the index by the store
         // being atomic: a reader that sees the new count sees the bytes.
-        Atomics.store(control, WRITTEN, (from + skip + ALIGN + aligned(length)) | 0);
+        Atomics.store(control, WRITTEN, (from + skip + align + aligned(length)) | 0);
         // And again once the count is out: open then, a reader that closes
         // looks at the count after and reads this record; closed, the reader
         // may have drained before it, and the writer is told.
@@ -623,10 +638,10 @@ export function openRing(memory){
     /**
      * How long the part held may grow now: up to the longest record, the end
      * of the buffer (a part is whole, as a record is) and the room the reader
-     * left. Every count here is a multiple of `ALIGN`, so the room is too.
+     * left. Every count here is a multiple of `align`, so the room is too.
      */
     const limitOf = ()=>Math.min(maxRecord, capacity - partBody,
-        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - ALIGN);
+        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - align);
     /** The record given up: nothing more of it goes, what went of it is cut for the reader. */
     const dropRecord = ()=>{
         recordOpen = false;
@@ -722,7 +737,7 @@ export function openRing(memory){
         partOpen = true;
         partFrom = placedFrom;
         partSkip = skip;
-        partBody = (((placedFrom & mask) + skip) & mask) + ALIGN;
+        partBody = (((placedFrom & mask) + skip) & mask) + align;
         partLimit = limitOf();
         granted = Math.min(most, partLimit);
         return partBody;
@@ -957,6 +972,8 @@ export function openRing(memory){
     const self = {
         capacity,
         maxRecord,
+        /** Where every record's body lies, every part's too: at multiples of 4, or 8. */
+        align,
         bell,
         /** What the writer's waits for room learnt of their spin, for diagnostics. */
         roomSpin,
@@ -1006,7 +1023,7 @@ export function openRing(memory){
             reserved = length;
             reservedFrom = placedFrom;
             reservedSkip = skip;
-            return (((placedFrom & mask) + skip) & mask) + ALIGN;
+            return (((placedFrom & mask) + skip) & mask) + align;
         },
 
         /**

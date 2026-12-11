@@ -14,7 +14,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { RingClosed, createRingMemory, openRing } from './ring.js';
+import { RingClosed, createRingMemory, openRing, ringMemoryAt } from './ring.js';
 
 /** @param {number} seed */
 function random(seed){
@@ -56,6 +56,8 @@ function writeRecord(ring, n, size, next, stall){
     const out = ring.record;
     let p = 0;
     let stuck = 0;
+    /** Every field and run so far of a length aligned as the ring is: so the next lies aligned. */
+    let lengthsAligned = true;
     /** @param {number} least @param {number} [most] */
     const room = (least, most = least)=>{
         if (stall === null)
@@ -95,6 +97,11 @@ function writeRecord(ring, n, size, next, stall){
             const asked = Math.min(length + extra, ring.maxRecord);
             const at = room(asked, next() < 0.2 ? asked + Math.floor(next() * 4 * ring.capacity)
                 : asked);
+            if (lengthsAligned)
+            {
+                assert.equal((ring.bytes.byteOffset + at) % ring.align, 0,
+                    `record ${n}: a field at an aligned length is aligned`);
+            }
             assert.ok(at >= 0 && at + asked <= ring.capacity, 'a field\'s room is whole');
             if (next() < 0.1)
             {
@@ -113,6 +120,7 @@ function writeRecord(ring, n, size, next, stall){
             }
             out.wrote(length);
             p += length;
+            lengthsAligned &&= length % ring.align === 0;
         }
         else
         {
@@ -138,6 +146,7 @@ function writeRecord(ring, n, size, next, stall){
                 }
             }
             p += length;
+            lengthsAligned &&= length % ring.align === 0;
         }
         assert.equal(out.length(), p);
     }
@@ -169,6 +178,7 @@ function checker(ring, sizes, way){
     const part = (bytes, at, length, end)=>{
         assert.notEqual(end, 'cut', `record ${n} cut`);
         assert.ok(at + length <= ring.capacity, 'a part lies whole in the ring');
+        assert.equal((bytes.byteOffset + at) % ring.align, 0, 'a part\'s body is aligned');
         for (let k = 0; k < length; k++)
         {
             if (bytes[at + k] !== byteOf(n, p + k))
@@ -199,7 +209,7 @@ test('records built in the ring in fields and runs, from none to several rings l
     {
         const next = random(seed);
         const capacity = 64 << Math.floor(next() * 6);
-        const ring = openRing(createRingMemory({ capacity }));
+        const ring = openRing(createRingMemory({ capacity, align: seed % 4 < 2 ? 4 : 8 }));
         const way = seed % 2 === 0 ? 'whole' : 'parts';
         /** @type {number[]} */
         const sizes = [];
@@ -230,6 +240,60 @@ test('records built in the ring in fields and runs, from none to several rings l
         assert.equal(ring.figures().cuts, 0);
         assert.ok(spilt > 0, 'records longer than the ring were written');
     }
+});
+
+test('a ring aligned to 8: 8-byte elements lie in place in every part of a record several rings'
+    + ' long, written and read as a Float64Array', ()=>{
+    const memory = createRingMemory({ capacity: 512, align: 8 });
+    const ring = openRing(memory);
+    assert.equal(ring.align, 8);
+    assert.equal(ring.maxRecord, 256 - 8);
+    const doubles = new Float64Array(ring.bytes.buffer, ring.bytes.byteOffset,
+        ring.capacity / 8);
+    const out = ring.record;
+    let got = 0;
+    let parts = 0;
+    /** @param {Uint8Array} bytes @param {number} at @param {number} length */
+    const take = (bytes, at, length)=>{
+        assert.equal((bytes.byteOffset + at) % 8, 0, 'a part\'s body at a multiple of 8');
+        assert.equal(length % 8, 0, 'whole elements');
+        const view = new Float64Array(bytes.buffer, bytes.byteOffset + at, length / 8);
+        for (let k = 0; k < view.length; k++)
+        {
+            assert.equal(view[k], got * 0.5, `element ${got}`);
+            got++;
+        }
+        parts++;
+    };
+    const COUNT = 1000;
+    for (let k = 0; k < COUNT;)
+    {
+        // A record that begins off the start of the buffer: the ring has turned.
+        let at = out.reserve(8, (COUNT - k) * 8);
+        while (at < 0)
+        {
+            ring.drainParts(take);
+            at = out.reserve(8, (COUNT - k) * 8);
+        }
+        assert.equal(at % 8, 0);
+        const n = out.granted() >>> 3;
+        for (let j = 0; j < n; j++)
+        {
+            doubles[(at >>> 3) + j] = (k + j) * 0.5;
+        }
+        out.wrote(n * 8);
+        k += n;
+    }
+    out.end();
+    ring.drainParts(take);
+    assert.equal(got, COUNT);
+    assert.ok(parts >= 4, `${parts} parts`);
+    const placed = /** @type {SharedArrayBuffer} */ (memory.control.buffer);
+    assert.equal(openRing(ringMemoryAt(placed, 0)).align, 8,
+        'its alignment read from its layout where it is opened by its place');
+    assert.throws(()=>createRingMemory({ capacity: 64, mode: 'bytes', align: 8 }), RangeError);
+    assert.throws(()=>createRingMemory({ capacity: 64, align: /** @type {any} */ (2) }),
+        RangeError);
 });
 
 test('a record built in place where there is room is one record, read where it was built', ()=>{
