@@ -85,13 +85,17 @@ export class RingClosed extends Error {
 /** A record's length word that means "the rest of the buffer is unused; go to the start". */
 const WRAP = 0xffffffff;
 /**
- * A length word's flags, above any length a ring holds (2^29 at most): more
- * parts of this record follow; this part goes on a record begun before it. A
- * record that goes whole has neither; WRAP, every bit set, is told apart first.
+ * A length word's flags, above any length a part holds (under 2^29): more
+ * parts of this record follow; this part goes on a record begun before it;
+ * this first part's body begins with the record's whole length, a word in an
+ * alignment's room not counted in the part's length, so a reader gathering it
+ * makes its buffer once. A record that goes whole has none; WRAP, every bit
+ * set, is told apart first.
  */
 const MORE = 0x80000000;
 const GOES_ON = 0x40000000;
-const LENGTH_BITS = 0x3fffffff;
+const TOTAL = 0x20000000;
+const LENGTH_BITS = 0x1fffffff;
 /** A record begun in parts that the reader is reading: whole (`drain`, `peek`), or by parts. */
 const READ_WHOLE = 1;
 const READ_PARTS = 2;
@@ -408,6 +412,8 @@ export function openRing(memory){
     let cutCount = 0;
     let gatheredCount = 0;
     let gatheredBytes = 0;
+    /** Times a gathered buffer grew: records whose writer did not say their length (`expect`). */
+    let gatheredGrown = 0;
     /**
      * The part `nextPart` found: what it is (`'part'`, `'last'`, `'cut'`),
      * its length, the read count at its length word (past a tail a wrap left)
@@ -419,6 +425,9 @@ export function openRing(memory){
     let partIn = 0;
     let partRead = 0;
     let partWay = 0;
+    /** What the part takes of the ring, its head and its record's length too, and that length, or -1. */
+    let partStep = 0;
+    let partTotal = -1;
     /** The record the reader is in the middle of, cut: `nextPart`'s `'cut'`. */
     const cutPart = ()=>{
         partsIn = 0;
@@ -465,6 +474,7 @@ export function openRing(memory){
             }
             const head = words.getUint32(at, true);
             const length = head & LENGTH_BITS;
+            const said = (head & TOTAL) !== 0 ? align : 0;
             if ((head & GOES_ON) === 0)
             {
                 if (partsIn !== 0)
@@ -474,7 +484,7 @@ export function openRing(memory){
             }
             else if (partsIn === 0)
             {
-                freed(read + align + aligned(length));
+                freed(read + align + said + aligned(length));
                 cutCount += (head & MORE) === 0 ? 1 : 0;
                 continue;
             }
@@ -482,7 +492,9 @@ export function openRing(memory){
             partIn = length;
             partRead = read;
             partWay = way;
-            return at + align;
+            partStep = align + said + aligned(length);
+            partTotal = said > 0 ? words.getUint32(at + align, true) : -1;
+            return at + align + said;
         }
     };
     /**
@@ -490,7 +502,7 @@ export function openRing(memory){
      * record it is of marked as being read until its last part.
      */
     const tookPart = ()=>{
-        freed(partRead + align + aligned(partIn));
+        freed(partRead + partStep);
         partsIn = partEnd === 'part' ? partWay : 0;
     };
     /**
@@ -526,8 +538,14 @@ export function openRing(memory){
                 nextLength = partIn;
                 return at;
             }
+            if (partsIn === 0)
+            {
+                // Its first part: made once at the length its writer said, where it did.
+                gathered = partTotal >= 0 ? new Uint8Array(partTotal) : NO_BYTES;
+            }
             if (gatheredLength + partIn > gathered.length)
             {
+                gatheredGrown += gatheredLength > 0 ? 1 : 0;
                 const grown = new Uint8Array(Math.max(2 * gathered.length,
                     gatheredLength + partIn));
                 grown.set(gathered.subarray(0, gatheredLength));
@@ -584,14 +602,16 @@ export function openRing(memory){
     };
     /**
      * Publishes the room placed at `from`, past a tail of `skip`, as a record
-     * (or a part) of `length` bytes whose length word is `head`, and rings the
+     * (or a part) of `length` bytes behind a head of `room` bytes (its length
+     * word, and a length a first part says), the word `head`, and rings the
      * doorbell. `RingClosed` where the ring was closed by the time it was out:
      * it may not be read. One that returns is read by a reader that drains
      * after it saw the close.
      *
      * @param {number} from @param {number} skip @param {number} head @param {number} length
+     * @param {number} room
      */
-    const publish = (from, skip, head, length)=>{
+    const publish = (from, skip, head, length, room)=>{
         if (Atomics.load(control, CLOSED) !== 0)
         {
             throw new RingClosed();
@@ -606,7 +626,7 @@ export function openRing(memory){
         words.setUint32((at + skip) & mask, head, true);
         // The record is published by the index, and the index by the store
         // being atomic: a reader that sees the new count sees the bytes.
-        Atomics.store(control, WRITTEN, (from + skip + align + aligned(length)) | 0);
+        Atomics.store(control, WRITTEN, (from + skip + room + aligned(length)) | 0);
         // And again once the count is out: open then, a reader that closes
         // looks at the count after and reads this record; closed, the reader
         // may have drained before it, and the writer is told.
@@ -636,12 +656,27 @@ export function openRing(memory){
     let partLimit = 0;
     let granted = 0;
     /**
-     * How long the part held may grow now: up to the longest record, the end
-     * of the buffer (a part is whole, as a record is) and the room the reader
-     * left. Every count here is a multiple of `align`, so the room is too.
+     * The part's head: its length word's room, and the record's length's after
+     * it in a first part that says it. The length the writer said the record
+     * is (`expect`), or -1; the parts the last record ended went in.
      */
-    const limitOf = ()=>Math.min(maxRecord, capacity - partBody,
-        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - align);
+    let partHead = align;
+    let expected = -1;
+    let partsCount = 0;
+    let lastParts = 0;
+    /** The longest field: one that fits a first part beside its record's length. */
+    const maxField = maxRecord - align;
+    /** The most a part held may hold: as a record, less a length it says. */
+    const partMost = ()=>maxRecord + align - partHead;
+    /**
+     * How long the part held may grow now: up to the longest part, the end of
+     * the buffer (a part is whole, as a record is), the room the reader left
+     * and the length the writer said. Every count here is a multiple of
+     * `align`, so the room is too.
+     */
+    const limitOf = ()=>Math.min(partMost(), capacity - partBody,
+        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - partHead,
+        expected >= 0 ? expected - partsOut : Infinity);
     /** The record given up: nothing more of it goes, what went of it is cut for the reader. */
     const dropRecord = ()=>{
         recordOpen = false;
@@ -649,6 +684,8 @@ export function openRing(memory){
         partsOut = 0;
         partLength = 0;
         granted = 0;
+        expected = -1;
+        partsCount = 0;
     };
     /**
      * The part held published, `flags` (`MORE`) said in its length word.
@@ -656,20 +693,45 @@ export function openRing(memory){
      * @param {number} flags
      */
     const publishPart = flags=>{
-        const head = partLength | flags | (partsOut > 0 ? GOES_ON : 0);
+        const head = partLength | flags | (partsOut > 0 ? GOES_ON : 0)
+            | (partHead > align ? TOTAL : 0);
         partsOut += partLength;
+        partsCount++;
         partOpen = false;
         granted = 0;
         const length = partLength;
         partLength = 0;
         try
         {
-            publish(partFrom, partSkip, head, length);
+            publish(partFrom, partSkip, head, length, partHead);
         }
         catch (e){
             dropRecord();
             throw e;
         }
+    };
+    /**
+     * A part placed for `least` bytes behind a head of `head`, the record's
+     * length written there where it is said: whether there was room.
+     *
+     * @param {number} least @param {number} head
+     */
+    const placePart = (least, head)=>{
+        const skip = placeFor(least + head - align);
+        if (skip < 0)
+        {
+            return false;
+        }
+        partFrom = placedFrom;
+        partSkip = skip;
+        partHead = head;
+        partBody = (((placedFrom & mask) + skip) & mask) + head;
+        if (head > align)
+        {
+            words.setUint32(partBody - align, expected, true);
+        }
+        partLimit = limitOf();
+        return true;
     };
     /**
      * Room at the record's end for at least `least` contiguous bytes, `most`
@@ -683,6 +745,11 @@ export function openRing(memory){
      * @param {number} least @param {number} most
      */
     const recordRoom = (least, most)=>{
+        if (expected >= 0 && partsOut + partLength + least > expected)
+        {
+            throw new RangeError(`ring: ${least} bytes past the ${expected} the record was said`
+                + ' to be');
+        }
         if (partOpen)
         {
             let room = partLimit - partLength;
@@ -703,7 +770,7 @@ export function openRing(memory){
                 granted = Math.min(most, room);
                 return partBody + partLength;
             }
-            if (partLength + least <= Math.min(maxRecord, capacity - partBody))
+            if (partLength + least <= Math.min(partMost(), capacity - partBody))
             {
                 return -1;
             }
@@ -726,19 +793,20 @@ export function openRing(memory){
                 throw new RingClosed();
             }
         }
-        const skip = placeFor(least);
-        if (skip < 0)
+        // A record with nothing of it held begins with its first part: one
+        // that never found room holds nothing to give up.
+        if (!placePart(least, align))
         {
-            // A record with nothing of it held begins with its first part: one
-            // that never found room holds nothing to give up.
+            return -1;
+        }
+        // A record said longer than its first part can hold says its length
+        // there, for its reader to gather it in one buffer made once.
+        if (partsOut === 0 && partLimit < expected && !placePart(least, 2 * align))
+        {
             return -1;
         }
         recordOpen = true;
         partOpen = true;
-        partFrom = placedFrom;
-        partSkip = skip;
-        partBody = (((placedFrom & mask) + skip) & mask) + align;
-        partLimit = limitOf();
         granted = Math.min(most, partLimit);
         return partBody;
     };
@@ -755,7 +823,7 @@ export function openRing(memory){
             granted = length;
             return partBody + partLength;
         }
-        whole('ring', 'a field of a record', length, 0, maxRecord);
+        whole('ring', 'a field of a record', length, 0, maxField);
         if (!(most >= length))
         {
             throw new RangeError(`ring: room of at most ${most} bytes for a field of ${length}`);
@@ -814,7 +882,7 @@ export function openRing(memory){
      */
     const recordWriter = {
         /**
-         * Room for a field of `length` contiguous bytes (up to `maxRecord`) at
+         * Room for a field of `length` contiguous bytes (up to `maxField`) at
          * the record's end: its offset in `bytes`, or -1 where there is none
          * now - the record kept as it is, to be asked again. The first
          * reservation that finds room begins a record; one that does not fit the part held
@@ -957,11 +1025,42 @@ export function openRing(memory){
                 throw new Error('ring: end of a record whose last reservation found no room');
             }
             const length = partsOut + partLength;
+            if (expected >= 0 && length !== expected)
+            {
+                // Its reader made a buffer of the length said: a record of
+                // another length is given up, cut for it, not ended.
+                const said = expected;
+                dropRecord();
+                throw new RangeError(`ring: a record of ${length} bytes, said to be ${said}`);
+            }
             publishPart(0);
+            lastParts = partsCount;
             recordOpen = false;
             partsOut = 0;
+            partsCount = 0;
+            expected = -1;
             return length;
         },
+        /**
+         * Says the length of the record about to begin, before its first
+         * reservation: a record that spills says it in its first part, and its
+         * reader gathers it in one buffer made once, not grown. The record must
+         * end at that length: past it a reservation throws, short of it `end`
+         * does, the record given up.
+         *
+         * @param {number} total
+         */
+        expect(total){
+            if (recordOpen || reserved >= 0)
+            {
+                throw new Error('ring: a length said for a record begun, or beside room reserved');
+            }
+            expected = whole('ring', 'a record\'s length', total, 0, 0xffffffff);
+        },
+        /** The parts the last record ended went in. */
+        parts: ()=>lastParts,
+        /** The longest field (`reserve`): `maxRecord` less a word's alignment. */
+        maxField,
         /**
          * The record given up. Nothing more of it goes; where a part went, the
          * reader learns it is cut from the next record, or the close.
@@ -1043,7 +1142,7 @@ export function openRing(memory){
             }
             whole('ring', 'a commit of reserved bytes', length, 0, reserved);
             reserved = -1;
-            publish(reservedFrom, reservedSkip, length, length);
+            publish(reservedFrom, reservedSkip, length, length, align);
         },
 
         /** The writer's: gives back the room `reserve` gave, nothing published. */
@@ -1278,9 +1377,10 @@ export function openRing(memory){
          * The reader's, since it opened: records begun in parts and cut, never
          * handed whole (`cuts`); records that came in parts gathered whole
          * (`gathered`) and their bytes (`gatheredBytes`), each in a buffer made
-         * for it.
+         * for it - once, where its writer said its length (`expect`), else
+         * grown as its parts came (`gatheredGrown`, the times).
          */
-        figures: ()=>({ cuts: cutCount, gathered: gatheredCount, gatheredBytes }),
+        figures: ()=>({ cuts: cutCount, gathered: gatheredCount, gatheredBytes, gatheredGrown }),
 
         close: sides.close,
         closed: sides.closed,

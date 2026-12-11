@@ -915,12 +915,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 const lent = entry.pending === null || lendRecord(entry, block);
                 const record = entry.record;
                 let expired = false;
-                // Built in the ring's record, spilling into parts past its longest: a
-                // piece is a part, one record that fits goes whole and is read in place.
+                // Built in the ring's record, spilling into parts past its longest, its
+                // length said so the other side gathers it in one buffer made once; one
+                // record that fits goes whole and is read in place.
                 while (unsentAt < record.length)
                 {
                     const left = record.length - unsentAt;
-                    const least = Math.min(outbound.maxRecord, left);
+                    const least = Math.min(outbound.record.maxField, left);
+                    if (unsentAt === 0 && lent)
+                    {
+                        outbound.record.expect(record.length);
+                    }
                     let at = lent ? outbound.record.reserve(least, left) : -1;
                     if (at < 0)
                     {
@@ -946,7 +951,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     outbound.bytes.set(length === record.length ? record
                         : record.subarray(unsentAt, unsentAt + length), at);
                     outbound.record.wrote(length);
-                    counts.sent++;
                     unsentAt += length;
                 }
                 if (expired)
@@ -958,6 +962,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     return;
                 }
                 outbound.record.end();
+                counts.sent += outbound.record.parts();
                 unsent.shift();
                 unsentBytes -= record.length;
                 unsentAt = 0;

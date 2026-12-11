@@ -58,6 +58,12 @@ function writeRecord(ring, n, size, next, stall){
     let stuck = 0;
     /** Every field and run so far of a length aligned as the ring is: so the next lies aligned. */
     let lengthsAligned = true;
+    // Half the records say their length first: read whole, they are gathered in one buffer.
+    const said = next() < 0.5;
+    if (said)
+    {
+        out.expect(size);
+    }
     /** @param {number} least @param {number} [most] */
     const room = (least, most = least)=>{
         if (stall === null)
@@ -91,10 +97,11 @@ function writeRecord(ring, n, size, next, stall){
         if (roll < 0.45)
         {
             // A field: whole in one part, as a reader of words in place needs it.
-            const length = 1 + Math.floor(next() * Math.min(left, ring.maxRecord,
-                next() < 0.9 ? 64 : ring.maxRecord));
+            const length = 1 + Math.floor(next() * Math.min(left, out.maxField,
+                next() < 0.9 ? 64 : out.maxField));
             const extra = next() < 0.2 ? Math.floor(next() * 16) : 0;
-            const asked = Math.min(length + extra, ring.maxRecord);
+            // Room past the record's end only where its length was not said.
+            const asked = Math.min(length + extra, out.maxField, said ? left : Infinity);
             const at = room(asked, next() < 0.2 ? asked + Math.floor(next() * 4 * ring.capacity)
                 : asked);
             if (lengthsAligned)
@@ -400,7 +407,7 @@ test('a field is refused past the longest record, wrote past the room, and an en
     const out = ring.record;
     assert.throws(()=>out.end(), /no record/);
     assert.throws(()=>out.wrote(1), /no room/);
-    for (const length of [ring.maxRecord + 1, -1, 1.5, NaN, /** @type {any} */ ('4')])
+    for (const length of [out.maxField + 1, -1, 1.5, NaN, /** @type {any} */ ('4')])
     {
         assert.throws(()=>out.reserve(length), RangeError);
     }
@@ -508,9 +515,64 @@ test('a record read whole from parts is gathered in a buffer of its own, counted
         assert.equal(views.length, 2);
         assert.notEqual(views[0].buffer, views[1].buffer, 'no buffer kept for the next record');
         assert.equal(views[0].buffer.byteLength >= views[0].length, true);
-        assert.deepEqual(ring.figures(), { cuts: 0, gathered: 2,
+        const { cuts, gathered, gatheredBytes, gatheredGrown } = ring.figures();
+        assert.deepEqual({ cuts, gathered, gatheredBytes }, { cuts: 0, gathered: 2,
             gatheredBytes: 2 * ring.maxRecord + 30 }, 'a record that went whole is not gathered');
+        assert.ok(gatheredGrown >= 2, 'records of no length said: grown as their parts came');
     });
+
+test('a record whose length was said is gathered once, at that length, and must end there', ()=>{
+    const ring = openRing(createRingMemory({ capacity: 256 }));
+    const out = ring.record;
+    const total = 3 * ring.capacity + 5;
+    /** @type {Uint8Array[]} */
+    const views = [];
+    out.expect(total);
+    for (let done = 0; done < total;)
+    {
+        done += out.write(runOf(3, done, total - done));
+        ring.drain(record=>void views.push(record));
+    }
+    assert.ok(out.parts() === 0, 'nothing ended yet');
+    out.end();
+    assert.ok(out.parts() >= 4, `${out.parts()} parts`);
+    ring.drain(record=>void views.push(record));
+    assert.equal(views.length, 1);
+    assert.deepEqual(views[0], runOf(3, 0, total));
+    assert.equal(views[0].buffer.byteLength, total, 'made at the length said');
+    assert.equal(ring.figures().gatheredGrown, 0, 'never grown');
+    // Read by parts, the length said is in no part.
+    /** @type {Uint8Array[]} */
+    const parts = [];
+    out.expect(total);
+    for (let done = 0; done < total;)
+    {
+        done += out.write(runOf(4, done, total - done));
+        ring.drainParts((bytes, at, length)=>void parts.push(bytes.slice(at, at + length)));
+    }
+    out.end();
+    ring.drainParts((bytes, at, length)=>void parts.push(bytes.slice(at, at + length)));
+    assert.deepEqual(Uint8Array.from(parts.flatMap(part=>[...part])), runOf(4, 0, total));
+    // A record that fits says nothing: one part, read where it was built.
+    out.expect(8);
+    const at = out.reserve(8);
+    out.wrote(8);
+    out.end();
+    ring.drainParts((bytes, from, length, end)=>{
+        assert.deepEqual([from, length, end], [at, 8, 'last']);
+    });
+    // Past the length said, a reservation throws; short of it, the end does, the record cut.
+    out.expect(10);
+    out.reserve(8);
+    out.wrote(8);
+    assert.throws(()=>out.reserve(4), RangeError);
+    assert.throws(()=>out.end(), RangeError);
+    assert.equal(out.length(), 0, 'given up');
+    assert.throws(()=>out.expect(-1), RangeError);
+    out.reserve(4);
+    assert.throws(()=>out.expect(4), /record begun/);
+    out.abandon();
+});
 
 test('a part reader and a whole reader do not take over each other\'s record', ()=>{
     const ring = openRing(createRingMemory({ capacity: 256 }));
