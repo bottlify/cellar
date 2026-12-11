@@ -163,7 +163,7 @@ The rule is exported for a program's own views: `viewReaching(view, memory, end)
 
 `openPages({ memory, at, first, count })` opens an account of pages `[first, first + count)` of a
 shared `WebAssembly.Memory` (one not shared is refused at open: a grow detaches its buffer), 64 KiB each, kept as a lock word and two bit sets at byte `at` of the same
-memory (`pagesAccountBytes(count, spaces)` long, outside those pages, in what the memory holds already; `spaces`, the spaces of frames it keeps two words for - a process each, the pages its frames hold and its commit charge - is chosen when it is made, 64 by default, and every opening says the same; its commit limit, in pages, is set by `setLimit` (`createMemory` sets it), none until then: [Frames](frames.md#commit)).
+memory (`pagesAccountBytes(count, spaces)` long, outside those pages, in what the memory holds already; `spaces`, the spaces of frames it keeps three words for - a process each, the pages its frames hold, its commit charge and the word's epoch - is chosen when it is made, 64 by default, and every opening says the same; its commit limit, in pages, is set by `setLimit` (`createMemory` sets it), none until then: [Frames](frames.md#commit)).
 Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
 page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
 `length` pages free, `takeAt(page, length)` the run from `page` where all of it is free (a
