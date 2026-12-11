@@ -12,7 +12,8 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { createLinkMemory, openLink } from './link.js';
+import { LinkClosed, createLinkMemory, openLink } from './link.js';
+import { whileWaiting } from './bell.js';
 
 /** Two sides in this thread, the first's handler noting what it was told. */
 const pair = ()=>{
@@ -51,5 +52,95 @@ async()=>{
         other.close();
         side.pump();
         assert.equal(await idle(5000), 'closed', `${async}: closed, no wait`);
+    }
+});
+
+/** Every word of `memory` now. @param {any} memory */
+const wordsOf = memory=>Array.from(new Int32Array(memory));
+
+test('a close ends every wait on the side\'s bell on the event loop at once - each idleAsync and a'
+    + ' serve\'s - each answering closed; once released nothing of the side writes the range',
+async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    const side = openLink(a, {});
+    const other = openLink(b, {});
+    side.pump();
+    const served = side.serve();
+    const waits = [side.idleAsync(100), side.idleAsync(), side.idleAsync(50, ()=>false)];
+    await new Promise(resolve=>setTimeout(resolve, 10));
+    side.close();
+    await side.whenReleased();
+    const words = wordsOf(a.memory);
+    assert.deepEqual(await Promise.all(waits), ['closed', 'closed', 'closed']);
+    await served;
+    // Past each wait's own time: a wait left asleep would take itself off the count now.
+    await new Promise(resolve=>setTimeout(resolve, 200));
+    assert.deepEqual(wordsOf(a.memory), words, 'nothing written after the release');
+    other.close();
+});
+
+test('a range placed again for a new link after a close with an idleAsync pending: the old wait'
+    + ' touches nothing of the new link, its bell counts no sleeper of the old', async()=>{
+    const { a } = createLinkMemory({ capacity: 1 << 12 });
+    const side = openLink(a, {});
+    const waiting = side.idleAsync(30);
+    side.close();
+    await side.whenReleased();
+    // The same range laid out afresh: a new link, its bell's words at zero.
+    new Uint8Array(/** @type {SharedArrayBuffer} */ (a.memory)).fill(0);
+    const again = createLinkMemory({ capacity: 1 << 12, memory: a.memory, at: 0 });
+    const words = wordsOf(a.memory);
+    assert.equal(await waiting, 'closed');
+    await new Promise(resolve=>setTimeout(resolve, 100));
+    assert.deepEqual(wordsOf(a.memory), words, 'the new link\'s range untouched by the old wait');
+    const fresh = openLink(again.a, { t: { m: ()=>1 } });
+    const peer = openLink(again.b, {});
+    const answered = peer.call('t', 'm');
+    fresh.pump();
+    peer.pump();
+    assert.equal(await answered, 1);
+    fresh.close();
+    peer.close();
+});
+
+test('a close made while a blocking wait of the side sleeps - by the thread\'s hook, which serves'
+    + ' meanwhile - is finished as the wait leaves: idle and ask answer closed, released after',
+async()=>{
+    for (const blocking of ['idle', 'ask'])
+    {
+        // The other side never opened: nothing answers, and nothing is served in place.
+        const { a } = createLinkMemory({ capacity: 1 << 12 });
+        const side = openLink(a, {});
+        /** @type {Promise<void> | null | undefined} */
+        let released;
+        /** @type {number[]} */
+        let words = [];
+        whileWaiting(()=>{
+            if (released === undefined)
+            {
+                side.close();
+                released = side.whenReleased();
+                words = wordsOf(a.memory);
+            }
+        }, 1);
+        try
+        {
+            if (blocking === 'idle')
+            {
+                assert.equal(side.idle(5000), 'closed');
+            }
+            else
+            {
+                assert.throws(()=>side.ask('t', 'm', [], 5000), LinkClosed);
+            }
+        }
+        finally
+        {
+            whileWaiting(null);
+        }
+        assert.ok(released instanceof Promise, `${blocking}: not released inside the wait`);
+        assert.equal(side.whenReleased(), null, `${blocking}: released as the wait left`);
+        await released;
+        assert.ok(words.length > 0);
     }
 });

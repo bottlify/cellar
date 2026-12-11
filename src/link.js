@@ -52,7 +52,7 @@ import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbell
     serveHere, servedHere } from './bell.js';
 import { bufferReaching, bytesOf, placeIn } from './bytes.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
-import { decodeValue, encodeInto, encodeValue, setOwn } from './codec.js';
+import { decodeValue, encodeInto, encodeValue, setOwn, unlend } from './codec.js';
 import { isShared, newBuffer } from './memory64.js';
 import { Fenced, openEnd } from './identity.js';
 import { RingClosed, createRingMemory, openRing, ringBytes } from './ring.js';
@@ -176,8 +176,6 @@ const READING = 4;
 const ROOM_LOOK_MS = 1;
 /** Thrown inside a send whose time ran out before its record began to go: caught by the call. */
 const NOT_SENT = Symbol('not sent');
-/** Thrown by a lend with no room in the stash inside an encode into the ring's room: given up. */
-const NO_STASH = Symbol('no room in the stash');
 /** A value of a call or an answer that did not decode: the call fails with `error`. */
 class Unread {
     /** @param {unknown} error */
@@ -549,16 +547,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     /** Where the stashes lie in it, both: a view there is bytes lent, not a range named. */
     const stashFrom = Math.min(end.lendOut.at, end.lendIn.at);
     const stashTo = stashFrom + 2 * lendingBytes(end.lendOut);
-    /** Lends the encode under way made, given back where its record is given up. @type {number[]} */
-    const lentNow = [];
     /**
-     * Bytes the encode under way found no room in the stash for: where each one's
-     * lend goes in its record, and a copy of them, lent before the record goes.
+     * The bytes the encode under way lends: where each one's lend goes in what it writes,
+     * and the bytes - a copy where its record is made apart, to wait. None is lent as the
+     * encode meets it: a record's are lent all together as it goes (`lendAll`).
      *
      * @type {any[]}
      */
     const pendingNow = [];
-    /** Whether the encode under way writes into the ring's room: a stash with no room gives it up. */
+    /** Whether the encode under way writes into the ring's room, to go at once: no copy. */
     let inRing = false;
     /**
      * The views of the stash this side handed its handlers, by view: each one's
@@ -591,19 +588,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         },
         /** @param {Uint8Array} bytes @param {number} at */
         lend: (bytes, at)=>{
-            const lend = lender.lend(0, bytes.length, { bytes });
-            if (lend >= 0)
-            {
-                lentNow.push(lend);
-                counts.lent++;
-                counts.lentBytes += bytes.length;
-                return lend;
-            }
-            if (inRing)
-            {
-                throw NO_STASH;
-            }
-            pendingNow.push(at, bytes.slice());
+            pendingNow.push(at, inRing ? bytes : bytes.slice());
             return -1;
         },
         /**
@@ -703,9 +688,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * A record taken back before any of it went leaves by its ticket (`queue.js`).
      *
-     * A record's bytes lent through the stash are its `lends`, given back with it where it
-     * is taken back; those that found no room are `pending`, each where its lend goes in the
-     * record and a copy of the bytes, lent before any of the record goes.
+     * A record's bytes to lend through the stash are `pending`, each where its lend goes in
+     * the record and a copy of the bytes, all lent before any of the record goes (`lendRecord`):
+     * then they are its `lends`, given back with it where it is taken back.
      *
      * A record whose sender awaits its going (`tellAsync`) has `settle`, called once it is
      * all in the ring, or with the failure that ended it.
@@ -808,69 +793,93 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         unsentBytes = 0;
     };
     /**
-     * Room in the stash for `bytes`, waited for where the thread may block as room
-     * in the ring is (`roomFor`): what this side reads meanwhile, its handlers
-     * settling, gives the other side's back. The lend.
+     * Every one of `pending`'s bytes lent, each lend written in `target` where it says:
+     * the lends; or null where one finds no room, those taken withdrawn. A record never
+     * holds room in the stash while it waits for more: the other side frees a room only
+     * once it reads the record that lent it, so a record holding some of its own, or a
+     * record behind it holding any, would wait for ever.
      *
-     * @param {Uint8Array} bytes @param {number} until
+     * @param {any[]} pending @param {Uint8Array} target
      */
-    const stashFor = (bytes, until)=>{
+    const lendAll = (pending, target)=>{
+        const into = new DataView(target.buffer, target.byteOffset, target.byteLength);
+        /** @type {number[]} */
+        const lends = [];
+        for (let k = 0; k < pending.length; k += 2)
+        {
+            const lend = lender.lend(0, pending[k + 1].length, { bytes: pending[k + 1] });
+            if (lend < 0)
+            {
+                withdrawLends(lends);
+                return null;
+            }
+            lends.push(lend);
+            into.setFloat64(pending[k], lend, true);
+        }
+        for (let k = 1; k < pending.length; k += 2)
+        {
+            counts.lent++;
+            counts.lentBytes += pending[k].length;
+        }
+        return lends;
+    };
+    /**
+     * The bytes `entry` lends, all lent before any of its record goes; where the thread
+     * may block, waited for as room in the ring is (`roomFor`): what this side reads
+     * meanwhile, its handlers settling, gives the other side's back. Whether they were.
+     *
+     * @param {NonNullable<ReturnType<typeof unsent.peek>>} entry @param {boolean} block
+     */
+    const lendRecord = (entry, block)=>{
+        const pending = /** @type {any[]} */ (entry.pending);
         for (let again = false; ; again = true)
         {
-            if (again && performance.now() >= until)
+            if (again && performance.now() >= entry.until)
             {
                 throw NOT_SENT;
             }
             const seen = bell.seen();
-            const lend = lender.lend(0, bytes.length, { bytes });
-            if (lend >= 0)
+            entry.lends = lendAll(pending, entry.record);
+            if (entry.lends === null && lender.figures().outstanding === 0)
             {
-                return lend;
+                // Not all at once in a stash that holds nothing of this side's - more bytes
+                // than it has, or rooms that do not lie side by side: no wait brings the
+                // room, so they cross copied through the ring, as bytes past the stash do.
+                const record = unlend(entry.record, pending);
+                unsentBytes += record.length - entry.record.length;
+                entry.record = record;
+                for (let k = 1; k < pending.length; k += 2)
+                {
+                    place.copied += pending[k].length;
+                }
             }
-            const served = servedHere(end.out.control);
-            if (pump() > 0 || served > 0)
+            else if (entry.lends === null)
             {
+                if (!block)
+                {
+                    return false;
+                }
+                const served = servedHere(end.out.control);
+                if (pump() > 0 || served > 0)
+                {
+                    continue;
+                }
+                if (served === 0)
+                {
+                    throw new Error(`link: ${pending.length / 2} values to lend: the other side`
+                        + ' is in this thread and gave back no room');
+                }
+                const left = entry.until - performance.now();
+                if (left <= 0)
+                {
+                    throw NOT_SENT;
+                }
+                sleep(seen, Math.min(ROOM_LOOK_MS, left), look());
                 continue;
             }
-            if (served === 0)
-            {
-                throw new Error(`link: ${bytes.length} bytes to lend: the other side is in this`
-                    + ' thread and gave back no room');
-            }
-            const left = until - performance.now();
-            if (left <= 0)
-            {
-                throw NOT_SENT;
-            }
-            bell.wait(seen, Math.min(ROOM_LOOK_MS, left), look());
+            entry.pending = null;
+            return true;
         }
-    };
-    /**
-     * The pending bytes of `entry` lent, each lend written where its record says;
-     * where the thread may block, waited for. Whether all were.
-     *
-     * @param {NonNullable<ReturnType<typeof unsent.peek>>} entry @param {boolean} block
-     */
-    const lendPending = (entry, block)=>{
-        const pending = /** @type {any[]} */ (entry.pending);
-        const lendAt = new DataView(entry.record.buffer, entry.record.byteOffset);
-        while (pending.length > 0)
-        {
-            const bytes = pending[pending.length - 1];
-            const lend = block ? stashFor(bytes, entry.until)
-                : lender.lend(0, bytes.length, { bytes });
-            if (lend < 0)
-            {
-                return false;
-            }
-            lendAt.setFloat64(pending[pending.length - 2], lend, true);
-            (entry.lends ??= []).push(lend);
-            counts.lent++;
-            counts.lentBytes += bytes.length;
-            pending.length -= 2;
-        }
-        entry.pending = null;
-        return true;
     };
     /**
      * Writes what waits to be written; a ring the other side closed takes
@@ -893,7 +902,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 const entry = /** @type {NonNullable<ReturnType<typeof unsent.peek>>} */ (
                     unsent.peek());
-                const record = entry.record;
                 // A record already waiting whose time passed is taken back, not
                 // sent; the one just handed in tries the ring first, so a time
                 // of 0 still sends where the room is there now.
@@ -901,19 +909,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     && performance.now() >= entry.until)
                 {
                     unsent.shift();
-                    unsentBytes -= record.length;
+                    unsentBytes -= entry.record.length;
                     withdrawLends(entry.lends);
                     entry.expire?.();
                     continue;
                 }
+                // Its bytes in the stash before any of it goes: no room there is as
+                // no room in the ring.
+                const lent = entry.pending === null || lendRecord(entry, block);
+                const record = entry.record;
                 const head = record.length > outbound.maxRecord ? PART_HEAD : 0;
                 let expired = false;
                 do {
                     const length = Math.min(outbound.maxRecord - head, record.length - unsentAt);
-                    // Its bytes in the stash before any of it goes: no room there is as
-                    // no room in the ring.
-                    let at = entry.pending !== null && !lendPending(entry, block) ? -1
-                        : outbound.reserve(head + length);
+                    let at = lent ? outbound.reserve(head + length) : -1;
                     if (at < 0)
                     {
                         entry.fresh = false;
@@ -986,16 +995,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {Uint8Array} record @param {number} [until]
      * @param {(() => void) | null} [expire]  what fails its caller if it is not begun by `until`
-     * @param {number[] | null} [lends] @param {any[] | null} [pending]  its bytes in the stash,
-     *     and those yet to be (`unsent`)
+     * @param {any[] | null} [pending]  its bytes to lend through the stash (`unsent`)
      * @param {((error?: unknown) => void) | null} [settle]  where its sender awaits its going:
      *     then it never blocks
      */
-    const send = (record, until = Infinity, expire = null, lends = null, pending = null,
-        settle = null)=>
-    {
-        const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0, lends,
-            pending, settle });
+    const send = (record, until = Infinity, expire = null, pending = null, settle = null)=>{
+        const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0,
+            lends: null, pending, settle });
         unsentBytes += record.length;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         try
@@ -1057,33 +1063,27 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                         written = encodeInto(value, bytes, at + RECORD_HEAD, at + room, place);
                     }
                     catch (e){
-                        // No room in the stash: the record is made apart, as one past the
-                        // room tried, and waits for it.
-                        if (e !== NO_STASH)
-                        {
-                            outbound.abandon();
-                            withdrawLends(lentNow);
-                            lentNow.length = 0;
-                            throw e;
-                        }
-                        written = -1;
+                        outbound.abandon();
+                        throw e;
                     }
-                    if (written >= 0)
+                    // No room in the stash for all its bytes: the record is made apart, as
+                    // one past the room tried, and waits for it.
+                    if (written >= 0 && (pendingNow.length === 0 || lendAll(pendingNow, bytes)
+                        !== null))
                     {
                         putHead(bytes, at, kind, first, second);
                         outbound.commit(RECORD_HEAD + written);
-                        lentNow.length = 0;
                     }
                     else
                     {
+                        written = -1;
                         outbound.abandon();
-                        withdrawLends(lentNow);
-                        lentNow.length = 0;
                         place.copied = copied;
                     }
                 }
                 finally
                 {
+                    pendingNow.length = 0;
                     inRing = false;
                     flushing = false;
                     if (unsent.length > 0)
@@ -1109,8 +1109,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             record = encodeValue(value, RECORD_HEAD, place);
         }
         catch (e){
-            withdrawLends(lentNow);
-            lentNow.length = 0;
             pendingNow.length = 0;
             throw e;
         }
@@ -1119,9 +1117,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             guess *= 2;
         }
-        const lends = lentNow.length > 0 ? lentNow.splice(0) : null;
         const pending = pendingNow.length > 0 ? pendingNow.splice(0) : null;
-        return send(record, until, expire, lends, pending, settle);
+        return send(record, until, expire, pending, settle);
     };
     /**
      * The calls' names this side sent, by target and method: their numbers.
@@ -1914,6 +1911,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             finally
             {
+                for (const quit of sleepers)
+                {
+                    bell.quit(quit);
+                }
                 guard.release();
                 released.settle();
             }
@@ -1921,8 +1922,70 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** What `whenReleased` answers until the side lets go: made at the first asking. */
     const released = { promise: /** @type {Promise<void> | null} */ (null), settle: ()=>{} };
-    /** Pumps on this thread's stack now: a close made inside one is finished as it leaves. */
-    let pumping = 0;
+    /**
+     * This side's calls on this thread's stack that read or write its range - a pump, a
+     * send, a blocking wait on its bell - inside its end (`openEnd`) where they touch its
+     * rings and slots. A close made inside one (a handler it runs, a hook of the thread's
+     * that serves while it sleeps) only marks the side closed: the outermost finishes the
+     * close as it leaves, after its own last access.
+     */
+    let inside = 0;
+    const enterSide = ()=>{
+        guard.enter();
+        inside++;
+    };
+    /** Out of a call inside the side: a close made inside, finished as the last act. */
+    const leaveInside = ()=>{
+        if (--inside === 0 && state.closeLater)
+        {
+            finishClose();
+        }
+    };
+    const leaveSide = ()=>{
+        guard.leave();
+        leaveInside();
+    };
+    /**
+     * A blocking wait on the side's bell, inside the side as a pump is.
+     *
+     * @param {number} seen @param {number} timeoutMs @param {number} [spin]
+     */
+    const sleep = (seen, timeoutMs, spin)=>{
+        inside++;
+        try
+        {
+            return bell.wait(seen, timeoutMs, spin);
+        }
+        finally
+        {
+            leaveInside();
+        }
+    };
+    /**
+     * The side's waits on its bell on the event loop - a serve's, each `idleAsync`'s -
+     * by what a close ends each at once (`Doorbell.quit`): the side lets go of its range
+     * only once none of them can touch it.
+     *
+     * @type {Set<WaitQuit>}
+     */
+    const sleepers = new Set();
+    /**
+     * A wait on the side's bell on the event loop, which a close ends at once: `closed`.
+     *
+     * @param {number} seen @param {number} [timeoutMs]
+     */
+    const sleepAsync = async(seen, timeoutMs)=>{
+        const quit = { asleep: false, ended: false };
+        sleepers.add(quit);
+        try
+        {
+            return await bell.waitAsync(seen, timeoutMs, quit);
+        }
+        finally
+        {
+            sleepers.delete(quit);
+        }
+    };
     /**
      * A close's work past `stop`: the side ended, or where a serve runs, its wait
      * ended and the other side's last word read here, then the memory let go of.
@@ -1935,7 +1998,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         else if (!state.let)
         {
-            bell.quit(serveWait);
             try
             {
                 lastRead();
@@ -1967,42 +2029,51 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     where a failure says it (`saidOf`)
      */
     const waitFor = (id, until, what, timeoutMs, n = 0, beforeSend = false, method = undefined)=>{
-        for (;;)
+        // Inside the side for all of it: a close made meanwhile is finished as it leaves.
+        inside++;
+        try
         {
-            const seen = bell.seen();
-            pump();
-            if (id === 0 ? callIn(n) : !waiting.has(id))
+            for (;;)
             {
-                return;
+                const seen = bell.seen();
+                pump();
+                if (id === 0 ? callIn(n) : !waiting.has(id))
+                {
+                    return;
+                }
+                // Closed while it waited, by a call it answered meanwhile, or by
+                // the other side, which will answer nothing now.
+                if (closed())
+                {
+                    throw new LinkClosed(saidOf(what, method));
+                }
+                // The other side is in this thread, which this wait holds: it
+                // answers here, or never.
+                const served = servedHere(end.out.control);
+                if (served > 0)
+                {
+                    continue;
+                }
+                if (served === 0)
+                {
+                    throw new Error(`link: ${saidOf(what, method)}: the other side is in this`
+                        + ' thread and answered nothing in place');
+                }
+                const left = until - performance.now();
+                if (left <= 0)
+                {
+                    throw beforeSend ? notSent(saidOf(what, method), timeoutMs)
+                        : new LinkNotAnswered(saidOf(what, method), timeoutMs);
+                }
+                if (bell.wait(seen, left, look()) === 'woke')
+                {
+                    counts.slept++;
+                }
             }
-            // Closed while it waited, by a call it answered meanwhile, or by
-            // the other side, which will answer nothing now.
-            if (closed())
-            {
-                throw new LinkClosed(saidOf(what, method));
-            }
-            // The other side is in this thread, which this wait holds: it
-            // answers here, or never.
-            const served = servedHere(end.out.control);
-            if (served > 0)
-            {
-                continue;
-            }
-            if (served === 0)
-            {
-                throw new Error(`link: ${saidOf(what, method)}: the other side is in this thread`
-                    + ' and answered nothing in place');
-            }
-            const left = until - performance.now();
-            if (left <= 0)
-            {
-                throw beforeSend ? notSent(saidOf(what, method), timeoutMs)
-                    : new LinkNotAnswered(saidOf(what, method), timeoutMs);
-            }
-            if (bell.wait(seen, left, look()) === 'woke')
-            {
-                counts.slept++;
-            }
+        }
+        finally
+        {
+            leaveInside();
         }
     };
 
@@ -2319,7 +2390,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             // A side that asked one thing asks the next straight after;
             // the page's own thread does not look for it.
-            if (handled > 0 && mayBlock() && bell.wait(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
+            if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
             {
                 continue;
             }
@@ -2334,9 +2405,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // One wait on one word: what the other side sends, room it frees
             // for records still to send, and a record a call left unsent here
             // all ring this side's bell, so no wait is left behind for another.
-            // A close ends it at once (`quit`).
-            serveWait.ended = false;
-            await bell.waitAsync(seen, undefined, serveWait);
+            // A close ends it at once.
+            await sleepAsync(seen);
         }
         // Closed here: the close read the last word and let go of the memory.
         if (!state.let)
@@ -2344,8 +2414,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             lastRead();
         }
     };
-    /** The serve's wait on its bell, which a close ends at once (`Doorbell.quit`). */
-    const serveWait = { asleep: false, ended: false };
     /**
      * What the other side wrote before it was closed is still its word - for an
      * opening that may still read it: a thread that closed its side and then parted,
@@ -2371,14 +2439,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     // before its first store, and a takeover waits for a call under way.
     /** @param {boolean} block */
     const flush = block=>{
-        guard.enter();
+        enterSide();
         try
         {
             flushIn(block);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /**
@@ -2387,37 +2455,37 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {((error?: unknown) => void) | null} [settle]
      */
     const sendRecord = (kind, first, second, value, until, expire, settle)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return sendRecordIn(kind, first, second, value, until, expire, settle);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /** @param {unknown} [failure] @param {number} [length] */
     const answerWords = (failure, length)=>{
-        guard.enter();
+        enterSide();
         try
         {
             answerWordsIn(failure, length);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     const takeWords = ()=>{
-        guard.enter();
+        enterSide();
         try
         {
             return takeWordsIn();
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     const pump = ()=>{
@@ -2426,33 +2494,26 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return 0;
         }
-        guard.enter();
-        pumping++;
+        enterSide();
         try
         {
             return pumpIn();
         }
         finally
         {
-            pumping--;
-            guard.leave();
-            // A close made inside it, finished as its last act.
-            if (pumping === 0 && state.closeLater)
-            {
-                finishClose();
-            }
+            leaveSide();
         }
     };
     /** @param {number} slot @param {number} length @param {number} owner */
     const sendInPlace = (slot, length, owner)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return sendInPlaceIn(slot, length, owner);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /**
@@ -2460,14 +2521,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} [until] @param {number} [timeoutMs]
      */
     const writeRequest = (request, what, until, timeoutMs)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return writeRequestIn(request, what, until, timeoutMs);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
 
@@ -2498,9 +2559,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {'handled' | WaitEnd}
          */
         idle(timeoutMs = Infinity, ready = undefined){
+            if (state.let)
+            {
+                return 'closed';
+            }
             const seen = idleSeen(ready);
-            return seen < 0 ? 'handled' : closed() || state.let ? 'closed'
-                : bell.wait(seen, timeoutMs, look());
+            if (seen < 0 || closed())
+            {
+                return seen < 0 ? 'handled' : 'closed';
+            }
+            const how = sleep(seen, timeoutMs, look());
+            return state.closed ? 'closed' : how;
         },
 
         /**
@@ -2512,9 +2581,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         idleAsync(timeoutMs = Infinity, ready = undefined){
             try
             {
+                if (state.let)
+                {
+                    return ENDED_CLOSED;
+                }
                 const seen = idleSeen(ready);
-                return seen < 0 ? HANDLED : closed() || state.let ? ENDED_CLOSED
-                    : bell.waitAsync(seen, timeoutMs);
+                return seen < 0 ? HANDLED : closed() ? ENDED_CLOSED : sleepAsync(seen, timeoutMs);
             }
             catch (e){
                 return Promise.reject(e);
@@ -2747,7 +2819,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 // What may refuse the send - the fence (a read run while the slot was
                 // waited for may have said this thread gone), the slot not its own -
                 // refuses before the call holds anything on the slot.
-                guard.enter();
+                enterSide();
                 try
                 {
                     ownSlot(slot);
@@ -2773,7 +2845,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 }
                 finally
                 {
-                    guard.leave();
+                    leaveSide();
                 }
             }
             catch (e){
@@ -2800,7 +2872,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error('link: a word call while another is out');
             }
-            guard.enter();
+            enterSide();
             sendingWords.set(requestWords);
             wordsSending = true;
             try
@@ -2813,7 +2885,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             finally
             {
                 wordsSending = false;
-                guard.leave();
+                leaveSide();
             }
         },
 
@@ -2956,7 +3028,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // handler that closes its own link), only marked: the pump finishes it as
             // it leaves, the one access after this returns.
             stop();
-            if (pumping > 0)
+            if (inside > 0)
             {
                 state.closeLater = true;
                 return;
@@ -3000,3 +3072,4 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 
 /** @typedef {ReturnType<typeof openLink>} Link */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */
+/** @typedef {import('./bell.js').WaitQuit} WaitQuit */

@@ -1318,6 +1318,34 @@ for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give', 'page
     });
 }
 
+for (const at of ['pages.give#3', 'pages.met', 'pages.endSpace', 'pages.retake', 'pages.give#4'])
+{
+    test(`a space's end stopped at ${at}, a new space joining the account's words before it is`
+        + ' resumed: the resumed end ends only its own space, the new one\'s charge and word'
+        + ' intact', async()=>{
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(0, 3 * F), 'ok');
+        const [call, nth] = at.split('#');
+        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+            { stop: { at: call, nth: Number(nth ?? 1) } });
+        assert.throws(()=>asOnAPage(()=>dying.space.close({ end: true })), STOPPED);
+        s.identities.gone(dying.identity.id);
+        // The lowest word free: the one the end freed, where it got that far.
+        const fresh = s.pages.joinSpace();
+        s.pages.joined(fresh);
+        s.pages.hold(fresh, 1);
+        assert.equal(s.pages.commit(fresh, 2), true);
+        assert.equal(s.space.close({ end: true }), true, 'the end resumed and done');
+        assert.equal(s.pages.commit(fresh, 1), true, 'the new space charged as one open');
+        assert.deepEqual([s.pages.heldBy(fresh), s.pages.figures().committed], [1, 3],
+            `stopped at ${at}: the new space's count and charge intact`);
+        s.pages.hold(fresh, -1);
+        s.pages.endSpace(fresh);
+        assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+            s.pages.figures().unplaced, s.pages.free()], [0, 0, 0, s.pages.count]);
+    });
+}
+
 test('a space\'s end with pins outstanding refuses before it changes anything; the pins'
     + ' released, the close again ends it', async()=>{
     const s = await spaceOf(8, 6);
@@ -1552,8 +1580,9 @@ test('a maker stopped between taking its space word and recording it leaves that
     + ' until the head is opened again, and that open frees it', ()=>{
     const memory = memoryFor(8, 6);
     const dying = partsOf(memory, 8, 6);
-    // Its making's lock (1), its ceiling (2), the account's word (3): stopped at the record (4).
-    assert.ok(stoppedAfter(4, ()=>dying.open()));
+    // Its making's lock (1), its ceiling (2), the account's lock, the word's epoch, the word
+    // and the lock let go of (3 to 6): stopped at the record (7).
+    assert.ok(stoppedAfter(7, ()=>dying.open()));
     dying.identities.gone(dying.identity.id);
     const host = partsOf(memory, 8, 6);
     /** How many spaces could be joined now, each given back after. */

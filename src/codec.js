@@ -543,6 +543,40 @@ export function encodeValue(value, head = 0, where = null){
 }
 
 /**
+ * `bytes`, written with bytes lent, with those bytes copied in instead, as bytes
+ * not lent are: `lent` lists each as the place's `lend` was handed it - where
+ * its lend lies, then the bytes - in the order written. For bytes that cannot be
+ * lent after all.
+ *
+ * @param {Uint8Array} bytes @param {any[]} lent
+ * @returns {Uint8Array}
+ */
+export function unlend(bytes, lent){
+    let length = bytes.length;
+    for (let k = 1; k < lent.length; k += 2)
+    {
+        length += lent[k].length - 8;
+    }
+    const out = new Uint8Array(length);
+    let from = 0;
+    let to = 0;
+    for (let k = 0; k < lent.length; k += 2)
+    {
+        // A lend's float follows its tag, kind and count: the tag says bytes, the count
+        // stays, and the bytes take the float's place.
+        const at = lent[k];
+        out.set(bytes.subarray(from, at), to);
+        to += at - from;
+        out[to - 6] = BYTES;
+        out.set(lent[k + 1], to);
+        to += lent[k + 1].length;
+        from = at + 8;
+    }
+    out.set(bytes.subarray(from), to);
+    return out;
+}
+
+/**
  * `value` written into `bytes` from `at` as far as `end`, where it lies - a
  * ring's room - with no copy: the bytes written, or -1 where it runs past
  * `end` (what was written before is the caller's to give up). A value the
