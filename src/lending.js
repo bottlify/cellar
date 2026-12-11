@@ -199,6 +199,25 @@ const NO_BYTES = new Uint8Array(0);
 /** What `begin` answers for a lend read where it lies. */
 export const IN_PLACE = -2;
 
+/**
+ * The pages a borrower indexes the lends it was told of by (`expect`): a read of a
+ * range looks at the lends on its pages, never at every lend out.
+ */
+const LEND_PAGE = 1 << 16;
+/** An entry of that index not begun yet. */
+const NOT_BEGUN = 1;
+/** A page no lend told crosses. @type {readonly Expected[]} */
+const NO_ENTRIES = Object.freeze([]);
+
+/**
+ * A lend a borrower was told of: the lend, its range, the order it was told in (a
+ * newer lend's bytes decide where two cross), where its bytes lie once begun
+ * (`begin`'s answer, `NOT_BEGUN` before), and the last read that met it.
+ *
+ * @typedef {{ lend: number, address: number, length: number, order: number, where: number,
+ *     met: number }} Expected
+ */
+
 /** A claim that waited past its limit for a read to end: its range must not be written. */
 export class LendTimedOut extends Error {
     /** @param {number} address @param {number} length @param {number} waitedMs */
@@ -1417,6 +1436,184 @@ export function openBorrower(lending, source, { identity }){
             walk.target.set(bytes.subarray(offset, offset + length), walk.to + at);
         },
     };
+    /**
+     * The lends this borrower was told of (`expect`) and has not done, by lend and by
+     * each page they cross: its own, on its thread, so the lender pays nothing for it.
+     * An entry is checked by the begin a read makes of it - -1 where the lend was
+     * withdrawn or done, its slot lent again, or the borrower said gone - and dropped
+     * then: the index never names a lend the lending does not.
+     *
+     * @type {Map<number, Expected>}
+     */
+    const known = new Map();
+    /** @type {Map<number, Expected[]>} */
+    const onPage = new Map();
+    let told = 0;
+    let reads = 0;
+    /** The entries the read under way met, oldest first. @type {Expected[]} */
+    const met = [];
+    /** The entries reads began and `finish` does. @type {Expected[]} */
+    const begun = [];
+    /** What a read has still to fill, ranges `[from, to)` one after another. @type {number[]} */
+    let gaps = [];
+    let gapsNext = /** @type {number[]} */ ([]);
+    /** @param {Expected} entry @param {(page: number) => void} visit */
+    const eachPage = (entry, visit)=>{
+        for (let page = Math.floor(entry.address / LEND_PAGE); page * LEND_PAGE < entry.address
+            + entry.length; page++)
+        {
+            visit(page);
+        }
+    };
+    /** @param {Expected} entry */
+    const forget = entry=>{
+        known.delete(entry.lend);
+        eachPage(entry, page=>{
+            const list = /** @type {Expected[]} */ (onPage.get(page));
+            list.splice(list.indexOf(entry), 1);
+            if (list.length === 0)
+            {
+                onPage.delete(page);
+            }
+        });
+    };
+    /**
+     * The entries over `[address, address + length)` in `met`, oldest first; with
+     * `start`, each not begun begun, and one the lending no longer lends dropped.
+     *
+     * @param {number} address @param {number} length @param {boolean} start
+     */
+    const meet = (address, length, start)=>{
+        met.length = 0;
+        if (known.size === 0)
+        {
+            return;
+        }
+        const read = ++reads;
+        const end = address + length;
+        for (let page = Math.floor(address / LEND_PAGE); page * LEND_PAGE < end; page++)
+        {
+            const list = onPage.get(page) ?? NO_ENTRIES;
+            for (let k = 0; k < list.length; k++)
+            {
+                const entry = list[k];
+                if (entry.met !== read && entry.address < end && entry.address + entry.length
+                    > address)
+                {
+                    entry.met = read;
+                    met.push(entry);
+                }
+            }
+        }
+        met.sort((x, y)=>x.order - y.order);
+        if (!start)
+        {
+            return;
+        }
+        let kept = 0;
+        for (const entry of met)
+        {
+            if (entry.where === NOT_BEGUN)
+            {
+                entry.where = self.begin(entry.lend);
+                if (entry.where === -1)
+                {
+                    forget(entry);
+                    continue;
+                }
+                begun.push(entry);
+            }
+            met[kept++] = entry;
+        }
+        met.length = kept;
+    };
+    /**
+     * `length` bytes of the memory from `address` copied into `target` from `to`,
+     * however they lie (`pieceOf`).
+     *
+     * @param {number} address @param {number} length @param {Uint8Array} target @param {number} to
+     */
+    const memoryInto = (address, length, target, to)=>{
+        for (let at = 0; at < length; at += sides.pieceLength)
+        {
+            const from = pieceOf(address + at, address + length);
+            target.set(bytesNow(from + sides.pieceLength).subarray(from, from
+                + sides.pieceLength), to + at);
+        }
+    };
+    /** A part of a lend in pieces copied, or viewed: what `piecePart` and `pieceRun` read. */
+    const part = { from: 0, length: 0, target: NO_BYTES, to: 0,
+        view: /** @type {Uint8Array | null} */ (null) };
+    /** @param {number} offset @param {number} length @param {number} at */
+    const pieceRun = (offset, length, at)=>{
+        if (at <= part.from && part.from + part.length <= at + length)
+        {
+            const start = stashAt + offset + part.from - at;
+            part.view = bytesNow(start + part.length).subarray(start, start + part.length);
+        }
+    };
+    /** @param {number} offset @param {number} length @param {number} at */
+    const piecePart = (offset, length, at)=>{
+        const from = Math.max(at, part.from);
+        const to = Math.min(at + length, part.from + part.length);
+        if (from < to)
+        {
+            const start = stashAt + offset + from - at;
+            part.target.set(bytesNow(start + to - from).subarray(start, start + to - from),
+                part.to + from - part.from);
+        }
+    };
+    /**
+     * Bytes `[from, from + length)` of `entry`'s lend, begun, copied into `target`
+     * from `to`, wherever they lie.
+     *
+     * @param {Expected} entry @param {number} from @param {number} length
+     * @param {Uint8Array} target @param {number} to
+     */
+    const lendInto = (entry, from, length, target, to)=>{
+        if (entry.where >= 0)
+        {
+            const start = entry.where + from;
+            target.set(bytesNow(start + length).subarray(start, start + length), to);
+        }
+        else if (entry.where === IN_PLACE)
+        {
+            memoryInto(entry.address + from, length, target, to);
+        }
+        else
+        {
+            part.from = from;
+            part.length = length;
+            part.target = target;
+            part.to = to;
+            eachPiece(slotOfLend(entry.lend), piecePart);
+            part.target = NO_BYTES;
+        }
+    };
+    /**
+     * A view of `[address, address + length)` where one source holds all of it as one
+     * run - the newest lend over it, or with none the memory - else null.
+     *
+     * @param {Expected | null} entry @param {number} address @param {number} length
+     */
+    const runOf = (entry, address, length)=>{
+        if (entry !== null && entry.where >= 0)
+        {
+            const start = entry.where + address - entry.address;
+            return bytesNow(start + length).subarray(start, start + length);
+        }
+        if (entry !== null && entry.where !== IN_PLACE)
+        {
+            part.from = address - entry.address;
+            part.length = length;
+            part.view = null;
+            eachPiece(slotOfLend(entry.lend), pieceRun);
+            return part.view;
+        }
+        const from = pieceOf(address, address + length);
+        return sides.pieceLength < length ? null
+            : bytesNow(from + length).subarray(from, from + length);
+    };
     const self = {
         /**
          * Lend `lend` begun: where its bytes lie - an offset of the memory, in the
@@ -1462,6 +1659,11 @@ export function openBorrower(lending, source, { identity }){
                 && Atomics.compareExchange(words, s + STATE, word, lendNumber | DONE) === word)
             {
                 wake(words, s + STATE, SLEEPS);
+            }
+            const entry = known.get(lend);
+            if (entry !== undefined)
+            {
+                forget(entry);
             }
         },
         /**
@@ -1536,6 +1738,135 @@ export function openBorrower(lending, source, { identity }){
             }
         },
         /**
+         * Lend `lend` of a range, sent and not begun, told to this borrower: indexed by
+         * the pages of its range, for `over`, `readInto` and `viewOf`. False, nothing
+         * indexed, where it is not lent now. (A lend of bytes of the lender's own names
+         * no range: it is read by `borrow`.)
+         *
+         * @param {number} lend
+         */
+        expect(lend){
+            check();
+            const s = slotOfLend(lend);
+            const number = numberOf(lend);
+            // Its range read between two loads of its number: a slot lent again
+            // meanwhile is found so, and an acquire orders the range after the lend.
+            const word = Atomics.load(words, s + STATE);
+            const address = addressOf(words, s);
+            const length = words[s + LENGTH];
+            if (((word & STATE_BITS) !== LENT && (word & STATE_BITS) !== STASHED)
+                || (word & ~STATE_BITS) !== number || Atomics.load(words, s + STATE) !== word)
+            {
+                return false;
+            }
+            if (!known.has(lend))
+            {
+                const entry = { lend, address, length, order: told++, where: NOT_BEGUN, met: 0 };
+                known.set(lend, entry);
+                eachPage(entry, page=>{
+                    const list = onPage.get(page);
+                    if (list === undefined)
+                    {
+                        onPage.set(page, [entry]);
+                    }
+                    else
+                    {
+                        list.push(entry);
+                    }
+                });
+            }
+            return true;
+        },
+        /**
+         * The lends told (`expect`) and not done that cross `[address, address +
+         * length)`, newest first, begun or not: found on the range's pages.
+         *
+         * @param {number} address @param {number} length
+         */
+        over(address, length){
+            check();
+            meet(address, length, false);
+            return met.map(entry=>entry.lend).reverse();
+        },
+        /**
+         * `[address, address + length)` as a reader sees it, copied into `target` from
+         * `offset`: each byte from the newest lend told that holds it, wherever its
+         * bytes lie (in place, stashed, in pieces), else from the memory. Each lend the
+         * range reaches is begun, and stays so until `finish` (or `done`).
+         *
+         * @param {number} address @param {number} length @param {Uint8Array} target
+         * @param {number} [offset]
+         */
+        readInto(address, length, target, offset = 0){
+            check();
+            meet(address, length, true);
+            gaps.length = 0;
+            gaps.push(address, address + length);
+            // Newest first, each into what no newer one filled.
+            for (let k = met.length - 1; k >= 0 && gaps.length > 0; k--)
+            {
+                const entry = met[k];
+                const lendEnd = entry.address + entry.length;
+                gapsNext.length = 0;
+                for (let g = 0; g < gaps.length; g += 2)
+                {
+                    const from = Math.max(gaps[g], entry.address);
+                    const to = Math.min(gaps[g + 1], lendEnd);
+                    if (from >= to)
+                    {
+                        gapsNext.push(gaps[g], gaps[g + 1]);
+                        continue;
+                    }
+                    lendInto(entry, from - entry.address, to - from, target,
+                        offset + from - address);
+                    if (gaps[g] < from)
+                    {
+                        gapsNext.push(gaps[g], from);
+                    }
+                    if (to < gaps[g + 1])
+                    {
+                        gapsNext.push(to, gaps[g + 1]);
+                    }
+                }
+                [gaps, gapsNext] = [gapsNext, gaps];
+            }
+            for (let g = 0; g < gaps.length; g += 2)
+            {
+                memoryInto(gaps[g], gaps[g + 1] - gaps[g], target, offset + gaps[g] - address);
+            }
+        },
+        /**
+         * `[address, address + length)` read where it lies, as `readInto` would copy it:
+         * a view of the newest lend told over it where that holds all of it as one run
+         * (in place, whole in the stash, or within one of its pieces), or of the memory
+         * where no lend reaches it; else null, and the reader copies
+         * (`readInto`). The lends reached are begun, as by `readInto`.
+         *
+         * @param {number} address @param {number} length
+         */
+        viewOf(address, length){
+            check();
+            meet(address, length, true);
+            const newest = met.length === 0 ? null : met[met.length - 1];
+            if (newest !== null && (newest.address > address || newest.address + newest.length
+                < address + length))
+            {
+                return null;
+            }
+            return runOf(newest, address, length);
+        },
+        /** Every lend the reads began (`readInto`, `viewOf`) done: the call that read them is over. */
+        finish(){
+            for (const entry of begun)
+            {
+                if (known.get(entry.lend) === entry)
+                {
+                    self.done(entry.lend);
+                }
+            }
+            begun.length = 0;
+        },
+        /**
          * This side ends of its own, and never refuses: the lends it is reading
          * done (a claim waiting on one woken), its repair dropped and the side
          * given up for the next borrower. Lends not begun stay lent. Calls after
@@ -1545,6 +1876,9 @@ export function openBorrower(lending, source, { identity }){
             check();
             sides.finish([READING, READING_STASHED]);
             sides.end();
+            known.clear();
+            onPage.clear();
+            begun.length = 0;
         },
         gone: sides.gone,
         figures: sides.figures,

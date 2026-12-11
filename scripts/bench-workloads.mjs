@@ -95,7 +95,7 @@ const lendingOf = (stash, data)=>{
     const lending = lib.createLendingMemory({ memory, at: 0, slots, stash });
     const table = lib.openIdentities({ memory: new SharedArrayBuffer(lib.identitiesBytes(4)),
         at: 0, count: 4 });
-    return { from: Math.ceil(bytes / 64) * 64,
+    return { from: Math.ceil(bytes / 64) * 64, memory,
         lender: lib.openLender(lending, {}, { identity: table.join() }),
         borrower: lib.openBorrower(lending, {}, { identity: table.join() }) };
 };
@@ -288,6 +288,115 @@ const workloads = {
                 lender.claim(from + to, piece);
                 borrower.borrow(lend, copy);
             }
+        });
+    },
+    // A range of 2 MiB read as a played call reads it, over 128 lends of 3000 bytes told
+    // ahead (every other claimed, so stashed), each over the edge of a page of 4 KiB: by
+    // the borrower's index by page where the tree has one; where it has not (the
+    // reference), what a host did instead - its own lists of the lends told and begun,
+    // walked for each page of 4 KiB the read touches, a page a lend covers in part read
+    // byte by byte, the newest lend over each deciding.
+    'lend read over 128 lends': ()=>{
+        const span = 1 << 21;
+        const { from, memory, lender, borrower } = lendingOf(1 << 20, span);
+        const target = new Uint8Array(span);
+        const indexed = typeof borrower.readInto === 'function';
+        const count = 128;
+        const at = (/** @type {number} */ k)=>from + k * (span / count) + 4096 - 1500;
+        /** The reference's lists: the lends told and not begun, and those begun. */
+        /** @type {number[]} */
+        const waiting = [];
+        /** @type {{ address: number, bytes: Uint8Array }[]} */
+        let lent = [];
+        /** @type {number[]} */
+        const begun = [];
+        /** @param {number} address @param {number} length */
+        const beginOver = (address, length)=>{
+            for (let k = 0; k < waiting.length;)
+            {
+                const start = waiting[k + 1];
+                if (address < start + 3000 && address + length > start)
+                {
+                    const where = borrower.begin(waiting[k]);
+                    lent.push({ address: start, bytes: new Uint8Array(memory.buffer,
+                        where >= 0 ? where : start, 3000) });
+                    begun.push(waiting[k]);
+                    waiting.splice(k, 2);
+                    continue;
+                }
+                k += 2;
+            }
+        };
+        /** @param {number} address @param {number} length @returns {Uint8Array | null} */
+        const inPlace = (address, length)=>{
+            if (waiting.length > 0)
+            {
+                beginOver(address, length);
+            }
+            for (let k = lent.length - 1; k >= 0; k--)
+            {
+                const one = lent[k];
+                if (address < one.address + one.bytes.length && address + length > one.address)
+                {
+                    return address >= one.address && address + length <= one.address
+                        + one.bytes.length ? one.bytes.subarray(address - one.address,
+                            address - one.address + length) : null;
+                }
+            }
+            return new Uint8Array(memory.buffer, address, length);
+        };
+        /** @param {number} address @param {number} length */
+        const copyOf = (address, length)=>{
+            for (let copied = 0; copied < length;)
+            {
+                const page = address + copied;
+                const take = Math.min(4096 - page % 4096, length - copied);
+                const bytes = inPlace(page, take);
+                if (bytes !== null)
+                {
+                    target.set(bytes, copied);
+                }
+                else
+                {
+                    for (let k = 0; k < take; k++)
+                    {
+                        target[copied + k] = /** @type {Uint8Array} */ (inPlace(page + k, 1))[0];
+                    }
+                }
+                copied += take;
+            }
+        };
+        // The reference's read takes far longer: fewer of it, to the same ns a read.
+        return timed(indexed ? 200 : 4, ()=>{
+            for (let k = 0; k < count; k++)
+            {
+                const lend = lender.lend(at(k), 3000);
+                if (k % 2 === 1)
+                {
+                    lender.claim(at(k), 1);
+                }
+                if (indexed)
+                {
+                    borrower.expect(lend);
+                }
+                else
+                {
+                    waiting.push(lend, at(k));
+                }
+            }
+            if (indexed)
+            {
+                borrower.readInto(from, span, target);
+                borrower.finish();
+                return;
+            }
+            copyOf(from, span);
+            for (const lend of begun)
+            {
+                borrower.done(lend);
+            }
+            begun.length = 0;
+            lent = [];
         });
     },
     // An event sent one way and handled, both sides in this thread: a call told where the

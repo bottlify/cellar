@@ -1332,3 +1332,204 @@ test('a lend of more pieces than MOST_PIECES is refused though the stash holds i
     assert.equal(l.lender.lend(l.from, (MOST_PIECES + 4) * 1024, { pieces: true }), -1);
     assert.notEqual(l.lender.lend(l.from, (MOST_PIECES - 4) * 1024, { pieces: true }), -1);
 });
+
+/** A borrower's index of the lends it was told of: its pages. */
+const PAGE = 1 << 16;
+
+/** A generator of numbers from `seed`, the same each run. @param {number} seed */
+const randomOf = seed=>{
+    let state = seed >>> 0;
+    return (/** @type {number} */ below)=>{
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state % below;
+    };
+};
+
+test('lends over a range, read at page edges, partly and wholly covered, several over one page:'
+    + ' the newest decides each byte, stashed or in place, and the rest is the memory', ()=>{
+    const kinds = { stashed: 0 };
+    for (let seed = 1; seed <= 12; seed++)
+    {
+        const random = randomOf(seed);
+        const data = 4 * PAGE;
+        // A stash the lends fill, so a lend in pieces finds rooms apart.
+        const l = lendingOf(256, 1 << 17, data);
+        const { from, lender, borrower } = l;
+        const memory = ()=>l.bytes().subarray(from, from + data);
+        memory().forEach((_, k, bytes)=>{
+            bytes[k] = random(256);
+        });
+        /** Each lend not withdrawn: its range and its bytes as lent, oldest first. */
+        const lends = /** @type {{ lend: number, at: number, bytes: Uint8Array }[]} */ ([]);
+        for (let k = 0; k < 80; k++)
+        {
+            // Ranges about the page edges as often as anywhere.
+            const length = 1 + random(random(2) === 0 ? 64 : PAGE / 2);
+            const edge = random(2) === 0 ? random(4) * PAGE - random(length) : random(data);
+            const at = Math.max(0, Math.min(data - length, edge));
+            const lend = lender.lend(from + at, length, random(2) === 0 ? { pieces: true }
+                : undefined);
+            if (lend < 0)
+            {
+                continue;
+            }
+            assert.equal(borrower.expect(lend), true);
+            lends.push({ lend, at, bytes: memory().slice(at, at + length) });
+            const act = random(4);
+            if (act === 0)
+            {
+                // Claimed, then written: the lend reads as it was, the memory as it is.
+                const over = random(length);
+                lender.claim(from + at + over, 1);
+                memory()[at + over] ^= 0xff;
+            }
+            else if (act === 1 && lends.length > 1)
+            {
+                const gone = lends.splice(random(lends.length - 1), 1)[0];
+                lender.withdraw(gone.lend);
+                // Its range free to write: nobody reads that lend now.
+                lender.claim(from + gone.at, gone.bytes.length);
+                memory()[gone.at] ^= 0x55;
+            }
+            else if (act === 2 && lends.length > 0 && random(2) === 0)
+            {
+                // A call played: the lends its range reached read and done, their rooms
+                // back to the stash between the rooms still held.
+                const one = lends[random(lends.length)];
+                borrower.readInto(from + one.at, one.bytes.length, new Uint8Array(
+                    one.bytes.length));
+                borrower.finish();
+                for (let i = lends.length - 1; i >= 0; i--)
+                {
+                    if (lends[i].at < one.at + one.bytes.length
+                        && lends[i].at + lends[i].bytes.length > one.at)
+                    {
+                        lends.splice(i, 1);
+                    }
+                }
+            }
+        }
+        /** The range as the model has it. @param {number} at @param {number} length */
+        const model = (at, length)=>{
+            const out = memory().slice(at, at + length);
+            for (const one of lends)
+            {
+                const start = Math.max(at, one.at);
+                const end = Math.min(at + length, one.at + one.bytes.length);
+                if (start < end)
+                {
+                    out.set(one.bytes.subarray(start - one.at, end - one.at), start - at);
+                }
+            }
+            return out;
+        };
+        for (let k = 0; k < 60; k++)
+        {
+            const length = 1 + random(random(2) === 0 ? 300 : 2 * PAGE);
+            const at = Math.max(0, Math.min(data - length, random(2) === 0
+                ? random(5) * PAGE - random(length) : random(data)));
+            const target = new Uint8Array(length + 3);
+            borrower.readInto(from + at, length, target, 3);
+            const said = `seed ${seed}: [${at}, +${length})`;
+            assert.deepEqual(target.subarray(3), model(at, length), said);
+            const view = borrower.viewOf(from + at, length);
+            if (view !== null)
+            {
+                assert.deepEqual(view, model(at, length), `${said}, a view`);
+            }
+            const over = lends.some(one=>one.at < at + length && one.at + one.bytes.length > at);
+            assert.ok(over || view !== null, `${said}: no lend over it, a view of the memory`);
+        }
+        // Every lend left was reached or not: the read's are done by finish, the rest
+        // still out until read.
+        borrower.finish();
+        for (const one of lends)
+        {
+            borrower.readInto(from + one.at, one.bytes.length, new Uint8Array(one.bytes.length));
+        }
+        borrower.finish();
+        assert.equal(lender.figures().outstanding, 0, 'every lend done');
+        kinds.stashed += lender.figures().stashed;
+    }
+    assert.ok(kinds.stashed > 0, 'stashed lends met');
+});
+
+test('which lends cross a range, newest first, found on its pages: a lend at a page\'s edge, one'
+    + ' over many pages, one withdrawn and its slot lent again', ()=>{
+    const l = lendingOf(8, 1 << 20, 4 * PAGE);
+    const { from, lender, borrower } = l;
+    const edge = lender.lend(from + PAGE - 2, 4);
+    const wide = lender.lend(from + 10, 3 * PAGE);
+    const inside = lender.lend(from + 2 * PAGE + 5, 10);
+    for (const lend of [edge, wide, inside])
+    {
+        assert.equal(borrower.expect(lend), true);
+    }
+    assert.deepEqual(borrower.over(from + PAGE - 1, 1), [wide, edge]);
+    assert.deepEqual(borrower.over(from + PAGE + 2, 1), [wide], 'past the edge lend');
+    assert.deepEqual(borrower.over(from + 2 * PAGE, 3 * PAGE), [inside, wide]);
+    assert.deepEqual(borrower.over(from + 3 * PAGE + 10, 100), [], 'past every lend');
+    // Withdrawn and its slot lent again: the old lend is no longer the slot's.
+    lender.withdraw(inside);
+    const again = lender.lend(from + 3 * PAGE + 20, 8);
+    assert.equal(again % 8, inside % 8, 'the same slot, a lend of its own');
+    assert.equal(borrower.expect(inside), false, 'not lent now');
+    const before = l.bytes().slice(from + 2 * PAGE, from + 2 * PAGE + 32);
+    const read = new Uint8Array(32);
+    borrower.readInto(from + 2 * PAGE, 32, read);
+    assert.deepEqual(borrower.over(from + 2 * PAGE + 5, 1), [wide],
+        'the withdrawn lend dropped as the read found it gone');
+    assert.deepEqual(read, before, 'read from the wide lend in place: the memory as it was');
+    assert.deepEqual(borrower.over(from + 3 * PAGE + 20, 8), [],
+        'the slot\'s new lend, not told, is not the old one');
+    borrower.finish();
+    assert.deepEqual(borrower.over(from, 4 * PAGE), [edge], 'the lends read done, unread kept');
+    assert.equal(borrower.begin(again), -2, 'the new lend untouched, in place');
+    borrower.done(again);
+});
+
+test('a view where one source holds the whole range: the memory with no lend over it, the newest'
+    + ' lend in place, whole in the stash or within a piece; none across two sources or two pieces',
+()=>{
+    const l = lendingOf(8, 1 << 14, 2 * PAGE);
+    const { from, lender, borrower } = l;
+    const bytes = l.bytes();
+    bytes.fill(9, from, from + 2 * PAGE);
+    assert.equal(borrower.viewOf(from, 100)?.buffer, bytes.buffer, 'the memory itself');
+    const placed = lender.lend(from, 100);
+    borrower.expect(placed);
+    const stashed = lender.lend(from + 200, 100);
+    borrower.expect(stashed);
+    lender.claim(from + 200, 1);
+    bytes[from + 200] = 1;
+    const inPlace = borrower.viewOf(from + 10, 20);
+    assert.ok(inPlace !== null && inPlace.byteOffset === from + 10, 'in place, where it lies');
+    const inStash = borrower.viewOf(from + 210, 20);
+    assert.ok(inStash !== null && inStash.byteOffset !== from + 210 && inStash[0] === 9,
+        'in the stash');
+    assert.equal(borrower.viewOf(from + 150, 100), null, 'the memory and a lend: copied');
+    borrower.finish();
+    // Pieces: the stash cut so no one room holds the lend.
+    const keep = [0, 1, 2, 3].map(k=>lender.lend(from + PAGE + k * 4096, 4096));
+    lender.withdraw(keep[1]);
+    lender.withdraw(keep[3]);
+    const lent = Uint8Array.from({ length: 6000 }, (_, k)=>(k * 13) & 255);
+    bytes.set(lent, from + 1000);
+    const pieced = lender.lend(from + 1000, 6000, { pieces: true });
+    assert.ok(pieced >= 0);
+    borrower.expect(pieced);
+    lender.claim(from + 1000, 1);
+    bytes.fill(0, from + 1000, from + 7000);
+    assert.equal(borrower.viewOf(from + 1000, 6000), null, 'across pieces: copied');
+    assert.deepEqual(borrower.viewOf(from + 1100, 100), lent.subarray(100, 200),
+        'within one piece: a view of it');
+    // Whole, and parts about where the first piece ends (4096 bytes in).
+    for (const [at, length] of [[0, 6000], [4000, 200], [4096, 10], [10, 4086], [5999, 1]])
+    {
+        const read = new Uint8Array(length);
+        borrower.readInto(from + 1000 + at, length, read);
+        assert.deepEqual(read, lent.subarray(at, at + length), `[${at}, +${length})`);
+    }
+    assert.equal(lender.figures().pieced, 1, 'in pieces');
+    borrower.finish();
+});
