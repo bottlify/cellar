@@ -20,8 +20,8 @@
  * A call is a target, a method and values for arguments (`codec.js`); its
  * answer is a value, or the failure it threw, its message and what it says of
  * itself, thrown again on the side that called. A record is decoded where it
- * lies in the ring. A value longer than a record goes as parts, one after
- * another, and is decoded once the last is in. What is large is better not
+ * lies in the ring. A value longer than a record goes as the ring's parts,
+ * one after another, and is decoded once the ring gathered the last. What is large is better not
  * sent at all: a call names where it lies (a body in the cache, a range of a
  * shared buffer).
  *
@@ -125,14 +125,6 @@ const putHead = (bytes, at, kind, first, second)=>{
     putWord(bytes, at + 1, first);
     putWord(bytes, at + 5, second);
 };
-/**
- * A part of a record too long for the ring: no record's kind,
- * the whole record's length in the word after, then its bytes; the whole is in
- * once that many have come.
- */
-const PART = 0xff;
-const PART_HEAD = 8;
-
 /**
  * The words of a link's calls in place: its layout, the words of a slot's
  * request, its slots; who holds each side and whether it is inside a call, two
@@ -707,17 +699,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let wantingRoom = false;
     /** Whether a flush is writing: one called from inside it, by what it handles while it waits, leaves the rest to it. */
     let flushing = false;
-    const partWords = new DataView(outbound.bytes.buffer, outbound.bytes.byteOffset,
-        outbound.bytes.byteLength);
     /**
-     * Room for `length` bytes in the ring this side writes, waited for where
-     * the thread may block: the other side may itself be waiting for room in
-     * this side's ring, or be in this thread, so while there is none this
-     * side reads what came in and serves a side of this thread in place.
+     * Room for at least `length` bytes at the end of the record this side writes in
+     * its ring (`ring.record`), up to `most`, waited for where the thread may block:
+     * the other side may itself be waiting for room in this side's ring, or be in
+     * this thread, so while there is none this side reads what came in and serves
+     * a side of this thread in place.
      *
-     * @param {number} length @param {number} [until]  when a record not begun yet stops waiting
+     * @param {number} length @param {number} most
+     * @param {number} [until]  when a record not begun yet stops waiting
      */
-    const roomFor = (length, until = Infinity)=>{
+    const roomFor = (length, most, until = Infinity)=>{
         for (let again = false; ; again = true)
         {
             // The room is the wake-up, the time decides: serving what came in
@@ -727,13 +719,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw NOT_SENT;
             }
-            const at = outbound.reserve(length);
+            const at = outbound.record.reserve(length, most);
             if (at >= 0)
             {
                 return at;
             }
+            // A part the other side read is room though no record was handed:
+            // the room count says what it freed, the records handled what it ran.
+            const room = outbound.room();
             const served = servedHere(end.out.control);
-            if (pump() > 0 || served > 0)
+            if (pump() > 0 || served > 0 || outbound.room() !== room)
             {
                 continue;
             }
@@ -747,14 +742,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw NOT_SENT;
             }
-            const waited = outbound.reserveWaiting(length, Math.min(ROOM_LOOK_MS, left));
+            const waited = outbound.record.reserveWaiting(length, Math.min(ROOM_LOOK_MS, left),
+                most);
             if (waited >= 0)
             {
                 // The ring's last look finds room made as its wait ended; the
                 // call's time decides whether its record begins in it.
                 if (performance.now() >= until)
                 {
-                    outbound.abandon();
+                    outbound.record.abandon();
                     throw NOT_SENT;
                 }
                 return waited;
@@ -918,11 +914,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 // no room in the ring.
                 const lent = entry.pending === null || lendRecord(entry, block);
                 const record = entry.record;
-                const head = record.length > outbound.maxRecord ? PART_HEAD : 0;
                 let expired = false;
-                do {
-                    const length = Math.min(outbound.maxRecord - head, record.length - unsentAt);
-                    let at = lent ? outbound.reserve(head + length) : -1;
+                // Built in the ring's record, spilling into parts past its longest, its
+                // length said so the other side gathers it in one buffer made once; one
+                // record that fits goes whole and is read in place.
+                while (unsentAt < record.length)
+                {
+                    const left = record.length - unsentAt;
+                    const least = Math.min(outbound.record.maxField, left);
+                    if (unsentAt === 0 && lent)
+                    {
+                        outbound.record.expect(record.length);
+                    }
+                    let at = lent ? outbound.record.reserve(least, left) : -1;
                     if (at < 0)
                     {
                         entry.fresh = false;
@@ -939,21 +943,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                             }
                             break;
                         }
-                        at = roomFor(head + length, unsentAt === 0 ? entry.until : Infinity);
+                        at = roomFor(least, left, unsentAt === 0 ? entry.until : Infinity);
                     }
                     entry.fresh = false;
-                    if (head > 0)
-                    {
-                        outbound.bytes[at] = PART;
-                        partWords.setUint32(at + 4, record.length, true);
-                    }
+                    const length = outbound.record.granted();
                     // A record that goes whole is copied as it is, with no view of a part.
                     outbound.bytes.set(length === record.length ? record
-                        : record.subarray(unsentAt, unsentAt + length), at + head);
-                    outbound.commit();
-                    counts.sent++;
+                        : record.subarray(unsentAt, unsentAt + length), at);
+                    outbound.record.wrote(length);
                     unsentAt += length;
-                } while (unsentAt < record.length);
+                }
                 if (expired)
                 {
                     continue;
@@ -962,6 +961,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     return;
                 }
+                outbound.record.end();
+                counts.sent += outbound.record.parts();
                 unsent.shift();
                 unsentBytes -= record.length;
                 unsentAt = 0;
@@ -1346,9 +1347,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         settling.then(done, done);
     };
 
-    /** The whole of a record coming in parts, and how much of it is in. @type {Uint8Array | null} */
-    let whole = null;
-    let wholeAt = 0;
     /** The failures of this side's calls in place, by number, come before their answers. @type {Map<number, any>} */
     const failures = new Map();
     /**
@@ -1440,34 +1438,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         takenLends = null;
     };
     /**
-     * A record where it lies in the ring, no view made of it (`drainAt`).
+     * A record where it lies in the ring, no view made of it (`drainAt`); one
+     * that came in parts, gathered by the ring. A record cut - the side that
+     * sent its parts opened anew, its first record its reset - is never handed.
      *
      * @param {Uint8Array} bytes @param {number} at @param {number} length
      */
     const take = (bytes, at, length)=>{
         try
         {
-            if (bytes[at] !== PART)
-            {
-                // A whole record where a part was due: the side that sent the
-                // parts was opened anew, and its first record is its reset.
-                whole = null;
-                takeRecord(bytes, at, length);
-                return;
-            }
-            if (whole === null)
-            {
-                whole = new Uint8Array(wordAt(bytes, at + 4));
-                wholeAt = 0;
-            }
-            whole.set(bytes.subarray(at + PART_HEAD, at + length), wholeAt);
-            wholeAt += length - PART_HEAD;
-            if (wholeAt === whole.length)
-            {
-                const record = whole;
-                whole = null;
-                takeRecord(record, 0, record.length);
-            }
+            takeRecord(bytes, at, length);
         }
         catch (e){
             keepTaken(UNREADABLE, 0, 0, e, null);
@@ -2107,8 +2087,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         taken.length = 0;
         takenAt = 0;
         takenEnd = 0;
-        whole = null;
-        wholeAt = 0;
     };
 
     /**

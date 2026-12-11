@@ -59,8 +59,16 @@ const LAYOUT = 5;
 const CAPACITY = 6;
 const ROOM_WANTED = 7;
 const CONTROL_WORDS = 8;
-/** A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records. */
-const RING_LAYOUT = 0x524e4702;
+/**
+ * A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records.
+ * Version 3: a length word carries the flags of a record's parts.
+ */
+const RING_LAYOUT = 0x524e4703;
+/**
+ * The same of a ring of records whose bodies lie at multiples of 8, not 4
+ * (`createRingMemory`'s `align`): a reader views 8-byte elements in place.
+ */
+const RING_LAYOUT_8 = RING_LAYOUT | 0x80;
 /** The same of a ring of bytes: a stream, no records (`openByteRing`). */
 const BYTES_LAYOUT = 0x524e4742;
 /** The word a writer waiting for room sleeps on, for a test of the close. */
@@ -76,12 +84,24 @@ export class RingClosed extends Error {
 
 /** A record's length word that means "the rest of the buffer is unused; go to the start". */
 const WRAP = 0xffffffff;
+/**
+ * A length word's flags, above any length a part holds (under 2^29): more
+ * parts of this record follow; this part goes on a record begun before it;
+ * this first part's body begins with the record's whole length, a word in an
+ * alignment's room not counted in the part's length, so a reader gathering it
+ * makes its buffer once. A record that goes whole has none; WRAP, every bit
+ * set, is told apart first.
+ */
+const MORE = 0x80000000;
+const GOES_ON = 0x40000000;
+const TOTAL = 0x20000000;
+const LENGTH_BITS = 0x1fffffff;
+/** A record begun in parts that the reader is reading: whole (`drain`, `peek`), or by parts. */
+const READ_WHOLE = 1;
+const READ_PARTS = 2;
 
-/** Every record's length word and its bytes are kept aligned to this. */
-const ALIGN = 4;
-
-/** @param {number} n */
-const aligned = n=>alignUp(n, ALIGN);
+/** No bytes: the buffer of no record gathered. */
+const NO_BYTES = new Uint8Array(0);
 
 
 /**
@@ -142,7 +162,7 @@ export function ringMemoryAt(memory, at){
     const control = new Int32Array(buffer, at, CONTROL_WORDS);
     const layout = Atomics.load(control, LAYOUT);
     const size = Atomics.load(control, CAPACITY);
-    if (layout !== RING_LAYOUT && layout !== BYTES_LAYOUT
+    if (layout !== RING_LAYOUT && layout !== RING_LAYOUT_8 && layout !== BYTES_LAYOUT
         || at + HEAD_BYTES + size > buffer.byteLength)
     {
         throw new RangeError(`ring: no ring lies at ${at}`);
@@ -168,19 +188,26 @@ export function ringMemoryAt(memory, at){
  *     one word: none by default
  * @param {WebAssembly.Memory | SharedArrayBuffer} [options.memory]  where it is placed
  * @param {number} [options.at]  its byte there, a multiple of 64
+ * @param {4 | 8} [options.align]  where a ring of records' bodies lie, every part's too: at
+ *     multiples of 4, or of 8 for a reader that views 8-byte elements in place; a record
+ *     then pays a head of 8 bytes, not 4, and its length rounded up to 8
  * @returns {RingMemory}
  */
 export function createRingMemory({ capacity, mode = 'records', bell, roomBell = null, memory,
-    at } = /** @type {any} */ ({}))
+    at, align = 4 } = /** @type {any} */ ({}))
 {
     if (mode !== 'records' && mode !== 'bytes')
     {
         throw new RangeError(`ring: a ring of ${mode}`);
     }
+    if (align !== 4 && (align !== 8 || mode !== 'records'))
+    {
+        throw new RangeError(`ring: an alignment of ${align} for a ring of ${mode}`);
+    }
     const size = ringSize(capacity);
     const place = placeIn('ring', { memory, at }, HEAD_BYTES + size);
     const control = new Int32Array(place.buffer, place.at, CONTROL_WORDS);
-    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : RING_LAYOUT;
+    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
         bell: bell ?? { buffer: place.buffer, index: place.at / 4 + CONTROL_WORDS }, roomBell };
@@ -192,16 +219,17 @@ export function createRingMemory({ capacity, mode = 'records', bell, roomBell = 
  * it, the writer's waits for room, and the close. One mechanism; each mode adds
  * the methods it has of its own.
  *
- * @param {RingMemory} memory @param {number} layout
+ * @param {RingMemory} memory @param {number} layout @param {number} [other]  a layout
+ *     also of this mode
  */
-function openSides(memory, layout){
+function openSides(memory, layout, other = layout){
     const control = memory.control instanceof Int32Array ? memory.control
         : new Int32Array(memory.control);
     const bytes = memory.data instanceof Uint8Array ? memory.data : new Uint8Array(memory.data);
     const capacity = bytes.length;
     // A control block of another ring, or memory that is none, would be read
     // as counts: a ring that holds nothing, or a wait for room that never ends.
-    if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout
+    if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout && control[LAYOUT] !== other
         || control[CAPACITY] !== capacity || capacity < 64 || (capacity & (capacity - 1)) !== 0)
     {
         throw new Error('ring: the memory is not a ring of this layout');
@@ -240,15 +268,15 @@ function openSides(memory, layout){
         /**
          * The writer's, where it may block: `reserve(length)` (an offset, or -1
          * for no room now) asked again each time the reader frees room, up to
-         * `timeoutMs` in all. -1 when there was still no room once its time ran
-         * out. The side's own `reserve` and a length, not a closure: a blocking
-         * write is a hot call and must make no garbage.
+         * `deadline` (`deadlineOf`). -1 when there was still no room once its
+         * time ran out. The side's own `reserve` and a length, not a closure: a
+         * blocking write is a hot call and must make no garbage. A deadline, not
+         * a time: a run of bytes written in parts waits more than once in one.
          *
          * @param {(length: number) => number} reserve @param {number} length
-         * @param {number} [timeoutMs] @returns {number}
+         * @param {number} deadline @returns {number}
          */
-        waiting(reserve, length, timeoutMs){
-            const deadline = deadlineOf(timeoutMs);
+        waiting(reserve, length, deadline){
             for (;;)
             {
                 const room = Atomics.load(control, ROOM);
@@ -274,10 +302,9 @@ function openSides(memory, layout){
          * to keep, a page's own above all.
          *
          * @param {(length: number) => number} reserve @param {number} length
-         * @param {number} [timeoutMs] @returns {Promise<number>}
+         * @param {number} deadline @returns {Promise<number>}
          */
-        async waitingAsync(reserve, length, timeoutMs){
-            const deadline = deadlineOf(timeoutMs);
+        async waitingAsync(reserve, length, deadline){
             for (;;)
             {
                 const room = Atomics.load(control, ROOM);
@@ -346,42 +373,197 @@ function openSides(memory, layout){
  * @param {RingMemory} memory
  */
 export function openRing(memory){
-    const sides = openSides(memory, RING_LAYOUT);
+    const sides = openSides(memory, RING_LAYOUT, RING_LAYOUT_8);
     const { control, bytes, capacity, mask, bell, load, roomSpin, freed } = sides;
     const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    /**
+     * Where every record's length word, every body and every part's body lie: at
+     * multiples of this, set when the ring was made. A record's head is as long,
+     * its length word first, so its body is aligned as its head is.
+     */
+    const align = control[LAYOUT] === RING_LAYOUT_8 ? 8 : 4;
+    /** @param {number} n */
+    const aligned = n=>alignUp(n, align);
     /** The longest record: one that fits however the ring is positioned. */
-    const maxRecord = capacity / 2 - ALIGN;
+    const maxRecord = capacity / 2 - align;
 
     /** The reader holds a record `peek` returned and has not released. */
     let peeked = false;
     /** The length of the record `next` found. */
     let nextLength = 0;
     /**
-     * The next record, held as `peek` holds it: its offset in `bytes` and its
-     * length in `nextLength`, or -1 where there is none.
+     * A record that came in parts and is read whole: its parts copied here, in
+     * order, as they come - each part is released as it is copied, so a record
+     * longer than the ring is read at all. Made for that record and let go at
+     * its release, never kept: a buffer kept at the longest record would be
+     * memory of its own beside the one store, and what it costs is counted
+     * instead (`figures`). Large data goes by a lend or is read part by part.
+     * `fromGathered` while the record `next` found is this one.
+     */
+    let gathered = NO_BYTES;
+    let gatheredLength = 0;
+    let fromGathered = false;
+    /** A record begun in parts the reader is in the middle of (`READ_WHOLE`, `READ_PARTS`), or 0. */
+    let partsIn = 0;
+    /**
+     * Records begun in parts that never ended, for the reader to say what it
+     * lost; records gathered whole and their bytes, what reading them whole cost.
+     */
+    let cutCount = 0;
+    let gatheredCount = 0;
+    let gatheredBytes = 0;
+    /** Times a gathered buffer grew: records whose writer did not say their length (`expect`). */
+    let gatheredGrown = 0;
+    /**
+     * The part `nextPart` found: what it is (`'part'`, `'last'`, `'cut'`),
+     * its length, the read count at its length word (past a tail a wrap left)
+     * and the way it is read.
+     *
+     * @type {'part' | 'last' | 'cut'}
+     */
+    let partEnd = 'last';
+    let partIn = 0;
+    let partRead = 0;
+    let partWay = 0;
+    /** What the part takes of the ring, its head and its record's length too, and that length, or -1. */
+    let partStep = 0;
+    let partTotal = -1;
+    /** The record the reader is in the middle of, cut: `nextPart`'s `'cut'`. */
+    const cutPart = ()=>{
+        partsIn = 0;
+        cutCount++;
+        partEnd = 'cut';
+        partIn = 0;
+        return 0;
+    };
+    /**
+     * The next part, read `way` (`READ_WHOLE`, `READ_PARTS`): its offset in
+     * `bytes`, what it is in `partEnd` - a record that went whole is its own
+     * last part - or -1 where there is none. A tail a wrap left is skipped,
+     * and is room, as much as a record released: a writer waiting for it is
+     * told the same way. A record the reader is in the middle of is cut
+     * (`'cut'`, no bytes, nothing consumed) where a record's first part comes
+     * instead of its next - its writer gave it up or went - or where the ring
+     * is empty and closed: the close is looked at before the count, as a
+     * reader's loop does, so a last part published before the close is never
+     * taken for a cut. The rest of a record begun before this reader is
+     * nobody's: freed, and counted cut.
+     *
+     * @param {number} way
+     */
+    const nextPart = way=>{
+        if (partsIn !== 0 && partsIn !== way)
+        {
+            throw new Error(way === READ_WHOLE ? 'ring: a record begun by parts (drainParts) read'
+                + ' whole' : 'ring: a record begun whole (drain, peek) read by parts');
+        }
+        for (;;)
+        {
+            const closed = partsIn !== 0 && Atomics.load(control, CLOSED) !== 0;
+            let read = load(READ);
+            if (read === load(WRITTEN))
+            {
+                return closed ? cutPart() : -1;
+            }
+            let at = read & mask;
+            if (words.getUint32(at, true) === WRAP)
+            {
+                read = (read + (capacity - at)) >>> 0;
+                freed(read);
+                at = 0;
+            }
+            const head = words.getUint32(at, true);
+            const length = head & LENGTH_BITS;
+            const said = (head & TOTAL) !== 0 ? align : 0;
+            if ((head & GOES_ON) === 0)
+            {
+                if (partsIn !== 0)
+                {
+                    return cutPart();
+                }
+            }
+            else if (partsIn === 0)
+            {
+                freed(read + align + said + aligned(length));
+                cutCount += (head & MORE) === 0 ? 1 : 0;
+                continue;
+            }
+            partEnd = (head & MORE) !== 0 ? 'part' : 'last';
+            partIn = length;
+            partRead = read;
+            partWay = way;
+            partStep = align + said + aligned(length);
+            partTotal = said > 0 ? words.getUint32(at + align, true) : -1;
+            return at + align + said;
+        }
+    };
+    /**
+     * The part `nextPart` found, read: given back to the writer, and the
+     * record it is of marked as being read until its last part.
+     */
+    const tookPart = ()=>{
+        freed(partRead + partStep);
+        partsIn = partEnd === 'part' ? partWay : 0;
+    };
+    /**
+     * The next whole record, held as `peek` holds it: its offset (in `bytes`,
+     * or in `gathered` where it came in parts) and its length in `nextLength`,
+     * or -1 where there is none yet.
      */
     const next = ()=>{
-        let read = load(READ);
-        const written = load(WRITTEN);
-        if (read === written)
+        if (fromGathered)
         {
-            peeked = false;
-            return -1;
+            peeked = true;
+            nextLength = gatheredLength;
+            return 0;
         }
-        let at = read & mask;
-        let length = words.getUint32(at, true);
-        if (length === WRAP)
+        for (;;)
         {
-            // The tail skipped is room, as much as a record released: a
-            // writer waiting for it is told the same way.
-            read = (read + (capacity - at)) >>> 0;
-            freed(read);
-            at = 0;
-            length = words.getUint32(0, true);
+            const at = nextPart(READ_WHOLE);
+            if (at < 0)
+            {
+                peeked = false;
+                return -1;
+            }
+            if (partEnd === 'cut')
+            {
+                gathered = NO_BYTES;
+                gatheredLength = 0;
+                continue;
+            }
+            if (partEnd === 'last' && partsIn === 0)
+            {
+                // A record that went whole: read where it lies.
+                peeked = true;
+                nextLength = partIn;
+                return at;
+            }
+            if (partsIn === 0)
+            {
+                // Its first part: made once at the length its writer said, where it did.
+                gathered = partTotal >= 0 ? new Uint8Array(partTotal) : NO_BYTES;
+            }
+            if (gatheredLength + partIn > gathered.length)
+            {
+                gatheredGrown += gatheredLength > 0 ? 1 : 0;
+                const grown = new Uint8Array(Math.max(2 * gathered.length,
+                    gatheredLength + partIn));
+                grown.set(gathered.subarray(0, gatheredLength));
+                gathered = grown;
+            }
+            gathered.set(bytes.subarray(at, at + partIn), gatheredLength);
+            gatheredLength += partIn;
+            tookPart();
+            if (partEnd === 'last')
+            {
+                fromGathered = true;
+                gatheredCount++;
+                gatheredBytes += gatheredLength;
+                peeked = true;
+                nextLength = gatheredLength;
+                return 0;
+            }
         }
-        peeked = true;
-        nextLength = length;
-        return at + ALIGN;
     };
     /** The reader is inside `drain`'s `take`. */
     let draining = false;
@@ -394,10 +576,503 @@ export function openRing(memory){
     let reserved = -1;
     let reservedFrom = 0;
     let reservedSkip = 0;
+    /** The count of bytes written at which `placeFor` found its place. */
+    let placedFrom = 0;
+    /**
+     * Where a record of `length` bytes goes now: the tail of the buffer it
+     * skips (0 where none), the count it begins at in `placedFrom`; -1 where
+     * there is no room now. What runs past the end is put at the start, and
+     * the tail it skips is spent: a record is always whole, so it is read in
+     * place.
+     *
+     * @param {number} length
+     */
+    const placeFor = length=>{
+        const written = load(WRITTEN);
+        const free = capacity - ((written - load(READ)) >>> 0);
+        const tail = capacity - (written & mask);
+        const need = align + aligned(length);
+        const skip = tail < need ? tail : 0;
+        if (skip + need > free)
+        {
+            return -1;
+        }
+        placedFrom = written;
+        return skip;
+    };
+    /**
+     * Publishes the room placed at `from`, past a tail of `skip`, as a record
+     * (or a part) of `length` bytes behind a head of `room` bytes (its length
+     * word, and a length a first part says), the word `head`, and rings the
+     * doorbell. `RingClosed` where the ring was closed by the time it was out:
+     * it may not be read. One that returns is read by a reader that drains
+     * after it saw the close.
+     *
+     * @param {number} from @param {number} skip @param {number} head @param {number} length
+     * @param {number} room
+     */
+    const publish = (from, skip, head, length, room)=>{
+        if (Atomics.load(control, CLOSED) !== 0)
+        {
+            throw new RingClosed();
+        }
+        const at = from & mask;
+        // The tail skipped is marked only now: until the count moves, the
+        // reader looks at none of these bytes.
+        if (skip > 0)
+        {
+            words.setUint32(at, WRAP, true);
+        }
+        words.setUint32((at + skip) & mask, head, true);
+        // The record is published by the index, and the index by the store
+        // being atomic: a reader that sees the new count sees the bytes.
+        Atomics.store(control, WRITTEN, (from + skip + room + aligned(length)) | 0);
+        // And again once the count is out: open then, a reader that closes
+        // looks at the count after and reads this record; closed, the reader
+        // may have drained before it, and the writer is told.
+        if (Atomics.load(control, CLOSED) !== 0)
+        {
+            throw new RingClosed();
+        }
+        bell.ring();
+    };
+
+    /**
+     * The record `record` builds, from its first reservation to its end or
+     * abandon: its bytes in parts already published, which are the reader's;
+     * the part it holds (`partOpen`), placed as `placeFor` places a record,
+     * its body at `partBody` and `partLength` bytes long; how long the part
+     * may grow before the reader's count is looked at again (`partLimit`), so
+     * a field written where the room is known costs no atomic load; and what
+     * the last reservation left to write (`granted`).
+     */
+    let recordOpen = false;
+    let partsOut = 0;
+    let partOpen = false;
+    let partFrom = 0;
+    let partSkip = 0;
+    let partBody = 0;
+    let partLength = 0;
+    let partLimit = 0;
+    let granted = 0;
+    /**
+     * The part's head: its length word's room, and the record's length's after
+     * it in a first part that says it. The length the writer said the record
+     * is (`expect`), or -1; the parts the last record ended went in.
+     */
+    let partHead = align;
+    let expected = -1;
+    let partsCount = 0;
+    let lastParts = 0;
+    /** The longest field: one that fits a first part beside its record's length. */
+    const maxField = maxRecord - align;
+    /** The most a part held may hold: as a record, less a length it says. */
+    const partMost = ()=>maxRecord + align - partHead;
+    /**
+     * How long the part held may grow now: up to the longest part, the end of
+     * the buffer (a part is whole, as a record is), the room the reader left
+     * and the length the writer said. Every count here is a multiple of
+     * `align`, so the room is too.
+     */
+    const limitOf = ()=>Math.min(partMost(), capacity - partBody,
+        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - partHead,
+        expected >= 0 ? expected - partsOut : Infinity);
+    /** The record given up: nothing more of it goes, what went of it is cut for the reader. */
+    const dropRecord = ()=>{
+        recordOpen = false;
+        partOpen = false;
+        partsOut = 0;
+        partLength = 0;
+        granted = 0;
+        expected = -1;
+        partsCount = 0;
+    };
+    /**
+     * The part held published, `flags` (`MORE`) said in its length word.
+     *
+     * @param {number} flags
+     */
+    const publishPart = flags=>{
+        const head = partLength | flags | (partsOut > 0 ? GOES_ON : 0)
+            | (partHead > align ? TOTAL : 0);
+        partsOut += partLength;
+        partsCount++;
+        partOpen = false;
+        granted = 0;
+        const length = partLength;
+        partLength = 0;
+        try
+        {
+            publish(partFrom, partSkip, head, length, partHead);
+        }
+        catch (e){
+            dropRecord();
+            throw e;
+        }
+    };
+    /**
+     * A part placed for `least` bytes behind a head of `head`, the record's
+     * length written there where it is said: whether there was room.
+     *
+     * @param {number} least @param {number} head
+     */
+    const placePart = (least, head)=>{
+        const skip = placeFor(least + head - align);
+        if (skip < 0)
+        {
+            return false;
+        }
+        partFrom = placedFrom;
+        partSkip = skip;
+        partHead = head;
+        partBody = (((placedFrom & mask) + skip) & mask) + head;
+        if (head > align)
+        {
+            words.setUint32(partBody - align, expected, true);
+        }
+        partLimit = limitOf();
+        return true;
+    };
+    /**
+     * Room at the record's end for at least `least` contiguous bytes, `most`
+     * of them granted where there are: its offset in `bytes`, or -1 where there
+     * is none now. Where the part held cannot grow by `least` - the longest
+     * record, or the end of the buffer - it is published as a part, and the
+     * record goes on in a part placed anew. Where it could grow but the reader
+     * has not made the room yet, it is kept and -1 answered: the reader frees
+     * what was published before it, so the room comes.
+     *
+     * @param {number} least @param {number} most
+     */
+    const recordRoom = (least, most)=>{
+        if (expected >= 0 && partsOut + partLength + least > expected)
+        {
+            throw new RangeError(`ring: ${least} bytes past the ${expected} the record was said`
+                + ' to be');
+        }
+        if (partOpen)
+        {
+            let room = partLimit - partLength;
+            if (room >= least)
+            {
+                granted = Math.min(most, room);
+                return partBody + partLength;
+            }
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                dropRecord();
+                throw new RingClosed();
+            }
+            partLimit = limitOf();
+            room = partLimit - partLength;
+            if (room >= least)
+            {
+                granted = Math.min(most, room);
+                return partBody + partLength;
+            }
+            if (partLength + least <= Math.min(partMost(), capacity - partBody))
+            {
+                return -1;
+            }
+            // An empty part was never seen: given back, not published.
+            if (partLength > 0)
+            {
+                publishPart(MORE);
+            }
+            partOpen = false;
+        }
+        else
+        {
+            if (!recordOpen && reserved >= 0)
+            {
+                throw new Error('ring: a record begun while room is reserved');
+            }
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                dropRecord();
+                throw new RingClosed();
+            }
+        }
+        // A record with nothing of it held begins with its first part: one
+        // that never found room holds nothing to give up.
+        if (!placePart(least, align))
+        {
+            return -1;
+        }
+        // A record said longer than its first part can hold says its length
+        // there, for its reader to gather it in one buffer made once.
+        if (partsOut === 0 && partLimit < expected && !placePart(least, 2 * align))
+        {
+            return -1;
+        }
+        recordOpen = true;
+        partOpen = true;
+        granted = Math.min(most, partLimit);
+        return partBody;
+    };
+    /**
+     * @param {number} length @param {number} [most]  room granted where there is, past
+     *     `length`: a writer of many fields asks for room once and writes them in it
+     */
+    const reserveRecord = (length, most = length)=>{
+        // A field where the room is known: a hot call, so nothing looked at but
+        // the part.
+        if (partOpen && most === length && (length >>> 0) === length
+            && length <= partLimit - partLength)
+        {
+            granted = length;
+            return partBody + partLength;
+        }
+        whole('ring', 'a field of a record', length, 0, maxField);
+        if (!(most >= length))
+        {
+            throw new RangeError(`ring: room of at most ${most} bytes for a field of ${length}`);
+        }
+        return recordRoom(length, most);
+    };
+    /** What a waiting reservation grants past its length, for `reserveAsked`. */
+    let asked = 0;
+    /** `reserveRecord` of `asked`, one argument, as a wait for room asks again. @param {number} length */
+    const reserveAsked = length=>reserveRecord(length, asked);
+    /** Room for at least one byte of a run, `most` granted where there are. @param {number} most */
+    const runRoom = most=>recordRoom(1, most);
+    /**
+     * Copies what fits now of `run`, from byte `done`, at the record's end,
+     * across parts as they fill: how far it got.
+     *
+     * @param {ArrayLike<number>} run @param {number} done
+     */
+    const runFrom = (run, done)=>{
+        while (done < run.length)
+        {
+            const at = runRoom(run.length - done);
+            if (at < 0)
+            {
+                break;
+            }
+            if (ArrayBuffer.isView(run))
+            {
+                bytes.set(/** @type {Uint8Array} */ (run).subarray(done, done + granted), at);
+            }
+            else
+            {
+                for (let k = 0; k < granted; k++)
+                {
+                    bytes[at + k] = run[done + k];
+                }
+            }
+            done += granted;
+            partLength += granted;
+            granted = 0;
+        }
+        return done;
+    };
+
+    /**
+     * The writer's record built straight in the ring, its length known only at
+     * its end: fields reserved and written where they lie (`reserve`, `wrote`),
+     * runs of bytes of any length (`write`). Where it outgrows the room or the
+     * longest record it spills into further parts - each published as the
+     * next begins, so a record longer than the ring goes while its reader reads
+     * - and the reader reads it whole or part by part (`drain`,
+     * `drainParts`). Nothing of it is staged elsewhere: a writer that finds no
+     * room waits (blocking, or on its event loop), or is answered -1 (0 bytes)
+     * and comes back with the record as it was left. One record at a time, and
+     * not beside a ring reservation (`reserve`).
+     */
+    const recordWriter = {
+        /**
+         * Room for a field of `length` contiguous bytes (up to `maxField`) at
+         * the record's end: its offset in `bytes`, or -1 where there is none
+         * now - the record kept as it is, to be asked again. The first
+         * reservation that finds room begins a record; one that does not fit the part held
+         * publishes that part and goes on in the next. `RingClosed` once the
+         * ring is closed, the record given up. With `most`, up to `most` bytes
+         * are granted where the part has them (`granted()`): a writer of many
+         * small fields reserves once and writes them in its own loop, as a
+         * call per field costs it several times the field's store.
+         *
+         * @param {number} length @param {number} [most]
+         */
+        reserve: reserveRecord,
+        /**
+         * `reserve`, waiting up to `timeoutMs` in all for the reader to make
+         * room: -1 where there was still none once its time ran out.
+         *
+         * @param {number} length @param {number} [timeoutMs] @param {number} [most]
+         */
+        reserveWaiting(length, timeoutMs, most = length){
+            asked = most;
+            return sides.waiting(reserveAsked, length, deadlineOf(timeoutMs));
+        },
+        /**
+         * `reserveWaiting` without blocking the thread.
+         *
+         * @param {number} length @param {number} [timeoutMs] @param {number} [most]
+         * @returns {Promise<number>}
+         */
+        async reserveWaitingAsync(length, timeoutMs, most = length){
+            const deadline = deadlineOf(timeoutMs);
+            return sides.waitingAsync(wanted=>reserveRecord(wanted, most), length, deadline);
+        },
+        /** Bytes the last reservation left to write: at least its length, up to its `most`. */
+        granted: ()=>granted,
+        /**
+         * The record's end moved past `length` bytes written where the last
+         * reservation said: no more than it left.
+         *
+         * @param {number} length
+         */
+        wrote(length){
+            if (!partOpen)
+            {
+                throw new Error('ring: wrote with no room reserved');
+            }
+            if (!((length >>> 0) === length && length <= granted))
+            {
+                whole('ring', 'bytes written of those reserved', length, 0, granted);
+            }
+            partLength += length;
+            granted -= length;
+        },
+        /**
+         * Copies what fits now of `run` (bytes, as `write` of a record takes)
+         * at the record's end, across parts as they fill: how many bytes went,
+         * fewer than all where the ring is full. The rest is written by a later
+         * call from where this one stopped.
+         *
+         * @param {ArrayLike<number>} run @returns {number}
+         */
+        write(run){
+            return runFrom(bytesOf(run, 'ring'), 0);
+        },
+        /**
+         * `write` of all of `run`, waiting up to `timeoutMs` in all for room:
+         * false where its time ran out, what went of it still the record's.
+         *
+         * @param {ArrayLike<number>} run @param {number} [timeoutMs]
+         */
+        writeWaiting(run, timeoutMs){
+            const taken = bytesOf(run, 'ring');
+            const deadline = deadlineOf(timeoutMs);
+            for (let done = runFrom(taken, 0); done < taken.length; done = runFrom(taken, done))
+            {
+                if (sides.waiting(runRoom, taken.length - done, deadline) < 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        },
+        /**
+         * `writeWaiting` without blocking the thread.
+         *
+         * @param {ArrayLike<number>} run @param {number} [timeoutMs] @returns {Promise<boolean>}
+         */
+        async writeWaitingAsync(run, timeoutMs){
+            const taken = bytesOf(run, 'ring');
+            const deadline = deadlineOf(timeoutMs);
+            for (let done = runFrom(taken, 0); done < taken.length; done = runFrom(taken, done))
+            {
+                if (await sides.waitingAsync(runRoom, taken.length - done, deadline) < 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        },
+        /** Bytes of the record written so far, in every part. */
+        length: ()=>partsOut + partLength,
+        /**
+         * Where byte `at` of the record lies in `bytes`, while it is still the
+         * writer's - in the part held, not one published - to be written again
+         * (a count filled in once known); -1 where it went.
+         *
+         * @param {number} at
+         */
+        offsetOf(at){
+            whole('ring', 'a place in the record', at);
+            return partOpen && at >= partsOut && at <= partsOut + partLength
+                ? partBody + at - partsOut : -1;
+        },
+        /**
+         * The record's end taken back to byte `at`, in the part held: what was
+         * written past it is written again or not at all.
+         *
+         * @param {number} at
+         */
+        truncate(at){
+            whole('ring', 'an end to take the record back to', at, partOpen ? partsOut
+                : Infinity, partsOut + partLength);
+            partLength = at - partsOut;
+            granted = 0;
+        },
+        /**
+         * Publishes the record's last part, the doorbell rung: its length in
+         * all. Throws where no record is begun, or where its last reservation
+         * found no room (no part is held: `reserve(0)` holds one);
+         * `RingClosed` where the ring was closed by then, the record given up.
+         *
+         * @returns {number}
+         */
+        end(){
+            if (!recordOpen)
+            {
+                throw new Error('ring: end with no record begun');
+            }
+            if (!partOpen)
+            {
+                throw new Error('ring: end of a record whose last reservation found no room');
+            }
+            const length = partsOut + partLength;
+            if (expected >= 0 && length !== expected)
+            {
+                // Its reader made a buffer of the length said: a record of
+                // another length is given up, cut for it, not ended.
+                const said = expected;
+                dropRecord();
+                throw new RangeError(`ring: a record of ${length} bytes, said to be ${said}`);
+            }
+            publishPart(0);
+            lastParts = partsCount;
+            recordOpen = false;
+            partsOut = 0;
+            partsCount = 0;
+            expected = -1;
+            return length;
+        },
+        /**
+         * Says the length of the record about to begin, before its first
+         * reservation: a record that spills says it in its first part, and its
+         * reader gathers it in one buffer made once, not grown. The record must
+         * end at that length: past it a reservation throws, short of it `end`
+         * does, the record given up.
+         *
+         * @param {number} total
+         */
+        expect(total){
+            if (recordOpen || reserved >= 0)
+            {
+                throw new Error('ring: a length said for a record begun, or beside room reserved');
+            }
+            expected = whole('ring', 'a record\'s length', total, 0, 0xffffffff);
+        },
+        /** The parts the last record ended went in. */
+        parts: ()=>lastParts,
+        /** The longest field (`reserve`): `maxRecord` less a word's alignment. */
+        maxField,
+        /**
+         * The record given up. Nothing more of it goes; where a part went, the
+         * reader learns it is cut from the next record, or the close.
+         */
+        abandon: dropRecord,
+    };
 
     const self = {
         capacity,
         maxRecord,
+        /** Where every record's body lies, every part's too: at multiples of 4, or 8. */
+        align,
         bell,
         /** What the writer's waits for room learnt of their spin, for diagnostics. */
         roomSpin,
@@ -406,6 +1081,7 @@ export function openRing(memory){
          * where `reserve` says: `bytes[at]` up to `bytes[at + length]`.
          */
         bytes,
+        record: recordWriter,
 
         /**
          * The writer's: room for one record of up to `length` bytes, at
@@ -413,8 +1089,8 @@ export function openRing(memory){
          * there is not room now; `RingClosed` once the ring is closed. The
          * writer fills the bytes and publishes them with `commit`, or gives
          * the room back with `abandon`; the reader sees nothing of it before.
-         * One reservation at a time: a second before the first is committed
-         * throws.
+         * One reservation at a time, and none while a record is built
+         * (`record`): a second before the first is committed throws.
          *
          * @param {number} length
          * @returns {number}
@@ -428,28 +1104,25 @@ export function openRing(memory){
             {
                 throw new Error('ring: reserved again before the last reservation was committed');
             }
+            if (recordOpen)
+            {
+                throw new Error('ring: reserved while a record is built (ring.record)');
+            }
             whole('ring', 'a record of bytes', length);
             if (length > maxRecord)
             {
                 throw new RangeError(
                     `ring: a record of ${length} bytes is longer than ${maxRecord}`);
             }
-            const written = load(WRITTEN);
-            const free = capacity - ((written - load(READ)) >>> 0);
-            const at = written & mask;
-            // What runs past the end is put at the start, and the tail it
-            // skips is spent: a record is always whole, so it is read in place.
-            const tail = capacity - at;
-            const need = ALIGN + aligned(length);
-            const skip = tail < need ? tail : 0;
-            if (skip + need > free)
+            const skip = placeFor(length);
+            if (skip < 0)
             {
                 return -1;
             }
             reserved = length;
-            reservedFrom = written;
+            reservedFrom = placedFrom;
             reservedSkip = skip;
-            return ((at + skip) & mask) + ALIGN;
+            return (((placedFrom & mask) + skip) & mask) + align;
         },
 
         /**
@@ -469,30 +1142,7 @@ export function openRing(memory){
             }
             whole('ring', 'a commit of reserved bytes', length, 0, reserved);
             reserved = -1;
-            if (Atomics.load(control, CLOSED) !== 0)
-            {
-                throw new RingClosed();
-            }
-            const at = reservedFrom & mask;
-            // The tail skipped is marked only now: until the count moves, the
-            // reader looks at none of these bytes.
-            if (reservedSkip > 0)
-            {
-                words.setUint32(at, WRAP, true);
-            }
-            words.setUint32((at + reservedSkip) & mask, length, true);
-            // The record is published by the index, and the index by the store
-            // being atomic: a reader that sees the new count sees the bytes.
-            Atomics.store(control, WRITTEN, (reservedFrom + reservedSkip + ALIGN
-                + aligned(length)) | 0);
-            // And again once the count is out: open then, a reader that closes
-            // looks at the count after and reads this record; closed, the reader
-            // may have drained before it, and the writer is told.
-            if (Atomics.load(control, CLOSED) !== 0)
-            {
-                throw new RingClosed();
-            }
-            bell.ring();
+            publish(reservedFrom, reservedSkip, length, length, align);
         },
 
         /** The writer's: gives back the room `reserve` gave, nothing published. */
@@ -510,7 +1160,7 @@ export function openRing(memory){
          * @returns {number}
          */
         reserveWaiting(length, timeoutMs){
-            return sides.waiting(self.reserve, length, timeoutMs);
+            return sides.waiting(self.reserve, length, deadlineOf(timeoutMs));
         },
 
         /** The count the reader moves when it frees room: what `roomAsync` waits past. */
@@ -526,8 +1176,8 @@ export function openRing(memory){
          * @param {number} [timeoutMs]
          * @returns {Promise<number>}
          */
-        reserveWaitingAsync(length, timeoutMs){
-            return sides.waitingAsync(self.reserve, length, timeoutMs);
+        async reserveWaitingAsync(length, timeoutMs){
+            return sides.waitingAsync(self.reserve, length, deadlineOf(timeoutMs));
         },
 
         /**
@@ -598,7 +1248,7 @@ export function openRing(memory){
          */
         peek(){
             const at = next();
-            return at < 0 ? null : bytes.subarray(at, at + nextLength);
+            return at < 0 ? null : (fromGathered ? gathered : bytes).subarray(at, at + nextLength);
         },
 
         /**
@@ -612,10 +1262,14 @@ export function openRing(memory){
                 throw new Error('ring: release with no record peeked');
             }
             peeked = false;
-            const read = load(READ);
-            const at = read & mask;
-            const length = words.getUint32(at, true);
-            freed(read + ALIGN + aligned(length));
+            if (fromGathered)
+            {
+                fromGathered = false;
+                gathered = NO_BYTES;
+                gatheredLength = 0;
+                return;
+            }
+            tookPart();
         },
 
         /**
@@ -657,7 +1311,7 @@ export function openRing(memory){
                 for (let at = count < most ? next() : -1; at >= 0;
                     at = count < most ? next() : -1)
                 {
-                    take(bytes, at, nextLength);
+                    take(fromGathered ? gathered : bytes, at, nextLength);
                     self.release();
                     count++;
                 }
@@ -668,6 +1322,65 @@ export function openRing(memory){
             }
             return count;
         },
+
+        /**
+         * The reader's: the records' parts there are, each handed to `take`
+         * where it lies before the next is read, no copy made - for a reader
+         * that reads a record a part at a time (a texture uploaded as it
+         * comes, a stream of commands read field by field, as the writer
+         * reserved each field whole in one part). `end` says what the part
+         * is: `'part'` where more of its record follow, `'last'` for a
+         * record's last part or one that went whole; `'cut'` (no bytes) where
+         * the record whose parts came before will not be finished - its writer
+         * gave it up or went, or the ring closed under it. `most` parts at
+         * the most; how many. One reader reads a record one way: a record
+         * begun by `drain` or `peek` and read on here throws. `take` may not
+         * read this ring itself, as `drain`'s.
+         *
+         * @param {(ring: Uint8Array, at: number, length: number,
+         *     end: 'part' | 'last' | 'cut') => void} take
+         * @param {number} [most]
+         */
+        drainParts(take, most = Infinity){
+            if (draining)
+            {
+                throw new Error('ring: drained from inside its own take');
+            }
+            if (peeked)
+            {
+                throw new Error('ring: a record begun whole (drain, peek) read by parts');
+            }
+            draining = true;
+            let count = 0;
+            try
+            {
+                for (let at = count < most ? nextPart(READ_PARTS) : -1; at >= 0;
+                    at = count < most ? nextPart(READ_PARTS) : -1)
+                {
+                    take(bytes, at, partIn, partEnd);
+                    // Given back only once taken: a take that throws leaves the
+                    // part where it lies, to be taken again.
+                    if (partEnd !== 'cut')
+                    {
+                        tookPart();
+                    }
+                    count++;
+                }
+            }
+            finally
+            {
+                draining = false;
+            }
+            return count;
+        },
+        /**
+         * The reader's, since it opened: records begun in parts and cut, never
+         * handed whole (`cuts`); records that came in parts gathered whole
+         * (`gathered`) and their bytes (`gatheredBytes`), each in a buffer made
+         * for it - once, where its writer said its length (`expect`), else
+         * grown as its parts came (`gatheredGrown`, the times).
+         */
+        figures: ()=>({ cuts: cutCount, gathered: gatheredCount, gatheredBytes, gatheredGrown }),
 
         close: sides.close,
         closed: sides.closed,
@@ -887,7 +1600,7 @@ export function openByteRing(memory){
          */
         writeWaiting(data, timeoutMs){
             shiftOf(data, load(WRITTEN), data.byteLength);
-            const at = sides.waiting(self.reserve, data.byteLength, timeoutMs);
+            const at = sides.waiting(self.reserve, data.byteLength, deadlineOf(timeoutMs));
             if (at < 0)
             {
                 return false;
@@ -903,7 +1616,8 @@ export function openByteRing(memory){
          */
         async writeWaitingAsync(data, timeoutMs){
             shiftOf(data, load(WRITTEN), data.byteLength);
-            const at = await sides.waitingAsync(self.reserve, data.byteLength, timeoutMs);
+            const at = await sides.waitingAsync(self.reserve, data.byteLength,
+                deadlineOf(timeoutMs));
             if (at < 0)
             {
                 return false;

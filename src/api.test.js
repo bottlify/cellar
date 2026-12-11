@@ -41,6 +41,7 @@ const ROOT = [
     'identitiesBytes', 'openIdentities', 'lockOwned', 'unlockOwned', 'breakOwned',
     'reaches', 'viewReaching', 'bufferReaching',
     'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
+    'WriteUnderWay', 'createSeqlockMemory', 'openSeqlock', 'seqlockBytes',
     'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',
 ];
 const ADVANCED = [
