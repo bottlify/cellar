@@ -1631,3 +1631,61 @@ test('a thread fenced inside the frames\' lock, broken free of it and the lock t
     s.identities.gone(o.identity.id);
     whole(s, 'the zombie said gone');
 });
+
+test('a gone of a live opening fences it before its repair: the opening, racing on, changes'
+    + ' nothing once the repair has walked its frames', async()=>{
+    const base = await spaceOf(8, 6);
+    const x = openSpace(base.memory, 8, 6, keeperFile(base.keeper));
+    // After the frames' repair, as the account's begins: X maps where it may, as a live
+    // thread would between the two.
+    /** @type {unknown} */
+    let raced = null;
+    const s = openSpace(base.memory, 8, 6, keeperFile(base.keeper), { before: { at: 'pages.gone',
+        run: ()=>{
+            try
+            {
+                raced = x.space.map(5 * F, F);
+            }
+            catch (e){
+                raced = e;
+            }
+        } } });
+    s.space.gone(x.identity.id);
+    assert.ok(raced instanceof Fenced, `X refused after the repair, not ${String(raced)}`);
+    assert.equal(base.space.figures().mapped, 0, 'nothing mapped behind the repair');
+    s.identities.gone(x.identity.id);
+    whole(base, 'X said gone');
+});
+
+test('a fault on a frame let go of (zero) that another thread unmaps before it is given a page'
+    + ' backs nothing: the frame stays unmapped', async()=>{
+    let races = 0;
+    for (const at of ['pages.take', 'pages.takeAt', 'pages.takeRun'])
+    {
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(3 * F, F), 'ok');
+        assert.equal(s.space.discard(3 * F, F), 1);
+        let raced = false;
+        // Between the fault's look at the frame and its page: the other thread unmaps it.
+        const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at,
+            run: ()=>{
+                if (!raced)
+                {
+                    raced = true;
+                    assert.equal(s.space.unmap(3 * F, F), true);
+                }
+            } } });
+        const answer = o.space.fault(3);
+        if (!raced)
+        {
+            continue;
+        }
+        races++;
+        assert.ok(answer === 'ok' || answer === 'real', `${at}: ${answer}`);
+        assert.equal(o.space.fault(3), 'real', `${at}: unmapped, so a real fault`);
+        assert.equal(s.space.figures().backed, 0, `${at}: nothing backed behind the unmap`);
+        s.space.settle();
+        whole(s, at);
+    }
+    assert.ok(races > 0, 'the race was made');
+});

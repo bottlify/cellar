@@ -2148,12 +2148,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * the pages taken first, then under one lock placed - the first run's lock
      * backing the whole range first (`backFrames`), so a map of frames not backed
      * yet takes the frames' lock once. Where the range can not be backed the pages
-     * taken for it go back.
+     * taken for it go back. Not `backing`, it only gives pages to frames backed
+     * already (a fault's): one unmapped meanwhile is not backed again.
      *
-     * @param {number} first @param {number} end @returns {FrameAnswer}
+     * @param {number} first @param {number} end @param {boolean} [backing]
+     * @returns {FrameAnswer}
      */
-    const mapRange = (first, end)=>{
-        let backing = true;
+    const mapRange = (first, end, backing = true)=>{
         for (let frame = first; frame < end;)
         {
             if (!toPlace(frame, backing))
@@ -2449,9 +2450,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 return restore(frame, 1);
             }
+            // A page for it, where it is still backed when one is had: another thread
+            // may unmap it meanwhile, and a fault never maps.
             if (kind === ZERO)
             {
-                return frames.map(frame * FRAME_BYTES, FRAME_BYTES);
+                return mapRange(frame, frame + 1, false);
             }
             if (kind === WRITING || kind === RESTORING)
             {
