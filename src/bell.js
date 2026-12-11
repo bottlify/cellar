@@ -859,8 +859,38 @@ export function openDoorbell(memory){
         },
         /** Moves the count on and wakes the waits asleep on it. */
         ring: ()=>ring(words, at, sleeps),
+        /**
+         * A promise settled after one turn of this thread's event loop: its timers
+         * due, messages and other tasks queued before it run first. Node's
+         * `setImmediate` twice where there is one: one pass of its loop runs an
+         * immediate after its I/O but its timers only at the start of the next, so a
+         * timer due before a turn begun inside a timer runs only before the second
+         * (measured, Node 24). Elsewhere an async wait on this doorbell, which
+         * the thread rings itself at once: its waking is a task of its own, neither a
+         * nested zero timeout, which a browser clamps to 4 ms, nor a message, which
+         * would run before the other tasks waiting. A wait sharing this doorbell is
+         * woken by that ring too, and looks again.
+         *
+         * @returns {Promise<unknown>}
+         */
+        turn: ()=>{
+            if (IMMEDIATE)
+            {
+                return new Promise(immediate);
+            }
+            const woken = waitForAsync(words, at, Atomics.load(words, at), sleeps);
+            ring(words, at, sleeps);
+            return woken;
+        },
     };
 }
+
+/** Whether the thread has Node's `setImmediate`, a turn of its loop (`turn`). */
+const IMMEDIATE = typeof setImmediate === 'function';
+/** @param {(value?: any) => void} resolve */
+const immediate = resolve=>{
+    setImmediate(()=>setImmediate(resolve));
+};
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
 

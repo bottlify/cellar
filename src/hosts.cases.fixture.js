@@ -167,6 +167,57 @@ const workerOf = async url=>{
 
 /** @type {Record<string, () => Promise<HostVerdict>>} */
 export const hostCases = {
+    async ['a doorbell\'s turn settles after the timers due and the messages queued before it,'
+        + ' begun from a timer, a message and a promise'](){
+        /** @type {string[]} */
+        const said = [];
+        const bell = openDoorbell(createDoorbell());
+        /** @type {Record<string, (go: () => void) => void>} */
+        const from = {
+            timer: go=>setTimeout(go, 0),
+            message: go=>{
+                const { port1, port2 } = new MessageChannel();
+                port2.onmessage = ()=>{
+                    port2.close();
+                    go();
+                };
+                port1.postMessage(0);
+            },
+            promise: go=>{
+                Promise.resolve().then(go);
+            },
+        };
+        for (const [where, begin] of Object.entries(from))
+        {
+            for (let round = 0; round < 10; round++)
+            {
+                /** @type {string[]} */
+                const seen = [];
+                await new Promise(resolve=>begin(()=>{
+                    setTimeout(()=>seen.push('timer'), 0);
+                    const { port1, port2 } = new MessageChannel();
+                    port2.onmessage = ()=>{
+                        seen.push('message');
+                        port2.close();
+                    };
+                    port1.postMessage(0);
+                    // The timer due, past a browser's clamp of a nested timeout.
+                    const started = performance.now();
+                    while (performance.now() - started < 6)
+                    {
+                        // Spun: the thread's own tasks wait behind it.
+                    }
+                    resolve(bell.turn().then(()=>seen.push('turn')));
+                }));
+                if (seen.at(-1) !== 'turn' || !seen.includes('timer') || !seen.includes('message'))
+                {
+                    return { said, fail: `begun from a ${where}: ${seen.join(', ')}` };
+                }
+            }
+            said.push(`begun from a ${where}: the timer and the message ran first, 10 rounds`);
+        }
+        return { said };
+    },
     async ['a run attaches a module worker with no message of its own: it joins, a call each'
         + ' way over the link, a ring it placed read here, the host\'s own messages pass in'
         + ' order around attach, and end says it gone, its places back'](){
