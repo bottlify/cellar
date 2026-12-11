@@ -156,7 +156,8 @@ test('a keeper on this thread whose first pack has not opened: an only copy that
     const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
         disk: crashDisk(), ...realClock });
     const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
-        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name) } });
+        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name),
+        ownThread: keeper.ownThread } });
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
@@ -182,4 +183,27 @@ test('a keeper on this thread whose first pack has not opened: an only copy that
     await keeper.ready();
     assert.ok(reader.reserve('e', LARGE, 0, URGENT) !== null, 'the pack open: a went to it');
     assert.equal(reader.look('a'), 'cold');
+});
+
+test('no pack open yet is said for every refusal of the tick, the ones its remembered walk'
+    + ' answers without a look included', async()=>{
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+        disk: crashDisk(), now: ()=>0 });
+    const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name),
+        ownThread: keeper.ownThread } });
+    for (const name of ['a', 'b', 'c', 'd'])
+    {
+        assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
+    }
+    const place = new Int32Array(PLACE_WORDS);
+    assert.equal(keeper.reserve('e', LARGE, 0, place), false);
+    assert.equal(place[P_ID], -REFUSED_NOT_READY, 'the look');
+    const notOpen = keeper.figures().packNotOpen;
+    for (let n = 0; n < 3; n++)
+    {
+        assert.equal(keeper.reserve('e', LARGE, 0, place), false);
+        assert.equal(place[P_ID], -REFUSED_NOT_READY, `remembered refusal ${n}`);
+    }
+    assert.equal(keeper.figures().packNotOpen, notOpen, 'no write tried again in the tick');
 });

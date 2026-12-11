@@ -21,7 +21,7 @@ const place = await client.reserveLater('texels/1/a', 4096, reserveFlags({ onlyC
 | `serveKeeperChannel(memory, answer)` | Serves a channel on the event loop until either side closes it; `ended` once it is, every request sent before the close answered. Where the thread may block, it looks for the next request briefly before it waits on the event loop. |
 | `keeperWords(answer)` | The handler of a link's calls in place (`openLink`'s `words`) on the Keeper's side. |
 | `linkCarrier(link)` | A link's asking side as the client's carrier: its calls in place (`askBytes`, `callBytes`). |
-| `openKeeperClient(carrier, { onFailure })` | `keeper` (`KeeperCalls` for `createReader`), `reserveLater`, `own`, `release`, `releaseLater`, `room` (the Keeper's `makeRoom`, an [account](account.md)'s `room` on this thread). |
+| `openKeeperClient(carrier, { onFailure })` | `keeper` (`KeeperCalls` for `createReader`, `ownThread` false: the Keeper is the other side's), `reserveLater`, `own`, `release`, `releaseLater`, `room` (the Keeper's `makeRoom`, an [account](account.md)'s `room` on this thread). |
 
 ## Which carrier
 

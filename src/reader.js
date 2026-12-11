@@ -31,7 +31,7 @@ import {
     R_TICK,
     WRITING,
     checkName,
-    checkReserve, keptHere, stateWord, viewIndex, wordPlace,
+    checkReserve, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
@@ -56,6 +56,9 @@ import { isShared } from './memory64.js';
  * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
  * @property {(prefix: string) => { bodies: number, bytes: number, waiting: number }} [release]
  *     `Keeper.release`, for `dropPrefix`
+ * @property {boolean} [ownThread]  `Keeper.ownThread`: true where the keeper is this thread's,
+ *     its packs opening on a turn of this thread's loop, which a blocking wait never gives
+ *     (an urgent reserve's `'not-ready'` refused at once); false or none, another thread's
  */
 
 /**
@@ -592,7 +595,7 @@ export function createReader({ shared, keeper, identity }){
             // Not ready waits as busy does, but on the keeper's own thread: the
             // pack opens on a turn of its loop, which this wait never gives.
             const waits = why === undefined || why === 'busy'
-                || (why === 'not-ready' && !keptHere(shared));
+                || (why === 'not-ready' && keeper.ownThread !== true);
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
             let reason = waits ? null : why;
             if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))

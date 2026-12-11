@@ -315,30 +315,11 @@ export const REFUSED_BUSY = 3;
 export const REFUSED_DISK = 4;
 export const REFUSED_NOTHING = 5;
 /**
- * No pack has opened yet, and a body that could leave only through the disk
- * waits for one: the open ends on a turn of the keeper's thread's loop.
+ * No pack is open to take a body that could leave only through the disk (the
+ * first still opening, or the open one past its reach while the next opens):
+ * the open ends on a turn of the keeper's thread's loop.
  */
 export const REFUSED_NOT_READY = 6;
-
-/** The roots of the keepers open on this thread, by their memory (`keptHere`). @type {WeakMap<WebAssembly.Memory, Set<number>>} */
-const keepers = new WeakMap();
-/**
- * Says the keeper of `shared` is this thread's: its loop is the one its packs
- * open on (`REFUSED_NOT_READY`). Each thread has its own modules, so a reader
- * on another thread finds none.
- *
- * @param {SharedIndex} shared
- */
-export const keepHere = shared=>{
-    let roots = keepers.get(shared.memory);
-    if (roots === undefined)
-    {
-        keepers.set(shared.memory, roots = new Set());
-    }
-    roots.add(shared.root);
-};
-/** Whether the keeper of `shared` is this thread's (`keepHere`). @param {SharedIndex} shared */
-export const keptHere = shared=>keepers.get(shared.memory)?.has(shared.root) === true;
 
 /**
  * The exact bytes a primitive's memory holds, once: every buffer reachable

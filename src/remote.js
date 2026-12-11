@@ -585,6 +585,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
     return {
         /** @type {import('./reader.js').KeeperCalls} */
         keeper: {
+            // The keeper's thread is the other side's.
+            ownThread: false,
             reserve: (name, length, flags, place)=>{
                 const placement = reserveOf(name, length, flags);
                 const waiting = into;

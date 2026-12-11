@@ -66,7 +66,6 @@ import {
     WRITING,
     P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE,
     REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, checkFlags, checkName, checkReserve,
-    keepHere,
     TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 
@@ -2043,6 +2042,8 @@ async function keeperOf(options, taking){
     let busyTick = -1;
     let busySpare = -1;
     let busy = false;
+    /** The tick a reserve last met no pack open (`REFUSED_NOT_READY`). */
+    let notReadyTick = -1;
     /**
      * Why a reserve found no room (`REFUSED_*`): the disk refused a write in
      * it (`diskWas` the disk's refusals counted before), no pack was open for
@@ -2061,11 +2062,17 @@ async function keeperOf(options, taking){
         {
             return REFUSED_DISK;
         }
+        const at = tick();
+        // A request the tick's remembered walk refused without a look wrote
+        // nothing: no pack open yet, it is the refusal of that tick's look.
         if (counts.packNotOpen !== notOpenWas)
+        {
+            notReadyTick = at;
+        }
+        if (notReadyTick === at)
         {
             return REFUSED_NOT_READY;
         }
-        const at = tick();
         if (busyTick !== at || busySpare !== spare)
         {
             busyTick = at;
@@ -3699,9 +3706,15 @@ async function keeperOf(options, taking){
         throw e;
     }
 
-    keepHere(shared);
     const keeper = {
         shared,
+
+        /**
+         * The keeper is on the thread that calls it: its packs open on a turn
+         * of this thread's loop (`KeeperCalls.ownThread`), which a remote
+         * client's calls answer false.
+         */
+        ownThread: true,
 
         /**
          * Room for `bytes` more in the account, beside the segments: what a
