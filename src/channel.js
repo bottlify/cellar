@@ -1026,6 +1026,9 @@ export function openServer(memory, options = {}){
     };
 
     return {
+        /** The bytes an answer holds at most: a slot's (`createChannel`'s `slotBytes`). */
+        slotBytes: end.slotBytes,
+
         /**
          * Answers every request waiting; with none, blocks for one first (up to
          * `timeoutMs`): for a thread that may block. How many it answered.

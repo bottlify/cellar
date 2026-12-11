@@ -94,6 +94,12 @@ const FAILED = -3;
 const HEAD_WORDS = 5;
 const HEAD = HEAD_WORDS * 4;
 
+/** What ends a text cut to the answer's room. */
+const CUT = ' [cut]';
+const CUT_BYTES = CUT.length;
+/** A surrogate with no other half beside it. */
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+
 /** @typedef {{ words: Int32Array, bytes: Uint8Array }} Lying */
 
 /**
@@ -168,9 +174,27 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         return HEAD;
     };
     let room = 0;
-    /** The fixed words and `text` after them. @param {number} status @param {string} text */
+    /**
+     * The fixed words and `text` after them; a text past the answer's room cut there,
+     * its start kept and said cut (`CUT`): a failure always reaches the asker, its
+     * outcome whole, only what is said of it shortened.
+     *
+     * @param {number} status @param {string} text
+     */
     const sayText = (status, text)=>{
-        const length = writeText(out.bytes, HEAD, text, room);
+        let well = text;
+        let length = writeText(out.bytes, HEAD, well, room, true);
+        if (length === -1)
+        {
+            // A lone surrogate, said as UTF-8 says it: no cut for it.
+            well = text.replace(LONE, '\uFFFD');
+            length = writeText(out.bytes, HEAD, well, room, true);
+        }
+        if (length < 0)
+        {
+            length = writeText(out.bytes, HEAD, well, Math.max(HEAD, room - CUT_BYTES));
+            length += writeText(out.bytes, HEAD + length, CUT, room);
+        }
         say(status, length);
         return HEAD + length;
     };
@@ -302,7 +326,9 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             return sayLeft(owners.release(name, a >>> 0));
         }
         catch (e){
-            return sayText(FAILED, String(/** @type {any} */ (e)?.message ?? e));
+            // Its name kept: a cut keeps the start, and the asker knows what failed.
+            return sayText(FAILED, e instanceof Error && e.name !== 'Error'
+                ? `${e.name}: ${e.message}` : String(/** @type {any} */ (e)?.message ?? e));
         }
     };
 }
@@ -312,15 +338,22 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
 /**
  * Serves a remote keeper's channel on this thread's event loop, one wait at a
  * time, until either side closes it: `ended` once it is, every request sent
- * before the close answered. Its answers are written in memory of its own,
- * which the channel copies into its slot.
+ * before the close answered. Its answers are written in memory of its own, as
+ * long as the channel's slot, which the channel copies into it: an answer is
+ * bounded by the slot, as over a link.
  *
  * @param {import('./channel.js').ChannelMemory} memory @param {KeeperAnswer} answer
  * @returns {{ close: () => void, ended: Promise<void> }}
  */
 export function serveKeeperChannel(memory, answer){
     const server = openServer(memory);
-    const room = 4096;
+    const room = server.slotBytes;
+    if (room < HEAD)
+    {
+        server.close();
+        throw new RangeError(`remote keeper: a channel's slot of ${room} bytes holds no answer`
+            + ` (${HEAD} at least)`);
+    }
     const out = /** @type {Lying} */ (lyingOf(new Uint8Array(room)));
     /** The answers' views, by length. @type {Uint8Array[]} */
     const answers = [];

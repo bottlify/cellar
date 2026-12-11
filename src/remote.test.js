@@ -534,3 +534,40 @@ test('an owner\'s prefix longer than the answer has room for is a failure said, 
             asking.close();
         }
     });
+
+test('over a channel of 64-byte slots a failure too long for the slot reaches the asker cut, its'
+    + ' name and start kept, an answer too long is a failure it sees, and the next is served',
+async()=>{
+    const memory = createChannel({ slots: 2, slotBytes: 64 });
+    const serving = serveKeeperChannel(memory, answerKeeper({ keeper: {
+        reserve: ()=>false, drop: ()=>true, makeRoom: ()=>false,
+        raise: name=>{
+            if (name === 'long')
+            {
+                throw new RangeError(`a failure ${'x'.repeat(200)} past any slot`);
+            }
+            if (name.startsWith('lone'))
+            {
+                throw new Error(`no ${name}`);
+            }
+            return true;
+        } },
+    owners: { own: kind=>`${kind}/${'p'.repeat(40)}/`, release: ()=>null } }));
+    const client = openKeeperClient(openClient(memory));
+    try
+    {
+        assert.throws(()=>client.keeper.raise('long'), (/** @type {any} */ e)=>e.message.length
+            === 44 && /^RangeError: a failure x+ \[cut\]$/.test(e.message), 'cut to the slot');
+        assert.equal(client.keeper.raise('short'), true, 'the next served');
+        assert.throws(()=>client.keeper.raise('lone\uD800'), /^Error: no lone\uFFFD$/,
+            'a lone surrogate said as UTF-8 says it, not cut');
+        assert.throws(()=>client.own('k'), /^Error: remote keeper: a name too long to answer$/);
+        assert.equal(client.keeper.raise('again'), true, 'and the next');
+    }
+    finally
+    {
+        serving.close();
+    }
+    assert.throws(()=>serveKeeperChannel(createChannel({ slots: 2, slotBytes: 16 }), ()=>0),
+        /a channel's slot of 16 bytes holds no answer/);
+});
