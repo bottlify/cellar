@@ -13,7 +13,7 @@
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
-import { Fenced, openIdentities } from './identity.js';
+import { Fenced, lockOwned, openIdentities, unlockOwned } from './identity.js';
 import { openPages } from './pages.js';
 import { openQuiet } from './quiet.js';
 import { openJournal } from './journal.js';
@@ -114,9 +114,35 @@ function onAll(){
     run(identity, work, words);
 }
 
+/**
+ * An owned lock taken `times` times, a count in the word after it added to by a
+ * plain load and store inside (two holders at once lose an add); then, with
+ * `hold`, taken and kept for good, as a thread that died holding it.
+ */
+function onLock(){
+    const { ids, words, times, hold } = workerData;
+    const identity = openIdentities(ids).join();
+    parentPort?.postMessage({ id: identity.id });
+    for (let n = 0; n < times; n++)
+    {
+        lockOwned(words, 0, identity, null, 'a lock');
+        words[1] = words[1] + 1;
+        unlockOwned(words, 0, identity);
+    }
+    if (hold)
+    {
+        lockOwned(words, 0, identity, null, 'a lock');
+    }
+    parentPort?.postMessage({ done: true });
+}
+
 if (workerData.role === 'frames')
 {
     onFrames();
+}
+else if (workerData.role === 'lock')
+{
+    onLock();
 }
 else
 {

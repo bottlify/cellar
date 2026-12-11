@@ -38,7 +38,7 @@ const ROOT = [
     'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
     'IN_PIECES', 'IN_PLACE', 'LEND', 'MOST_PIECES', 'LendTimedOut', 'createLendingMemory',
     'lendingBytes', 'openBorrower', 'openLender', 'Fenced', 'LockHeld', 'GONE_BOUND_MS',
-    'identitiesBytes', 'openIdentities',
+    'identitiesBytes', 'openIdentities', 'lockOwned', 'unlockOwned', 'breakOwned',
     'reaches', 'viewReaching', 'bufferReaching',
     'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
     'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',

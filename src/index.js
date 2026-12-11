@@ -26,7 +26,8 @@ export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, 
     mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
 export { MOST_PINS, framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
-export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
+export { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openIdentities,
+    unlockOwned } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { createReader } from './reader.js';

@@ -47,7 +47,7 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
 import { isShared, memoryKind } from './memory64.js';
-import { lockOwned } from './identity.js';
+import { breakOwned, lockOwned } from './identity.js';
 import { reaches, viewReaching, zero } from './bytes.js';
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
@@ -2213,12 +2213,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const goneOf = opening=>{
         // Fenced first: from its next call on it changes nothing; inside one,
-        // it is waited for a bounded time while it holds the lock.
-        identity.identities.fence(opening);
-        identity.identities.left(()=>Atomics.load(words, H_LOCK) === opening);
-        // Died holding the lock: a section of its was cut short somewhere. Died
-        // anywhere, a step of its may be: the repair is the same.
-        if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+        // it is waited for a bounded time while it holds the lock. Died holding
+        // the lock: a section of its was cut short somewhere. Died anywhere, a
+        // step of its may be: the repair is the same.
+        if (breakOwned(words, H_LOCK, opening, identity.identities))
         {
             count1('locksBroken');
         }

@@ -48,7 +48,7 @@
  * joined that one place since.
  */
 
-import { mayBlock, pause, sharedOnly, whole } from './bell.js';
+import { CannotWait, mayBlock, pause, sharedOnly, whole } from './bell.js';
 
 /** A place's states. */
 const FREE = 0;
@@ -247,34 +247,68 @@ export class LockHeld extends Error {
 const SPINS_A_LOOK = 1024;
 
 /**
- * Word `index` of `words` taken as a lock by `identity` (its id stored there)
- * - the one lock of every primitive whose holder is a thread. Free, one
- * compare-exchange. Held by a thread fenced or gone, `repairOf(holder)` runs
- * first - what the holder's `gone` runs for that lock: it is broken and what
- * the holder left half done mended - and the take goes on. Held by a live
- * thread, it is spun on, `GONE_BOUND_MS` at most from when that holder was
- * first seen, then `LockHeld` naming `lock`, the holder and the wait. A thread
- * fenced while it waits stops with `Fenced`.
+ * Word `index` of `words` (an `Int32Array` over shared memory, its word 0 when
+ * free) taken as a lock by `identity`, its id stored there - the one lock of
+ * every primitive whose holder is a thread, and a host's. Free, one
+ * compare-exchange. Held by a thread fenced or gone, `repair(holder)` runs
+ * first - what the holder's `gone` runs for that lock: what it left half done
+ * mended, the lock broken (`breakOwned`) - and the take goes on; with no
+ * `repair`, or one that left the word the holder's, the lock is broken here.
+ * Held by a live thread, it is spun on, never slept on: a holder holds it
+ * around a few stores. `GONE_BOUND_MS` at most from when that holder was first
+ * seen, then `LockHeld` naming `name`, the holder and the wait. A thread that
+ * may not block (a page's own: `mayWait`) waits no longer than that in all,
+ * whoever holds it: past the bound with the lock passed from holder to holder
+ * meanwhile, `CannotWait` - such a thread is never spun for ever. A thread
+ * fenced while it waits stops with `Fenced`. Not reentrant: a lock its own
+ * holder takes again is held past the bound. Let go of with `unlockOwned`.
  *
  * @param {Int32Array} words @param {number} index @param {Identity} identity
- * @param {(holder: number) => unknown} repairOf @param {string} lock
+ * @param {((holder: number) => unknown) | null} repair @param {string} name
  */
-export function lockOwned(words, index, identity, repairOf, lock){
+export function lockOwned(words, index, identity, repair, name){
     if (Atomics.compareExchange(words, index, 0, identity.id) !== 0)
     {
-        contended(words, index, identity, repairOf, lock);
+        contended(words, index, identity, repair, name);
     }
 }
+
+/**
+ * The lock `lockOwned` took let go of, where `identity` still holds it: false
+ * where it does not - broken free of it while its thread was said gone - and
+ * then nothing is changed, the lock another's now.
+ *
+ * @param {Int32Array} words @param {number} index @param {Identity} identity
+ */
+export const unlockOwned = (words, index, identity)=>Atomics.compareExchange(words, index,
+    identity.id, 0) === identity.id;
+
+/**
+ * The lock of word `index` broken where `holder`, a thread said gone, holds it:
+ * the holder fenced, waited for while it still holds it (`GONE_BOUND_MS` at
+ * most, as a repair waits for a thread inside a call), then the word cleared
+ * where it is still the holder's. Whether it broke it: a repair counts that.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} holder
+ * @param {Identities} identities
+ */
+export const breakOwned = (words, index, holder, identities)=>{
+    identities.fence(holder);
+    identities.left(()=>Atomics.load(words, index) === holder);
+    return Atomics.compareExchange(words, index, holder, 0) === holder;
+};
 
 /**
  * `lockOwned`'s wait, apart so the free path stays small.
  *
  * @param {Int32Array} words @param {number} index @param {Identity} identity
- * @param {(holder: number) => unknown} repairOf @param {string} lock
+ * @param {((holder: number) => unknown) | null} repair @param {string} name
  */
-function contended(words, index, identity, repairOf, lock){
+function contended(words, index, identity, repair, name){
+    const pages = !mayBlock();
     let seen = 0;
     let since = 0;
+    let began = -1;
     for (let spins = 1; ; spins++)
     {
         const holder = Atomics.load(words, index);
@@ -288,7 +322,10 @@ function contended(words, index, identity, repairOf, lock){
         }
         if (holder !== identity.id && !identity.identities.live(holder))
         {
-            repairOf(holder);
+            repair?.(holder);
+            // Broken whatever the repair did: a repair that left it would be run
+            // again and again.
+            breakOwned(words, index, holder, identity.identities);
             seen = 0;
             continue;
         }
@@ -296,6 +333,7 @@ function contended(words, index, identity, repairOf, lock){
         {
             identity.check();
             const now = performance.now();
+            began = began < 0 ? now : began;
             if (holder !== seen)
             {
                 seen = holder;
@@ -303,7 +341,12 @@ function contended(words, index, identity, repairOf, lock){
             }
             else if (now - since > GONE_BOUND_MS)
             {
-                throw new LockHeld(lock, holder, now - since);
+                throw new LockHeld(name, holder, now - since);
+            }
+            if (pages && now - began > GONE_BOUND_MS)
+            {
+                throw new CannotWait(`${name}: a lock passed from holder to holder for`
+                    + ` ${Math.round(now - began)} ms`, 'a worker');
             }
         }
     }
