@@ -1989,3 +1989,23 @@ test('an answer an async handler cannot send fails the side - its serve, or its 
         process.off('unhandledRejection', note);
     }
 });
+
+test('a side of a thread\'s identity closed - serving or not - fails a call after as closed, and a'
+    + ' pump after reads nothing', async()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0,
+        count: 4 });
+    for (const serving of [true, false])
+    {
+        const { a, b } = createLinkMemory();
+        const side = openLink(a, { t: { m: ()=>1 } }, { identity: identities.join() });
+        const other = open(b, {});
+        const served = serving ? side.serve() : null;
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        side.close();
+        await assert.rejects(side.call('t', 'm', []), LinkClosed, `${serving}: a call`);
+        assert.throws(()=>side.ask('t', 'm', []), LinkClosed, `${serving}: a call that waits`);
+        other.call('t', 'm', []).catch(()=>{});
+        assert.equal(side.pump(), 0, `${serving}: nothing read`);
+        await served;
+    }
+});

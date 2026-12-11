@@ -1389,6 +1389,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             inbound.close();
         }
     };
+    /**
+     * A value call's first look: closed where the side let go of the link's memory
+     * (its end may be another's since), else refused where its thread was said gone.
+     *
+     * @param {string} target @param {string} method
+     */
+    const checkOpen = (target, method)=>{
+        if (state.let)
+        {
+            throw new LinkClosed(callName(target, method));
+        }
+        guard.check();
+    };
     /** The link's memory let go of, once: the end released, read and written no more. */
     const letGo = ()=>{
         if (!state.let)
@@ -1856,6 +1869,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
     const pump = ()=>{
+        // A side that let go of the link's memory reads none of it again.
+        if (state.let)
+        {
+            return 0;
+        }
         guard.enter();
         try
         {
@@ -1911,10 +1929,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {Promise<any>}
          */
         call(target, method, args = [], timeoutMs = Infinity){
-            // A zombie's call refused before anything of it is kept or counted.
+            // A zombie's call refused before anything of it is kept or counted; one
+            // after the side let go of the link's memory, as closed, reading none of it.
             try
             {
-                guard.check();
+                checkOpen(target, method);
             }
             catch (e){
                 return Promise.reject(e);
@@ -1946,7 +1965,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {any}
          */
         ask(target, method, args = [], timeoutMs = Infinity){
-            guard.check();
+            checkOpen(target, method);
             // Made by what this side handles while it waits for room to send
             // a record: this one would go out only after that one, which is
             // after this wait. Refused before it is sent, so the other side
