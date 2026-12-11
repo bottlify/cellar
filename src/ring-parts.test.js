@@ -227,7 +227,7 @@ test('records built in the ring in fields and runs, from none to several rings l
         reader.drain();
         assert.equal(reader.read(), sizes.length, `seed ${seed}: every record read`);
         assert.equal(ring.held(), 0);
-        assert.equal(ring.cuts(), 0);
+        assert.equal(ring.figures().cuts, 0);
         assert.ok(spilt > 0, 'records longer than the ring were written');
     }
 });
@@ -305,7 +305,7 @@ test('a reader opened in the middle of a record leaves its rest, counted cut, an
                 late.drainParts((bytes, at, length)=>void got.push(length));
             }
             assert.deepEqual(got, [1], `${way}: the rest left, the next record read`);
-            assert.equal(late.cuts(), 1);
+            assert.equal(late.figures().cuts, 1);
             if (way === 'whole')
             {
                 ring.record.write(new Uint8Array(ring.maxRecord + 10));
@@ -406,7 +406,7 @@ test('a record cut - given up after a part went, its writer replaced, or the rin
         read();
         ring.close();
         read();
-        assert.equal(ring.cuts(), 3, `${way}: three records cut`);
+        assert.equal(ring.figures().cuts, 3, `${way}: three records cut`);
         assert.deepEqual(seen, way === 'whole' ? ['whole 2', 'whole 1']
             : ['part', 'cut 0', 'last 2', 'part', 'cut 0', 'last 1', 'part', 'cut 0']);
     }
@@ -424,8 +424,29 @@ test('a record in parts after one cut is read whole with nothing of the cut one 
     ring.record.end();
     ring.drain(record=>void got.push(record.slice()));
     assert.deepEqual(got, [runOf(2, 0, ring.maxRecord + 10)]);
-    assert.equal(ring.cuts(), 1);
+    assert.equal(ring.figures().cuts, 1);
 });
+
+test('a record read whole from parts is gathered in a buffer of its own, counted, and not kept',
+    ()=>{
+        const ring = openRing(createRingMemory({ capacity: 256 }));
+        /** @type {Uint8Array[]} */
+        const views = [];
+        for (const n of [1, 2])
+        {
+            ring.record.write(runOf(n, 0, ring.maxRecord + 10 * n));
+            ring.drain(record=>void views.push(record));
+            ring.record.end();
+            ring.drain(record=>void views.push(record));
+        }
+        ring.write(Uint8Array.of(7));
+        ring.drain(()=>{});
+        assert.equal(views.length, 2);
+        assert.notEqual(views[0].buffer, views[1].buffer, 'no buffer kept for the next record');
+        assert.equal(views[0].buffer.byteLength >= views[0].length, true);
+        assert.deepEqual(ring.figures(), { cuts: 0, gathered: 2,
+            gatheredBytes: 2 * ring.maxRecord + 30 }, 'a record that went whole is not gathered');
+    });
 
 test('a part reader and a whole reader do not take over each other\'s record', ()=>{
     const ring = openRing(createRingMemory({ capacity: 256 }));
@@ -554,7 +575,7 @@ async function acrossThreads(seed, way){
                 if (took === 0 && ring.bell.wait(seen, 10_000, 0) === 'timed-out')
                     fail('no record came after ' + n);
             }
-            parentPort.postMessage({ read: n, cuts: ring.cuts() });
+            parentPort.postMessage({ read: n, cuts: ring.figures().cuts });
         });`, { eval: true, workerData: { ring: new URL('./ring.js', import.meta.url).href,
         memory, sizes, way } });
     const result = new Promise((resolve, reject)=>{

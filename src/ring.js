@@ -91,6 +91,9 @@ const LENGTH_BITS = 0x3fffffff;
 const READ_WHOLE = 1;
 const READ_PARTS = 2;
 
+/** No bytes: the buffer of no record gathered. */
+const NO_BYTES = new Uint8Array(0);
+
 /** Every record's length word and its bytes are kept aligned to this. */
 const ALIGN = 4;
 
@@ -372,17 +375,24 @@ export function openRing(memory){
     /**
      * A record that came in parts and is read whole: its parts copied here, in
      * order, as they come - each part is released as it is copied, so a record
-     * longer than the ring is read at all. Kept and grown to the longest such
-     * record, so a steady run makes nothing. `fromGathered` while the record
-     * `next` found is this one.
+     * longer than the ring is read at all. Made for that record and let go at
+     * its release, never kept: a buffer kept at the longest record would be
+     * memory of its own beside the one store, and what it costs is counted
+     * instead (`figures`). Large data goes by a lend or is read part by part.
+     * `fromGathered` while the record `next` found is this one.
      */
-    let gathered = new Uint8Array(0);
+    let gathered = NO_BYTES;
     let gatheredLength = 0;
     let fromGathered = false;
     /** A record begun in parts the reader is in the middle of (`READ_WHOLE`, `READ_PARTS`), or 0. */
     let partsIn = 0;
-    /** Records begun in parts that never ended: for the reader to say what it lost. */
+    /**
+     * Records begun in parts that never ended, for the reader to say what it
+     * lost; records gathered whole and their bytes, what reading them whole cost.
+     */
     let cutCount = 0;
+    let gatheredCount = 0;
+    let gatheredBytes = 0;
     /**
      * The part `nextPart` found: what it is (`'part'`, `'last'`, `'cut'`),
      * its length, the read count at its length word (past a tail a wrap left)
@@ -490,6 +500,7 @@ export function openRing(memory){
             }
             if (partEnd === 'cut')
             {
+                gathered = NO_BYTES;
                 gatheredLength = 0;
                 continue;
             }
@@ -513,6 +524,8 @@ export function openRing(memory){
             if (partEnd === 'last')
             {
                 fromGathered = true;
+                gatheredCount++;
+                gatheredBytes += gatheredLength;
                 peeked = true;
                 nextLength = gatheredLength;
                 return 0;
@@ -1136,6 +1149,7 @@ export function openRing(memory){
             if (fromGathered)
             {
                 fromGathered = false;
+                gathered = NO_BYTES;
                 gatheredLength = 0;
                 return;
             }
@@ -1243,8 +1257,13 @@ export function openRing(memory){
             }
             return count;
         },
-        /** The reader's: records begun in parts and cut, never handed whole, since it opened. */
-        cuts: ()=>cutCount,
+        /**
+         * The reader's, since it opened: records begun in parts and cut, never
+         * handed whole (`cuts`); records that came in parts gathered whole
+         * (`gathered`) and their bytes (`gatheredBytes`), each in a buffer made
+         * for it.
+         */
+        figures: ()=>({ cuts: cutCount, gathered: gatheredCount, gatheredBytes }),
 
         close: sides.close,
         closed: sides.closed,
