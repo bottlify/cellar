@@ -64,7 +64,7 @@ import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
-import { readText, writeText } from './text.js';
+import { readText, readUnits, writeText, writeUnits } from './text.js';
 
 /** The ops. */
 export const RESERVE = 1;
@@ -85,7 +85,12 @@ const UNKNOWN = -1;
 const MALFORMED = -2;
 const FAILED = -3;
 
-/** The words before a request's name, and of an answer before its text. */
+/**
+ * The words before a request's name, and of an answer before its text. A name -
+ * a request's, an owner's prefix answered - goes as its UTF-16 units, two bytes
+ * each, as the cache's index keeps it: a lone surrogate, which UTF-8 cannot
+ * carry, names the same body on both sides. A message goes as UTF-8.
+ */
 const HEAD_WORDS = 5;
 const HEAD = HEAD_WORDS * 4;
 
@@ -169,6 +174,17 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         say(status, length);
         return HEAD + length;
     };
+    /** The fixed words and the name `name` after them, its units. @param {string} name */
+    const sayName = name=>{
+        const length = writeUnits(out.bytes, HEAD, name, room);
+        if (length < 0)
+        {
+            // Short: said in the room the name did not fit in.
+            return sayText(FAILED, 'remote keeper: a name too long to answer');
+        }
+        say(OK, length);
+        return HEAD + length;
+    };
     /**
      * What a prefix let go of, or NONE where an owner's was gone already.
      *
@@ -198,7 +214,9 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         out = answer;
         room = answerRoom;
         const words = request.words;
-        if (length < HEAD || length > request.bytes.length || length !== HEAD + (words[4] >>> 0))
+        // A name is whole units: an odd count of its bytes is no name.
+        if (length < HEAD || length > request.bytes.length || length !== HEAD + (words[4] >>> 0)
+            || (length - HEAD) % 2 !== 0)
         {
             return sayText(MALFORMED,
                 `remote keeper: a request of ${length} bytes is not of its layout`);
@@ -217,7 +235,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         }
         try
         {
-            const name = readText(request.bytes, HEAD, length - HEAD);
+            const name = readUnits(request.bytes, HEAD, (length - HEAD) / 2, true);
             if (op === RESERVE)
             {
                 return keeper.reserve(name, a >>> 0, c, place, writer)
@@ -279,7 +297,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             if (op === OWN)
             {
                 const prefix = owners.own(name);
-                return prefix === null ? say(NONE) : sayText(OK, prefix);
+                return prefix === null ? say(NONE) : sayName(prefix);
             }
             return sayLeft(owners.release(name, a >>> 0));
         }
@@ -424,7 +442,7 @@ const readYes = answer=>answered(answer)[0] === OK;
 /** @param {Uint8Array} answer */
 const readPrefix = answer=>{
     const words = answered(answer);
-    return words[0] === NONE ? null : readText(answer, HEAD, words[1]);
+    return words[0] === NONE ? null : readUnits(answer, HEAD, words[1] / 2, true);
 };
 /** @param {Uint8Array} answer */
 const readLeft = answer=>{
@@ -468,13 +486,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             throw new TypeError(`remote keeper: a name is a string, not`
                 + ` ${name === null ? 'null' : typeof name}`);
         }
-        if (room < HEAD + name.length * 3)
+        if (room < HEAD + name.length * 2)
         {
-            room = HEAD + name.length * 3;
+            room = HEAD + name.length * 2;
             request = /** @type {Lying} */ (lyingOf(new Uint8Array(room)));
             views = [];
         }
-        const length = writeText(request.bytes, HEAD, name);
+        const length = writeUnits(request.bytes, HEAD, name);
         const words = request.words;
         words[0] = op;
         words[1] = a;

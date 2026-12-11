@@ -32,7 +32,7 @@ Both carry the same bytes, and blocking and asynchronous calls use the same form
 
 ## Format
 
-Little-endian 32-bit words. A request is five words, then the name in UTF-8, exactly as many bytes as its fifth word says:
+Little-endian 32-bit words. A request is five words, then the name as its UTF-16 units, two bytes each, little-endian, exactly as many bytes as its fifth word says - an even count, as the cache's index keeps a name, so a name with a lone surrogate (which UTF-8 cannot carry) names the same body on both sides:
 
 | Op | Code | a | b | c | name |
 | --- | ---: | --- | --- | --- | --- |
@@ -53,17 +53,17 @@ An answer is five words, the first its status:
 
 | Status | | Words after |
 | ---: | --- | --- |
-| 0 | ok | reserve: id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its bytes; release and drop under: bodies, bytes (low, high), waiting |
+| 0 | ok | reserve: id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its UTF-16 units, as a name goes; release and drop under: bodies, bytes (low, high), waiting |
 | 1 | none | reserve refused, raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
-| -1 | unknown op | the byte count of what is said, then its text |
-| -2 | malformed | the same: a request shorter than its words, a name of another length than it says, flags or a disk policy it does not know |
+| -1 | unknown op | the byte count of what is said, then its text, in UTF-8 |
+| -2 | malformed | the same: a request shorter than its words, a name of another length than it says or of an odd count of bytes, flags or a disk policy it does not know |
 | -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, a page where no pages are shared, or a drop under a prefix where the Keeper's side gives no `release` |
 
 A page is a range of memory both sides share, not bytes carried: `answerKeeper({ keeper, pages })` names that memory on the keeper's side (a `Uint8Array` over it, or the `WebAssembly.Memory` itself, read as long as it is at each request, so a page past where it was when the keeper was served is reached once it grew), and the client's `evict(name, offset, length, flags)`, `restore(name, offset, length)` and their `evictLater` and `restoreLater` name a range of it by offset, in a word each (the memory up to 4 GiB). A range past the memory shared is malformed. The keeper's thread writes the page to the disk from where it lies and reads it back there ([Pages](cache.md#pages-put-out-and-read-back)).
 
 An unknown op or a malformed request is refused and nothing is done for it; the client throws the failure where it asked. A drop is waited on, so whoever drops a name and asks for it next finds it gone, as on the keeper's own thread. A raise not waited on (`raiseLater`) is sent once for a name while one is in flight for it: a reader missing the same cold body again asks nothing more until it is in. One that fails goes to `onFailure`, by default thrown where nothing catches it; one that fails because the carrier closed is not a failure, since nothing is left to answer.
 
-A name of ASCII is written and read without an object of its own; a fixed answer is read where it lies. A blocking reserve writes its answer into the asker's `place` and makes no object; `reserveLater` answers a place of its own (`Int32Array` of `PLACE_WORDS`), as a promise does. A request and its answer lie on a four-byte boundary, as both carriers' slots do. Calls keep the order they were made in over both carriers: a channel full of requests copies a call and sends it when a slot frees, before anything asked after it. A name longer than the carrier holds (a channel's `slotBytes`, or a link's `words` times four, less the five words) is refused by the carrier when it is sent.
+A name is written without an object of its own; a fixed answer is read where it lies. A blocking reserve writes its answer into the asker's `place` and makes no object; `reserveLater` answers a place of its own (`Int32Array` of `PLACE_WORDS`), as a promise does. A request and its answer lie on a four-byte boundary, as both carriers' slots do. Calls keep the order they were made in over both carriers: a channel full of requests copies a call and sends it when a slot frees, before anything asked after it. A name longer than the carrier holds (a channel's `slotBytes`, or a link's `words` times four, less the five words) is refused by the carrier when it is sent.
 
 ## Closing
 

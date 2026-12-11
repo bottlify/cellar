@@ -6,7 +6,7 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { readText, readUnits, textOf, writeText } from './text.js';
+import { readText, readUnits, textOf, writeText, writeUnits } from './text.js';
 
 test('text written as UTF-8 where it goes, shared memory included, and read back where it lies',
     ()=>{
@@ -75,4 +75,17 @@ test('written whole, a lone surrogate answers -1; a pair is written', ()=>{
     assert.equal(writeText(bytes, 0, 'a\uD800'), 4, 'U+FFFD where not asked whole');
     assert.equal(writeText(bytes, 0, 'abcdé', 5, true), -2, 'whole: past the end is said');
     assert.equal(writeText(bytes, 0, 'abcdé', 5), 4, 'cut where not asked whole');
+});
+
+test('UTF-16 units written two bytes each come back unit for unit, a lone surrogate as it is;'
+    + ' past the end nothing is written', ()=>{
+    const bytes = new Uint8Array(16);
+    const text = 'a\uD800b\uDC00﻿';
+    assert.equal(writeUnits(bytes, 2, text), 10);
+    assert.deepEqual([...bytes.subarray(2, 6)], [0x61, 0, 0x00, 0xd8]);
+    assert.equal(readUnits(bytes, 2, 5, true), text);
+    const before = bytes.slice();
+    assert.equal(writeUnits(bytes, 8, text), -1, 'ten bytes from 8 pass 16');
+    assert.equal(writeUnits(bytes, 0, text, 9), -1);
+    assert.deepEqual(bytes, before, 'nothing written');
 });

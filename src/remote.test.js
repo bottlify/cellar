@@ -182,20 +182,23 @@ test('an op it does not know is a failure, never another call; a request not of 
     try
     {
         calls.length = 0;
-        assert.deepEqual(said(raw([99, 0, 0, 0, 1], [0x61])), { status: -1, text:
+        // A name is its UTF-16 units, two bytes each: 'a' is 0x61 0.
+        assert.deepEqual(said(raw([99, 0, 0, 0, 2], [0x61, 0])), { status: -1, text:
             'remote keeper: no op 99' });
-        assert.deepEqual(said(raw([0, 0, 0, 0, 1], [0x61])).status, -1);
+        assert.deepEqual(said(raw([0, 0, 0, 0, 2], [0x61, 0])).status, -1);
         assert.equal(said(Uint8Array.of(3, 0, 0)).status, -2, 'shorter than its words');
-        assert.equal(said(raw([3, 0, 0, 0, 5], [0x61])).status, -2, 'a name shorter than it says');
-        assert.equal(said(raw([3, 0, 0, 0, 0], [0x61])).status, -2, 'bytes past the name');
-        assert.equal(said(raw([1, 10, -1, 1 << 9, 1], [0x61])).status, -2,
+        assert.equal(said(raw([3, 0, 0, 0, 6], [0x61, 0])).status, -2,
+            'a name shorter than it says');
+        assert.equal(said(raw([3, 0, 0, 0, 0], [0x61, 0])).status, -2, 'bytes past the name');
+        assert.equal(said(raw([3, 0, 0, 0, 1], [0x61])).status, -2, 'an odd count of bytes');
+        assert.equal(said(raw([1, 10, -1, 1 << 9, 2], [0x61, 0])).status, -2,
             'flags it does not know');
-        assert.equal(said(raw([1, 10, -1, 3 << 3, 1], [0x61])).status, -2,
+        assert.equal(said(raw([1, 10, -1, 3 << 3, 2], [0x61, 0])).status, -2,
             'a disk policy past them');
         assert.deepEqual(calls, [], 'nothing done for any of them');
-        assert.deepEqual(said(raw([4, 0, 0, 0, 1], [0x61])), { status: -3,
+        assert.deepEqual(said(raw([4, 0, 0, 0, 2], [0x61, 0])), { status: -3,
             text: 'remote keeper: no owners are given names here' });
-        assert.equal(said(raw([3, 0, 0, 0, 1], [0x61])).status, 0, 'the next answered');
+        assert.equal(said(raw([3, 0, 0, 0, 2], [0x61, 0])).status, 0, 'the next answered');
         assert.deepEqual(calls, [['drop', 'a']]);
 
         // The client says it: a failure thrown where it asked.
@@ -443,3 +446,91 @@ test('a keeper served on a page\'s own thread does not look for the next request
         await serving.ended;
     }));
 });
+
+for (const carrier of /** @type {const} */ (['channel', 'link']))
+{
+    test(`a name with a lone surrogate crosses a ${carrier} unit for unit: a reserve, a raise and a`
+        + ' drop by a prefix act on that exact name, and an owner\'s prefix comes back whole',
+    async()=>{
+        const cache = await cacheOf({ disk: memoryDisk() });
+        /** @type {any[]} */
+        const calls = [];
+        const answer = answerKeeper({ keeper: {
+            reserve: (name, length, flags, place)=>{
+                calls.push(['reserve', name]);
+                return cache.keeper.reserve(name, length, flags, place);
+            },
+            raise: name=>{
+                calls.push(['raise', name]);
+                return cache.keeper.raise(name);
+            },
+            drop: name=>cache.keeper.drop(name),
+            makeRoom: bytes=>cache.keeper.makeRoom(bytes),
+            release: prefix=>{
+                calls.push(['release', prefix]);
+                return cache.keeper.release(prefix);
+            },
+        }, owners: { own: kind=>`${kind}\uDC00/`, release: ()=>null } });
+        let close;
+        let client;
+        if (carrier === 'channel')
+        {
+            const memory = createChannel({ slots: 4, slotBytes: 512 });
+            close = serveKeeperChannel(memory, answer).close;
+            client = openKeeperClient(openClient(memory));
+        }
+        else
+        {
+            const { a, b } = createLinkMemory({ capacity: 1 << 16, words: 64, slots: 4 });
+            const keeperSide = openLink(a, {}, { words: keeperWords(answer) });
+            const asking = openLink(b);
+            keeperSide.serve();
+            asking.serve();
+            close = ()=>keeperSide.close();
+            client = openKeeperClient(linkCarrier(asking));
+        }
+        try
+        {
+            const reader = createReader({ shared: cache.keeper.shared, keeper: client.keeper });
+            const name = '\uD800/x';
+            assert.equal(reader.put(name, Uint8Array.of(7)), true);
+            assert.deepEqual(calls.at(-1), ['reserve', name], 'reserved under that name');
+            assert.equal(cache.reader.with(name, body=>body[0]), 7, 'committed under it');
+            assert.equal(cache.reader.look('�/x'), null, 'not under another');
+            cache.step(150);
+            assert.equal(cache.reader.look(name), 'cold');
+            assert.equal(client.keeper.raise(name), true, 'raised: that name\'s body');
+            assert.deepEqual(calls.at(-1), ['raise', name]);
+            assert.equal(reader.dropPrefix('\uD800/').bodies, 1, 'dropped under that prefix');
+            assert.deepEqual(calls.at(-1), ['release', '\uD800/']);
+            assert.equal(cache.reader.look(name), null);
+            assert.equal(client.own('a'), 'a\uDC00/', 'a prefix answered unit for unit');
+        }
+        finally
+        {
+            close();
+        }
+    });
+}
+
+test('an owner\'s prefix longer than the answer has room for is a failure said, never one cut',
+    ()=>{
+        // A slot of 16 words: 44 bytes after the answer's five.
+        const { a, b } = createLinkMemory({ capacity: 1 << 16, words: 16, slots: 2 });
+        const keeperSide = openLink(a, {}, { words: keeperWords(answerKeeper({ keeper: {
+            reserve: ()=>false, raise: ()=>false, drop: ()=>true, makeRoom: ()=>false },
+        owners: { own: kind=>(kind === 's' ? 's/' : `${kind}/${'p'.repeat(30)}/`),
+            release: ()=>null } })) });
+        const asking = openLink(b);
+        const client = openKeeperClient(linkCarrier(asking));
+        try
+        {
+            assert.throws(()=>client.own('k'), /^Error: remote keeper: a name too long to answer$/);
+            assert.equal(client.own('s'), 's/', 'one that fits comes back');
+        }
+        finally
+        {
+            keeperSide.close();
+            asking.close();
+        }
+    });

@@ -120,6 +120,28 @@ export const readText = (bytes, at, length)=>{
 export const textOf = bytes=>readText(bytes, 0, bytes.length);
 
 /**
+ * Writes `text`'s UTF-16 units into `bytes` from `at`, two bytes each,
+ * little-endian, a lone surrogate as it is: the bytes written, -1 where they
+ * would pass `end` (nothing cut). What a name is on a wire that must give it
+ * back unit for unit (`readUnits`).
+ *
+ * @param {Uint8Array} bytes @param {number} at @param {string} text @param {number} [end]
+ */
+export const writeUnits = (bytes, at, text, end = bytes.length)=>{
+    if (at + text.length * 2 > end)
+    {
+        return -1;
+    }
+    for (let n = 0; n < text.length; n++)
+    {
+        const unit = text.charCodeAt(n);
+        bytes[at + 2 * n] = unit;
+        bytes[at + 2 * n + 1] = unit >>> 8;
+    }
+    return text.length * 2;
+};
+
+/**
  * The text of `count` UTF-16 units of `bytes` from `at`: two bytes each,
  * little-endian (`wide`), or one each, every unit below 256.
  *
