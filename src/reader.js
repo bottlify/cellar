@@ -24,15 +24,17 @@
  */
 
 import {
-    COLD, F_HELD, F_NO_DISK, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_TICK, MOVING, PLACE_WORDS,
-    P_ID, P_MARK, P_OFFSET,
+    COLD, F_HELD, F_NO_DISK, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT, H_TICK, MOVING,
+    PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT,
-    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_OFFSET, R_STATE, R_TICK,
+    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_STATE,
+    R_TICK,
     WRITING,
     checkName,
     checkReserve, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
+import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { CannotWait, NOT_SHARED, deadlineOf, mayBlock, waitFor, waitForAsync } from './bell.js';
 import { isShared } from './memory64.js';
@@ -386,6 +388,49 @@ export function createReader({ shared, keeper, identity }){
         }
         return state === HOT ? 'hot' : state === COLD || state === MOVING ? 'cold' : undefined;
     };
+
+    /**
+     * Record `id`'s name where it begins with `prefix` and the record holds a
+     * body committed (hot, cold or moved), else null; read at names' epoch
+     * `epoch`. Its place in the names and its length are read between two
+     * loads of the state, each committed, and checked again after its units:
+     * a record reused for another name meanwhile has its name elsewhere (a
+     * name is written once in an epoch), so no other name's units are taken
+     * for it, nor a name whose body is not committed yet.
+     *
+     * @param {number} id @param {string} prefix @param {number} epoch
+     */
+    const committedName = (id, prefix, epoch)=>{
+        if (!committed(index.state(id)))
+        {
+            return null;
+        }
+        const words = index.cover(id);
+        const nameAt = words[index.at(id) + R_NAME];
+        const length = words[index.at(id) + R_NAME_LENGTH];
+        if (nameAt < 0 || length < prefix.length || !committed(index.state(id)))
+        {
+            return null;
+        }
+        // Read again: one moved since is not this name's place, which `holds` finds.
+        const from = 2 * index.nameAt(id);
+        if (from < 0)
+        {
+            return null;
+        }
+        const bytes = reach(from + 2 * length);
+        for (let i = 0; i < prefix.length; i++)
+        {
+            if ((bytes[from + 2 * i] | bytes[from + 2 * i + 1] << 8) !== prefix.charCodeAt(i))
+            {
+                return null;
+            }
+        }
+        const name = readUnits(bytes, from, length, true);
+        return index.holds(id, nameAt, length, epoch) ? name : null;
+    };
+    /** @param {number} state */
+    const committed = state=>state === HOT || state === COLD || state === MOVING;
 
     /**
      * Whether the place in `slot` is still a reservation its writer may write
@@ -963,6 +1008,47 @@ export function createReader({ shared, keeper, identity }){
         drop(name){
             checkName(name);
             keeper.drop(name);
+        },
+
+        /**
+         * The names of the bodies under `prefix` (a literal prefix, unit for
+         * unit, as `dropPrefix`'s): every name with a body committed - hot,
+         * cold or being moved, the bodies `look` finds - read from the index
+         * in place, with no word to the keeper. A walk of every record the
+         * index counts, in no order: records are reused, and the table is by
+         * hash, so no order of names is there to cut it short. Not a snapshot:
+         * each name had its body when its record was read, and a name committed
+         * or dropped during the walk may be in it or not; a name is in it once.
+         * Walked again from the start where the keeper packed the names meanwhile.
+         *
+         * @param {string} prefix
+         * @returns {string[]}
+         */
+        names(prefix){
+            checkName(prefix);
+            for (;;)
+            {
+                const epoch = index.epoch();
+                if ((epoch & 1) !== 0)
+                {
+                    continue;
+                }
+                /** @type {Set<string>} */
+                const found = new Set();
+                const count = Atomics.load(index.header, H_COUNT);
+                for (let id = 0; id < count; id++)
+                {
+                    const name = committedName(id, prefix, epoch);
+                    if (name !== null)
+                    {
+                        found.add(name);
+                    }
+                }
+                if (index.epoch() === epoch)
+                {
+                    return [...found];
+                }
+            }
         },
 
         /**
