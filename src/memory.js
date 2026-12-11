@@ -1031,6 +1031,13 @@ function handleOf(memory, directory, identities, identity, pages){
             let listening = false;
             /** @type {string | null} */
             let ended = null;
+            /**
+             * The end's steps done, in their order: its thread repaired, then its link
+             * closed, then the link's range given back - never the range before the repair
+             * of the thread that held it. A step that throws stops the end there; the next
+             * end (the worker's `end`, the memory's close) resumes at it.
+             */
+            const done = { repaired: false, closed: false, given: false };
             const node = typeof worker.on === 'function';
             /** @param {any} why */
             const onEnd = why=>{
@@ -1052,57 +1059,43 @@ function handleOf(memory, directory, identities, identity, pages){
             };
             /** @param {string} why */
             const end = why=>{
-                if (ended !== null)
-                {
-                    return;
-                }
-                ended = why;
-                if (workers.get(worker) === end)
-                {
-                    workers.delete(worker);
-                }
+                ended ??= why;
                 if (listening)
                 {
+                    listening = false;
                     worker.off?.('exit', onEnd);
                     worker.off?.('error', onEnd);
                     worker.removeEventListener?.('error', onEnd);
                 }
-                // Fenced first, then what it held: the link closed, its range back -
-                // each step whatever another throws, the failures thrown after.
-                /** @type {unknown[]} */
-                const failed = [];
-                /** @param {() => unknown} act */
-                const step = act=>{
-                    try
+                try
+                {
+                    if (theirs !== null && !done.repaired)
                     {
-                        act();
+                        identities.gone(theirs.id);
                     }
-                    catch (e){
-                        failed.push(e);
+                    done.repaired = true;
+                    if (link !== null && !done.closed)
+                    {
+                        opened.delete(link);
+                        link.close();
                     }
-                };
-                const its = link;
-                if (theirs !== null)
-                {
-                    const id = theirs.id;
-                    step(()=>identities.gone(id));
+                    done.closed = true;
+                    if (at >= 0 && !done.given)
+                    {
+                        giveAt(at);
+                    }
+                    done.given = true;
                 }
-                if (its !== null)
-                {
-                    step(()=>{
-                        opened.delete(its);
-                        its.close();
-                    });
+                catch (e){
+                    throw new Error(`memory: a worker's end (${ended}) stopped at`
+                        + ` ${done.repaired ? done.closed ? 'giving back its link\'s range'
+                            : 'closing its link' : 'its repair'}, resumed by its next end`
+                        + ` (end(worker), the memory's close): ${e}`, { cause: e });
                 }
-                if (at >= 0)
+                // Done: no end is left to resume.
+                if (workers.get(worker) === end)
                 {
-                    const range = at;
-                    step(()=>giveAt(range));
-                }
-                if (failed.length > 0)
-                {
-                    throw new AggregateError(failed, `memory: a worker's end (${why}): `
-                        + failed.map(e=>String(e)).join('; '));
+                    workers.delete(worker);
                 }
             };
             /** @type {import('./bell.js').Doorbell} */

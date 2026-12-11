@@ -532,40 +532,65 @@ const neverJoins = ()=>{
     };
 };
 
-test('a worker whose end meets a failure still has every step done, and its exit event throws'
-    + ' nothing: the failure is said on the console', async()=>{
-    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
-    const before = run.figures();
-    /** @type {Map<string, Function>} */
-    const listeners = new Map();
-    const worker = { postMessage: ()=>undefined, terminate: ()=>undefined,
-        on: (/** @type {string} */ name, /** @type {Function} */ take)=>listeners.set(name, take),
-        off: (/** @type {string} */ name)=>listeners.delete(name) };
-    const attaching = run.attach(worker, { timeoutMs: 5000 });
-    const gone = run.identities.gone;
-    run.identities.gone = ()=>{
-        throw new Error('a gone that failed');
-    };
-    const said = /** @type {unknown[]} */ ([]);
-    const error = console.error;
-    console.error = (/** @type {unknown} */ e)=>said.push(e);
-    try
-    {
-        /** @type {Function} */ (listeners.get('exit'))(1);
-    }
-    finally
-    {
-        console.error = error;
-        run.identities.gone = gone;
-    }
-    await assert.rejects(attaching, /ended before it joined/);
-    assert.equal(said.length, 1);
-    assert.match(String(/** @type {any} */ (said[0]).message), /a gone that failed/);
-    const after = run.figures();
-    assert.equal(after.places.small.used, before.places.small.used, 'its link\'s range back');
-    assert.equal(after.workers, 0);
-    run.close();
-});
+for (const fails of ['a gone that throws', 'a lock held by a live thread'])
+{
+    test(`a worker whose end meets ${fails} stops before its link's range is given back, the`
+        + ' failure said on the console and not thrown by its exit event; its next end resumes'
+        + ' and finishes', async()=>{
+        const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+        const before = run.figures();
+        /** @type {Map<string, Function>} */
+        const listeners = new Map();
+        const worker = { postMessage: ()=>undefined, terminate: ()=>undefined,
+            on: (/** @type {string} */ name, /** @type {Function} */ take)=>listeners.set(name,
+                take),
+            off: (/** @type {string} */ name)=>listeners.delete(name) };
+        const attaching = run.attach(worker, { timeoutMs: 5000 });
+        const gone = run.identities.gone;
+        // The places' lock, word 7 of the head, held by a live thread: the repair's
+        // LockHeld past the bound.
+        const lock = new Int32Array(run.memory.buffer, 0, 8);
+        const holder = openMemory(run.memory);
+        if (fails === 'a gone that throws')
+        {
+            run.identities.gone = ()=>{
+                throw new Error('a gone that failed');
+            };
+        }
+        else
+        {
+            Atomics.store(lock, 7, holder.identity.id);
+        }
+        const said = /** @type {unknown[]} */ ([]);
+        const error = console.error;
+        console.error = (/** @type {unknown} */ e)=>said.push(e);
+        try
+        {
+            /** @type {Function} */ (listeners.get('exit'))(1);
+        }
+        finally
+        {
+            console.error = error;
+            run.identities.gone = gone;
+            Atomics.store(lock, 7, 0);
+        }
+        await assert.rejects(attaching, /ended before it joined/);
+        assert.equal(said.length, 1);
+        assert.match(String(/** @type {any} */ (said[0]).message), new RegExp('a worker\'s end'
+            + ` \\(exit code 1\\) stopped at its repair.*${fails === 'a gone that throws'
+                ? 'a gone that failed' : 'LockHeld|the lock is held'}`));
+        const stopped = run.figures();
+        assert.equal(stopped.places.runs, before.places.runs + 1, 'its link\'s range kept');
+        assert.equal(stopped.workers, 1, 'its end left to resume');
+        await run.end(worker);
+        const after = run.figures();
+        assert.equal(after.places.runs, before.places.runs, 'its link\'s range back');
+        assert.equal(after.workers, 0);
+        await assert.rejects(run.end(worker), /not attached here/, 'its end done once');
+        holder.close();
+        run.close();
+    });
+}
 
 test('a place answers zeros: a small range and a run given back with bytes in them, placed again',
     async()=>{

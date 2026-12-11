@@ -164,8 +164,12 @@ lost to one added later.
 
 `attach` watches the worker's end: node's `exit` and `error` events, a browser's `error` event. On an
 end it says the worker gone (`identities.gone`: fenced, the bounded wait, the repairs), closes the
-link and gives its range back, each step whatever another throws; an event's listener has no caller,
-so a step that failed there is said with `console.error`, and `run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
+link and gives its range back, in that order and each once: a step that fails (a repair that meets a
+lock held by a live thread, `LockHeld`) stops the end there - the range is never given back before
+the repair of the thread that held it - and the worker stays attached, its end resumed at that step by
+the next one (`run.end(worker)`, the memory's `close()`), which removes it once every step is done. An
+event's listener has no caller, so a step that failed there is said with `console.error`, and
+`run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
 is of no use. A browser has no event for a worker that ended otherwise, so a host there ends one with
 `run.end(worker)`, which terminates it and says it gone - the one way a browser knows. `attach`
 throws for a worker attached already, and where the worker ends, or does not join in `timeoutMs`,
