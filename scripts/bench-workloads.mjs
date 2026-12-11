@@ -174,6 +174,9 @@ const workloads = {
         keeper.close();
         return ns;
     },
+    // With no wait for a record counted, as here, a commit pays one load of the
+    // doorbell's count of waits more than before it had one (`ringWaited`): the
+    // case a commit is judged by.
     'journal commit 16 B': ()=>{
         const journal = lib.openJournal(lib.createJournalMemory({ records: 4096, bytes: 1 << 20 }));
         return timed(1_000_000, i=>{

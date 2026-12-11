@@ -23,18 +23,25 @@ function note(level, value){
 ```js
 // page.js - worker already created by the application
 import { openJournal } from '@bottlify/cellar';
-worker.onmessage = ({ data })=>{
+worker.onmessage = async({ data })=>{
     const journal = openJournal(data.journal);
     let next = journal.oldest();
-    setInterval(()=>{
+    for (;;)
+    {
+        // Asleep until the writer commits record `next`: no timer, no poll.
+        await journal.waitForAsync(next, 60_000);
         for (const end = journal.written(); next !== end; next = (next + 1) >>> 0)
         {
             const value = journal.read(next, record=>record.getFloat64(8, true));
             if (value !== undefined) console.log(value);
         }
-    }, 250);
+    }
 };
 ```
+
+## Waiting for records
+
+`waitFor(sequence, timeoutMs)` waits until record `sequence` is committed - `read` finds it, or it is lost already - and answers true, or false where the time ran out first; `waitForAsync` is the same on the event loop. A reader that read every record before `sequence` waits so for the next. The journal's control words hold a doorbell and a count of the waits on it: a wait counts itself, then takes the doorbell's count, then looks, and sleeps from that count; a writer, its record committed, loads the count of waits and rings the doorbell only where one is counted. Both sides' steps are sequentially consistent, so a commit between a wait's look and its sleep either finds the wait counted and rings it, or came before the look, which sees it: no record is missed. A commit with no wait counted costs one load more. With many writers a record claimed is waited for until its writer stamps it, and one its writer dropped (a lap behind, or its slot at work) until the next lap's claim says it lost. A blocking wait serves the thread's hook meanwhile, as every wait does; on a thread that may not block, or over memory of one thread's (`shared: false`), it throws `CannotWait` naming `waitForAsync`, which there looks again turn by turn.
 
 ## Record lifetime
 

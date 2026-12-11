@@ -776,6 +776,94 @@ export function ring(words, index, sleeps){
 }
 
 /**
+ * Rings a doorbell only where a wait is counted on it (`waitUntil`): one load
+ * and nothing more where none is. For a side that publishes in words of its
+ * own (a commit, a record) and stored them, sequentially consistent, before
+ * this load: a wait counted after it sees what was stored.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} sleeps
+ * @returns {boolean} whether it rang
+ */
+export function ringWaited(words, index, sleeps){
+    if (Atomics.load(words, sleeps) === 0)
+    {
+        return false;
+    }
+    Atomics.add(words, index, 1);
+    Atomics.notify(words, index);
+    return true;
+}
+
+/**
+ * Blocks until `ready()` holds, or `deadline` passes: whether it held. The
+ * wait counts itself on `sleeps` before it takes the doorbell's count and
+ * looks, so a side that publishes and then rings only where a wait is counted
+ * (`ringWaited`) either finds it counted and rings, or published before the
+ * look, which sees it: nothing published is missed. Woken by a ring, it looks
+ * again. Serves the thread's hook while it sleeps, as every wait does. Throws
+ * `CannotWait` before it counts itself, where the thread may not block or the
+ * words lie in memory not shared, naming `what` and `instead`.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} sleeps
+ * @param {() => boolean} ready @param {number} deadline
+ * @param {string} what  what is waited for @param {string} instead  what to use instead
+ * @returns {boolean}
+ */
+export function waitUntil(words, index, sleeps, ready, deadline, what, instead){
+    if (!isShared(words.buffer))
+    {
+        throw new CannotWait(what, instead, NOT_SHARED);
+    }
+    if (!mayBlock())
+    {
+        throw new CannotWait(what, instead);
+    }
+    Atomics.add(words, sleeps, 1);
+    try
+    {
+        for (let seen = Atomics.load(words, index); !ready(); seen = Atomics.load(words, index))
+        {
+            if (waitFor(words, index, seen, sleeps, deadline) === 'timed-out')
+            {
+                return ready();
+            }
+        }
+        return true;
+    }
+    finally
+    {
+        Atomics.sub(words, sleeps, 1);
+    }
+}
+
+/**
+ * `waitUntil` on the event loop: a promise of the same answer. Over memory not
+ * shared it looks again turn by turn, for what this thread publishes.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} sleeps
+ * @param {() => boolean} ready @param {number} deadline
+ * @returns {Promise<boolean>}
+ */
+export async function waitUntilAsync(words, index, sleeps, ready, deadline){
+    Atomics.add(words, sleeps, 1);
+    try
+    {
+        for (let seen = Atomics.load(words, index); !ready(); seen = Atomics.load(words, index))
+        {
+            if (await waitForAsync(words, index, seen, sleeps, deadline) === 'timed-out')
+            {
+                return ready();
+            }
+        }
+        return true;
+    }
+    finally
+    {
+        Atomics.sub(words, sleeps, 1);
+    }
+}
+
+/**
  * Where a doorbell lies: the count it is rung by at `index` of the buffer's
  * words, and the count of the waits asleep on it in the word after.
  *

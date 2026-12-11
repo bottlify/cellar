@@ -36,7 +36,7 @@ import {
 import { bytesOf, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
-import { CannotWait, NOT_SHARED, deadlineOf, mayBlock, waitFor, waitForAsync } from './bell.js';
+import { deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
 import { isShared } from './memory64.js';
 
 /**
@@ -578,6 +578,7 @@ export function createReader({ shared, keeper, identity }){
      */
     const askedAgain = (name, length, flags)=>{
         const deadline = deadlineOf(URGENT_MS);
+        const again = ()=>ask(name, length, flags);
         for (;;)
         {
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
@@ -596,10 +597,8 @@ export function createReader({ shared, keeper, identity }){
                 counts.refused++;
                 throw new NoRoom(name, length, reason);
             }
-            const header = index.header;
-            counted(()=>waitFor(header, H_COMMITS, Atomics.load(header, H_COMMITS),
-                H_COMMIT_SLEEPS, Math.min(deadline, performance.now() + 1)));
-            if (ask(name, length, flags))
+            if (waitUntil(index.header, H_COMMITS, H_COMMIT_SLEEPS, again,
+                Math.min(deadline, performance.now() + 1), 'cache: an urgent reserve', 'a worker'))
             {
                 return true;
             }
@@ -695,35 +694,6 @@ export function createReader({ shared, keeper, identity }){
         return got === HOT;
     };
 
-    /**
-     * `wait` with this thread counted among the waits for a name, from before its
-     * first look until it settles: a commit moves the word only while one is counted
-     * (`committed`), and one that came before the count is seen by the look after it.
-     *
-     * @template T @param {() => T} wait @returns {T}
-     */
-    const counted = wait=>{
-        const header = index.header;
-        Atomics.add(header, H_COMMIT_SLEEPS, 1);
-        let answer;
-        try
-        {
-            answer = wait();
-        }
-        catch (e){
-            Atomics.sub(header, H_COMMIT_SLEEPS, 1);
-            throw e;
-        }
-        if (typeof (/** @type {any} */ (answer))?.then !== 'function')
-        {
-            Atomics.sub(header, H_COMMIT_SLEEPS, 1);
-            return answer;
-        }
-        return /** @type {T} */ (/** @type {any} */ (answer).finally(()=>{
-            Atomics.sub(header, H_COMMIT_SLEEPS, 1);
-        }));
-    };
-
     const self = {
         /**
          * Where `name`'s body is, without reading it. A body the keeper is
@@ -760,33 +730,9 @@ export function createReader({ shared, keeper, identity }){
          */
         waitFor(name, timeoutMs){
             checkName(name);
-            if (self.look(name) !== null)
-            {
-                return true;
-            }
-            const deadline = deadlineOf(timeoutMs);
-            // In memory not shared no other thread commits: a blocking wait is never met.
-            if (!isShared(index.header.buffer))
-            {
-                throw new CannotWait('cache: a wait for a name', '`waitForAsync` for a commit'
-                    + ' of this thread\'s', NOT_SHARED);
-            }
-            if (!mayBlock())
-            {
-                throw new CannotWait('cache: a wait for a name', '`waitForAsync`');
-            }
-            return counted(()=>{
-                for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
-                    seen = Atomics.load(index.header, H_COMMITS))
-                {
-                    if (waitFor(index.header, H_COMMITS, seen, H_COMMIT_SLEEPS, deadline)
-                        === 'timed-out')
-                    {
-                        return self.look(name) !== null;
-                    }
-                }
-                return true;
-            });
+            return self.look(name) !== null || waitUntil(index.header, H_COMMITS,
+                H_COMMIT_SLEEPS, ()=>self.look(name) !== null, deadlineOf(timeoutMs),
+                'cache: a wait for a name', '`waitForAsync`');
         },
 
         /**
@@ -796,23 +742,8 @@ export function createReader({ shared, keeper, identity }){
          */
         async waitForAsync(name, timeoutMs){
             checkName(name);
-            if (self.look(name) !== null)
-            {
-                return true;
-            }
-            const deadline = deadlineOf(timeoutMs);
-            return counted(async()=>{
-                for (let seen = Atomics.load(index.header, H_COMMITS); self.look(name) === null;
-                    seen = Atomics.load(index.header, H_COMMITS))
-                {
-                    if (await waitForAsync(index.header, H_COMMITS, seen, H_COMMIT_SLEEPS,
-                        deadline) === 'timed-out')
-                    {
-                        return self.look(name) !== null;
-                    }
-                }
-                return true;
-            });
+            return self.look(name) !== null || waitUntilAsync(index.header, H_COMMITS,
+                H_COMMIT_SLEEPS, ()=>self.look(name) !== null, deadlineOf(timeoutMs));
         },
 
         /**

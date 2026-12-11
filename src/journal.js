@@ -147,7 +147,7 @@
  * changes.
  */
 
-import { ownWord, whole } from './bell.js';
+import { deadlineOf, ownWord, ringWaited, waitUntil, waitUntilAsync, whole } from './bell.js';
 import { alignUp, placeIn } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
@@ -180,6 +180,14 @@ const FULL = 6;
  */
 const EPOCH = 7;
 const PRIOR = 8;
+/**
+ * A doorbell a reader waits for records on (`waitFor`), and the count of the
+ * waits on it: a writer rings it once a record is committed, only where a wait
+ * is counted (`ringWaited`) - one load where none is. In the writer's line of
+ * words, which it has just stored to.
+ */
+const RUNG = 11;
+const SLEEPS = 12;
 const CONTROL_WORDS = 16;
 const CONTROL_BYTES = CONTROL_WORDS * 4;
 /** The word of bytes ever written, for a test that starts a journal near a wrap of it. */
@@ -189,9 +197,9 @@ export const EPOCH_WORDS = [EPOCH, PRIOR];
 /** The word of records ever committed, for a test that starts a journal near a wrap of it. */
 export const WRITTEN_WORD = WRITTEN;
 
-const LAYOUT = 3;
+const LAYOUT = 4;
 /** The layout of a journal of many writers, a record a slot. */
-const SLOTS_LAYOUT = 0x4a4d5701;
+const SLOTS_LAYOUT = 0x4a4d5702;
 /** Records ever claimed by many writers: the sequence the next claim gets. */
 const CLAIMED = 9;
 /** How many writers the table of many writers holds. */
@@ -459,6 +467,8 @@ class Sides {
     copyWords = [];
     /** Reads inside the `take` of another on this opening. */
     #depth = 0;
+    /** The journal's words, its doorbell among them (`RUNG`). @protected @type {Int32Array} */
+    control = new Int32Array(0);
 
     /**
      * @param {ArrayBufferLike} buffer @param {number} maxRecord
@@ -589,6 +599,45 @@ class Sides {
     }
 
     /**
+     * Waits, `timeoutMs` at most, until record `sequence` is committed: true
+     * where it is - `read` finds it, or it is lost already - false where the
+     * time ran out first. A reader that read every record before `sequence`
+     * waits so for the next, the doorbell's count taken before it looks, so a
+     * record committed between the look and the sleep wakes it. Blocks,
+     * serving meanwhile, on a thread that may (`mayWait()`); `waitForAsync` is
+     * the same on the event loop, and over memory of one thread's.
+     *
+     * @param {number} sequence @param {number} timeoutMs
+     */
+    waitFor(sequence, timeoutMs){
+        whole('journal', 'a sequence', sequence, 0, 0xffffffff);
+        return this.arrived(sequence) || waitUntil(this.control, RUNG, SLEEPS,
+            ()=>this.arrived(sequence), deadlineOf(timeoutMs), 'journal: a wait for a record',
+            '`waitForAsync`');
+    }
+
+    /**
+     * `waitFor` without blocking the thread: a promise of the same answer.
+     *
+     * @param {number} sequence @param {number} timeoutMs @returns {Promise<boolean>}
+     */
+    async waitForAsync(sequence, timeoutMs){
+        whole('journal', 'a sequence', sequence, 0, 0xffffffff);
+        return this.arrived(sequence) || waitUntilAsync(this.control, RUNG, SLEEPS,
+            ()=>this.arrived(sequence), deadlineOf(timeoutMs));
+    }
+
+    /**
+     * Whether record `sequence` is committed, or lost: a wait for it is over.
+     * Each layout's own.
+     *
+     * @protected @param {number} sequence @returns {boolean}
+     */
+    arrived(sequence){
+        return misuse(`no record ${sequence}`);
+    }
+
+    /**
      * Record `sequence` copied into this opening's copy at `depth`: its length,
      * or -1 where it is not there. Each layout's own.
      *
@@ -638,6 +687,7 @@ class OneWriter extends Sides {
         // The longest record: one that fits wherever the journal is.
         super(buffer, words[BYTES] - HEADER, identity);
         this.#words = words;
+        this.control = words;
         /** Records a reader can still find by sequence. */
         this.records = words[RECORDS];
         /** Bytes of records the journal holds. */
@@ -719,7 +769,15 @@ class OneWriter extends Sides {
             this.#full = true;
             Atomics.store(words, FULL, 1);
         }
+        // After the count, both sequentially consistent: a wait counted after
+        // this load finds the record when it looks.
+        ringWaited(words, RUNG, SLEEPS);
         return sequence;
+    }
+
+    /** @protected @param {number} sequence */
+    arrived(sequence){
+        return ((this.written() - sequence) | 0) > 0;
     }
 
     /** The sequence the next record gets: every record before it was committed. */
@@ -868,6 +926,7 @@ class SlotJournal extends Sides {
         }
         super(buffer, words[BYTES], identity);
         this.#words = words;
+        this.control = words;
         /** Records a reader can still find by sequence: the slots. */
         this.records = words[RECORDS];
         /** The bytes a slot keeps: the longest record. */
@@ -1022,7 +1081,23 @@ class SlotJournal extends Sides {
         // A plain store: seen late, `gone` finds the slot stamped under another
         // stamp than the one it would undo, and undoes nothing.
         words[writerAt(writer)] = IDLE;
+        // After the stamp, both sequentially consistent: a wait counted after
+        // this load finds the record done when it looks.
+        ringWaited(words, RUNG, SLEEPS);
         return (this.#firstSequence + index) >>> 0;
+    }
+
+    /**
+     * Done in its slot, or lost; a record claimed and dropped (its writer was
+     * a lap behind, or found the slot at work) is waited for until the next
+     * lap's claim says it lost.
+     *
+     * @protected @param {number} sequence
+     */
+    arrived(sequence){
+        const index = (sequence - this.#firstSequence) >>> 0;
+        return (((this.written() - sequence) | 0) > 0 && Atomics.load(this.#words, this.#base
+            + (index & this.#mask) * this.#stride) === doneStamp(index)) || this.lost(sequence);
     }
 
     /**
