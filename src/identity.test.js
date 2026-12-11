@@ -10,10 +10,11 @@
  * generation; a zombie of the old one refused everywhere.
  */
 
-import { asOnAPage, test } from './test.fixture.js';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { Fenced, GONE_BOUND_MS, identitiesBytes, openEnd, openIdentities, placeOfId }
-    from './identity.js';
+import { CannotWait } from './bell.js';
+import { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openEnd,
+    openIdentities, placeOfId, unlockOwned } from './identity.js';
 import { tableOf } from './identity.fixture.js';
 
 test('a place joined, fenced, repaired, freed and joined again: the old id stays fenced', ()=>{
@@ -246,3 +247,114 @@ test('where the thread may not block, a wait for a fenced thread to leave spins 
         assert.equal(asOnAPage(()=>table.left(()=>true, 20)), false);
         assert.ok(performance.now() - started >= 20, 'the bound kept, spinning');
     });
+
+/** A lock word of its own. */
+const lockWord = ()=>new Int32Array(new SharedArrayBuffer(4));
+
+/**
+ * `work` run with a clock that moves `stepMs` each time it is read, `onRead` run
+ * at each read: a wait's bound comes after a few looks, not a second of spinning.
+ *
+ * @template T @param {number} stepMs @param {() => void} onRead @param {() => T} work
+ */
+const clockStepping = (stepMs, onRead, work)=>{
+    let now = performance.now();
+    return replacing(performance, 'now', ()=>{
+        onRead();
+        return (now += stepMs);
+    }, work);
+};
+
+test('an owned lock: taken free, let go of by its holder only; one held by a thread said gone'
+    + ' is repaired once and broken on the way, whatever its repair did', ()=>{
+    const table = tableOf(4, 5);
+    const [a, b, c] = [table.join(), table.join(), table.join()];
+    const words = lockWord();
+    lockOwned(words, 0, a, null, 'a lock');
+    assert.equal(words[0], a.id);
+    assert.equal(unlockOwned(words, 0, b), false, 'not b\'s to let go of');
+    assert.equal(unlockOwned(words, 0, a), true);
+    assert.equal(unlockOwned(words, 0, a), false, 'let go of once');
+    assert.equal(words[0], 0);
+    // b dies holding it, and is fenced: a's take repairs it, once, then takes it.
+    lockOwned(words, 0, b, null, 'a lock');
+    table.fence(b.id);
+    /** @type {number[]} */
+    const repaired = [];
+    lockOwned(words, 0, a, holder=>{
+        repaired.push(holder);
+        assert.ok(repaired.length < 3, 'a repair run again and again');
+        // A repair that mends what it had and leaves the word: broken all the same.
+    }, 'a lock');
+    assert.deepEqual(repaired, [b.id]);
+    assert.equal(words[0], a.id);
+    assert.equal(unlockOwned(words, 0, b), false, 'the zombie lets go of nothing of a\'s');
+    assert.equal(unlockOwned(words, 0, a), true);
+    // With no repair, and one whose holder's place was freed and joined again.
+    lockOwned(words, 0, c, null, 'a lock');
+    table.gone(c.id);
+    const d = table.join();
+    lockOwned(words, 0, d, null, 'a lock');
+    assert.equal(words[0], d.id);
+    assert.equal(unlockOwned(words, 0, d), true);
+    // breakOwned: the holder waited out, the word cleared; nothing where it holds none. It
+    // fences nothing: its caller fenced the holder.
+    lockOwned(words, 0, a, null, 'a lock');
+    assert.equal(breakOwned(words, 0, a.id, table), true);
+    assert.equal(table.live(a.id), true, 'not fenced by it');
+    assert.equal(breakOwned(words, 0, a.id, table), false);
+    assert.equal(words[0], 0);
+});
+
+test('an owned lock held by a live thread is LockHeld past the bound, on a worker and on a'
+    + ' page; a waiter fenced meanwhile stops with Fenced', ()=>{
+    const table = tableOf(4);
+    const [a, b] = [table.join(), table.join()];
+    const words = lockWord();
+    lockOwned(words, 0, b, null, 'a lock');
+    for (const onAPage of [false, true])
+    {
+        let looks = 0;
+        const take = ()=>clockStepping(100, ()=>{
+            looks++;
+        }, ()=>lockOwned(words, 0, a, null, 'a lock'));
+        assert.throws(onAPage ? ()=>asOnAPage(take) : take, (/** @type {any} */ e)=>e instanceof LockHeld
+            && e.holder === b.id && e.lock === 'a lock' && e.waitedMs > GONE_BOUND_MS);
+        assert.ok(looks > 10 && looks < 20, `${looks} looks at the clock`);
+    }
+    // Self: not reentrant, held past the bound like any.
+    assert.throws(()=>clockStepping(100, ()=>{}, ()=>lockOwned(words, 0, b, null, 'a lock')),
+        LockHeld);
+    assert.throws(()=>clockStepping(100, ()=>table.fence(a.id),
+        ()=>lockOwned(words, 0, a, null, 'a lock')), Fenced);
+    assert.equal(words[0], b.id, 'the live holder\'s still');
+});
+
+test('a thread that may not block waits for an owned lock passed from holder to holder no'
+    + ' longer than the bound in all: CannotWait; a worker waits its turn', ()=>{
+    const table = tableOf(4);
+    const [a, b, c] = [table.join(), table.join(), table.join()];
+    const words = lockWord();
+    for (const onAPage of [true, false])
+    {
+        let looks = 0;
+        Atomics.store(words, 0, b.id);
+        // Each look at the clock finds another holder; after 40 looks (4 s) it is let go of.
+        const take = ()=>clockStepping(100, ()=>{
+            looks++;
+            Atomics.store(words, 0, looks >= 40 ? 0 : looks % 2 === 0 ? b.id : c.id);
+        }, ()=>lockOwned(words, 0, a, null, 'a lock'));
+        if (onAPage)
+        {
+            assert.throws(()=>asOnAPage(take), (/** @type {any} */ e)=>e instanceof CannotWait
+                && /a lock: a lock passed from holder to holder/.test(e.message));
+            assert.ok(looks > 10 && looks < 20, `${looks} looks: the bound kept`);
+        }
+        else
+        {
+            take();
+            assert.equal(words[0], a.id, 'taken once let go of');
+            assert.equal(unlockOwned(words, 0, a), true);
+        }
+    }
+});

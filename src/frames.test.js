@@ -26,7 +26,7 @@ import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
 import { CannotWait, whileWaiting } from './bell.js';
-import { GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
+import { Fenced, GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
 
@@ -1608,4 +1608,84 @@ test('a maker stopped between taking its space word and recording it leaves that
     assert.equal(free(), host.pages.spaces - 1, 'the open freed it and took one of its own');
     assert.equal(next.space.close({ end: true }), true);
     assert.equal(free(), host.pages.spaces, 'every word free');
+});
+
+test('a thread fenced inside the frames\' lock, broken free of it and the lock taken by another,'
+    + ' lets go of nobody\'s lock as its section unwinds', async()=>{
+    const s = await spaceOf(8, 6);
+    const x = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    const lockAt = layoutOf(8, 6).stateAt / 4 + 1;
+    const words = new Int32Array(s.memory.buffer);
+    // Inside its unmap's section, at the ticket of a page given back once quiet: said gone,
+    // its lock broken and taken by X meanwhile, as another thread's repair and take would.
+    const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at: 'quiet.ticket',
+        run: ()=>{
+            assert.equal(Atomics.load(words, lockAt), o.identity.id, 'inside the lock');
+            s.identities.fence(o.identity.id);
+            Atomics.store(words, lockAt, x.identity.id);
+        } } });
+    assert.equal(o.space.map(2 * F, F), 'ok');
+    assert.throws(()=>o.space.unmap(2 * F, F), Fenced);
+    assert.equal(Atomics.load(words, lockAt), x.identity.id, 'X\'s lock still X\'s');
+    Atomics.store(words, lockAt, 0);
+    s.identities.gone(o.identity.id);
+    whole(s, 'the zombie said gone');
+});
+
+test('a gone of a live opening fences it before its repair: the opening, racing on, changes'
+    + ' nothing once the repair has walked its frames', async()=>{
+    const base = await spaceOf(8, 6);
+    const x = openSpace(base.memory, 8, 6, keeperFile(base.keeper));
+    // After the frames' repair, as the account's begins: X maps where it may, as a live
+    // thread would between the two.
+    /** @type {unknown} */
+    let raced = null;
+    const s = openSpace(base.memory, 8, 6, keeperFile(base.keeper), { before: { at: 'pages.gone',
+        run: ()=>{
+            try
+            {
+                raced = x.space.map(5 * F, F);
+            }
+            catch (e){
+                raced = e;
+            }
+        } } });
+    s.space.gone(x.identity.id);
+    assert.ok(raced instanceof Fenced, `X refused after the repair, not ${String(raced)}`);
+    assert.equal(base.space.figures().mapped, 0, 'nothing mapped behind the repair');
+    s.identities.gone(x.identity.id);
+    whole(base, 'X said gone');
+});
+
+test('a fault on a frame let go of (zero) that another thread unmaps before it is given a page'
+    + ' backs nothing: the frame stays unmapped', async()=>{
+    let races = 0;
+    for (const at of ['pages.take', 'pages.takeAt', 'pages.takeRun'])
+    {
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(3 * F, F), 'ok');
+        assert.equal(s.space.discard(3 * F, F), 1);
+        let raced = false;
+        // Between the fault's look at the frame and its page: the other thread unmaps it.
+        const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at,
+            run: ()=>{
+                if (!raced)
+                {
+                    raced = true;
+                    assert.equal(s.space.unmap(3 * F, F), true);
+                }
+            } } });
+        const answer = o.space.fault(3);
+        if (!raced)
+        {
+            continue;
+        }
+        races++;
+        assert.ok(answer === 'ok' || answer === 'real', `${at}: ${answer}`);
+        assert.equal(o.space.fault(3), 'real', `${at}: unmapped, so a real fault`);
+        assert.equal(s.space.figures().backed, 0, `${at}: nothing backed behind the unmap`);
+        s.space.settle();
+        whole(s, at);
+    }
+    assert.ok(races > 0, 'the race was made');
 });

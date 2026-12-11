@@ -47,7 +47,7 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { PAGE_BYTES, pagesAccountBytes } from './pages.js';
 import { isShared, memoryKind } from './memory64.js';
-import { lockOwned } from './identity.js';
+import { breakOwned, lockOwned, unlockOwned } from './identity.js';
 import { reaches, viewReaching, zero } from './bytes.js';
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
@@ -699,7 +699,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         lockOwned(words, H_LOCK, identity, goneOf, 'frames');
     };
     const unlock = ()=>{
-        Atomics.store(words, H_LOCK, 0);
+        unlockOwned(words, H_LOCK, identity);
     };
     /**
      * `work(a, b, c)` under the frames' lock, let go of however it ends: the one way the
@@ -1328,13 +1328,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @type {{ first: number, end: number, source: FrameSource }[]}
      */
     let sources = [];
-    /** This opening's latest source of frame `frame`, or null. @param {number} frame */
-    const sourceOf = frame=>{
+    /** This opening's latest record of a source of frame `frame`, or null. @param {number} frame */
+    const sourcedAt = frame=>{
         for (let k = sources.length - 1; k >= 0; k--)
         {
             if (frame >= sources[k].first && frame < sources[k].end)
             {
-                return sources[k].source;
+                return sources[k];
             }
         }
         return null;
@@ -1347,6 +1347,30 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const forget = (first, end)=>{
         sources = sources.filter(one=>one.first < first || one.end > end);
+    };
+    /**
+     * The first frame of `[frame, end)` made from a source, clean and not its program's
+     * own yet - one `own` changes - or `end`: a load a frame, a chunk with no state page
+     * (no frame of it in use) passed whole.
+     *
+     * @param {number} frame @param {number} end
+     */
+    const toOwn = (frame, end)=>{
+        for (; frame < end; frame++)
+        {
+            const index = fw(frame, F_STATE);
+            if (index < 0)
+            {
+                frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
+                continue;
+            }
+            const state = Atomics.load(all, index);
+            if (clean(state) && (state & OWN) === 0)
+            {
+                return frame;
+            }
+        }
+        return end;
     };
     /**
      * Whether state `state` is of a frame with no page whose contents are kept
@@ -1455,7 +1479,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 {
                     // Asked before the fill: a `writable` that throws leaves the frame
                     // unfilled, never a frame the program may write taken as clean.
-                    const source = sourceOf(frame);
+                    const source = sourcedAt(frame)?.source ?? null;
                     dirty = source !== null && source.writable(frame);
                     read = source === null ? false : source.fill(frame, bytesOfPage(page));
                 }
@@ -2124,12 +2148,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * the pages taken first, then under one lock placed - the first run's lock
      * backing the whole range first (`backFrames`), so a map of frames not backed
      * yet takes the frames' lock once. Where the range can not be backed the pages
-     * taken for it go back.
+     * taken for it go back. Not `backing`, it only gives pages to frames backed
+     * already (a fault's): one unmapped meanwhile is not backed again.
      *
-     * @param {number} first @param {number} end @returns {FrameAnswer}
+     * @param {number} first @param {number} end @param {boolean} [backing]
+     * @returns {FrameAnswer}
      */
-    const mapRange = (first, end)=>{
-        let backing = true;
+    const mapRange = (first, end, backing = true)=>{
         for (let frame = first; frame < end;)
         {
             if (!toPlace(frame, backing))
@@ -2213,12 +2238,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const goneOf = opening=>{
         // Fenced first: from its next call on it changes nothing; inside one,
-        // it is waited for a bounded time while it holds the lock.
+        // it is waited for a bounded time while it holds the lock. Died holding
+        // the lock: a section of its was cut short somewhere. Died anywhere, a
+        // step of its may be: the repair is the same.
         identity.identities.fence(opening);
-        identity.identities.left(()=>Atomics.load(words, H_LOCK) === opening);
-        // Died holding the lock: a section of its was cut short somewhere. Died
-        // anywhere, a step of its may be: the repair is the same.
-        if (Atomics.compareExchange(words, H_LOCK, opening, 0) === opening)
+        if (breakOwned(words, H_LOCK, opening, identity.identities))
         {
             count1('locksBroken');
         }
@@ -2307,6 +2331,25 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             forget(first, end);
             sources.push({ first, end, source });
             return 'ok';
+        },
+
+        /**
+         * The source the frame at `address` is backed by, with the range this opening
+         * was given it for (`source`), in bytes: what its fills read from. Null where
+         * the frame is no source's - its state says so, whatever this opening was given
+         * before - or this opening was given none for it (a fill there fails). A look
+         * with no lock: a frame unmapped meanwhile may be answered as it was.
+         *
+         * @param {number} address
+         * @returns {{ source: FrameSource, from: number, length: number } | null}
+         */
+        sourceOf(address){
+            check();
+            const frame = Math.floor(whole('frames', 'an address', address, 0,
+                count * FRAME_BYTES - 1) / FRAME_BYTES);
+            const given = (stateOf(frame) & SOURCE) === 0 ? null : sourcedAt(frame);
+            return given === null ? null : { source: given.source, from: given.first * FRAME_BYTES,
+                length: (given.end - given.first) * FRAME_BYTES };
         },
 
         /**
@@ -2407,9 +2450,11 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 return restore(frame, 1);
             }
+            // A page for it, where it is still backed when one is had: another thread
+            // may unmap it meanwhile, and a fault never maps.
             if (kind === ZERO)
             {
-                return frames.map(frame * FRAME_BYTES, FRAME_BYTES);
+                return mapRange(frame, frame + 1, false);
             }
             if (kind === WRITING || kind === RESTORING)
             {
@@ -2618,21 +2663,21 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          */
         own(from, length){
             rangeOf(from, length);
+            const end = rangeFirst + rangeCount;
+            // Looked at first with no lock: a host makes its own every range it writes,
+            // nearly always one owned already or no source's. A frame found to change is
+            // looked at again under the lock, as another thread may have owned, unmapped
+            // or put it out meanwhile; each one before it was looked at once, untouched.
+            const first = toOwn(rangeFirst, end);
+            if (first === end)
+            {
+                return 0;
+            }
             let owned = 0;
             locked(()=>{
-                for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
+                for (let frame = toOwn(first, end); frame < end; frame = toOwn(frame + 1, end))
                 {
-                    // A chunk with no state page has no frame in use: passed whole.
-                    if (fw(frame, F_STATE) < 0)
-                    {
-                        frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
-                        continue;
-                    }
                     const state = stateOf(frame);
-                    if (!clean(state) || (state & OWN) !== 0)
-                    {
-                        continue;
-                    }
                     setState(frame, state | OWN | ((state & KIND) === RESIDENT ? DIRTY : 0));
                     owned++;
                 }

@@ -1190,3 +1190,22 @@ test('a close made inside a handler of a link this thread opened stops before it
     other.close();
     holder.close();
 });
+
+test('a thread fenced inside the places\' lock, broken free of it and the lock taken by another,'
+    + ' lets go of nobody\'s lock', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const other = run.identities.join();
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    const at = run.place(32 * 65536);
+    // Its give of a run, inside the lock at the account's give: said gone, its lock broken
+    // and taken by another meanwhile, as another thread's repair and take would.
+    const give = run.pages.give;
+    run.pages.give = (/** @type {number} */ page)=>{
+        assert.equal(Atomics.load(lock, 7), run.identity.id, 'inside the places\' lock');
+        run.identities.fence(run.identity.id);
+        Atomics.store(lock, 7, other.id);
+        return give(page);
+    };
+    assert.throws(()=>run.give(at), Fenced);
+    assert.equal(Atomics.load(lock, 7), other.id, 'the other\'s lock still its own');
+});

@@ -6,6 +6,7 @@
 
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { CannotWait, createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait,
     nextLooks, openDoorbell, publish,
@@ -526,3 +527,50 @@ test('a wait on the event loop ended by its owner answers closed, off the count 
     bell.quit(quit);
     assert.equal(words[memory.index + 1], 5, 'a second end does nothing');
 });
+
+/**
+ * A thread handed only a doorbell's memory - the plain `{ buffer, index }` a
+ * placed doorbell answers, posted - opens it and rings it with nothing of its
+ * layout: a translator's worker rings its engine's doorbell so. The rings made
+ * while nobody sleeps notify nobody; the one made while the owner sleeps
+ * wakes it.
+ */
+test('a worker handed only a doorbell\'s memory rings it, notifying only a wait asleep',
+    async()=>{
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+        const placed = createDoorbell({ memory, at: 128 });
+        const bell = openDoorbell(placed);
+        const go = new Int32Array(new SharedArrayBuffer(4));
+        const ringer = new Worker(`
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.url).then(({ openDoorbell })=>{
+                const bell = openDoorbell(workerData.bell);
+                const go = new Int32Array(workerData.go);
+                let notified = 0;
+                for (let i = 0; i < 100; i++) notified += bell.ring() ? 1 : 0;
+                parentPort.postMessage(notified);
+                Atomics.wait(go, 0, 0);
+                // The owner is asleep: rung until a ring notifies it.
+                let rings = 0;
+                while (!bell.ring()) rings++;
+                parentPort.postMessage(rings);
+            });`, { eval: true, workerData: { url: new URL('./bell.js', import.meta.url).href,
+            bell: placed, go: go.buffer } });
+        const [quiet] = await once(ringer, 'message');
+        assert.equal(quiet, 0, 'nobody slept: no notify');
+        assert.equal(bell.seen(), 100, 'every ring counted');
+        const woken = once(ringer, 'message');
+        Atomics.store(go, 0, 1);
+        Atomics.notify(go, 0);
+        // Asleep at once (no spin), on this thread; a ring before the sleep ends the wait
+        // as moved, and it waits again. The worker stops at its first ring that notifies,
+        // which only a wait counted asleep gets.
+        let end = 'moved';
+        while (end === 'moved')
+        {
+            end = bell.wait(bell.seen(), 10_000, 0);
+        }
+        assert.equal(end, 'woke');
+        await woken;
+        await ringer.terminate();
+    });

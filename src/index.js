@@ -26,7 +26,8 @@ export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, 
     mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
 export { MOST_PINS, framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
-export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
+export { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openIdentities,
+    unlockOwned } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
 export { NoRoom, createReader } from './reader.js';
@@ -44,6 +45,7 @@ export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, journalBytes, openJournal } from './journal.js';
 export { createTableMemory, openTable, tableBytes } from './table.js';
+export { WriteUnderWay, createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
 export { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
     lendingBytes, openBorrower, openLender } from './lending.js';
 
