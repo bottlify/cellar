@@ -59,8 +59,11 @@ const LAYOUT = 5;
 const CAPACITY = 6;
 const ROOM_WANTED = 7;
 const CONTROL_WORDS = 8;
-/** A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records. */
-const RING_LAYOUT = 0x524e4702;
+/**
+ * A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records.
+ * Version 3: a length word carries the flags of a record's parts.
+ */
+const RING_LAYOUT = 0x524e4703;
 /** The same of a ring of bytes: a stream, no records (`openByteRing`). */
 const BYTES_LAYOUT = 0x524e4742;
 /** The word a writer waiting for room sleeps on, for a test of the close. */

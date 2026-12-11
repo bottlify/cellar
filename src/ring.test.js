@@ -816,6 +816,14 @@ test('memory that is not a ring of this layout is refused at open, not read as c
         bell: a.bell }),
     /not a ring/, 'a control block too short');
     assert.equal(openRing(a).capacity, 64);
+    // 1.4's layout, whose length words carry no flags of parts: refused, not read.
+    const old = createRingMemory({ capacity: 64 });
+    old.control[5] = 0x524e4702;
+    assert.throws(()=>openRing(old), /not a ring/, 'a ring of the layout before parts');
+    const placed = new SharedArrayBuffer(ringBytes({ capacity: 64 }));
+    createRingMemory({ capacity: 64, memory: placed, at: 0 });
+    new Int32Array(placed)[5] = 0x524e4702;
+    assert.throws(()=>ringMemoryAt(placed, 0), /no ring/, 'nor opened from its place');
 });
 
 test('a writer waiting on the event loop for room is woken when the reader'
