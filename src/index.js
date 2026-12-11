@@ -44,6 +44,7 @@ export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, journalBytes, openJournal } from './journal.js';
 export { createTableMemory, openTable, tableBytes } from './table.js';
+export { WriteUnderWay, createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
 export { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
     lendingBytes, openBorrower, openLender } from './lending.js';
 
