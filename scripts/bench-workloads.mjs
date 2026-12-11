@@ -81,6 +81,25 @@ const workerOf = (body, data)=>new Worker(`
     import(workerData.root + 'src/index.js').then(lib=>{ ${body} });`,
 { eval: true, workerData: { root, ...data } });
 
+/**
+ * A lending of `stash` bytes and `data` bytes to lend from in one memory, its two
+ * sides in this thread, each of an identity of its own.
+ *
+ * @param {number} stash @param {number} data
+ */
+const lendingOf = (stash, data)=>{
+    const slots = 1024;
+    const bytes = lib.lendingBytes({ slots, stash });
+    const memory = new WebAssembly.Memory({ initial: Math.ceil((bytes + data) / 65536) + 1,
+        maximum: Math.ceil((bytes + data) / 65536) + 1, shared: true });
+    const lending = lib.createLendingMemory({ memory, at: 0, slots, stash });
+    const table = lib.openIdentities({ memory: new SharedArrayBuffer(lib.identitiesBytes(4)),
+        at: 0, count: 4 });
+    return { from: Math.ceil(bytes / 64) * 64,
+        lender: lib.openLender(lending, {}, { identity: table.join() }),
+        borrower: lib.openBorrower(lending, {}, { identity: table.join() }) };
+};
+
 /** @type {Record<string, () => Promise<number> | number>} */
 const workloads = {
     // A body put under names never written, into a cache with room.
@@ -234,6 +253,42 @@ const workloads = {
         client.close();
         await server.terminate();
         return ns;
+    },
+    // A 400 KB range lent, claimed before it is read (stashed) and copied out, in a stash
+    // of 4 MiB whose free half lies in rooms of 32 KiB: one lend of pieces where the tree
+    // has them; where it has not (the reference), what a host did instead - seven lends
+    // of 64 KiB, each its own lend, claim and read.
+    'lend 400 KB scattered': ()=>{
+        const { from, lender, borrower } = lendingOf(1 << 22, 1 << 20);
+        for (let k = 0; k < 128; k += 2)
+        {
+            lender.lend(from, 32768);
+            borrower.borrow(lender.lend(from, 32768), ()=>{});
+        }
+        const length = 400_000;
+        const target = new Uint8Array(length);
+        const pieced = lib.IN_PIECES !== undefined;
+        let to = 0;
+        /** @param {Uint8Array} bytes @param {number} offset @param {number} piece @param {number} at */
+        const copy = (bytes, offset, piece, at)=>{
+            target.set(bytes.subarray(offset, offset + piece), to + at);
+        };
+        return timed(500, ()=>{
+            if (pieced)
+            {
+                const lend = lender.lend(from, length, { pieces: true });
+                lender.claim(from, length);
+                borrower.copyInto(lend, target);
+                return;
+            }
+            for (to = 0; to < length; to += 65536)
+            {
+                const piece = Math.min(65536, length - to);
+                const lend = lender.lend(from + to, piece);
+                lender.claim(from + to, piece);
+                borrower.borrow(lend, copy);
+            }
+        });
     },
     // A blocking ask of a link whose other side answers in its worker.
     'link ask round trip': async()=>{

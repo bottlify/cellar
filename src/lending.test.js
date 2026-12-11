@@ -17,8 +17,8 @@ import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
-import { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
-    openLender } from './lending.js';
+import { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
+    lendingBytes, openBorrower, openLender } from './lending.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { CannotWait, whileWaiting } from './bell.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
@@ -117,7 +117,8 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
     fill(bytes(), from, 100, 2);
     assert.deepEqual(borrowed(borrower, slot), expected(100, 1));
     assert.deepEqual(lender.figures(), { outstanding: 0, lent: 1, refused: 0, stashed: 1,
-        waited: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, dropped: 0, stashFree: 4096 });
+        waited: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, dropped: 0, pieced: 0,
+        stashFree: 4096 });
 });
 
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
@@ -1214,4 +1215,120 @@ test('a lending placed in a SharedArrayBuffer, its sides of no identity: each he
     lender.close();
     borrower.close();
     openLender(lending, {}, { identity: undefined }).close();
+});
+
+/**
+ * A stash of 8 KiB with every other room of 1 KiB out: four rooms of 1 KiB free, no
+ * two together. The lends out, the even ones.
+ *
+ * @param {ReturnType<typeof lendingOf>} l
+ */
+const fragmented = l=>{
+    const lends = Array.from({ length: 8 }, (_, k)=>l.lender.lend(l.from + k * 1024, 1024));
+    for (let k = 1; k < 8; k += 2)
+    {
+        l.borrower.borrow(lends[k], ()=>{});
+    }
+    return lends.filter((_, k)=>k % 2 === 0);
+};
+
+test('a lend no one room of the stash holds is made of pieces, one lend: claimed, its bytes read'
+    + ' back whole and in order, by borrow and by copyInto; without pieces it is refused', ()=>{
+    const l = lendingOf(16, 8192);
+    fragmented(l);
+    fill(l.bytes(), l.from + 9000, 3000, 11);
+    assert.equal(l.lender.lend(l.from + 9000, 3000), -1, 'no one room holds it');
+    const lend = l.lender.lend(l.from + 9000, 3000, { pieces: true });
+    assert.notEqual(lend, -1);
+    assert.equal(l.lender.figures().pieced, 1);
+    l.lender.claim(l.from + 9000, 3000);
+    l.bytes().fill(0, l.from + 9000, l.from + 12000);
+    assert.equal(l.borrower.begin(lend), IN_PIECES, 'stashed in pieces');
+    l.borrower.done(lend);
+    const other = l.lender.lend(l.from + 9000, 3000, { pieces: true });
+    fill(l.bytes(), l.from + 9000, 3000, 11);
+    l.lender.claim(l.from + 9000, 3000);
+    /** @type {number[]} */
+    const ats = [];
+    const joined = new Uint8Array(3000);
+    assert.equal(l.borrower.borrow(other, (bytes, offset, length, at)=>{
+        ats.push(at, length);
+        joined.set(bytes.subarray(offset, offset + length), at);
+    }), true);
+    assert.deepEqual(joined, expected(3000, 11), 'the pieces in order, byte for byte');
+    assert.ok(ats.length / 2 > 1 && ats.length / 2 <= MOST_PIECES, `${ats.length / 2} pieces`);
+    assert.equal(ats[0], 0);
+    const third = l.lender.lend(l.from + 9000, 3000, { pieces: true });
+    l.lender.claim(l.from + 9000, 3000);
+    const into = new Uint8Array(3010);
+    assert.equal(l.borrower.copyInto(third, into, 10), true);
+    assert.deepEqual(into.subarray(10), expected(3000, 11), 'copied out whole');
+    // The slot of a lend of pieces done, lent again small: a room of its own, its list's not.
+    const small = l.lender.lend(l.from + 9000, 100);
+    l.lender.claim(l.from + 9000, 100);
+    l.bytes().fill(0, l.from + 9000, l.from + 9100);
+    assert.deepEqual(borrowed(l.borrower, small), expected(100, 11), 'a small lend after');
+    // Read in place, a lend of pieces is the range where it was lent.
+    fill(l.bytes(), l.from + 9000, 3000, 11);
+    const fourth = l.lender.lend(l.from + 9000, 3000, { pieces: true });
+    const inPlace = new Uint8Array(3000);
+    assert.equal(l.borrower.copyInto(fourth, inPlace), true);
+    assert.deepEqual(inPlace, expected(3000, 11));
+});
+
+test('a lend of pieces gives back every room of its list: once done the whole stash is one room'
+    + ' again; a lend that needs more pieces than the stash has is refused, nothing kept', ()=>{
+    const l = lendingOf(16, 8192);
+    const out = fragmented(l);
+    const lend = l.lender.lend(l.from, 3000, { pieces: true });
+    l.lender.claim(l.from, 3000);
+    assert.equal(l.lender.lend(l.from, 2000, { pieces: true }), -1, 'no room left for it');
+    assert.equal(l.borrower.figures().stashFree, 8192 - 4096 - 3072 - 512);
+    l.borrower.borrow(lend, ()=>{});
+    for (const each of out)
+    {
+        l.borrower.borrow(each, ()=>{});
+    }
+    assert.notEqual(l.lender.lend(l.from, 8192), -1, 'the whole stash one room');
+});
+
+test('a lender stopped after every change of a lend of pieces and its claim, then said gone: the'
+    + ' stash is whole and lends on', ()=>{
+    for (const claimed of [false, true])
+    {
+        for (let stop = 1; ; stop++)
+        {
+            const l = lendingOf(16, 8192);
+            const out = fragmented(l);
+            const lend = claimed ? l.lender.lend(l.from, 3000, { pieces: true }) : -1;
+            const dying = l.lender;
+            if (!stoppedAt(l.arena.memory.buffer, stop, ()=>(claimed
+                ? l.lender.claim(l.from, 3000) : out.push(l.lender.lend(l.from, 3000,
+                    { pieces: true })))))
+            {
+                break;
+            }
+            const said = `${claimed ? 'claim' : 'lend'}, stopped at change ${stop}`;
+            assert.equal(l.table.gone(idOf(dying)), true, said);
+            const lender = l.lenderOf();
+            for (const each of [...out, lend].filter(n=>n >= 0))
+            {
+                l.borrower.borrow(each, ()=>{});
+            }
+            assert.equal(l.borrower.figures().outstanding, 0, `${said}: every lend given back`);
+            assert.notEqual(lender.lend(l.from, 8192), -1, `${said}: the whole stash one room`);
+        }
+    }
+});
+
+test('a lend of more pieces than MOST_PIECES is refused though the stash holds it in all', ()=>{
+    const l = lendingOf(512, 1 << 18, 1 << 18);
+    const lends = Array.from({ length: 256 }, (_, k)=>l.lender.lend(l.from + k * 1024, 1024));
+    for (let k = 1; k < 256; k += 2)
+    {
+        l.borrower.borrow(lends[k], ()=>{});
+    }
+    // 128 holes of 1 KiB free, no two together.
+    assert.equal(l.lender.lend(l.from, (MOST_PIECES + 4) * 1024, { pieces: true }), -1);
+    assert.notEqual(l.lender.lend(l.from, (MOST_PIECES - 4) * 1024, { pieces: true }), -1);
 });

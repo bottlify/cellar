@@ -86,7 +86,7 @@
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
 import { alignUp, placeIn, viewReaching } from './bytes.js';
-import { buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
+import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
 
@@ -132,6 +132,8 @@ const WITHDRAWN = 18;
 const DROPPED = 19;
 /** The count an opening of no identity takes its end's number from (`openEnd`). */
 const OPENINGS = 6;
+/** Lends whose room is a list of pieces (`pieces`), for `figures`. */
+const PIECED = 7;
 const HEAD_WORDS = 20;
 const LENDING_LAYOUT = 0x4c454e46;
 
@@ -151,7 +153,17 @@ const ROOM = 3;
 const ROOM_BYTES = 4;
 const PINNED = 5;
 const ADDRESS_HIGH = 6;
+/**
+ * The pieces of a lend's room, 0 for one room: then `ROOM` is a room of one grain
+ * holding their list - each piece's offset in the stash and the bytes of the lend
+ * it holds, in the lend's order - and `ROOM_BYTES` that grain.
+ */
+const PIECES = 7;
 const SLOT_WORDS = 8;
+/** The most pieces a lend's room is made of: as many as a grain of list holds. */
+export const MOST_PIECES = 64;
+/** What `begin` answers for a lend read from pieces of the stash (`borrow`, `copyInto`). */
+export const IN_PIECES = -3;
 /** Bit words the lender looks at for lends done, at each lend. */
 const LOOK_WORDS = 2;
 /**
@@ -180,6 +192,9 @@ const endWithin = (address, length)=>{
 };
 /** Slot `s`'s address, its two words. @param {Int32Array} words @param {number} s */
 const addressOf = (words, s)=>(words[s + ADDRESS] >>> 0) + words[s + ADDRESS_HIGH] * 2 ** 32;
+
+/** No bytes: where a borrower's copy target rests between copies. @type {Uint8Array} */
+const NO_BYTES = new Uint8Array(0);
 
 /** What `begin` answers for a lend read where it lies. */
 export const IN_PLACE = -2;
@@ -314,6 +329,42 @@ function openSides(lending, source, identity, side){
     const buddy = createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
         fresh: false });
     const stashAt = at + controlBytes(slots) + alignUp(buddyBytes(stash), 64);
+    /** The stash as words: where the lists of pieces are read. */
+    const stashWords = new Int32Array(memory.buffer, stashAt, stash / 4);
+    /**
+     * Slot `s`'s room as its pieces: `visit(offset, length, at)` for each, its offset
+     * in the stash, the bytes of the lend it holds and where in the lend they begin;
+     * one room is one piece of the whole length.
+     *
+     * @param {number} s
+     * @param {(offset: number, length: number, at: number) => void} visit
+     */
+    const eachPiece = (s, visit)=>{
+        const count = words[s + PIECES];
+        if (count === 0)
+        {
+            visit(words[s + ROOM] - 1, words[s + LENGTH], 0);
+            return;
+        }
+        const list = (words[s + ROOM] - 1) / 4;
+        for (let k = 0, done = 0; k < count; k++)
+        {
+            const length = stashWords[list + 2 * k + 1];
+            visit(stashWords[list + 2 * k], length, done);
+            done += length;
+        }
+    };
+    /** The stash slot `s`'s room holds, its pieces and their list together. @param {number} s */
+    const roomBytesOf = s=>{
+        const count = words[s + PIECES];
+        let held = words[s + ROOM_BYTES];
+        const list = (words[s + ROOM] - 1) / 4;
+        for (let k = 0; k < count; k++)
+        {
+            held += grainsOf(stashWords[list + 2 * k + 1]);
+        }
+        return held;
+    };
     const mask = slots - 1;
     /** One past the greatest answer: a number of 29 bits times the slots, below 2^49. */
     const answers = (NUMBER_MASK + 1) * slots;
@@ -447,7 +498,8 @@ function openSides(lending, source, identity, side){
     const sides = {
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, finish, bytesNow, pieceOf, check, live,
+        slotOf, slotOfLend, numberOf, finish, bytesNow, pieceOf, check, live, eachPiece,
+        stashWords,
         get pieceLength(){
             return pieceLength;
         },
@@ -497,7 +549,7 @@ function openSides(lending, source, identity, side){
                     if (state !== FREE && state !== DONE)
                     {
                         outstanding++;
-                        held += words[s + ROOM] > 0 ? words[s + ROOM_BYTES] : 0;
+                        held += words[s + ROOM] > 0 ? roomBytesOf(s) : 0;
                     }
                 }
             }
@@ -509,6 +561,7 @@ function openSides(lending, source, identity, side){
                 lostBegins: Atomics.load(words, LOST_BEGINS) >>> 0,
                 withdrawn: Atomics.load(words, WITHDRAWN) >>> 0,
                 dropped: Atomics.load(words, DROPPED) >>> 0,
+                pieced: Atomics.load(words, PIECED) >>> 0,
                 stashFree: stash - held };
         },
     };
@@ -543,7 +596,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
 {
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
-        slotOfLend, numberOf, pieceOf, bytesNow, check, enter, leave } = sides;
+        slotOfLend, numberOf, pieceOf, bytesNow, check, enter, leave, eachPiece,
+        stashWords } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that.
     if (sides.took !== 0)
@@ -640,9 +694,16 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      */
     const giveRoom = s=>{
         const room = words[s + ROOM];
+        const count = words[s + PIECES];
         words[s + ROOM] = 0;
+        words[s + PIECES] = 0;
         if (room > 0)
         {
+            // Read from its list, which goes back last.
+            for (let k = 0, list = (room - 1) / 4; k < count; k++)
+            {
+                buddy.give(stashWords[list + 2 * k], grainsOf(stashWords[list + 2 * k + 1]));
+            }
             buddy.give(room - 1, words[s + ROOM_BYTES]);
         }
     };
@@ -700,7 +761,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      */
     const roomIn = (slot, grains)=>{
         const s = slotOf(slot);
-        if (words[s + ROOM] > 0 && words[s + ROOM_BYTES] >= grains)
+        if (words[s + ROOM] > 0 && words[s + PIECES] === 0 && words[s + ROOM_BYTES] >= grains)
         {
             return words[s + ROOM] - 1;
         }
@@ -713,6 +774,48 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         words[s + ROOM_BYTES] = grains;
         words[s + ROOM] = room + 1;
         return room;
+    };
+    /**
+     * A room of pieces for a lend of `length` in free slot `slot`, where no one room
+     * holds it: the largest block free taken each time, as much of the lend as it holds,
+     * so the pieces are as few as the stash's free blocks allow, `MOST_PIECES` at most;
+     * their list in a grain of its own, recorded in the slot as one room is. The list's
+     * offset, or -1, nothing kept, where the stash holds less or in more pieces.
+     *
+     * @param {number} slot @param {number} length
+     */
+    const piecesIn = (slot, length)=>{
+        const s = slotOf(slot);
+        giveRoom(s);
+        const list = buddy.place(GRAIN, stash, 1);
+        if (list < 0)
+        {
+            return -1;
+        }
+        let count = 0;
+        for (let done = 0; done < length; count++)
+        {
+            const piece = Math.min(buddy.largest(), length - done);
+            const offset = count < MOST_PIECES && piece > 0
+                ? buddy.place(grainsOf(piece), stash, 1) : -1;
+            if (offset < 0)
+            {
+                for (let k = 0; k < count; k++)
+                {
+                    buddy.give(stashWords[list / 4 + 2 * k],
+                        grainsOf(stashWords[list / 4 + 2 * k + 1]));
+                }
+                buddy.give(list, GRAIN);
+                return -1;
+            }
+            stashWords[list / 4 + 2 * count] = offset;
+            stashWords[list / 4 + 2 * count + 1] = piece;
+            done += piece;
+        }
+        words[s + ROOM_BYTES] = GRAIN;
+        words[s + PIECES] = count;
+        words[s + ROOM] = list + 1;
+        return list;
     };
     /** A slot no lend is in: its index, or -1 where every one is in use. */
     const freeSlot = ()=>{
@@ -922,13 +1025,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             // The bytes first, the state after: a borrower that finds it
             // stashed finds them whole.
             write();
-            const into = stashAt + words[s + ROOM] - 1;
-            for (let done = 0; done < lent; done += sides.pieceLength)
-            {
-                const where = pieceOf(from + done, from + lent);
-                bytesNow(where + sides.pieceLength).copyWithin(into + done, where,
-                    where + sides.pieceLength);
-            }
+            eachPiece(s, stashPiece.at(from));
             const was = Atomics.compareExchange(words, s + STATE, lendNumber | LENT,
                 lendNumber | STASHED);
             if (was === (lendNumber | LENT))
@@ -975,6 +1072,30 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             letGo(s);
         }
     };
+    /**
+     * Copies the lend from `from` into a piece of its room - `offset` of the stash,
+     * `length` bytes of the lend from `at` - run by run where it lies; made once,
+     * `from` set before each claim's copy, so a copy makes no closure.
+     */
+    const stashPiece = {
+        from: 0,
+        /** @param {number} from */
+        at(from){
+            stashPiece.from = from;
+            return stashPiece.copy;
+        },
+        /** @param {number} offset @param {number} length @param {number} at */
+        copy: (offset, length, at)=>{
+            const into = stashAt + offset;
+            const from = stashPiece.from + at;
+            for (let done = 0; done < length; done += sides.pieceLength)
+            {
+                const where = pieceOf(from + done, from + length);
+                bytesNow(where + sides.pieceLength).copyWithin(into + done, where,
+                    where + sides.pieceLength);
+            }
+        },
+    };
     const self = {
         /**
          * A lend of `[address, address + length)`, the bytes as they are now to
@@ -993,12 +1114,17 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * start - no range of the memory is lent, so none is pinned or claimed, and
          * `address` names nothing (0).
          *
+         * `pieces`: where no one room of the stash holds the lend, its room is a list of
+         * pieces (`piecesIn`), one lend all the same; its borrower reads it stashed in
+         * pieces, in order (`borrow`, `copyInto`).
+         *
          * @param {number} address @param {number} length
-         * @param {{ stash?: boolean, bytes?: Uint8Array }} [options]
+         * @param {{ stash?: boolean, bytes?: Uint8Array, pieces?: boolean }} [options]
          */
         lend(address, length, options){
             const roomed = options?.stash ?? true;
             const own = options?.bytes;
+            const pieced = options?.pieces === true && own === undefined && roomed;
             if (typeof roomed !== 'boolean')
             {
                 throw new TypeError(`lending: a lend's stash of ${String(roomed)}: a boolean`);
@@ -1049,6 +1175,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     slot = freeSlot();
                     fresh = true;
                     room = slot < 0 ? -1 : roomed ? roomIn(slot, grains) : 0;
+                    if (room < 0 && slot >= 0 && pieced)
+                    {
+                        room = piecesIn(slot, length);
+                        Atomics.add(words, PIECED, room < 0 ? 0 : 1);
+                    }
                     if (room < 0)
                     {
                         return refuse();
@@ -1265,13 +1396,33 @@ export function openBorrower(lending, source, { identity }){
     // Its every change is one compareExchange from the word it read, on the
     // lend's own number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
-    const { words, stashAt, space, base, slotOfLend, numberOf, pieceOf, bytesNow, check } = sides;
+    const { words, stashAt, space, base, slotOfLend, numberOf, pieceOf, bytesNow, check,
+        eachPiece } = sides;
+    /**
+     * A borrow's pieces of the stash handed on: `use` set before each walk, so a
+     * borrow makes no closure; and `copyInto`'s `use`, its target and offset set
+     * before each copy.
+     */
+    const walk = {
+        /** @type {(bytes: Uint8Array, offset: number, length: number, at: number) => void} */
+        use: ()=>{},
+        /** @param {number} offset @param {number} length @param {number} at */
+        piece: (offset, length, at)=>{
+            walk.use(bytesNow(stashAt + offset + length), stashAt + offset, length, at);
+        },
+        target: NO_BYTES,
+        to: 0,
+        /** @param {Uint8Array} bytes @param {number} offset @param {number} length @param {number} at */
+        copy: (bytes, offset, length, at)=>{
+            walk.target.set(bytes.subarray(offset, offset + length), walk.to + at);
+        },
+    };
     const self = {
         /**
          * Lend `lend` begun: where its bytes lie - an offset of the memory, in the
-         * stash, whole; or `IN_PLACE`, where it was lent (`borrow` walks it); or
-         * -1, counted, where it is not lent: withdrawn, or its slot another lend's
-         * now. Makes nothing.
+         * stash, whole; or `IN_PLACE`, where it was lent, or `IN_PIECES`, in pieces of
+         * the stash (`borrow` walks either); or -1, counted, where it is not lent:
+         * withdrawn, or its slot another lend's now. Makes nothing.
          *
          * @param {number} lend
          */
@@ -1288,7 +1439,7 @@ export function openBorrower(lending, source, { identity }){
             if (was === (lendNumber | STASHED) && Atomics.compareExchange(words, s + STATE,
                 lendNumber | STASHED, lendNumber | READING_STASHED) === (lendNumber | STASHED))
             {
-                return stashAt + words[s + ROOM] - 1;
+                return words[s + PIECES] > 0 ? IN_PIECES : stashAt + words[s + ROOM] - 1;
             }
             Atomics.add(words, LOST_BEGINS, 1);
             return -1;
@@ -1337,6 +1488,11 @@ export function openBorrower(lending, source, { identity }){
                 {
                     use(bytesNow(where + length), where, length, 0);
                 }
+                else if (where === IN_PIECES)
+                {
+                    walk.use = use;
+                    eachPiece(s, walk.piece);
+                }
                 else if (space === null)
                 {
                     // Plain memory: one piece where it was lent.
@@ -1358,6 +1514,26 @@ export function openBorrower(lending, source, { identity }){
                 self.done(lend);
             }
             return true;
+        },
+        /**
+         * Lend `lend`'s bytes copied into `target` from `offset`, whole and in order
+         * however they lie - in place, stashed, in pieces - then done: what a reader that
+         * takes one buffer (an upload of one range) reads by. False where it is not lent.
+         *
+         * @param {number} lend @param {Uint8Array} target @param {number} [offset]
+         */
+        copyInto(lend, target, offset = 0){
+            walk.target = target;
+            walk.to = offset;
+            try
+            {
+                return self.borrow(lend, walk.copy);
+            }
+            finally
+            {
+                // Nothing of the caller's kept past the call.
+                walk.target = NO_BYTES;
+            }
         },
         /**
          * This side ends of its own, and never refuses: the lends it is reading

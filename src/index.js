@@ -44,8 +44,8 @@ export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, journalBytes, openJournal } from './journal.js';
 export { createTableMemory, openTable, tableBytes } from './table.js';
-export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
-    openLender } from './lending.js';
+export { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
+    lendingBytes, openBorrower, openLender } from './lending.js';
 
 /** @typedef {import('./account.js').Account} Account */
 /** @typedef {import('./account.js').AccountMemory} AccountMemory */
