@@ -19,7 +19,7 @@ import { createReader } from './reader.js';
 import { crashDisk } from './disk.fixture.js';
 import { NoRoom } from './reader.js';
 import { F_NO_DISK, F_ONLY_COPY, PLACE_WORDS, P_ID, REFUSED_BUSY, REFUSED_LARGE,
-    REFUSED_NOTHING } from './shared.js';
+    REFUSED_NOTHING, REFUSED_NOT_READY } from './shared.js';
 
 const KIB = 1024;
 /** A body of a segment of its own: four of them fill the budget of 256 KiB. */
@@ -151,8 +151,8 @@ test('an urgent reserve whose room the disk refused: refused at once as the disk
 });
 
 test('a keeper on this thread whose first pack has not opened: an only copy that must go to the'
-    + ' disk for room waits the whole bound, as the open ends only on a turn this wait does not'
-    + ' give, and is granted once the pack is open', async()=>{
+    + ' disk for room is refused at once as not ready - the open ends on a turn of this thread\'s'
+    + ' loop, which a wait never gives - and granted once the pack is open', async()=>{
     const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
         disk: crashDisk(), ...realClock });
     const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
@@ -162,8 +162,22 @@ test('a keeper on this thread whose first pack has not opened: an only copy that
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
     }
     const before = keeper.figures().packNotOpen;
-    const ms = refusedFor(()=>reader.reserve('e', LARGE, 0, URGENT), 'busy');
-    assert.ok(ms >= 990, `the whole bound: ${ms.toFixed(0)} ms`);
+    const place = new Int32Array(PLACE_WORDS);
+    assert.equal(keeper.reserve('e', LARGE, 0, place), false);
+    assert.equal(place[P_ID], -REFUSED_NOT_READY);
+    let message = '';
+    const ms = refusedFor(()=>{
+        try
+        {
+            reader.reserve('e', LARGE, 0, URGENT);
+        }
+        catch (e){
+            message = /** @type {Error} */ (e).message;
+            throw e;
+        }
+    }, 'not-ready');
+    assert.ok(ms < 500, `not waited: ${ms.toFixed(0)} ms`);
+    assert.match(message, /await `keeper\.ready\(\)`, or reserve from another thread/);
     assert.ok(keeper.figures().packNotOpen > before, 'refused for no pack open');
     await keeper.ready();
     assert.ok(reader.reserve('e', LARGE, 0, URGENT) !== null, 'the pack open: a went to it');

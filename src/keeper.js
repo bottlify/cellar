@@ -65,7 +65,8 @@ import {
     R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK,
     WRITING,
     P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE,
-    REFUSED_NOTHING, REFUSED_RECORD, checkFlags, checkName, checkReserve,
+    REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, checkFlags, checkName, checkReserve,
+    keepHere,
     TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 
@@ -2044,19 +2045,25 @@ async function keeperOf(options, taking){
     let busy = false;
     /**
      * Why a reserve found no room (`REFUSED_*`): the disk refused a write in
-     * it (`diskWas` the disk's refusals counted before), or whether a body
+     * it (`diskWas` the disk's refusals counted before), no pack was open for
+     * one yet (`notOpenWas`, as counted before), or whether a body
      * that holds room could leave by itself later - read, written, moved,
      * let go of, or able to leave now and passed over by this tick's look
      * (`fruitless`) - so that an urgent reserve waits only where waiting can
      * help. A walk of the records, once a tick at most, as the look of the
      * oldest is: a full cache refusing at every reserve pays it once a tick.
      *
-     * @param {number} diskWas @param {number} spare  the record the room was for
+     * @param {number} diskWas @param {number} notOpenWas
+     * @param {number} spare  the record the room was for
      */
-    const whyNoRoom = (diskWas, spare)=>{
+    const whyNoRoom = (diskWas, notOpenWas, spare)=>{
         if (counts.diskFull + counts.diskFailures !== diskWas)
         {
             return REFUSED_DISK;
+        }
+        if (counts.packNotOpen !== notOpenWas)
+        {
+            return REFUSED_NOT_READY;
         }
         const at = tick();
         if (busyTick !== at || busySpare !== spare)
@@ -3692,6 +3699,7 @@ async function keeperOf(options, taking){
         throw e;
     }
 
+    keepHere(shared);
     const keeper = {
         shared,
 
@@ -3776,6 +3784,7 @@ async function keeperOf(options, taking){
                 return refusal(place, REFUSED_RECORD);
             }
             const diskWas = counts.diskFull + counts.diskFailures;
+            const notOpenWas = counts.packNotOpen;
             const state = stateOf(stateWordOf(id));
             // The body the name has may be written over in place now: a part
             // of it on its way to the disk would be half the old one's.
@@ -3821,7 +3830,7 @@ async function keeperOf(options, taking){
                     store(id, HOT);
                 }
                 counts.refusedRoom++;
-                return refusal(place, whyNoRoom(diskWas, id));
+                return refusal(place, whyNoRoom(diskWas, notOpenWas, id));
             }
             if (held)
             {

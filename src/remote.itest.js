@@ -354,6 +354,51 @@ async()=>{
     }
 });
 
+test('an urgent reserve in a worker while the keeper\'s first pack opens slowly: the only copy'
+    + ' that must go to the disk for room waits for the open, and is granted; not open within'
+    + ' the bound, refused as not ready', async()=>{
+    const plain = memoryDisk();
+    /** @type {() => void} */
+    let letOpen = ()=>{};
+    const opening = new Promise(resolve=>{
+        letOpen = ()=>resolve(undefined);
+    });
+    /** @type {import('./keeper.js').Disk} */
+    const disk = { ...plain, open: async name=>{
+        if (name.startsWith('pack-'))
+        {
+            await opening;
+        }
+        return plain.open(name);
+    } };
+    const other = await across('channel', { cache: { now: ()=>performance.now(), disk } });
+    try
+    {
+        const { reader, keeper } = other.cache;
+        for (const name of ['a', 'b', 'c', 'd'])
+        {
+            assert.equal(reader.put(name, bodyOf(60 * KIB, 1), reserveFlags({ onlyCopy: true })),
+                true);
+        }
+        const late = await other.run('urgent', { name: 'e', length: 60 * KIB });
+        assert.equal(late.reason, 'not-ready', JSON.stringify(late));
+        assert.ok(late.ms >= 990, `its bound waited: ${late.ms} ms`);
+        other.send('urgent', { name: 'e', length: 60 * KIB });
+        await new Promise(resolve=>setTimeout(resolve, 200));
+        assert.ok(keeper.figures().packNotOpen > 0, 'refused meanwhile for no pack open');
+        letOpen();
+        const said = (await other.next()).said;
+        assert.equal(said.granted, true, JSON.stringify(said));
+        assert.ok(said.ms >= 150 && said.ms < 1000, `waited for the open: ${said.ms} ms`);
+        assert.equal(reader.look('a'), 'cold', 'gone to the pack once it opened');
+    }
+    finally
+    {
+        letOpen();
+        await other.end();
+    }
+});
+
 test('a thread that may not block waits for a name another thread commits with waitForAsync;'
     + ' its waitFor throws', async()=>{
     const other = await across('channel');

@@ -31,7 +31,7 @@ import {
     R_TICK,
     WRITING,
     checkName,
-    checkReserve, stateWord, viewIndex, wordPlace,
+    checkReserve, keptHere, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 import { bytesOf, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
@@ -67,7 +67,7 @@ const URGENT_MS = 1000;
 
 /** What a refusal of the keeper's says (`REFUSED_*`), by its code. */
 const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'busy', 'disk',
-    'nothing']);
+    'nothing', 'not-ready']);
 
 /**
  * Room an urgent reserve could not have (`reserve(name, length, flags, { urgent: true })`),
@@ -75,13 +75,17 @@ const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'bu
  * has no record left for the name; `'disk'`, the disk refused a body that could leave only
  * through it; `'nothing'`, nothing that could leave by itself makes the room (held memory,
  * only copies with no disk, the budget others' takes hold); `'busy'`, the bodies that would
- * make it stayed read, written or moved for the whole wait; `'cannot-wait'`, they are busy
- * and this thread may not block for them (a page's own thread).
+ * make it stayed read, written or moved for the whole wait; `'not-ready'`, a body that could
+ * leave only through the disk waits for the keeper's first pack to open - at once on the
+ * keeper's own thread, whose loop the open ends on, else once the wait ran out;
+ * `'cannot-wait'`, they are busy and this thread may not block for them (a page's own
+ * thread).
  */
 export class NoRoom extends RangeError {
     /**
      * @param {string} name @param {number} length
-     * @param {'large' | 'record' | 'disk' | 'nothing' | 'busy' | 'cannot-wait'} reason
+     * @param {'large' | 'record' | 'disk' | 'nothing' | 'busy' | 'not-ready' | 'cannot-wait'}
+     *     reason
      */
     constructor(name, length, reason){
         super(`cache: no room for ${name}, ${length} bytes: ${NO_ROOM_SAID[reason]}`);
@@ -98,6 +102,9 @@ const NO_ROOM_SAID = {
     nothing: 'nothing that could leave by itself makes room (held memory, only copies with no'
         + ' disk, the budget others\' takes hold)',
     busy: `the bodies that would make room stayed read, written or moved for ${URGENT_MS} ms`,
+    'not-ready': 'a body that would make room goes only to the disk, and the keeper\'s first'
+        + ' pack is not open yet; await `keeper.ready()`, or reserve from another thread than'
+        + ' the keeper\'s, whose loop the open ends on',
     'cannot-wait': 'the bodies that would make room are busy, and this thread may not wait for'
         + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
 };
@@ -582,15 +589,19 @@ export function createReader({ shared, keeper, identity }){
         for (;;)
         {
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
+            // Not ready waits as busy does, but on the keeper's own thread: the
+            // pack opens on a turn of its loop, which this wait never gives.
+            const waits = why === undefined || why === 'busy'
+                || (why === 'not-ready' && !keptHere(shared));
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
-            let reason = why !== undefined && why !== 'busy' ? why : null;
+            let reason = waits ? null : why;
             if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))
             {
                 reason = 'cannot-wait';
             }
             if (reason === null && performance.now() >= deadline)
             {
-                reason = 'busy';
+                reason = why === 'not-ready' ? 'not-ready' : 'busy';
             }
             if (reason !== null)
             {
