@@ -299,6 +299,23 @@ export const P_MARK = 3;
 export const PLACE_WORDS = 4;
 
 /**
+ * Why room was refused, written negated into `P_ID` of the asker's place (a
+ * record is never negative), so a refusal makes no object either: the body is
+ * larger than the budget ever holds; the index has no record for its name; the
+ * bodies that would make room are busy now (read, being written or moved, let
+ * go of and not taken back yet, or able to leave from the keeper's next tick),
+ * so asking again later may find it; the disk refused a body that could leave
+ * only through it; nothing that could ever leave by itself makes room (held
+ * memory, only copies with no disk, the budget others' takes hold). 0 is a
+ * keeper that says nothing (a reader's own calls).
+ */
+export const REFUSED_LARGE = 1;
+export const REFUSED_RECORD = 2;
+export const REFUSED_BUSY = 3;
+export const REFUSED_DISK = 4;
+export const REFUSED_NOTHING = 5;
+
+/**
  * The exact bytes a primitive's memory holds, once: every buffer reachable
  * from a `create*Memory` answer, a channel's `SharedArrayBuffer`, counted by
  * identity so a link's two sides and a shared doorbell are not counted twice.

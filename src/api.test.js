@@ -34,7 +34,7 @@ const ROOT = [
     'openKeeperClient', 'openLink', 'openByteRing', 'openPages', 'openRing', 'openServer',
     'openTable',
     'pageArena', 'pagesAccountBytes', 'publish',
-    'reserveFlags',
+    'reserveFlags', 'NoRoom',
     'ring', 'serveKeeperChannel', 'wake', 'waitFor', 'waitForAsync', 'whileWaiting',
     'IN_PIECES', 'IN_PLACE', 'LEND', 'MOST_PIECES', 'LendTimedOut', 'createLendingMemory',
     'lendingBytes', 'openBorrower', 'openLender', 'Fenced', 'LockHeld', 'GONE_BOUND_MS',

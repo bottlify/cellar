@@ -23,6 +23,7 @@ import { createChannel } from './channel.js';
 import { createLinkMemory, openLink } from './link.js';
 import { answerKeeper, keeperWords, serveKeeperChannel } from './remote.js';
 import { memoryDisk } from './disk.fixture.js';
+import { reserveFlags } from './shared.js';
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -296,6 +297,56 @@ test('a remote reader waits for a name another thread commits: another name\'s c
         assert.deepEqual((await other.run('waitFor', { name: 'block/8', timeoutMs: 100 })).found,
             false);
         assert.ok(performance.now() - before >= 99, 'waited its time');
+    }
+    finally
+    {
+        await other.end();
+    }
+});
+
+test('an urgent reserve in a worker whose room only a body this thread reads makes waits for'
+    + ' the read to end and is granted; one whose read outlasts its bound is refused as busy',
+async()=>{
+    const other = await across('channel', { cache: { now: ()=>performance.now() } });
+    try
+    {
+        const { reader } = other.cache;
+        for (const name of ['a', 'b', 'c', 'd'])
+        {
+            assert.equal(reader.put(name, bodyOf(60 * KIB, 1),
+                reserveFlags({ onlyCopy: true, disk: 'never' })), true);
+        }
+        reader.drop('a');
+        assert.equal(reader.put('a', bodyOf(60 * KIB, 2)), true);
+        /** @type {(value?: unknown) => void} */
+        let done = ()=>{};
+        const reading = reader.with('a', ()=>new Promise(resolve=>{
+            done = resolve;
+        }));
+        other.send('urgent', { name: 'e', length: 60 * KIB });
+        await new Promise(resolve=>setTimeout(resolve, 200));
+        assert.equal(reader.look('a'), 'hot', 'read here: kept for the worker\'s wait');
+        done();
+        await reading;
+        const said = (await other.next()).said;
+        assert.equal(said.granted, true, JSON.stringify(said));
+        assert.ok(said.ms >= 150 && said.ms < 1000, `waited for the read: ${said.ms} ms`);
+        assert.equal(reader.look('a'), 'cold', 'the body read went to the disk once its read'
+            + ' ended');
+        assert.equal(reader.look('e'), 'hot');
+        let doneE = /** @type {(value?: unknown) => void} */ (()=>{});
+        const readingE = reader.with('e', ()=>new Promise(resolve=>{
+            doneE = resolve;
+        }));
+        const late = await other.run('urgent', { name: 'f', length: 60 * KIB });
+        assert.equal(late.reason, 'busy', JSON.stringify(late));
+        assert.ok(late.ms >= 990, `its bound waited: ${late.ms} ms`);
+        doneE();
+        await readingE;
+        // Why it was refused crosses the wire: no wait where waiting cannot help.
+        const large = await other.run('urgent', { name: 'g', length: 1 << 20 });
+        assert.equal(large.reason, 'large', JSON.stringify(large));
+        assert.ok(large.ms < 500, `not waited: ${large.ms} ms`);
     }
     finally
     {

@@ -48,8 +48,8 @@
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE, COOL: -
- *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
- *           ROOM none made, EVICT not out, RESTORE no body, COOL refused
+ *     NONE  RESERVE refused (why, negated: `REFUSED_*`), RAISE false, OWN or RELEASE
+ *           nothing to give, ROOM none made, EVICT not out, RESTORE no body, COOL refused
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -264,7 +264,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 return keeper.reserve(name, a >>> 0, c, place, writer)
                     ? say(OK, place[P_ID], place[P_SEGMENT], place[P_OFFSET], place[P_MARK])
-                    : say(NONE);
+                    : say(NONE, place[P_ID]);
             }
             if (op === RAISE)
             {
@@ -455,11 +455,12 @@ const answered = answer=>{
  */
 const placeInto = (answer, place)=>{
     const words = answered(answer);
+    // Refused, why said negated in the record's word (`REFUSED_*`), as the keeper says it.
+    place[P_ID] = words[1];
     if (words[0] === NONE)
     {
         return false;
     }
-    place[P_ID] = words[1];
     place[P_SEGMENT] = words[2];
     place[P_OFFSET] = words[3];
     place[P_MARK] = words[4];

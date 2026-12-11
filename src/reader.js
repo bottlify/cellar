@@ -56,6 +56,50 @@ import { isShared } from './memory64.js';
  *     `Keeper.release`, for `dropPrefix`
  */
 
+/**
+ * How long an urgent reserve waits at most for the bodies that would make its
+ * room to stop being busy, in ms: as long as a place waits for the frames
+ * (`pages.withRoom`).
+ */
+const URGENT_MS = 1000;
+
+/** What a refusal of the keeper's says (`REFUSED_*`), by its code. */
+const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'busy', 'disk',
+    'nothing']);
+
+/**
+ * Room an urgent reserve could not have (`reserve(name, length, flags, { urgent: true })`),
+ * and why (`reason`): `'large'`, larger than the budget ever holds; `'record'`, the index
+ * has no record left for the name; `'disk'`, the disk refused a body that could leave only
+ * through it; `'nothing'`, nothing that could leave by itself makes the room (held memory,
+ * only copies with no disk, the budget others' takes hold); `'busy'`, the bodies that would
+ * make it stayed read, written or moved for the whole wait; `'cannot-wait'`, they are busy
+ * and this thread may not block for them (a page's own thread).
+ */
+export class NoRoom extends RangeError {
+    /**
+     * @param {string} name @param {number} length
+     * @param {'large' | 'record' | 'disk' | 'nothing' | 'busy' | 'cannot-wait'} reason
+     */
+    constructor(name, length, reason){
+        super(`cache: no room for ${name}, ${length} bytes: ${NO_ROOM_SAID[reason]}`);
+        this.name = 'NoRoom';
+        this.reason = reason;
+    }
+}
+
+/** What a `NoRoom` says of each reason. */
+const NO_ROOM_SAID = {
+    large: 'larger than the budget ever holds',
+    record: 'the index has no record left for its name',
+    disk: 'the disk refused a body that could leave only through it',
+    nothing: 'nothing that could leave by itself makes room (held memory, only copies with no'
+        + ' disk, the budget others\' takes hold)',
+    busy: `the bodies that would make room stayed read, written or moved for ${URGENT_MS} ms`,
+    'cannot-wait': 'the bodies that would make room are busy, and this thread may not wait for'
+        + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
+};
+
 /** How many times `keep` brings a body back that left again before it was entered. */
 const KEEP_TRIES = 8;
 
@@ -443,12 +487,12 @@ export function createReader({ shared, keeper, identity }){
      * @param {string} name @param {number} length @param {number} flags
      * @returns {boolean}
      */
-    const reserveRoom = (name, length, flags)=>{
+    const reserveRoom = (name, length, flags, urgent = false)=>{
         // A request that is none changes nothing: the reservation it would replace stays.
         checkReserve(length, flags);
         // A second reserve of a name not committed yet replaces the first.
         self.abandon(name);
-        if (!keeper.reserve(name, length, flags, granted))
+        if (!ask(name, length, flags) && !(urgent && askedAgain(name, length, flags)))
         {
             counts.refused++;
             return false;
@@ -462,6 +506,59 @@ export function createReader({ shared, keeper, identity }){
         }
         counts.reserved++;
         return true;
+    };
+
+    /**
+     * The keeper asked for room: true with the place in `granted`, false with
+     * why in its record's word, negated (`REFUSED_*`), or 0 where it says nothing.
+     *
+     * @param {string} name @param {number} length @param {number} flags
+     */
+    const ask = (name, length, flags)=>{
+        granted[P_ID] = 0;
+        return keeper.reserve(name, length, flags, granted);
+    };
+
+    /**
+     * An urgent reserve refused: asked again while the keeper says the bodies
+     * that would make room are busy, `URGENT_MS` at most, the thread asleep on
+     * the commit word between (serving meanwhile, as every wait does) until a
+     * commit or the keeper's next tick - a reader's last leave moves no word,
+     * so a body it lets go of is found by asking again a tick on, as the keeper
+     * itself finds it (`fruitless`). True once granted; `NoRoom` where waiting
+     * cannot help or the time ran out, counted refused.
+     *
+     * @param {string} name @param {number} length @param {number} flags
+     * @returns {true}
+     */
+    const askedAgain = (name, length, flags)=>{
+        const deadline = deadlineOf(URGENT_MS);
+        for (;;)
+        {
+            const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
+            /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
+            let reason = why !== undefined && why !== 'busy' ? why : null;
+            if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))
+            {
+                reason = 'cannot-wait';
+            }
+            if (reason === null && performance.now() >= deadline)
+            {
+                reason = 'busy';
+            }
+            if (reason !== null)
+            {
+                counts.refused++;
+                throw new NoRoom(name, length, reason);
+            }
+            const header = index.header;
+            counted(()=>waitFor(header, H_COMMITS, Atomics.load(header, H_COMMITS),
+                H_COMMIT_SLEEPS, Math.min(deadline, performance.now() + 1)));
+            if (ask(name, length, flags))
+            {
+                return true;
+            }
+        }
     };
 
     /**
@@ -750,16 +847,22 @@ export function createReader({ shared, keeper, identity }){
          * Room for `name`'s body: a view to write it into, or null where the
          * keeper has none. The body is not seen by anyone until `commit`.
          * `flags`: what the body asks for (`reserveFlags`), none by default.
+         * `urgent`: room that must be had - where the keeper's eviction found
+         * none because the bodies that would make it are busy, asked again
+         * until they are not, `URGENT_MS` at most, on a thread that may wait;
+         * never null, `NoRoom` saying why where it cannot be had.
          *
          * @param {string} name @param {number} length @param {number} [flags]
+         * @param {{ urgent?: boolean }} [options]
          */
-        reserve(name, length, flags = 0){
+        reserve(name, length, flags = 0, options){
             checkName(name);
             if ((flags & F_HELD) !== 0)
             {
                 throw new RangeError('cache: a body is reserved, memory held (`hold`)');
             }
-            return reserveRoom(name, length, flags) ? keep(name, length) : null;
+            return reserveRoom(name, length, flags, options?.urgent === true) ? keep(name, length)
+                : null;
         },
 
         /**
@@ -772,12 +875,15 @@ export function createReader({ shared, keeper, identity }){
          * where there is no room, or where the room is in a segment this
          * reader cannot write.
          *
-         * @param {string} name @param {number} length
+         * `urgent` as `reserve`'s.
+         *
+         * @param {string} name @param {number} length @param {{ urgent?: boolean }} [options]
          * @returns {Uint8Array | null}
          */
-        hold(name, length){
+        hold(name, length, options){
             checkName(name);
-            return reserveRoom(name, length, F_NO_DISK | F_HELD) ? keep(name, length) : null;
+            return reserveRoom(name, length, F_NO_DISK | F_HELD, options?.urgent === true)
+                ? keep(name, length) : null;
         },
 
         /**
@@ -819,8 +925,9 @@ export function createReader({ shared, keeper, identity }){
          * room, or the commit came too late.
          *
          * @param {string} name @param {Uint8Array} bytes @param {number} [flags]  as `reserve`'s
+         * @param {{ urgent?: boolean }} [options]  as `reserve`'s
          */
-        put(name, bytes, flags = 0){
+        put(name, bytes, flags = 0, options){
             checkName(name);
             if ((flags & F_HELD) !== 0)
             {
@@ -830,7 +937,7 @@ export function createReader({ shared, keeper, identity }){
             const taken = bytesOf(bytes, 'cache');
             // `reserve` and `commit` without a slot or a view: a put holds
             // its reservation only for the copy.
-            if (!reserveRoom(name, taken.length, flags))
+            if (!reserveRoom(name, taken.length, flags, options?.urgent === true))
             {
                 return false;
             }

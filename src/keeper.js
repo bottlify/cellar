@@ -64,11 +64,22 @@ import {
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B,
     R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK,
     WRITING,
-    P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkFlags, checkName, checkReserve,
+    P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE,
+    REFUSED_NOTHING, REFUSED_RECORD, checkFlags, checkName, checkReserve,
     TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 
 const MIB = 1024 * 1024;
+
+/**
+ * A reserve refused, why (`REFUSED_*`) written negated into its asker's place.
+ *
+ * @param {Int32Array} place @param {number} why @returns {false}
+ */
+const refusal = (place, why)=>{
+    place[P_ID] = -why;
+    return false;
+};
 
 /**
  * What the keeper's own ranges of its memory take at most beside the bodies:
@@ -2024,6 +2035,45 @@ async function keeperOf(options, taking){
         return segment * segmentBytes + offset;
     };
 
+    /** The tick and record spared `busy` was weighed for last, and what it found. */
+    let busyTick = -1;
+    let busySpare = -1;
+    let busy = false;
+    /**
+     * Why a reserve found no room (`REFUSED_*`): the disk refused a write in
+     * it (`diskWas` the disk's refusals counted before), or whether a body
+     * that holds room could leave by itself later - read, written, moved,
+     * let go of, or able to leave now and passed over by this tick's look
+     * (`fruitless`) - so that an urgent reserve waits only where waiting can
+     * help. A walk of the records, once a tick at most, as the look of the
+     * oldest is: a full cache refusing at every reserve pays it once a tick.
+     *
+     * @param {number} diskWas @param {number} spare  the record the room was for
+     */
+    const whyNoRoom = (diskWas, spare)=>{
+        if (counts.diskFull + counts.diskFailures !== diskWas)
+        {
+            return REFUSED_DISK;
+        }
+        const at = tick();
+        if (busyTick !== at || busySpare !== spare)
+        {
+            busyTick = at;
+            busySpare = spare;
+            busy = false;
+            for (let id = 0; id < header[H_COUNT] && !busy; id++)
+            {
+                const word = stateWordOf(id);
+                const state = stateOf(word);
+                busy = state === MOVING || state === RETIRED || state === RETIRED_WRITING
+                    || (state === WRITING && (get(id, R_FLAGS) & F_HELD) === 0)
+                    || (state === GONE && get(id, R_SEGMENT) >= 0)
+                    || (state === HOT && (readersOf(word) !== 0 || canLeave(id, spare)));
+            }
+        }
+        return busy ? REFUSED_BUSY : REFUSED_NOTHING;
+    };
+
     /**
      * Room in the account for `bytes` more of what it holds beside the
      * segments: empty segments let go, then the bodies no one reads, the least
@@ -3704,14 +3754,15 @@ async function keeperOf(options, taking){
             if (!fits(length))
             {
                 counts.refusedLarge++;
-                return false;
+                return refusal(place, REFUSED_LARGE);
             }
             let id = recordOf(name);
             if (id < 0)
             {
                 counts.refusedRoom++;
-                return false;
+                return refusal(place, REFUSED_RECORD);
             }
+            const diskWas = counts.diskFull + counts.diskFailures;
             const state = stateOf(stateWordOf(id));
             // The body the name has may be written over in place now: a part
             // of it on its way to the disk would be half the old one's.
@@ -3757,7 +3808,7 @@ async function keeperOf(options, taking){
                     store(id, HOT);
                 }
                 counts.refusedRoom++;
-                return false;
+                return refusal(place, whyNoRoom(diskWas, id));
             }
             if (held)
             {
@@ -3775,7 +3826,7 @@ async function keeperOf(options, taking){
                 {
                     giveRoom(segmentOf(found), offsetOf(found), length);
                     counts.refusedRoom++;
-                    return false;
+                    return refusal(place, REFUSED_RECORD);
                 }
                 counts.replaced++;
                 id = fresh;

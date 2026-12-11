@@ -29,7 +29,7 @@ export { openQuiet, quietBytes } from './quiet.js';
 export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
-export { createReader } from './reader.js';
+export { NoRoom, createReader } from './reader.js';
 export { memoryBytes, reserveFlags } from './shared.js';
 export { RunBroken, createMemory, joined, openMemory } from './memory.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,

@@ -97,6 +97,19 @@ const parts = {
     // A blocking wait for a name another thread commits: whether it came, and when.
     waitFor: ({ name, timeoutMs })=>({ found: reader.waitFor(name, timeoutMs),
         at: performance.timeOrigin + performance.now() }),
+    // An urgent reserve: granted, or refused and why, and how long it took.
+    urgent: ({ name, length })=>{
+        const started = performance.now();
+        try
+        {
+            const view = reader.reserve(name, length, 0, { urgent: true });
+            return { granted: view !== null && reader.commit(name),
+                ms: performance.now() - started };
+        }
+        catch (e){
+            return { reason: /** @type {any} */ (e).reason, ms: performance.now() - started };
+        }
+    },
     // A blocking call after the keeper's side went.
     after: ()=>{
         try
