@@ -170,6 +170,8 @@ const COOL_PASS_BYTES = 4 << 20;
  */
 const SWEEP_PASS_RECORDS = 1 << 14;
 
+/** The most bytes a pack holds, its offsets an int32: past `packBytes` only while the next opens. */
+const MOST_PACK_BYTES = 2 ** 31 - 1;
 /** What `append` answers where it wrote nothing: no pack open yet, or the disk refused. */
 const NOT_YET = -1;
 const REFUSED = -2;
@@ -612,6 +614,7 @@ async function keeperOf(options, taking){
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
+        packNotOpen: 0,
     };
 
     /**
@@ -2491,8 +2494,8 @@ async function keeperOf(options, taking){
 
     /**
      * The pack bodies go to with room for `length` more bytes at its top,
-     * the next one opened ahead where this one has none: false where the
-     * next is not open yet.
+     * the next one opened ahead where this one has none: false, counted
+     * (`packNotOpen`), where none is open yet.
      *
      * @param {number} length
      */
@@ -2514,6 +2517,16 @@ async function keeperOf(options, taking){
         if (readyPack === null)
         {
             openNextPack();
+            // The next pack is opened as this one is taken, but its open ends on a turn
+            // of the loop, which a burst of writes on the keeper's thread does not give
+            // (a page-out of many, synchronous): this one takes the bytes past its size,
+            // as far as an offset reaches, so a write never meets no pack open once one
+            // was. Refused only before any was, or past that.
+            if (pack >= 0 && packTop + length <= MOST_PACK_BYTES)
+            {
+                return true;
+            }
+            counts.packNotOpen++;
             return false;
         }
         pack = readyPack.number;

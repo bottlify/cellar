@@ -1562,3 +1562,51 @@ test('a commit between a wait\'s look and its sleep wakes it: the wait is counte
     }
     assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0, 'the count let go of');
 });
+
+test('a disk whose files open slowly: pages put out synchronously, past a pack in one turn of the'
+    + ' loop, all go out, none refused for a pack not open yet', async()=>{
+    const memory = memoryDisk();
+    /** @type {import('./keeper.js').Disk} */
+    const disk = { ...memory, open: name=>new Promise(resolve=>setTimeout(resolve, 30))
+        .then(()=>memory.open(name)) };
+    const { keeper } = await cacheOf({ disk, packBytes: 256 * KIB });
+    assert.equal(await keeper.ready(), true, 'the first pack open');
+    const names = Array.from({ length: 12 }, (_, k)=>`frames/${k}`);
+    // 768 KiB, three packs' worth, in one turn: the packs ahead never get a turn to open.
+    for (const name of names)
+    {
+        assert.equal(keeper.evict(name, bodyOf(64 * KIB, name.length)), true, name);
+    }
+    const out = keeper.evictAll(names.map(name=>`${name}b`), names.map(()=>bodyOf(64 * KIB, 7)));
+    assert.equal(out, names.length);
+    for (const name of names)
+    {
+        assert.equal(keeper.restore(name, new Uint8Array(64 * KIB)), true, name);
+    }
+    assert.equal(keeper.figures().packNotOpen, 0);
+});
+
+test('a put-out with no pack open - the first pack\'s open failed - is refused, counted and said'
+    + ' by ready, the page kept by its caller; once a pack opens it goes out', async()=>{
+    const memory = memoryDisk();
+    let fail = true;
+    /** @type {import('./keeper.js').Disk} */
+    const disk = { ...memory, open: async name=>{
+        if (fail && name.startsWith('pack'))
+        {
+            fail = false;
+            throw new Error('not now');
+        }
+        return memory.open(name);
+    } };
+    const { keeper } = await cacheOf({ disk });
+    assert.equal(keeper.figures().diskFailures, 1);
+    const page = bodyOf(64 * KIB, 3);
+    assert.equal(keeper.evict('frames/0', page), false, 'no pack open: not out');
+    assert.equal(keeper.figures().packNotOpen, 1, 'counted');
+    assert.equal(await keeper.ready(), true, 'the next pack opened');
+    assert.equal(keeper.evict('frames/0', page), true);
+    const back = new Uint8Array(64 * KIB);
+    assert.equal(keeper.restore('frames/0', back), true);
+    assert.deepEqual(back, page);
+});

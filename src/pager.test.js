@@ -408,8 +408,8 @@ test('a batch the keeper\'s piece has no memory for midway has the pages before 
     assert.deepEqual(back, big);
 });
 
-test('a batch goes into what is left of the pack open when the next is not open yet, as many'
-    + ' pages as it holds; and never past a pack', async()=>{
+test('a batch that runs past the pack open while the next is not open yet goes on in it, past'
+    + ' its size: all of it out, none refused', async()=>{
     const { keeper } = await cacheOf({ disk: memoryDisk(), packBytes: 256 * KIB,
         budget: 16 * 1024 * KIB, segmentBytes: 1024 * KIB });
     await keeper.ready();
@@ -420,10 +420,15 @@ test('a batch goes into what is left of the pack open when the next is not open 
     assert.equal(keeper.evict('b', ram.subarray(256 * KIB, 384 * KIB)), true);
     const names = ['p0', 'p1', 'p2', 'p3'];
     const pages = names.map((_, i)=>ram.subarray((384 + i * 64) * KIB, (448 + i * 64) * KIB));
-    assert.equal(keeper.evictAll(names, pages), 2, 'the half left holds two');
-    await keeper.ready();
-    assert.equal(keeper.evictAll(names.slice(2), pages.slice(2)), 2);
+    assert.equal(keeper.evictAll(names, pages), 4, 'the half left holds two, the rest past it');
+    assert.equal(keeper.figures().packNotOpen, 0);
     assert.equal(keeper.figures().deadDiskBytes, 0);
+    for (const [i, name] of names.entries())
+    {
+        const back = ramOf(64 * KIB);
+        assert.equal(keeper.restore(name, back), true);
+        assert.deepEqual(back, pages[i]);
+    }
 });
 
 test('a batch with room on the disk for its first page alone puts out the first, the rest'
