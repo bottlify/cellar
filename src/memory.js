@@ -369,6 +369,9 @@ function handleOf(memory, directory, identities, identity, pages){
      */
     const opened = new Set();
     let closed = false;
+    /** Links a close found still in their own pump: it stopped for them (`close`). */
+    /** @type {Set<{ whenReleased: () => Promise<void> | null }>} */
+    const releasing = new Set();
     /** The memory's bytes as far as a place last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(memory.buffer);
     /**
@@ -1082,6 +1085,14 @@ function handleOf(memory, directory, identities, identity, pages){
                     done.closed = true;
                     if (at >= 0 && !done.given)
                     {
+                        // Closed from inside its own pump (this end made in one of its
+                        // handlers): its range given once that pump has left it.
+                        const pending = link?.whenReleased() ?? null;
+                        if (pending !== null)
+                        {
+                            pending.then(()=>end(why)).catch(e=>console.error(e));
+                            return;
+                        }
                         giveAt(at);
                     }
                     done.given = true;
@@ -1235,7 +1246,7 @@ function handleOf(memory, directory, identities, identity, pages){
             // Closed, unless it stopped at a worker's end not done (its repair met a lock
             // held): the next close resumes there, and only once every worker's end is
             // done gives back this thread's ranges and parts.
-            if (closed && workers.size === 0)
+            if (closed && workers.size === 0 && releasing.size === 0)
             {
                 return 0;
             }
@@ -1283,7 +1294,26 @@ function handleOf(memory, directory, identities, identity, pages){
                 // would lead every opening after to a keeper closed.
                 run(()=>{
                     one.close();
+                    // Closed inside its own pump: released as that pump leaves.
+                    if (/** @type {any} */ (one).whenReleased?.() != null)
+                    {
+                        releasing.add(/** @type {any} */ (one));
+                    }
                 });
+            }
+            // A link closed from inside its own pump (this close made in one of its
+            // handlers) reads its range until that pump leaves: nothing given back yet.
+            for (const one of releasing)
+            {
+                if (one.whenReleased() === null)
+                {
+                    releasing.delete(one);
+                }
+            }
+            if (releasing.size > 0 && !identity.fenced())
+            {
+                throw new AggregateError(failed, `memory: a close stopped at ${releasing.size}`
+                    + ' link closed inside its own pump, finished by the next close');
             }
             run(unrepair);
             run(()=>{

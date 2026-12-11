@@ -1157,3 +1157,35 @@ test('a close whose worker\'s end meets a lock held stops before it gives back a
     assert.throws(()=>run.give(at), /this thread closed it/);
     holder.close();
 });
+
+test('a close made inside a handler of a link this thread opened stops before it gives back any'
+    + ' range, and the close after that link\'s pump has left finishes', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const before = holder.figures();
+    const at = run.place(linkBytes());
+    const ends = createLinkMemory({ memory: run.memory, at });
+    /** @type {unknown} */
+    let thrown = null;
+    const side = run.link(ends.a, { t: { m: ()=>{
+        try
+        {
+            run.close();
+        }
+        catch (e){
+            thrown = e;
+        }
+        return 1;
+    } } });
+    const other = openLink(ends.b);
+    other.call('t', 'm', []).catch(()=>{});
+    side.pump();
+    assert.match(String(/** @type {any} */ (thrown)?.message),
+        /a close stopped at 1 link closed inside its own pump/);
+    assert.equal(holder.figures().places.runs, before.places.runs + 1, 'its range held');
+    assert.equal(side.whenReleased(), null, 'released as its pump left');
+    assert.equal(run.close(), 0, 'finished');
+    assert.equal(holder.figures().places.runs, before.places.runs, 'its range back');
+    other.close();
+    holder.close();
+});

@@ -1369,7 +1369,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * `let`: whether the side let go of the link's memory - its end released, nothing
      * of it read or written from then on, as at its end or a close.
      */
-    const state = { serving: false, looping: false, closed: false, ended: false, let: false };
+    const state = { serving: false, looping: false, closed: false, ended: false, let: false,
+        closeLater: false };
     const closed = ()=>state.closed || inbound.closed();
     /**
      * The link stops for this side, the one way it does - closed here, seen
@@ -1408,6 +1409,34 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             state.let = true;
             guard.release();
+            released.settle();
+        }
+    };
+    /** What `whenReleased` answers until the side lets go: made at the first asking. */
+    const released = { promise: /** @type {Promise<void> | null} */ (null), settle: ()=>{} };
+    /** Pumps on this thread's stack now: a close made inside one is finished as it leaves. */
+    let pumping = 0;
+    /**
+     * A close's work past `stop`: the side ended, or where a serve runs, its wait
+     * ended and the other side's last word read here, then the memory let go of.
+     */
+    const finishClose = ()=>{
+        state.closeLater = false;
+        if (!state.looping)
+        {
+            endOnce();
+        }
+        else if (!state.let)
+        {
+            bell.quit(serveWait);
+            try
+            {
+                lastRead();
+            }
+            finally
+            {
+                letGo();
+            }
         }
     };
     /** The side's end, once: after `stop`, and after a serve's last read. */
@@ -1875,13 +1904,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             return 0;
         }
         guard.enter();
+        pumping++;
         try
         {
             return pumpIn();
         }
         finally
         {
+            pumping--;
             guard.leave();
+            // A close made inside it, finished as its last act.
+            if (pumping === 0 && state.closeLater)
+            {
+                finishClose();
+            }
         }
     };
     /** @param {number} slot @param {number} length @param {number} owner */
@@ -2261,24 +2297,35 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // A side waiting for room to write to this one, or for its answer,
             // ends now rather than at its own time; a serve running has its wait
             // ended and the other side's last word read here, not on a later turn,
-            // and ends the side as it leaves.
+            // and ends the side as it leaves. Made inside a pump of this side (a
+            // handler that closes its own link), only marked: the pump finishes it as
+            // it leaves, the one access after this returns.
             stop();
-            if (!state.looping)
+            if (pumping > 0)
             {
-                endOnce();
+                state.closeLater = true;
+                return;
             }
-            else if (!state.let)
+            finishClose();
+        },
+
+        /**
+         * Null where this side touches the link's memory no more (closed and let go
+         * of, or ended), else a promise settled once it does: after a close made
+         * inside its own pump, once that pump has left. An owner gives the range back
+         * then.
+         *
+         * @returns {Promise<void> | null}
+         */
+        whenReleased(){
+            if (state.let)
             {
-                bell.quit(serveWait);
-                try
-                {
-                    lastRead();
-                }
-                finally
-                {
-                    letGo();
-                }
+                return null;
             }
+            released.promise ??= new Promise(resolve=>{
+                released.settle = resolve;
+            });
+            return released.promise;
         },
     };
     const withdraw = serveHere(end.in.control, pump);

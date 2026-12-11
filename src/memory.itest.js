@@ -356,3 +356,29 @@ test('a place and a reach on a thread that may not block, the RAM full of a spac
     await keeper.close();
     run.close();
 });
+
+test('a worker\'s end made inside a handler of its own link gives the link\'s range back once that'
+    + ' handler\'s pump has left, never inside it', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * 2 ** 20 }, threads: 8 });
+    const before = run.figures();
+    const one = started();
+    /** @type {number[]} */
+    const runs = [];
+    const handlers = { run: { twice: (/** @type {number} */ value)=>{
+        // The worker's end, as its exit event says it, inside this side's pump.
+        one.worker.emit('exit', 1);
+        runs.push(run.figures().places.runs);
+        return 2 * value;
+    } } };
+    const { link } = await run.attach(one.worker, { handlers });
+    const serving = link.serve();
+    const answer = link.call('worker', 'askBack', [20]).catch(e=>e);
+    await until(()=>runs.length > 0, 'the handler ran');
+    assert.deepEqual(runs, [before.places.runs + 1], 'the link\'s range held inside the pump');
+    await until(()=>run.figures().workers === 0, 'the end finished');
+    assert.equal(run.figures().places.runs, before.places.runs, 'given back after the pump');
+    await answer;
+    await serving;
+    await one.worker.terminate();
+    run.close();
+});

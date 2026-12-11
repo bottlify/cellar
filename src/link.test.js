@@ -8,7 +8,8 @@ import { afterEach } from 'node:test';
 import { asOnAPage, clockStopped, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, openLink } from './link.js';
+import { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, linkBytes,
+    openLink } from './link.js';
 import { openDoorbell, servedHere } from './bell.js';
 import { openRing } from './ring.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
@@ -2007,5 +2008,46 @@ test('a side of a thread\'s identity closed - serving or not - fails a call afte
         other.call('t', 'm', []).catch(()=>{});
         assert.equal(side.pump(), 0, `${serving}: nothing read`);
         await served;
+    }
+});
+
+test('a handler that closes its own link: the close is finished by its pump as it leaves, the'
+    + ' memory released then, and nothing of the side touches the range after', async()=>{
+    for (const serving of [true, false])
+    {
+        const memory = new SharedArrayBuffer(linkBytes());
+        const { a, b } = createLinkMemory({ memory, at: 0 });
+        /** @type {Array<Promise<void> | null>} */
+        const seen = [];
+        /** @type {import('./link.js').Link} */
+        let side;
+        side = openLink(a, { t: { m: ()=>{
+            side.close();
+            seen.push(side.whenReleased());
+            return 1;
+        } } });
+        const other = open(b, {});
+        const served = serving ? side.serve() : null;
+        assert.ok(side.whenReleased() instanceof Promise, 'open: not released');
+        const asked = other.call('t', 'm', []).then(()=>'answered', e=>e);
+        if (serving)
+        {
+            await new Promise(resolve=>setTimeout(resolve, 20));
+        }
+        else
+        {
+            side.pump();
+        }
+        assert.ok(seen[0] instanceof Promise, `${serving}: not released inside its pump`);
+        assert.equal(side.whenReleased(), null, `${serving}: released once the pump left`);
+        await seen[0];
+        // The range written over as another's, at once: the old side writes none of it.
+        const bytes = new Uint8Array(memory, 0, linkBytes());
+        bytes.fill(0x5a);
+        await served;
+        await new Promise(resolve=>setTimeout(resolve, 20));
+        assert.ok(bytes.every(byte=>byte === 0x5a), `${serving}: nothing written after`);
+        other.close();
+        await asked;
     }
 });
