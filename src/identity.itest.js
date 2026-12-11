@@ -167,14 +167,17 @@ test('two threads contend for an owned lock: one holder at a time; one that died
     const ids = { memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0, count: 4 };
     const table = openIdentities(ids);
     const host = table.join();
-    const words = new Int32Array(new SharedArrayBuffer(8));
+    const words = new Int32Array(new SharedArrayBuffer(12));
     const times = 200_000;
     const worker = new Worker(WORKER, { workerData: { role: 'lock', ids, words, times,
         hold: true } });
-    const done = new Promise((resolve, reject)=>{
-        worker.on('message', message=>message.done && resolve(undefined));
+    /** @param {string} what */
+    const said = what=>new Promise((resolve, reject)=>{
+        worker.on('message', message=>message[what] && resolve(undefined));
         worker.once('error', reject);
     });
+    const counted = said('counted');
+    const done = said('done');
     const { id } = /** @type {{ id: number }} */ (await new Promise(resolve=>{
         worker.once('message', resolve);
     }));
@@ -184,8 +187,11 @@ test('two threads contend for an owned lock: one holder at a time; one that died
         words[1] = words[1] + 1;
         unlockOwned(words, 0, host);
     }
-    await done;
+    await counted;
     assert.equal(words[1], 2 * times, 'no add lost: one holder at a time');
+    Atomics.store(words, 2, 1);
+    Atomics.notify(words, 2);
+    await done;
     assert.equal(Atomics.load(words, 0), id, 'the worker holds it for good');
     const started = performance.now();
     assert.throws(()=>lockOwned(words, 0, host, null, 'a lock'), LockHeld);

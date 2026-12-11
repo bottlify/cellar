@@ -117,7 +117,8 @@ function onAll(){
 /**
  * An owned lock taken `times` times, a count in the word after it added to by a
  * plain load and store inside (two holders at once lose an add); then, with
- * `hold`, taken and kept for good, as a thread that died holding it.
+ * `hold`, once word 2 says so, taken and kept for good, as a thread that died
+ * holding it.
  */
 function onLock(){
     const { ids, words, times, hold } = workerData;
@@ -131,6 +132,8 @@ function onLock(){
     }
     if (hold)
     {
+        parentPort?.postMessage({ counted: true });
+        Atomics.wait(words, 2, 0);
         lockOwned(words, 0, identity, null, 'a lock');
     }
     parentPort?.postMessage({ done: true });
