@@ -340,3 +340,116 @@ async()=>{
     assert.ok(failed instanceof TypeError);
     assert.deepEqual([failed.message, /** @type {any} */ (failed).code], ['bad', 3]);
 });
+
+test('a value whose bytes could never all be in the stash at once crosses copied, never waiting'
+    + ' on its own lends: tell, tellAsync, call and an answer, in one thread', { timeout: 10000 },
+async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    /** @type {any[][]} */
+    const seen = [];
+    const other = open(b, { t: {
+        m: (/** @type {Uint8Array[]} */ ...values)=>{
+            seen.push(values.map(value=>Array.from(value.subarray(0, 2)).concat(value.length)));
+        },
+        back: (/** @type {number[]} */ ...lengths)=>lengths.map((n, k)=>bytesOf(n, k)),
+    } });
+    const side = open(a, {});
+    const expect = (/** @type {number[]} */ lengths, /** @type {number} */ seed)=>lengths.map(
+        (n, k)=>[(k + seed) & 255, (k + seed + 1) & 255, n]);
+    const valuesOf = (/** @type {number[]} */ lengths, /** @type {number} */ seed)=>lengths.map(
+        (n, k)=>bytesOf(n, k + seed));
+    // The audit's case: two of the stash's whole size each.
+    const told = side.tellAsync('t', 'm', valuesOf([4096, 4096], 1));
+    other.pump();
+    await told;
+    assert.deepEqual(seen.shift(), expect([4096, 4096], 1));
+    assert.equal(side.figures().copiedBytes, 8192, 'copied, counted so');
+    // Mixed sizes summing past the stash, each of them lendable alone.
+    side.tell('t', 'm', valuesOf([1500, 3000, 1024], 2));
+    other.pump();
+    assert.deepEqual(seen.shift(), expect([1500, 3000, 1024], 2));
+    assert.deepEqual(await callNow(side, other, 'm', valuesOf([2048, 2049], 3)), undefined);
+    assert.deepEqual(seen.shift(), expect([2048, 2049], 3));
+    assert.deepEqual((await callNow(side, other, 'back', [4096, 1100, 3000]))
+        .map((/** @type {Uint8Array} */ v)=>[v[0], v[1], v.length]), expect([4096, 1100, 3000], 0),
+    'an answer the same way');
+    // What follows is not held behind them; one that fits is lent, as before.
+    const lent = side.figures().lent;
+    side.tell('t', 'm', valuesOf([3000], 4));
+    other.pump();
+    assert.deepEqual(seen.shift(), expect([3000], 4));
+    assert.equal(side.figures().lent, lent + 1);
+});
+
+test('a value whose bytes could never all be in the stash at once crosses copied across a worker:'
+    + ' tell, tellAsync, a blocking call and an answer, in order with what follows',
+{ timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            const got = [];
+            const link = openLink(workerData.end, { t: {
+                m: (...values)=>{ got.push(values.map(v=>[v[0], v[v.length - 1], v.length])); },
+                back: (...lengths)=>lengths.map(n=>new Uint8Array(n).fill(n & 255)),
+                got: ()=>got.splice(0),
+            } });
+            parentPort.postMessage('ready');
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end: b } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+    const side = open(a, {});
+    const filled = (/** @type {number[]} */ lengths)=>lengths.map(n=>new Uint8Array(n).fill(n & 255));
+    const said = (/** @type {number[]} */ lengths)=>lengths.map(n=>[n & 255, n & 255, n]);
+    await side.tellAsync('t', 'm', filled([4096, 4096]));
+    side.tell('t', 'm', filled([1100, 3000, 2000]));
+    assert.equal(side.ask('t', 'm', filled([2048, 2049])), undefined);
+    await side.tellAsync('t', 'm', filled([3000]));
+    side.tell('t', 'm', filled([4096, 1024]));
+    assert.deepEqual(side.ask('t', 'back', [4096, 1500, 2500]).map(
+        (/** @type {Uint8Array} */ v)=>[v[0], v[v.length - 1], v.length]), said([4096, 1500, 2500]));
+    assert.deepEqual(side.ask('t', 'got'), [[4096, 4096], [1100, 3000, 2000], [2048, 2049], [3000],
+        [4096, 1024]].map(said));
+});
+
+test('a record waiting for room in the stash holds none of it, and one behind it takes none: both'
+    + ' go once the room held by what was sent comes back', { timeout: 10000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 8192 });
+    /** @type {any[]} */
+    const seen = [];
+    /** @type {any} */
+    let kept = null;
+    /** @type {any} */
+    let other;
+    other = open(b, { t: { m: (/** @type {Uint8Array[]} */ ...values)=>{
+        if (kept === null)
+        {
+            kept = values[0];
+            other.keep(kept);
+        }
+        seen.push(values.map(value=>value[0]));
+    } } });
+    const side = open(a, {});
+    side.tell('t', 'm', [bytesOf(3000, 1)]);
+    other.pump();
+    const lent = side.figures().lent;
+    // Half the stash kept: the first needs all of it, the second the half that is free.
+    const first = side.tellAsync('t', 'm', [bytesOf(3000, 2), bytesOf(3000, 3)]);
+    const second = side.tellAsync('t', 'm', [bytesOf(3000, 4)]);
+    other.pump();
+    side.pump();
+    assert.equal(side.figures().lent, lent, 'nothing lent while they wait');
+    other.giveBack(kept);
+    for (let k = 0; k < 4; k++)
+    {
+        side.pump();
+        other.pump();
+    }
+    await first;
+    await second;
+    assert.deepEqual(seen, [[1], [2, 3], [4]]);
+    assert.equal(side.figures().lent, lent + 3);
+    assert.equal(side.figures().copiedBytes, 0, 'lent, not copied: they fit once the room came');
+});

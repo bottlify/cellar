@@ -91,8 +91,10 @@ const H_ROOM_SLEEPS = 8;
  * of the hot memory or of the page file. Its words: one a space, after the spaces'
  * words, the one record of that space's charge, which its repair makes again; the
  * account's charge is their sum, never a word of its own (word 9 unused), so a
- * charge given back is one step on its space's word. Then the limit it may not
- * pass (the hot memory and the page file's room), 0 for none.
+ * charge given back is one step on its space's word. After the charges, an epoch a
+ * space's word, moved on as each space joins it, which names a space with the word's
+ * place (`joinSpace`). Then the limit it may not pass (the hot memory and the page
+ * file's room), 0 for none.
  */
 const H_COMMIT_LIMIT = 10;
 /**
@@ -117,7 +119,7 @@ const ROOM_MS = 1000;
  *
  * @param {number} count @param {number} [spaces] @param {number} [room]
  */
-export const pagesAccountBytes = (count, spaces = SPACES, room = 0)=>(H_SPACE_AT + 2 * spaces
+export const pagesAccountBytes = (count, spaces = SPACES, room = 0)=>(H_SPACE_AT + 3 * spaces
     + 2 * Math.ceil((count + room) / 32) + count + 2 * room) * 4;
 
 /**
@@ -192,7 +194,8 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     still null
  * @property {() => number} joinSpace  a space being made: its word taken as this opening's
  *     (its id, negated), or throws where every space the account has words for
- *     (`openPages`'s `spaces`) is taken
+ *     (`openPages`'s `spaces`) is taken. The space: its word's place and the word's epoch,
+ *     moved on, which every call naming it checks - a space ended names no word again
  * @property {(space: number) => void} joined  space `space`'s word, being made by any
  *     opening, made a space's that holds nothing: its maker recorded it in its head,
  *     whoever finishes the making
@@ -200,7 +203,8 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     being made freed (how many): what a maker stopped before it recorded its space
  *     left
  * @property {number} spaces  how many spaces of frames the account has words for
- * @property {(space: number) => void} endSpace  a space ended: its word free again
+ * @property {(space: number) => void} endSpace  a space ended: its word free again; nothing
+ *     for a space ended already, whoever holds its word since
  * @property {(space: number, delta: number) => void} hold  the pages space `space`'s frames
  *     hold moved by `delta`
  * @property {(space: number, held: number) => void} holdNow  the pages space `space`'s frames
@@ -279,16 +283,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const total = count + room;
     const words = Math.ceil(total / 32);
     const accountEnd = at + pagesAccountBytes(count, spaces, room);
-    const HEAD_WORDS = H_SPACE_AT + 2 * spaces;
+    const HEAD_WORDS = H_SPACE_AT + 3 * spaces;
+    /**
+     * The epochs a word of a space goes by before they come round: a space is its word's
+     * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
+     * so a call for a space ended - an end resumed, a repair late - never reaches the
+     * space that joined the word next. Kept to an int32 with one more (a frames' head
+     * records it so).
+     */
+    const epochs = Math.floor((2 ** 31 - 1) / spaces);
     /** Space `space`'s charge, after the spaces' words. @param {number} space */
     const chargeOf = space=>spaceWord(space) + spaces;
+    /** Space `space`'s word's epoch, after the charges. @param {number} space */
+    const epochOf = space=>spaceWord(space) + 2 * spaces;
     /**
-     * Whether space `space` has ended (`endSpace`): the one guard of every call that
-     * charges or holds it, so none opens it again with a charge or a count.
+     * Whether space `space` has ended (`endSpace`): its word free, or another space's
+     * since (its epoch moved on) - the one guard of every call that charges or holds it,
+     * so none opens it again with a charge or a count, nor reaches the word's next space.
      *
      * @param {number} space
      */
-    const ended = space=>Atomics.load(head, spaceWord(space)) === 0;
+    const ended = space=>Atomics.load(head, epochOf(space)) !== Math.floor(space / spaces)
+        || Atomics.load(head, spaceWord(space)) === 0;
     /**
      * Space `space`'s count of pages held moved by `value` (or, `absolute`, its word
      * made `value`), unless it has ended: one compare-exchange against an end.
@@ -339,7 +355,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      *
      * @param {number} space
      */
-    const spaceWord = space=>H_SPACE_AT + whole('pages', 'a space', space, 0, spaces - 1);
+    const spaceWord = space=>H_SPACE_AT
+        + whole('pages', 'a space', space, 0, epochs * spaces - 1) % spaces;
     if (!reaches(memory, accountEnd))
     {
         throw new RangeError('pages: the memory does not hold the account');
@@ -999,21 +1016,35 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         joinSpace: ()=>{
             check();
-            for (let space = 0; space < spaces; space++)
+            // Under the lock, as an end: the word's epoch moved on before the word is
+            // taken, so an end of the word's space before - resumed, late - finds it moved
+            // and does nothing, whatever the word holds after.
+            let space = -1;
+            lockAccount();
+            for (let place = 0; place < spaces && space < 0; place++)
             {
-                if (Atomics.compareExchange(head, H_SPACE_AT + space, 0, -id) === 0)
+                if (Atomics.load(head, H_SPACE_AT + place) === 0)
                 {
-                    return space;
+                    const word = H_SPACE_AT + 2 * spaces + place;
+                    const epoch = (Atomics.load(head, word) + 1) % epochs;
+                    Atomics.store(head, word, epoch);
+                    Atomics.store(head, H_SPACE_AT + place, -id);
+                    space = epoch * spaces + place;
                 }
             }
-            throw new RangeError(`pages: all ${spaces} spaces of frames the account has words`
-                + ' for are open');
+            unlockAccount();
+            if (space < 0)
+            {
+                throw new RangeError(`pages: all ${spaces} spaces of frames the account has`
+                    + ' words for are open');
+            }
+            return space;
         },
         joined: space=>{
             check();
             const word = spaceWord(space);
             const was = Atomics.load(head, word);
-            if (was < 0)
+            if (was < 0 && !ended(space))
             {
                 Atomics.compareExchange(head, word, was, 1);
             }
@@ -1033,10 +1064,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             // Under the lock, the charge off before the word is freed: a commit sees
             // the space open with its charge or ended with none, and a space that
             // joins the word next finds no charge of the last. A give back meanwhile
-            // finds its word moved, looks again and finds the space ended.
+            // finds its word moved, looks again and finds the space ended. Only an open
+            // space of this epoch: an end again - resumed, or of an opening that saw it
+            // under way - does nothing, the word free or another's.
             lockAccount();
-            Atomics.store(head, charge, 0);
-            Atomics.store(head, spaceWord(space), 0);
+            if (!ended(space))
+            {
+                Atomics.store(head, charge, 0);
+                Atomics.store(head, spaceWord(space), 0);
+            }
             unlockAccount();
         },
         commit: (space, frames)=>{
@@ -1086,9 +1122,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             framesWhole(frames);
             // The space's charge from its words, under the account's lock as a commit
             // adds to it; its give backs are its frames', which its repair holds the
-            // frames' lock against. An ended space keeps none.
+            // frames' lock against. An ended space keeps none, and its word is not its.
             lockAccount();
-            Atomics.store(head, charge, ended(space) ? 0 : frames);
+            if (!ended(space))
+            {
+                Atomics.store(head, charge, frames);
+            }
             unlockAccount();
         },
         get limit(){
@@ -1104,13 +1143,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         holdNow: (space, held)=>{
             holdSpace(space, held + 1, true);
         },
-        heldBy: space=>Math.max(0, Atomics.load(head, spaceWord(space)) - 1),
+        heldBy: space=>(ended(space) ? 0 : Math.max(0, Atomics.load(head, spaceWord(space)) - 1)),
         heldByOthers: space=>{
             let held = 0;
-            for (let other = 0; other < spaces; other++)
+            // -1: no space's, a taker's that is none.
+            const own = space < 0 ? -1 : spaceWord(space);
+            for (let other = H_SPACE_AT; other < H_SPACE_AT + spaces; other++)
             {
-                const word = Atomics.load(head, H_SPACE_AT + other);
-                held += other !== space && word > 0 ? word - 1 : 0;
+                const word = Atomics.load(head, other);
+                held += other !== own && word > 0 ? word - 1 : 0;
             }
             return held;
         },
@@ -1118,7 +1159,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             let open = 0;
             for (let space = 0; space < spaces; space++)
             {
-                open += Atomics.load(head, spaceWord(space)) > 0 ? 1 : 0;
+                open += Atomics.load(head, H_SPACE_AT + space) > 0 ? 1 : 0;
             }
             return Math.floor(count / Math.max(1, open));
         },

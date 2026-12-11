@@ -6,7 +6,7 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { decodeValue, encodeInto, encodeValue } from './codec.js';
+import { decodeValue, encodeInto, encodeValue, unlend } from './codec.js';
 
 /** @param {number} seed */
 const random = seed=>()=>{
@@ -344,4 +344,27 @@ test('a tag of a newer peer is a codec error naming it', ()=>{
     assert.throws(()=>decodeValue(Uint8Array.of(99)), /^Error: codec: no value is tagged 99$/);
     assert.throws(()=>decodeValue(Uint8Array.of(15, 40, 6, 0, 0, 0, 0, 0)),
         /an error of kind 40/);
+});
+
+test('bytes written lent and then unlent read back as bytes written copied: of each kind, in place'
+    + ' of each lend, the rest unchanged', ()=>{
+    /** @type {any[]} */
+    const lent = [];
+    const place = { memory: { buffer: new SharedArrayBuffer(8) }, lendFrom: 4, lendTo: 64,
+        copied: 0, ranged: ()=>false,
+        lend: (/** @type {Uint8Array} */ bytes, /** @type {number} */ at)=>{
+            lent.push(at, bytes.slice());
+            return 7;
+        },
+        take: ()=>{
+            throw new Error('nothing is lent');
+        } };
+    const value = { a: Uint8Array.of(1, 2, 3, 4, 5), b: 'text', c: [Float64Array.of(1.5, -2),
+        Uint8Array.of(9)], d: new Int16Array([3, -4, 5]) };
+    const record = encodeValue(value, 3, place);
+    assert.equal(lent.length, 6, 'three lent, the short one copied');
+    const bytes = unlend(record, lent);
+    assert.deepEqual(bytes.subarray(0, 3), record.subarray(0, 3), 'the head untouched');
+    assert.deepEqual(decodeValue(bytes.subarray(3)), value);
+    assert.deepEqual(bytes, encodeValue(value, 3), 'as an encode with no stash writes it');
 });

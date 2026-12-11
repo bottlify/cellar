@@ -14,7 +14,8 @@
 
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { bodyOf, cacheOf } from './cache.fixture.js';
+import { bodyOf, cacheOf, openTestKeeper } from './cache.fixture.js';
+import { createReader } from './reader.js';
 import { crashDisk } from './disk.fixture.js';
 import { NoRoom } from './reader.js';
 import { F_NO_DISK, F_ONLY_COPY, PLACE_WORDS, P_ID, REFUSED_BUSY, REFUSED_LARGE,
@@ -147,4 +148,24 @@ test('an urgent reserve whose room the disk refused: refused at once as the disk
     assert.ok(refusedFor(()=>reader.reserve('e', LARGE, 0, URGENT), 'disk') < 500);
     assert.deepEqual(['a', 'b', 'c', 'd'].map(name=>reader.look(name)),
         ['hot', 'hot', 'hot', 'hot'], 'every only copy kept');
+});
+
+test('a keeper on this thread whose first pack has not opened: an only copy that must go to the'
+    + ' disk for room waits the whole bound, as the open ends only on a turn this wait does not'
+    + ' give, and is granted once the pack is open', async()=>{
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+        disk: crashDisk(), ...realClock });
+    const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name) } });
+    for (const name of ['a', 'b', 'c', 'd'])
+    {
+        assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
+    }
+    const before = keeper.figures().packNotOpen;
+    const ms = refusedFor(()=>reader.reserve('e', LARGE, 0, URGENT), 'busy');
+    assert.ok(ms >= 990, `the whole bound: ${ms.toFixed(0)} ms`);
+    assert.ok(keeper.figures().packNotOpen > before, 'refused for no pack open');
+    await keeper.ready();
+    assert.ok(reader.reserve('e', LARGE, 0, URGENT) !== null, 'the pack open: a went to it');
+    assert.equal(reader.look('a'), 'cold');
 });
