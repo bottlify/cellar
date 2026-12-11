@@ -316,6 +316,20 @@ test('a reader opened in the middle of a record leaves its rest, counted cut, an
         }
     });
 
+test('a first reservation that finds no room begins no record: the ring\'s own may follow', ()=>{
+    const ring = openRing(createRingMemory({ capacity: 256 }));
+    while (ring.write(new Uint8Array(4)))
+    {
+        // The ring filled.
+    }
+    assert.equal(ring.record.reserve(8), -1);
+    assert.equal(ring.record.length(), 0);
+    assert.throws(()=>ring.record.end(), /no record/);
+    ring.drain(()=>{});
+    assert.ok(ring.reserve(8) >= 0, 'no record held: a ring reservation is taken');
+    ring.commit();
+});
+
 test('a field is refused past the longest record, wrote past the room, and an end, a truncate or'
     + ' a ring reservation out of turn', ()=>{
     const ring = openRing(createRingMemory({ capacity: 256 }));

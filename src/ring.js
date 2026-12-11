@@ -695,12 +695,14 @@ export function openRing(memory){
                 throw new RingClosed();
             }
         }
-        recordOpen = true;
         const skip = placeFor(least);
         if (skip < 0)
         {
+            // A record with nothing of it held begins with its first part: one
+            // that never found room holds nothing to give up.
             return -1;
         }
+        recordOpen = true;
         partOpen = true;
         partFrom = placedFrom;
         partSkip = skip;
@@ -784,7 +786,7 @@ export function openRing(memory){
          * Room for a field of `length` contiguous bytes (up to `maxRecord`) at
          * the record's end: its offset in `bytes`, or -1 where there is none
          * now - the record kept as it is, to be asked again. The first
-         * reservation begins a record; one that does not fit the part held
+         * reservation that finds room begins a record; one that does not fit the part held
          * publishes that part and goes on in the next. `RingClosed` once the
          * ring is closed, the record given up. With `most`, up to `most` bytes
          * are granted where the part has them (`granted()`): a writer of many
