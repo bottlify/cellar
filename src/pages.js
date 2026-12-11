@@ -210,7 +210,7 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  *     where it would pass it or the space has ended
  * @property {(space: number, frames: number) => void} uncommit  `frames` frames' charge
  *     given back: one step on the space's word, never a wait nor a lock; nothing where
- *     the space ended. The room bell rung after
+ *     the space ended
  * @property {(space: number, frames: number) => void} commitNow  space `space`'s charge,
  *     said again (its repair, from its words)
  * @property {number} limit  the most frames every space may back at once, the hot pages
@@ -1077,7 +1077,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 if (Atomics.compareExchange(head, charge, was, was - frames) === was)
                 {
-                    self.ringRoom();
                     return;
                 }
             }

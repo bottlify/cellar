@@ -1214,8 +1214,8 @@ for (const race of ['an end of its space', 'a commit of another space'])
     });
 }
 
-test('a charge given back rings the room bell, with no lock taken; one too large, or by a thread'
-    + ' said gone, gives back nothing', ()=>{
+test('a charge given back takes no lock; one too large, or by a thread said gone, gives back'
+    + ' nothing', ()=>{
     const memory = memoryOf(8);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
     const holder = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
@@ -1223,9 +1223,7 @@ test('a charge given back rings the room bell, with no lock taken; one too large
     pages.joined(space);
     assert.equal(pages.commit(space, 4), true);
     Atomics.store(new Int32Array(memory.buffer, 0, 1), 0, holder.id);
-    const seen = pages.roomSeen();
     pages.uncommit(space, 3);
-    assert.notEqual(pages.roomSeen(), seen, 'rung');
     assert.equal(pages.figures().committed, 1);
     assert.throws(()=>pages.uncommit(space, 2), /space 0 is charged 1 frames, not 2 to give back/);
     assert.equal(pages.figures().committed, 1, 'refused, nothing given back');
