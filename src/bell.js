@@ -834,7 +834,9 @@ export function openDoorbell(memory){
         /**
          * The same on the event loop; with `quit`, one its owner can end at once.
          *
-         * @param {number} seen @param {number} [timeoutMs] @param {WaitQuit} [quit]
+         * @param {number} seen @param {number} [timeoutMs]
+         * @param {import('./bell.js').WaitQuit} [quit]  named so where the doorbell's type is
+         *     written into another module's
          * @returns {Promise<WaitEnd>}
          */
         waitAsync: (seen, timeoutMs, quit)=>waitForAsync(words, at, seen, sleeps,
@@ -845,7 +847,7 @@ export function openDoorbell(memory){
          * this returns it reads and writes nothing of the doorbell's memory again - its
          * owner may give that memory back. The wait answers `closed`.
          *
-         * @param {WaitQuit} quit
+         * @param {import('./bell.js').WaitQuit} quit
          */
         quit: quit=>{
             if (quit.asleep && !quit.ended)
