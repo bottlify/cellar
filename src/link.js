@@ -185,6 +185,10 @@ class Unread {
         this.error = error;
     }
 }
+/** What `idleAsync` answers where it made no wait. */
+const HANDLED = Promise.resolve(/** @type {'handled'} */ ('handled'));
+/** What `idleAsync` answers on a side closed. */
+const ENDED_CLOSED = Promise.resolve(/** @type {WaitEnd} */ ('closed'));
 /** A lend handed a handler: held while it runs, or kept by it (`keep`) until it gives it back. */
 const READ = 0;
 const KEPT = 1;
@@ -2462,9 +2466,55 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
+    /**
+     * `idle`'s look before its wait: the bell's count taken before the pump and
+     * `ready`, so what comes after either rings past it; -1 where the pump handled
+     * something or `ready` holds, and no wait is to be made.
+     *
+     * @param {(() => boolean) | undefined} ready
+     */
+    const idleSeen = ready=>{
+        const seen = bell.seen();
+        return pump() > 0 || ready?.() === true ? -1 : seen;
+    };
     const self = {
         bell,
         pump,
+
+        /**
+         * Pumps what is there and, where nothing was handled and `ready` (asked after
+         * the pump) does not hold, waits on this side's bell until something comes or
+         * `timeoutMs` passes: from the count taken before the pump, so nothing sent
+         * after it is missed. `'handled'` where it made no wait, else how the wait
+         * ended; a side closed or let go of waits for nothing (`'closed'`). Where the
+         * thread may block, serving meanwhile.
+         *
+         * @param {number} [timeoutMs] @param {() => boolean} [ready]
+         * @returns {'handled' | WaitEnd}
+         */
+        idle(timeoutMs = Infinity, ready = undefined){
+            const seen = idleSeen(ready);
+            return seen < 0 ? 'handled' : closed() || state.let ? 'closed'
+                : bell.wait(seen, timeoutMs, look());
+        },
+
+        /**
+         * `idle` on the event loop: its wait the bell's `waitAsync`.
+         *
+         * @param {number} [timeoutMs] @param {() => boolean} [ready]
+         * @returns {Promise<'handled' | WaitEnd>}
+         */
+        idleAsync(timeoutMs = Infinity, ready = undefined){
+            try
+            {
+                const seen = idleSeen(ready);
+                return seen < 0 ? HANDLED : closed() || state.let ? ENDED_CLOSED
+                    : bell.waitAsync(seen, timeoutMs);
+            }
+            catch (e){
+                return Promise.reject(e);
+            }
+        },
 
         /**
          * Calls the other side and hands back a promise of its answer, which
