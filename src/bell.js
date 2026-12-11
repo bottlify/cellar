@@ -179,11 +179,22 @@ export const whole = (owner, what, value, least = 0, most = Number.MAX_SAFE_INTE
     if (!(Number.isInteger(value) && /** @type {number} */ (value) >= least
         && /** @type {number} */ (value) <= most))
     {
-        throw new RangeError(`${owner}: ${what} ${String(value)}, not an integer from ${least}`
-            + ` to ${most}`);
+        notWhole(owner, what, value, least, most);
     }
     return /** @type {number} */ (value);
 };
+/**
+ * `whole`'s refusal, apart: the message made only when it throws keeps
+ * `whole` small enough for the engine to inline into a hot call beside the
+ * others it makes (a ring's write measured 3.5% slower with it inline).
+ *
+ * @param {string} owner @param {string} what @param {unknown} value
+ * @param {number} least @param {number} most @returns {never}
+ */
+function notWhole(owner, what, value, least, most){
+    throw new RangeError(`${owner}: ${what} ${String(value)}, not an integer from ${least}`
+        + ` to ${most}`);
+}
 
 /**
  * Calls `fire` on the event loop once `deadline` passes, a finite one: a

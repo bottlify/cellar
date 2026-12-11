@@ -96,6 +96,8 @@ const MORE = 0x80000000;
 const GOES_ON = 0x40000000;
 const TOTAL = 0x20000000;
 const LENGTH_BITS = 0x1fffffff;
+/** Every flag of a length word: none set, a record that went whole (WRAP has them all). */
+const PART_FLAGS = MORE | GOES_ON | TOTAL;
 /** A record begun in parts that the reader is reading: whole (`drain`, `peek`), or by parts. */
 const READ_WHOLE = 1;
 const READ_PARTS = 2;
@@ -383,6 +385,7 @@ export function openRing(memory){
      */
     const align = control[LAYOUT] === RING_LAYOUT_8 ? 8 : 4;
     /** @param {number} n */
+    /** @param {number} n */
     const aligned = n=>alignUp(n, align);
     /** The longest record: one that fits however the ring is positioned. */
     const maxRecord = capacity / 2 - align;
@@ -506,11 +509,12 @@ export function openRing(memory){
         partsIn = partEnd === 'part' ? partWay : 0;
     };
     /**
-     * The next whole record, held as `peek` holds it: its offset (in `bytes`,
-     * or in `gathered` where it came in parts) and its length in `nextLength`,
-     * or -1 where there is none yet.
+     * `next` past a record that went whole: a record in parts, gathered or
+     * being gathered, a cut, a wrap. Apart from `next`, so the path of a
+     * record that went whole stays small enough to be inlined where it is
+     * read.
      */
-    const next = ()=>{
+    const nextInParts = ()=>{
         if (fromGathered)
         {
             peeked = true;
@@ -564,6 +568,36 @@ export function openRing(memory){
                 return 0;
             }
         }
+    };
+    /**
+     * The next whole record, held as `peek` holds it: its offset (in `bytes`,
+     * or in `gathered` where it came in parts) and its length in `nextLength`,
+     * or -1 where there is none yet.
+     */
+    const next = ()=>{
+        // A record that went whole, read with no record in parts begun: the
+        // path of every record of a ring that never spills, which pays
+        // nothing of parts but one test of the flags.
+        if (partsIn === 0 && !fromGathered)
+        {
+            const read = load(READ);
+            if (read === load(WRITTEN))
+            {
+                peeked = false;
+                return -1;
+            }
+            const at = read & mask;
+            const head = words.getUint32(at, true);
+            if ((head & PART_FLAGS) === 0)
+            {
+                partRead = read;
+                partStep = align + aligned(head);
+                peeked = true;
+                nextLength = head;
+                return at + align;
+            }
+        }
+        return nextInParts();
     };
     /** The reader is inside `drain`'s `take`. */
     let draining = false;
@@ -1269,7 +1303,9 @@ export function openRing(memory){
                 gatheredLength = 0;
                 return;
             }
-            tookPart();
+            // A record handed whole from the ring is read with no record in
+            // parts begun: nothing to mark, only its room to give back.
+            freed(partRead + partStep);
         },
 
         /**
