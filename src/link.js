@@ -874,7 +874,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     throw NOT_SENT;
                 }
-                bell.wait(seen, Math.min(ROOM_LOOK_MS, left), look());
+                sleep(seen, Math.min(ROOM_LOOK_MS, left), look());
                 continue;
             }
             entry.pending = null;
@@ -1911,6 +1911,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             finally
             {
+                for (const quit of sleepers)
+                {
+                    bell.quit(quit);
+                }
                 guard.release();
                 released.settle();
             }
@@ -1918,8 +1922,70 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** What `whenReleased` answers until the side lets go: made at the first asking. */
     const released = { promise: /** @type {Promise<void> | null} */ (null), settle: ()=>{} };
-    /** Pumps on this thread's stack now: a close made inside one is finished as it leaves. */
-    let pumping = 0;
+    /**
+     * This side's calls on this thread's stack that read or write its range - a pump, a
+     * send, a blocking wait on its bell - inside its end (`openEnd`) where they touch its
+     * rings and slots. A close made inside one (a handler it runs, a hook of the thread's
+     * that serves while it sleeps) only marks the side closed: the outermost finishes the
+     * close as it leaves, after its own last access.
+     */
+    let inside = 0;
+    const enterSide = ()=>{
+        guard.enter();
+        inside++;
+    };
+    /** Out of a call inside the side: a close made inside, finished as the last act. */
+    const leaveInside = ()=>{
+        if (--inside === 0 && state.closeLater)
+        {
+            finishClose();
+        }
+    };
+    const leaveSide = ()=>{
+        guard.leave();
+        leaveInside();
+    };
+    /**
+     * A blocking wait on the side's bell, inside the side as a pump is.
+     *
+     * @param {number} seen @param {number} timeoutMs @param {number} [spin]
+     */
+    const sleep = (seen, timeoutMs, spin)=>{
+        inside++;
+        try
+        {
+            return bell.wait(seen, timeoutMs, spin);
+        }
+        finally
+        {
+            leaveInside();
+        }
+    };
+    /**
+     * The side's waits on its bell on the event loop - a serve's, each `idleAsync`'s -
+     * by what a close ends each at once (`Doorbell.quit`): the side lets go of its range
+     * only once none of them can touch it.
+     *
+     * @type {Set<WaitQuit>}
+     */
+    const sleepers = new Set();
+    /**
+     * A wait on the side's bell on the event loop, which a close ends at once: `closed`.
+     *
+     * @param {number} seen @param {number} [timeoutMs]
+     */
+    const sleepAsync = async(seen, timeoutMs)=>{
+        const quit = { asleep: false, ended: false };
+        sleepers.add(quit);
+        try
+        {
+            return await bell.waitAsync(seen, timeoutMs, quit);
+        }
+        finally
+        {
+            sleepers.delete(quit);
+        }
+    };
     /**
      * A close's work past `stop`: the side ended, or where a serve runs, its wait
      * ended and the other side's last word read here, then the memory let go of.
@@ -1932,7 +1998,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         else if (!state.let)
         {
-            bell.quit(serveWait);
             try
             {
                 lastRead();
@@ -1964,42 +2029,51 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     where a failure says it (`saidOf`)
      */
     const waitFor = (id, until, what, timeoutMs, n = 0, beforeSend = false, method = undefined)=>{
-        for (;;)
+        // Inside the side for all of it: a close made meanwhile is finished as it leaves.
+        inside++;
+        try
         {
-            const seen = bell.seen();
-            pump();
-            if (id === 0 ? callIn(n) : !waiting.has(id))
+            for (;;)
             {
-                return;
+                const seen = bell.seen();
+                pump();
+                if (id === 0 ? callIn(n) : !waiting.has(id))
+                {
+                    return;
+                }
+                // Closed while it waited, by a call it answered meanwhile, or by
+                // the other side, which will answer nothing now.
+                if (closed())
+                {
+                    throw new LinkClosed(saidOf(what, method));
+                }
+                // The other side is in this thread, which this wait holds: it
+                // answers here, or never.
+                const served = servedHere(end.out.control);
+                if (served > 0)
+                {
+                    continue;
+                }
+                if (served === 0)
+                {
+                    throw new Error(`link: ${saidOf(what, method)}: the other side is in this`
+                        + ' thread and answered nothing in place');
+                }
+                const left = until - performance.now();
+                if (left <= 0)
+                {
+                    throw beforeSend ? notSent(saidOf(what, method), timeoutMs)
+                        : new LinkNotAnswered(saidOf(what, method), timeoutMs);
+                }
+                if (bell.wait(seen, left, look()) === 'woke')
+                {
+                    counts.slept++;
+                }
             }
-            // Closed while it waited, by a call it answered meanwhile, or by
-            // the other side, which will answer nothing now.
-            if (closed())
-            {
-                throw new LinkClosed(saidOf(what, method));
-            }
-            // The other side is in this thread, which this wait holds: it
-            // answers here, or never.
-            const served = servedHere(end.out.control);
-            if (served > 0)
-            {
-                continue;
-            }
-            if (served === 0)
-            {
-                throw new Error(`link: ${saidOf(what, method)}: the other side is in this thread`
-                    + ' and answered nothing in place');
-            }
-            const left = until - performance.now();
-            if (left <= 0)
-            {
-                throw beforeSend ? notSent(saidOf(what, method), timeoutMs)
-                    : new LinkNotAnswered(saidOf(what, method), timeoutMs);
-            }
-            if (bell.wait(seen, left, look()) === 'woke')
-            {
-                counts.slept++;
-            }
+        }
+        finally
+        {
+            leaveInside();
         }
     };
 
@@ -2316,7 +2390,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             // A side that asked one thing asks the next straight after;
             // the page's own thread does not look for it.
-            if (handled > 0 && mayBlock() && bell.wait(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
+            if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
             {
                 continue;
             }
@@ -2331,9 +2405,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // One wait on one word: what the other side sends, room it frees
             // for records still to send, and a record a call left unsent here
             // all ring this side's bell, so no wait is left behind for another.
-            // A close ends it at once (`quit`).
-            serveWait.ended = false;
-            await bell.waitAsync(seen, undefined, serveWait);
+            // A close ends it at once.
+            await sleepAsync(seen);
         }
         // Closed here: the close read the last word and let go of the memory.
         if (!state.let)
@@ -2341,8 +2414,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             lastRead();
         }
     };
-    /** The serve's wait on its bell, which a close ends at once (`Doorbell.quit`). */
-    const serveWait = { asleep: false, ended: false };
     /**
      * What the other side wrote before it was closed is still its word - for an
      * opening that may still read it: a thread that closed its side and then parted,
@@ -2368,14 +2439,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     // before its first store, and a takeover waits for a call under way.
     /** @param {boolean} block */
     const flush = block=>{
-        guard.enter();
+        enterSide();
         try
         {
             flushIn(block);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /**
@@ -2384,37 +2455,37 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {((error?: unknown) => void) | null} [settle]
      */
     const sendRecord = (kind, first, second, value, until, expire, settle)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return sendRecordIn(kind, first, second, value, until, expire, settle);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /** @param {unknown} [failure] @param {number} [length] */
     const answerWords = (failure, length)=>{
-        guard.enter();
+        enterSide();
         try
         {
             answerWordsIn(failure, length);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     const takeWords = ()=>{
-        guard.enter();
+        enterSide();
         try
         {
             return takeWordsIn();
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     const pump = ()=>{
@@ -2423,33 +2494,26 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return 0;
         }
-        guard.enter();
-        pumping++;
+        enterSide();
         try
         {
             return pumpIn();
         }
         finally
         {
-            pumping--;
-            guard.leave();
-            // A close made inside it, finished as its last act.
-            if (pumping === 0 && state.closeLater)
-            {
-                finishClose();
-            }
+            leaveSide();
         }
     };
     /** @param {number} slot @param {number} length @param {number} owner */
     const sendInPlace = (slot, length, owner)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return sendInPlaceIn(slot, length, owner);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
     /**
@@ -2457,14 +2521,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} [until] @param {number} [timeoutMs]
      */
     const writeRequest = (request, what, until, timeoutMs)=>{
-        guard.enter();
+        enterSide();
         try
         {
             return writeRequestIn(request, what, until, timeoutMs);
         }
         finally
         {
-            guard.leave();
+            leaveSide();
         }
     };
 
@@ -2495,9 +2559,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {'handled' | WaitEnd}
          */
         idle(timeoutMs = Infinity, ready = undefined){
+            if (state.let)
+            {
+                return 'closed';
+            }
             const seen = idleSeen(ready);
-            return seen < 0 ? 'handled' : closed() || state.let ? 'closed'
-                : bell.wait(seen, timeoutMs, look());
+            if (seen < 0 || closed())
+            {
+                return seen < 0 ? 'handled' : 'closed';
+            }
+            const how = sleep(seen, timeoutMs, look());
+            return state.closed ? 'closed' : how;
         },
 
         /**
@@ -2509,9 +2581,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         idleAsync(timeoutMs = Infinity, ready = undefined){
             try
             {
+                if (state.let)
+                {
+                    return ENDED_CLOSED;
+                }
                 const seen = idleSeen(ready);
-                return seen < 0 ? HANDLED : closed() || state.let ? ENDED_CLOSED
-                    : bell.waitAsync(seen, timeoutMs);
+                return seen < 0 ? HANDLED : closed() ? ENDED_CLOSED : sleepAsync(seen, timeoutMs);
             }
             catch (e){
                 return Promise.reject(e);
@@ -2744,7 +2819,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 // What may refuse the send - the fence (a read run while the slot was
                 // waited for may have said this thread gone), the slot not its own -
                 // refuses before the call holds anything on the slot.
-                guard.enter();
+                enterSide();
                 try
                 {
                     ownSlot(slot);
@@ -2770,7 +2845,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 }
                 finally
                 {
-                    guard.leave();
+                    leaveSide();
                 }
             }
             catch (e){
@@ -2797,7 +2872,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error('link: a word call while another is out');
             }
-            guard.enter();
+            enterSide();
             sendingWords.set(requestWords);
             wordsSending = true;
             try
@@ -2810,7 +2885,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             finally
             {
                 wordsSending = false;
-                guard.leave();
+                leaveSide();
             }
         },
 
@@ -2953,7 +3028,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // handler that closes its own link), only marked: the pump finishes it as
             // it leaves, the one access after this returns.
             stop();
-            if (pumping > 0)
+            if (inside > 0)
             {
                 state.closeLater = true;
                 return;
@@ -2997,3 +3072,4 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 
 /** @typedef {ReturnType<typeof openLink>} Link */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */
+/** @typedef {import('./bell.js').WaitQuit} WaitQuit */
