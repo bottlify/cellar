@@ -21,6 +21,7 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 | [Journal](docs/journal.md) | One writer or many, many readers; older records are overwritten, a writer never waits for readers, and a reader is told what it lost. |
 | [Table](docs/table.md) | Named integer counters and rows one thread stores and any thread reads, with no request to the writer; or slots any thread claims and releases, named by handles a reuse makes stale. |
 | [Identity](docs/lifecycle.md#one-identity-a-thread-and-its-fence) | One identity a thread, every primitive opened with it; a thread said gone is fenced from shared memory and what it held is repaired, even where the browser gives no end to wait for. |
+| [Seqlock](docs/seqlock.md) | A block of words one thread writes and any thread copies whole with no lock; a reader that may not block (an AudioWorklet) never waits. |
 | [Bell](docs/bell.md) | Wait on a shared word; notify only when a wait is registered; a thread can serve others while it waits (`whileWaiting`). |
 | [Doorbell](docs/bell.md#doorbell) | One wait for several sources of work. |
 
@@ -123,7 +124,7 @@ For browser isolation, a common starting configuration is `Cross-Origin-Opener-P
 
 ## Documentation and examples
 
-[API](docs/api.md) · [Memory](docs/memory.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Memory](docs/memory.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Seqlock](docs/seqlock.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 

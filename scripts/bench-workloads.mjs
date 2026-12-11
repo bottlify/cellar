@@ -515,6 +515,36 @@ const workloads = {
         await Promise.resolve();
         return sum < 0 ? NaN : ns;
     },
+    // A copy of a 16-word block one thread writes, no write under way: a seqlock's read
+    // where the tree has one; where it has not (the reference), what a host did instead -
+    // a lock taken and given around the same atomic loads.
+    'seqlock read 16 words': ()=>{
+        const into = new Int32Array(16);
+        let sum = 0;
+        if (typeof lib.openSeqlock === 'function')
+        {
+            const lock = lib.openSeqlock(lib.createSeqlockMemory({ words: 16 }));
+            lock.write(Array.from({ length: 16 }, (_, i)=>i));
+            const ns = timed(1_000_000, ()=>{
+                sum += lock.tryRead(into);
+            });
+            return sum < 0 ? NaN : ns;
+        }
+        const words = new Int32Array(new SharedArrayBuffer(68));
+        const ns = timed(1_000_000, ()=>{
+            while (Atomics.compareExchange(words, 0, 0, 1) !== 0)
+            {
+                // Taken by nobody else here: a lock's free path.
+            }
+            for (let i = 0; i < 16; i++)
+            {
+                into[i] = Atomics.load(words, 1 + i);
+            }
+            Atomics.store(words, 0, 0);
+            sum += into[0];
+        });
+        return sum < 0 ? NaN : ns;
+    },
     // A blocking ask of a link whose other side answers in its worker.
     'link ask round trip': async()=>{
         const { a, b } = lib.createLinkMemory({ capacity: 1 << 16 });
