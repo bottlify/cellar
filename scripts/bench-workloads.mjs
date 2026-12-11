@@ -290,6 +290,53 @@ const workloads = {
             }
         });
     },
+    // An event sent one way and handled, both sides in this thread: a call told where the
+    // tree has one; where it has not (the reference), what a host did instead - a call
+    // whose answer nobody needs, settled and dropped.
+    'link tell 64 B': ()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 16 });
+        let sum = 0;
+        const other = lib.openLink(b, { t: { note: (/** @type {string} */ text)=>{
+            sum += text.length;
+        } } });
+        const side = lib.openLink(a, {});
+        const text = 'x'.repeat(64);
+        const drop = ()=>{};
+        const told = typeof side.tell === 'function';
+        const ns = timed(200_000, ()=>{
+            if (told)
+            {
+                side.tell('t', 'note', [text]);
+                other.pump();
+                return;
+            }
+            side.call('t', 'note', [text]).catch(drop);
+            other.pump();
+            side.pump();
+        });
+        return sum < 0 ? NaN : ns;
+    },
+    // 64 KiB of a thread's own bytes in a call and the handler's answer of their first
+    // byte, both sides in this thread: lent once through the stash where the tree lends
+    // them, copied into the ring and out again where it does not (the reference).
+    'link bytes 64 KiB': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 20 });
+        const other = lib.openLink(b, { t: { first: (/** @type {Uint8Array} */ bytes)=>bytes[0] } });
+        const side = lib.openLink(a, {});
+        const bytes = new Uint8Array(65536);
+        let sum = 0;
+        const add = (/** @type {number} */ first)=>{
+            sum += first;
+        };
+        const ns = timed(20_000, i=>{
+            bytes[0] = i;
+            side.call('t', 'first', [bytes]).then(add);
+            other.pump();
+            side.pump();
+        });
+        await Promise.resolve();
+        return sum < 0 ? NaN : ns;
+    },
     // A blocking ask of a link whose other side answers in its worker.
     'link ask round trip': async()=>{
         const { a, b } = lib.createLinkMemory({ capacity: 1 << 16 });
