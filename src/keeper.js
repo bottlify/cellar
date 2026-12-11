@@ -2044,6 +2044,8 @@ async function keeperOf(options, taking){
     let busy = false;
     /** The tick a reserve last met no pack open (`REFUSED_NOT_READY`). */
     let notReadyTick = -1;
+    /** The pack bodies went to then. */
+    let notReadyPack = -1;
     /**
      * Why a reserve found no room (`REFUSED_*`): the disk refused a write in
      * it (`diskWas` the disk's refusals counted before), no pack was open for
@@ -2064,12 +2066,14 @@ async function keeperOf(options, taking){
         }
         const at = tick();
         // A request the tick's remembered walk refused without a look wrote
-        // nothing: no pack open yet, it is the refusal of that tick's look.
+        // nothing: while no pack has opened since, it is the refusal of that
+        // tick's look; once one has, that look says nothing of now.
         if (counts.packNotOpen !== notOpenWas)
         {
             notReadyTick = at;
+            notReadyPack = pack;
         }
-        if (notReadyTick === at)
+        if (notReadyTick === at && readyPack === null && pack === notReadyPack)
         {
             return REFUSED_NOT_READY;
         }
@@ -3706,15 +3710,36 @@ async function keeperOf(options, taking){
         throw e;
     }
 
+    /**
+     * What a reader on the keeper's own thread calls it by
+     * (`createReader({ shared: keeper.shared, keeper: keeper.calls })`), as a
+     * remote client's `keeper` is on another: made once. A raise not waited
+     * on is made at once, as nothing else on this thread would make it; its
+     * packs open on a turn of this thread's loop (`ownThread`).
+     *
+     * @type {import('./reader.js').KeeperCalls}
+     */
+    const calls = {
+        ownThread: true,
+        reserve: (name, length, flags, place)=>keeper.reserve(name, length, flags, place),
+        raise: name=>keeper.raise(name),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        raiseAsync: async name=>keeper.raise(name),
+        drop: name=>{
+            keeper.drop(name);
+        },
+        coolNow: name=>keeper.coolNow(name),
+        release: prefix=>keeper.release(prefix),
+    };
     const keeper = {
         shared,
 
         /**
-         * The keeper is on the thread that calls it: its packs open on a turn
-         * of this thread's loop (`KeeperCalls.ownThread`), which a remote
-         * client's calls answer false.
+         * What a reader on the keeper's own thread calls it by (`calls` above).
          */
-        ownThread: true,
+        calls,
 
         /**
          * Room for `bytes` more in the account, beside the segments: what a

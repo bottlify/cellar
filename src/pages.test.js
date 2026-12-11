@@ -532,7 +532,7 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
     const keeper = await openKeeper({ budget: 4 << 20, segmentBytes: 1 << 20, disk: null,
         memory: pageArena(memory, pages) });
     assert.equal(keeper.shared.memory, memory, 'one memory, no buffer of the keeper\'s own');
-    const reader = createReader({ shared: keeper.shared, keeper: {
+    const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);
@@ -559,7 +559,7 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
  *
  * @param {import('./keeper.js').Keeper} keeper
  */
-const readerOf = keeper=>createReader({ shared: keeper.shared, keeper: {
+const readerOf = keeper=>createReader({ shared: keeper.shared, keeper: { ownThread: true,
     reserve: keeper.reserve, raise: name=>keeper.raise(name),
     raiseLater: name=>{
         keeper.raise(name);

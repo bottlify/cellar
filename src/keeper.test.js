@@ -2668,7 +2668,8 @@ async()=>{
 test('records and their let-go bits are taken a chunk at a time, never the most from the start',
     async()=>{
         const keeper = await openTestKeeper({ budget: 16 << 20, segmentBytes: 1 << 20 });
-        const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        const reader = createReader({ shared: keeper.shared, keeper: {
+            ownThread: true, reserve: keeper.reserve,
             raise: name=>keeper.raise(name),
             raiseLater: ()=>{}, drop: ()=>{} } });
         try

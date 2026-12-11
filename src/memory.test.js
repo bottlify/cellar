@@ -393,7 +393,7 @@ test('a keeper whose root lies past 2 GiB: its readers open, its close ends it, 
     {
         const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
         assert.ok(keeper.shared.root >= 2 * GIB, `round ${round}: a root past 2 GiB`);
-        const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper
+        const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper
             .raise(name), raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
             keeper.drop(name);
         } };
@@ -413,7 +413,7 @@ test('a keeper whose root lies past 2 GiB: its readers open, its close ends it, 
 test('the keeper and its readers through the object; one report adds up the pages', async()=>{
     const run = await createMemory({ memory: { hot: 16 * MIB, limit: 32 * MIB }, threads: 4 });
     const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
-    const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
+    const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
             keeper.drop(name);
         } };
@@ -855,7 +855,7 @@ test('a keeper opened through the object gives back every page it held at its cl
     for (let round = 0; round < 2; round++)
     {
         const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024 });
-        const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper
+        const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper
             .raise(name), raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
             keeper.drop(name);
         } };
@@ -872,7 +872,7 @@ test('a keeper opened through the object gives back every page it held at its cl
 });
 
 /** A keeper's calls for a reader of it. @param {any} keeper */
-const callsOf = keeper=>({ reserve: keeper.reserve,
+const callsOf = keeper=>({ ownThread: true, reserve: keeper.reserve,
     raise: (/** @type {string} */ name)=>keeper.raise(name), raiseLater: ()=>{},
     drop: (/** @type {string} */ name)=>{
         keeper.drop(name);

@@ -148,7 +148,7 @@ test('a keeper whose segments lie past 4 GiB of a memory64 keeps each body where
     const pages = openPages({ memory, at: 0, first: G4 / F + 2, count: 64, identity });
     const keeper = await openKeeper({ budget: 2 << 20, segmentBytes: 1 << 16, disk: null,
         memory: pageArena(memory, pages) });
-    const reader = createReader({ shared: keeper.shared, keeper: {
+    const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);

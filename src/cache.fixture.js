@@ -67,18 +67,7 @@ export async function cacheOf(options = {}){
     });
     const reader = createReader({
         shared: keeper.shared,
-        keeper: {
-            reserve: keeper.reserve,
-            raise: name=>keeper.raise(name),
-            raiseLater: name=>{
-                keeper.raise(name);
-            },
-            drop: name=>{
-                keeper.drop(name);
-            },
-            release: prefix=>keeper.release(prefix),
-            ownThread: keeper.ownThread,
-        },
+        keeper: keeper.calls,
     });
     // The first pack opens behind a promise, as on OPFS.
     await new Promise(resolve=>setTimeout(resolve, 0));

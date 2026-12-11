@@ -21,7 +21,7 @@ const keeper = openKeeperClient(openClient(channel)).keeper;
 let asked = false;
 const reader = createReader({
     shared,
-    keeper: {
+    keeper: { ownThread: false,
         reserve: ()=>false,
         raise: name=>{
             asked = Atomics.load(phase, 0) === 1;

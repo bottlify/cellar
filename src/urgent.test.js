@@ -42,7 +42,9 @@ const refusedFor = (work, reason)=>{
 };
 
 test('a full cache: an urgent reserve evicts the oldest idle bodies and is granted', async()=>{
-    const { reader, step } = await cacheOf(realClock);
+    // The keeper's clock the test's: which body was read least recently is set by
+    // its steps, and no idle rule of the real clock takes a body meanwhile.
+    const { reader, step } = await cacheOf();
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, name.charCodeAt(0))), true);
@@ -155,9 +157,7 @@ test('a keeper on this thread whose first pack has not opened: an only copy that
     + ' loop, which a wait never gives - and granted once the pack is open', async()=>{
     const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
         disk: crashDisk(), ...realClock });
-    const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
-        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name),
-        ownThread: keeper.ownThread } });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
@@ -189,9 +189,7 @@ test('no pack open yet is said for every refusal of the tick, the ones its remem
     + ' answers without a look included', async()=>{
     const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
         disk: crashDisk(), now: ()=>0 });
-    const reader = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
-        raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: name=>keeper.drop(name),
-        ownThread: keeper.ownThread } });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
@@ -206,4 +204,21 @@ test('no pack open yet is said for every refusal of the tick, the ones its remem
         assert.equal(place[P_ID], -REFUSED_NOT_READY, `remembered refusal ${n}`);
     }
     assert.equal(keeper.figures().packNotOpen, notOpen, 'no write tried again in the tick');
+});
+
+test('once the pack is open, a refusal in the same tick is not said not ready: the walk it'
+    + ' remembers is of before the open', async()=>{
+    const keeper = await openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB,
+        disk: crashDisk(), now: ()=>0 });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+    for (const name of ['a', 'b', 'c', 'd'])
+    {
+        assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY), true);
+    }
+    const place = new Int32Array(PLACE_WORDS);
+    assert.equal(keeper.reserve('e', LARGE, 0, place), false);
+    assert.equal(place[P_ID], -REFUSED_NOT_READY);
+    await keeper.ready();
+    const granted = keeper.reserve('e', LARGE, 0, place);
+    assert.ok(granted || place[P_ID] !== -REFUSED_NOT_READY, 'a pack open: not ready no more');
 });

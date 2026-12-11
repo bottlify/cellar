@@ -22,7 +22,7 @@ const WALKS = 1;
 const refuse = ()=>{
     throw new Error('names race: the walk asks the keeper nothing');
 };
-const reader = createReader({ shared, keeper: { reserve: refuse, raise: refuse,
+const reader = createReader({ shared, keeper: { ownThread: false, reserve: refuse, raise: refuse,
     raiseLater: refuse, drop: refuse } });
 if (once)
 {

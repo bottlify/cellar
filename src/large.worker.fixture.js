@@ -20,7 +20,8 @@ const { channel, shared } = workerData;
 // A reader that asks the keeper only what it waits for: a read that misses
 // raises nothing behind it, so each raise the tests count is one they asked.
 const { reserve, raise } = openKeeperClient(openClient(channel)).keeper;
-const reader = createReader({ shared, keeper: { reserve, raise, raiseLater: ()=>{},
+const reader = createReader({ shared, keeper: {
+    ownThread: false, reserve, raise, raiseLater: ()=>{},
     drop: ()=>{} } });
 
 parentPort?.on('message', message=>{

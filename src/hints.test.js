@@ -26,7 +26,7 @@ import { reserveFlags } from './shared.js';
 const cacheWithDisk = async(disk = memoryDisk())=>{
     const cache = await cacheOf({ disk, coldAfterMs: 100 });
     const { keeper } = cache;
-    const reader = createReader({ shared: keeper.shared, keeper: {
+    const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);

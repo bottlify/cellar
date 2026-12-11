@@ -108,7 +108,7 @@ test(
         const asked = [];
         // A reader in another thread: what it asks of the keeper is answered
         // once the keeper is done with the move it is in.
-        const other = createReader({ shared: keeper.shared, keeper: {
+        const other = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: keeper.reserve,
             raise: name=>{
                 asked.push(`raise ${name}`);
@@ -133,7 +133,7 @@ test(
         // A reader that never found it before reads it the same.
         Atomics.store(words, at, stateWord(MOVING));
         asked.length = 0;
-        const fresh = createReader({ shared: keeper.shared, keeper: {
+        const fresh = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: ()=>false,
             raise: name=>{
                 asked.push(`raise ${name}`);
@@ -210,7 +210,8 @@ test('a reader that remembers a record given since to another name reads its nam
     reader.put('x', bodyOf(100, 1));
     // Readers of other threads, which found x before.
     const others = Array.from({ length: 4 }, ()=>createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } }));
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } }));
     for (const other of others)
     {
         assert.equal(other.with('x', body=>body[1]), (31 + 1) & 255);
@@ -248,7 +249,8 @@ test('a record given to another name between a reader\'s lookup and its entering
     reader.put('x', bodyOf(100, 1));
     const first = recordOf(keeper, 'x');
     const fresh = createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } });
     const { at } = stateIndex(keeper, first);
     const compareExchange = Atomics.compareExchange;
     let armed = true;
@@ -318,7 +320,8 @@ test('a reader that remembers a name gone, its record and the place of its name 
     + ' another name of its length, misses: it never reads the other name\'s body', async()=>{
     const { keeper, reader, step } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
     const other = createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } });
     /** Names put and dropped, as many as make the names worth packing. @param {string} wave */
     const junk = wave=>{
         for (let i = 0; i < 4000; i++)
@@ -553,7 +556,7 @@ test('a place granted ahead and handed to the writer after it was taken back is'
     assert.equal(keeper.figures().takenBack, 1);
     // The room goes to another body meanwhile.
     assert.equal(reader.put('other', bodyOf(9000, 5)), true);
-    const late = createReader({ shared: keeper.shared, keeper: {
+    const late = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: (name, length, flags, place)=>{
             place.set([granted?.id ?? 0, granted?.segment ?? 0, granted?.offset ?? 0,
                 granted?.mark ?? 0]);
@@ -597,7 +600,8 @@ test('a drop that reaches a name being written takes the body written, once comm
     // The write the drop reached, then a newer one of the name: the newer stays.
     assert.ok(reader.reserve('v', 100));
     assert.equal(keeper.drop('v'), false);
-    const later = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const later = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     assert.equal(later.put('v', bodyOf(300, 3)), true);
     assert.equal(reader.commit('v'), true, 'written, and written anew since');
@@ -751,7 +755,8 @@ test('a commit\'s stamp lands on its own body, not on the reservation its record
             const { keeper, reader, step, wait } = await cacheOf({ abandonAfterMs: 10,
                 coldAfterMs: 1e6 });
             // Another thread's reader of the same cache: the other writer.
-            const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+            const other = createReader({ shared: keeper.shared, keeper: {
+                ownThread: true, reserve: keeper.reserve,
                 raise: name=>keeper.raise(name), raiseLater(){}, drop(){} } });
             const into = reader.reserve('a', 16);
             assert.ok(into, label);
@@ -1018,7 +1023,7 @@ test('a reader made before the index grew finds, reads and writes names past its
     async()=>{
         const { keeper, reader } = await cacheOf({ budget: 16 * 1024 * KIB,
             segmentBytes: 1024 * KIB });
-        const early = createReader({ shared: keeper.shared, keeper: {
+        const early = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: keeper.reserve,
             raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{},
         } });
@@ -1044,7 +1049,8 @@ test('a reader made before the index grew finds, reads and writes names past its
 
 test('a reader is refused over memory that is not a cache of this layout', async()=>{
     const { keeper } = await cacheOf();
-    const keeperCalls = { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} };
+    const keeperCalls = {
+        ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} };
     // Zeroed words would read as an empty cache whose every lookup misses.
     const zeroed = /** @type {any} */ ({ memory: new WebAssembly.Memory({ initial: 1, maximum: 1,
         shared: true }), root: 0 });
@@ -1130,7 +1136,7 @@ test('a reserve made while another waits for the keeper, growing the places held
     const { keeper } = await cacheOf();
     let nested = /** @type {(() => void) | null} */ (null);
     const reader = createReader({
-        shared: keeper.shared, keeper: {
+        shared: keeper.shared, keeper: { ownThread: true,
             reserve: (name, length, flags, place)=>{
                 const inner = nested;
                 nested = null;
@@ -1176,7 +1182,7 @@ async()=>{
     // next body's room; only the writer's end says it stopped.
     const { keeper, step } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writerOf = (/** @type {number} */ writer)=>createReader({
-        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
+        shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
             keeper.reserve(name, length, flags, place, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     const first = keeper.newWriter();
@@ -1206,7 +1212,7 @@ test('a numbered writer\'s reservation is tracked while it is written, and not p
         coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writer = keeper.newWriter();
     const remote = createReader({
-        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
+        shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
             keeper.reserve(name, length, flags, place, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     for (let i = 0; i < 2000; i++)
@@ -1228,7 +1234,8 @@ test('a commit a newer write of its name overtook is in time and counted superse
     + ' name is the newer one\'s',
 async()=>{
     const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
-    const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const other = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: name=>keeper.raise(name), raiseLater: ()=>{},
         drop: ()=>{} } });
     reader.reserve('x', 4)?.set([1, 1, 1, 1]);
@@ -1345,7 +1352,8 @@ test('a record a reserve retires that no one is in by then, its reader gone or i
     for (const meanwhile of ['its reader leaves', 'its writer commits', 'its writer abandons'])
     {
         const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
-        const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        const other = createReader({ shared: keeper.shared, keeper: {
+            ownThread: true, reserve: keeper.reserve,
             raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
         const index = viewIndex(keeper.shared);
         let old = -1;
@@ -1419,6 +1427,7 @@ async function reservedPastStale(size){
         return typeof value === 'function' ? value.bind(target) : value;
     } });
     const reader = createReader({ shared: { ...keeper.shared, memory: stale }, keeper: {
+        ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);

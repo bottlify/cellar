@@ -56,9 +56,10 @@ import { isShared } from './memory64.js';
  * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
  * @property {(prefix: string) => { bodies: number, bytes: number, waiting: number }} [release]
  *     `Keeper.release`, for `dropPrefix`
- * @property {boolean} [ownThread]  `Keeper.ownThread`: true where the keeper is this thread's,
- *     its packs opening on a turn of this thread's loop, which a blocking wait never gives
- *     (an urgent reserve's `'not-ready'` refused at once); false or none, another thread's
+ * @property {boolean} ownThread  true where the keeper is this thread's (`Keeper.calls`), its
+ *     packs opening on a turn of this thread's loop, which a blocking wait never gives (an
+ *     urgent reserve's `'not-ready'` refused at once); false for another thread's (a remote
+ *     client's `keeper`)
  */
 
 /**
@@ -595,7 +596,7 @@ export function createReader({ shared, keeper, identity }){
             // Not ready waits as busy does, but on the keeper's own thread: the
             // pack opens on a turn of its loop, which this wait never gives.
             const waits = why === undefined || why === 'busy'
-                || (why === 'not-ready' && keeper.ownThread !== true);
+                || (why === 'not-ready' && !keeper.ownThread);
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
             let reason = waits ? null : why;
             if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))

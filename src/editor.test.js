@@ -112,6 +112,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
         disk: memoryDisk(), coldAfterMs: 100, goneAfterMs: 1e9, releaseAfterMs: 1e9,
         now: ()=>clock });
     const calls = {
+        ownThread: true,
         reserve: keeper.reserve,
         raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: (/** @type {string} */ name)=>{

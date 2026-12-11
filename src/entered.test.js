@@ -29,7 +29,7 @@ const cacheWithIdentities = async()=>{
         coldAfterMs: 1e9, readers: { places: 8, slots: 4 } });
     const table = new SharedArrayBuffer(identitiesBytes(8));
     const identities = openIdentities({ memory: table, at: 0, count: 8, boundMs: 5 });
-    const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
+    const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
             keeper.drop(name);
         } };
@@ -100,7 +100,8 @@ test('a reader closed lets its long holds go, its keeps counted let go of; one w
     assert.equal(reader.figures().leavesRefused, 1, 'its own leave after the close');
     assert.throws(()=>reader.keep('a'), /closed/);
 
-    const plain = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const plain = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     const later = pending();
     const held = plain.with('a', ()=>later.promise);
@@ -123,7 +124,8 @@ test('a reader closed lets its long holds go, its keeps counted let go of; one w
     assert.equal(keeper.figures().entered, 0);
     assert.equal(plain.figures().leavesRefused, 1);
     const without = await openTestKeeper({ budget: 64 * KIB, segmentBytes: 64 * KIB });
-    assert.throws(()=>createReader({ shared: without.shared, keeper: { reserve: keeper.reserve,
+    assert.throws(()=>createReader({ shared: without.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} }, identity: readerOf().identity }),
     /openKeeper\(\{ readers \}\)/, 'an identity needs entries the keeper made');
 });
@@ -288,7 +290,7 @@ test('two readers of one identity each claim entries of their own: each keeps it
     + ' counts are right, and a close leaves only its own holds', async()=>{
     const { keeper, identities } = await cacheWithIdentities();
     const identity = identities.join();
-    const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
+    const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: ()=>{}, drop: ()=>{} };
     const one = createReader({ shared: keeper.shared, keeper: calls, identity });
     const two = createReader({ shared: keeper.shared, keeper: calls, identity });
