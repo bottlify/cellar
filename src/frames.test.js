@@ -1542,3 +1542,36 @@ test('every section of the frames runs under `locked`: no bare lock() or unlock(
             .filter(([, line])=>/(^|[^.\w])(un)?lock\(\);/.test(/** @type {string} */ (line)));
         assert.deepEqual(bare, [], 'a section with a bare lock()/unlock()');
     });
+
+test('a maker stopped between taking its space word and recording it leaves that one word taken'
+    + ' until the head is opened again, and that open frees it', ()=>{
+    const memory = memoryFor(8, 6);
+    const dying = partsOf(memory, 8, 6);
+    // Its making's lock (1), its ceiling (2), the account's word (3): stopped at the record (4).
+    assert.ok(stoppedAfter(4, ()=>dying.open()));
+    dying.identities.gone(dying.identity.id);
+    const host = partsOf(memory, 8, 6);
+    /** How many spaces could be joined now, each given back after. */
+    const free = ()=>{
+        const joined = [];
+        for (;;)
+        {
+            try
+            {
+                joined.push(host.pages.joinSpace());
+            }
+            catch {
+                break;
+            }
+        }
+        joined.forEach(space=>host.pages.endSpace(space));
+        return joined.length;
+    };
+    assert.equal(free(), host.pages.spaces - 1, 'one word taken, recorded nowhere');
+    assert.equal(new Int32Array(memory.buffer, host.stateAt, 16)[10], 0, 'the head records none');
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.pages.figures().spaces, 1);
+    assert.equal(free(), host.pages.spaces - 1, 'the open freed it and took one of its own');
+    assert.equal(next.space.close({ end: true }), true);
+    assert.equal(free(), host.pages.spaces, 'every word free');
+});
