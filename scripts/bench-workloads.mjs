@@ -399,6 +399,75 @@ const workloads = {
             lent = [];
         });
     },
+    // 256 lends of two pages of 4 KiB each over 2 MiB, all but 11 read and done in turn,
+    // then a write to each of the 512 pages, the 11 lends never read stashed by the claims
+    // of their pages: each write asks the lender which lends read its page in place where
+    // the tree can (`outOver`), and claims only where one does; where it cannot (the
+    // reference), what a host did instead - its own list of the lends' pages, those of the
+    // oldest it let go of only from the first and only once read, and every write looking
+    // through the whole list for the lends over its page.
+    'lend write per page over 256 lends': ()=>{
+        const span = 1 << 21;
+        const { from, lender, borrower } = lendingOf(1 << 22, span);
+        const asked = typeof lender.outOver === 'function';
+        const count = 256;
+        /** @type {number[]} */
+        const lends = [];
+        /** The reference's list, oldest first from `head`: a lend and its first and last page. */
+        /** @type {{ lend: number, first: number, last: number }[]} */
+        let holds = [];
+        let head = 0;
+        const none = ()=>{};
+        return timed(asked ? 200 : 20, ()=>{
+            for (let k = 0; k < count; k++)
+            {
+                const at = from + k * 8192;
+                lends[k] = lender.lend(at, 8192);
+                if (!asked)
+                {
+                    holds.push({ lend: lends[k], first: at / 4096, last: at / 4096 + 1 });
+                }
+            }
+            for (let k = 0; k < count; k++)
+            {
+                if (k % 23 !== 0)
+                {
+                    borrower.borrow(lends[k], none);
+                }
+            }
+            for (let page = from; page < from + span; page += 4096)
+            {
+                if (asked)
+                {
+                    if (lender.outOver(page, 4096).length > 0)
+                    {
+                        lender.claim(page, 4096);
+                    }
+                    continue;
+                }
+                while (head < holds.length && lender.settled(holds[head].lend))
+                {
+                    head++;
+                }
+                holds = holds.slice(head);
+                head = 0;
+                const number = page / 4096;
+                const over = holds.filter(hold=>hold.first <= number && hold.last >= number);
+                for (const hold of over)
+                {
+                    if (!lender.settled(hold.lend))
+                    {
+                        lender.claim(page, 4096);
+                    }
+                }
+                holds = holds.filter(hold=>!over.includes(hold));
+            }
+            for (let k = 0; k < count; k += 23)
+            {
+                borrower.borrow(lends[k], none);
+            }
+        });
+    },
     // An event sent one way and handled, both sides in this thread: a call told where the
     // tree has one; where it has not (the reference), what a host did instead - a call
     // whose answer nobody needs, settled and dropped.

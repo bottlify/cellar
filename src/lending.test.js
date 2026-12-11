@@ -1533,3 +1533,41 @@ test('a view where one source holds the whole range: the memory with no lend ove
     assert.equal(lender.figures().pieced, 1, 'in pieces');
     borrower.finish();
 });
+
+test('the lender answers which of its lends read a range in place: a lend at a page\'s edge, one'
+    + ' over many; done, withdrawn or stashed by a claim it is out no more, each by itself and in'
+    + ' any order, and one never read holds only its own pages', ()=>{
+    const l = lendingOf(16, 1 << 20, 8 * PAGE);
+    const { from, lender, borrower } = l;
+    const page = (/** @type {number} */ n)=>from + n * 4096;
+    // Ten lends of two pages each, the first never read.
+    const lends = Array.from({ length: 10 }, (_, k)=>lender.lend(page(2 * k) + 100, 8192));
+    assert.deepEqual(lender.outOver(page(0), 4096), [lends[0]]);
+    assert.deepEqual(lender.outOver(page(2) + 99, 2).sort(), [lends[0], lends[1]].sort(),
+        'two lends at a page\'s edge');
+    assert.equal(lender.outOver(page(0), 20 * 4096).length, 10);
+    // Read and done out of order, all but the first: each out no more as it is done.
+    for (const k of [7, 3, 9, 1, 5, 2, 8, 4, 6])
+    {
+        assert.equal(lender.outOver(page(2 * k + 1), 1).includes(lends[k]), true);
+        borrower.borrow(lends[k], ()=>{});
+        assert.equal(lender.outOver(page(2 * k + 1), 1).includes(lends[k]), false, `${k} done`);
+    }
+    assert.deepEqual(lender.outOver(page(0), 20 * 4096), [lends[0]],
+        'the lend never read holds its own pages, none of the others');
+    // Being read in place: out; stashed by a claim: out no more, the read goes on.
+    const reading = lender.lend(page(30), 4096);
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    assert.deepEqual(lender.outOver(page(30), 4096), [reading]);
+    borrower.done(reading);
+    assert.equal(lender.claim(page(0), 4096), undefined);
+    assert.deepEqual(lender.outOver(page(0), 20 * 4096), [], 'stashed: nothing reads the range');
+    assert.equal(lender.figures().outstanding, 1, 'still the borrower\'s to read, from the stash');
+    // Withdrawn, and its slot lent again: the new lend is answered by its own name.
+    const gone = lender.lend(page(40), 4096);
+    lender.withdraw(gone);
+    assert.deepEqual(lender.outOver(page(40), 4096), []);
+    const again = lender.lend(page(41), 4096);
+    assert.deepEqual(lender.outOver(page(40), 2 * 4096), [again]);
+    assert.notEqual(again, gone);
+});

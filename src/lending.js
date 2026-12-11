@@ -199,15 +199,8 @@ const NO_BYTES = new Uint8Array(0);
 /** What `begin` answers for a lend read where it lies. */
 export const IN_PLACE = -2;
 
-/**
- * The pages a borrower indexes the lends it was told of by (`expect`): a read of a
- * range looks at the lends on its pages, never at every lend out.
- */
-const LEND_PAGE = 1 << 16;
 /** An entry of that index not begun yet. */
 const NOT_BEGUN = 1;
-/** A page no lend told crosses. @type {readonly Expected[]} */
-const NO_ENTRIES = Object.freeze([]);
 
 /**
  * A lend a borrower was told of: the lend, its range, the order it was told in (a
@@ -316,6 +309,152 @@ export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 
  *
  * @typedef {{ base?: number, space?: import('./frames.js').Frames }} LendSource
  */
+
+/**
+ * An index of lends by where they start, each at the size of its own length's
+ * class: a lend of class c (shorter than 2^(c + 1)) in the bucket of 2^(c + 1)
+ * bytes of addresses it starts in, so one that reaches into a range starts in
+ * the range's buckets or the one before - entered once, whatever its length, and
+ * found in two buckets a class at most; the buckets of every class hashed onto
+ * `slots` chains. And a list of each class's lends: a range that spans more
+ * buckets of a class than it has lends walks those. Keyed by slot, in arrays
+ * made once: entering and leaving make nothing.
+ *
+ * Each side keeps its own, of the lends it knows - the lender those it made, the
+ * borrower those it was told of (`expect`) - on its own thread: the lender's lend
+ * writes no shared word for it, and neither reads a structure the other changes.
+ * Neither trusts an entry past its slot's state word: the lender's walks read the
+ * state and the range of each slot found, and the borrower's begin checks the
+ * lend's number, so a lend withdrawn, done, or ended by a side said gone, and a
+ * slot lent again, is found so where it is met.
+ *
+ * @param {number} slots
+ */
+function createLendIndex(slots){
+    const chains = new Int32Array(slots).fill(-1);
+    const nextIn = new Int32Array(slots);
+    const previousIn = new Int32Array(slots);
+    /** The chain a slot is in, -1 for none. */
+    const chainAt = new Int32Array(slots).fill(-1);
+    const classAt = new Int8Array(slots);
+    const inClass = new Int32Array(32);
+    const classFirst = new Int32Array(32).fill(-1);
+    const nextOfClass = new Int32Array(slots);
+    const previousOfClass = new Int32Array(slots);
+    /** A bit a size class with a lend in use. */
+    let classes = 0;
+    /** The chain of the bucket `bucket` of class `sized`. @param {number} sized @param {number} bucket */
+    const chainOf = (sized, bucket)=>((bucket | 0) + Math.imul(sized, 0x9e3779b1)) & (slots - 1);
+    /**
+     * A doubly linked list of slots: `slot` put first in the list `heads[head]`
+     * begins, or taken out of it.
+     *
+     * @param {Int32Array} heads @param {number} head @param {Int32Array} next
+     * @param {Int32Array} previous @param {number} slot
+     */
+    const link = (heads, head, next, previous, slot)=>{
+        const first = heads[head];
+        previous[slot] = -1;
+        next[slot] = first;
+        if (first >= 0)
+        {
+            previous[first] = slot;
+        }
+        heads[head] = slot;
+    };
+    /** @param {Int32Array} heads @param {number} head @param {Int32Array} next @param {Int32Array} previous @param {number} slot */
+    const unlink = (heads, head, next, previous, slot)=>{
+        const before = previous[slot];
+        const after = next[slot];
+        if (before >= 0)
+        {
+            next[before] = after;
+        }
+        else
+        {
+            heads[head] = after;
+        }
+        if (after >= 0)
+        {
+            previous[after] = before;
+        }
+    };
+    /** Slot `slot`'s lend entered in the index. @param {number} slot @param {number} address @param {number} length */
+    const index = (slot, address, length)=>{
+        const sized = 31 - Math.clz32(length);
+        const chain = chainOf(sized, Math.floor(address * PER_WIDTH[sized]));
+        chainAt[slot] = chain;
+        classAt[slot] = sized;
+        link(chains, chain, nextIn, previousIn, slot);
+        link(classFirst, sized, nextOfClass, previousOfClass, slot);
+        if (inClass[sized]++ === 0)
+        {
+            classes |= 1 << sized;
+        }
+    };
+    /** Slot `slot` out of the index, where it is in it. @param {number} slot */
+    const unindex = slot=>{
+        const chain = chainAt[slot];
+        if (chain < 0)
+        {
+            return;
+        }
+        chainAt[slot] = -1;
+        const sized = classAt[slot];
+        unlink(chains, chain, nextIn, previousIn, slot);
+        unlink(classFirst, sized, nextOfClass, previousOfClass, slot);
+        if (--inClass[sized] === 0)
+        {
+            classes &= ~(1 << sized);
+        }
+    };
+    /**
+     * `visit(slot, address, length)` for each slot in the index whose lend may reach
+     * into `[address, address + length)`: the buckets of each class in use it can
+     * start in, or the class's lends where they are fewer. A slot may be visited
+     * twice (two buckets on one chain): `visit` reads the slot and decides.
+     *
+     * @param {number} address @param {number} length
+     * @param {(slot: number, address: number, length: number) => void} visit
+     */
+    const each = (address, length, visit)=>{
+        if (length === 0)
+        {
+            return;
+        }
+        for (let rest = classes; rest !== 0; rest &= rest - 1)
+        {
+            const sized = 31 - Math.clz32(rest & -rest);
+            const per = PER_WIDTH[sized];
+            const at = Math.floor(address * per);
+            const first = at > 0 ? at - 1 : 0;
+            const buckets = Math.floor((address + length - 1) * per) - first + 1;
+            if (buckets >= inClass[sized])
+            {
+                for (let slot = classFirst[sized]; slot >= 0;)
+                {
+                    const next = nextOfClass[slot];
+                    visit(slot, address, length);
+                    slot = next;
+                }
+                continue;
+            }
+            for (let k = 0; k < buckets; k++)
+            {
+                for (let slot = chains[chainOf(sized, first + k)]; slot >= 0;)
+                {
+                    const next = nextIn[slot];
+                    if (classAt[slot] === sized)
+                    {
+                        visit(slot, address, length);
+                    }
+                    slot = next;
+                }
+            }
+        }
+    };
+    return { index, unindex, each, has: (/** @type {number} */ slot)=>chainAt[slot] >= 0 };
+}
 
 /**
  * What both sides are made of: the words, the stash and its lists, the walk of
@@ -852,93 +991,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         return -1;
     };
-    /**
-     * The lends in use by where they start, for `claim`, each at the size of its
-     * own length's class: a lend of class c (shorter than 2^(c + 1)) in the
-     * bucket of 2^(c + 1) bytes of addresses it starts in, so one that reaches
-     * into a range starts in the range's buckets or the one before; the buckets
-     * of every class hashed onto `slots` chains. And a list of each class's
-     * lends: a range that spans more buckets of a class than it has lends walks
-     * those. Entered as a lend is made, left as its slot is given back. This
-     * lender's alone, as the bits are; made from the slots in use as it opens.
-     */
-    const chains = new Int32Array(slots).fill(-1);
-    const nextIn = new Int32Array(slots);
-    const previousIn = new Int32Array(slots);
-    /** The chain a slot is in, -1 for none. */
-    const chainAt = new Int32Array(slots).fill(-1);
-    const classAt = new Int8Array(slots);
-    const inClass = new Int32Array(32);
-    const classFirst = new Int32Array(32).fill(-1);
-    const nextOfClass = new Int32Array(slots);
-    const previousOfClass = new Int32Array(slots);
-    /** A bit a size class with a lend in use. */
-    let classes = 0;
-    /** The chain of the bucket `bucket` of class `sized`. @param {number} sized @param {number} bucket */
-    const chainOf = (sized, bucket)=>((bucket | 0) + Math.imul(sized, 0x9e3779b1)) & (slots - 1);
-    /**
-     * A doubly linked list of slots: `slot` put first in the list `heads[head]`
-     * begins, or taken out of it.
-     *
-     * @param {Int32Array} heads @param {number} head @param {Int32Array} next
-     * @param {Int32Array} previous @param {number} slot
-     */
-    const link = (heads, head, next, previous, slot)=>{
-        const first = heads[head];
-        previous[slot] = -1;
-        next[slot] = first;
-        if (first >= 0)
-        {
-            previous[first] = slot;
-        }
-        heads[head] = slot;
-    };
-    /** @param {Int32Array} heads @param {number} head @param {Int32Array} next @param {Int32Array} previous @param {number} slot */
-    const unlink = (heads, head, next, previous, slot)=>{
-        const before = previous[slot];
-        const after = next[slot];
-        if (before >= 0)
-        {
-            next[before] = after;
-        }
-        else
-        {
-            heads[head] = after;
-        }
-        if (after >= 0)
-        {
-            previous[after] = before;
-        }
-    };
-    /** Slot `slot`'s lend entered in the index. @param {number} slot @param {number} address @param {number} length */
-    const index = (slot, address, length)=>{
-        const sized = 31 - Math.clz32(length);
-        const chain = chainOf(sized, Math.floor(address * PER_WIDTH[sized]));
-        chainAt[slot] = chain;
-        classAt[slot] = sized;
-        link(chains, chain, nextIn, previousIn, slot);
-        link(classFirst, sized, nextOfClass, previousOfClass, slot);
-        if (inClass[sized]++ === 0)
-        {
-            classes |= 1 << sized;
-        }
-    };
-    /** Slot `slot` out of the index, where it is in it. @param {number} slot */
-    const unindex = slot=>{
-        const chain = chainAt[slot];
-        if (chain < 0)
-        {
-            return;
-        }
-        chainAt[slot] = -1;
-        const sized = classAt[slot];
-        unlink(chains, chain, nextIn, previousIn, slot);
-        unlink(classFirst, sized, nextOfClass, previousOfClass, slot);
-        if (--inClass[sized] === 0)
-        {
-            classes &= ~(1 << sized);
-        }
-    };
+    /** The lends in use, by where they start (`createLendIndex`): for `claim` and `outOver`. */
+    const { index, unindex, each } = createLendIndex(slots);
     for (let slot = 0; slot < slots; slot++)
     {
         const s = slotOf(slot);
@@ -977,48 +1031,27 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             claiming = true;
         }
     };
+    /** `claim`'s walk: each lend the index finds over the range made safe to write over. @param {number} address @param {number} length */
+    const claimIn = (address, length)=>each(address, length, claimSlot);
+    /** What `outOver` found: its answer. @type {number[]} */
+    let found = [];
     /**
-     * `claim`'s walk: for each size class in use, the buckets of its size a lend
-     * reaching into `[address, address + length)` can start in - the range's and
-     * the one before - or its lends, where they are fewer; each lend found made
-     * safe to write over.
+     * The lend in slot `slot`, where it is out over `[address, address + length)` and
+     * read there: lent or being read in place - not stashed, which reads the stash, nor
+     * done or withdrawn.
      *
-     * @param {number} address @param {number} length
+     * @param {number} slot @param {number} address @param {number} length
      */
-    const claimIn = (address, length)=>{
-        if (length === 0)
+    const outSlot = (slot, address, length)=>{
+        const s = slotOf(slot);
+        const word = Atomics.load(words, s + STATE);
+        const state = word & STATE_BITS;
+        const from = addressOf(words, s);
+        const lend = (word >>> 3) * slots + slot;
+        if ((state === LENT || state === READING) && from < address + length
+            && from + words[s + LENGTH] > address && !found.includes(lend))
         {
-            return;
-        }
-        for (let rest = classes; rest !== 0; rest &= rest - 1)
-        {
-            const sized = 31 - Math.clz32(rest & -rest);
-            const per = PER_WIDTH[sized];
-            const at = Math.floor(address * per);
-            const first = at > 0 ? at - 1 : 0;
-            const buckets = Math.floor((address + length - 1) * per) - first + 1;
-            if (buckets >= inClass[sized])
-            {
-                for (let slot = classFirst[sized]; slot >= 0;)
-                {
-                    const next = nextOfClass[slot];
-                    claimSlot(slot, address, length);
-                    slot = next;
-                }
-                continue;
-            }
-            for (let k = 0; k < buckets; k++)
-            {
-                for (let slot = chains[chainOf(sized, first + k)]; slot >= 0;)
-                {
-                    const next = nextIn[slot];
-                    if (classAt[slot] === sized)
-                    {
-                        claimSlot(slot, address, length);
-                    }
-                    slot = next;
-                }
-            }
+            found.push(lend);
         }
     };
     /**
@@ -1251,6 +1284,23 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
         },
         /**
+         * The lends out over `[address, address + length)` that read it where it lies:
+         * lent and not begun, or being read in place - found through the index `claim`
+         * walks, not over every slot. Each is out until its borrower is done with it
+         * or a claim stashes it; empty where nothing reads the range in place, so a
+         * write there needs no claim. Makes the array it answers, nothing else.
+         *
+         * @param {number} address @param {number} length
+         */
+        outOver(address, length){
+            check();
+            whole('lending', 'a length', length, 0, 0xffffffff);
+            endWithin(address, length);
+            found = [];
+            each(address, length, outSlot);
+            return found;
+        },
+        /**
          * Before anything on this side lets `[address, address + length)` be
          * written: every lend it overlaps made safe to write over - stashed where
          * not begun, waited for where being read, nothing where done. Throws
@@ -1437,17 +1487,17 @@ export function openBorrower(lending, source, { identity }){
         },
     };
     /**
-     * The lends this borrower was told of (`expect`) and has not done, by lend and by
-     * each page they cross: its own, on its thread, so the lender pays nothing for it.
-     * An entry is checked by the begin a read makes of it - -1 where the lend was
-     * withdrawn or done, its slot lent again, or the borrower said gone - and dropped
-     * then: the index never names a lend the lending does not.
+     * The lends this borrower was told of (`expect`) and has not done, by slot, and
+     * their index (`createLendIndex`, as the lender's): its own, on its thread, so the
+     * lender pays nothing for it. An entry is checked by the begin a read makes of it -
+     * -1 where the lend was withdrawn or done, its slot lent again, or the borrower
+     * said gone - and dropped then: the index never names a lend the lending does not.
      *
-     * @type {Map<number, Expected>}
+     * @type {(Expected | null)[]}
      */
-    const known = new Map();
-    /** @type {Map<number, Expected[]>} */
-    const onPage = new Map();
+    const toldIn = new Array(sides.slots).fill(null);
+    const toldIndex = createLendIndex(sides.slots);
+    let toldCount = 0;
     let told = 0;
     let reads = 0;
     /** The entries the read under way met, oldest first. @type {Expected[]} */
@@ -1457,25 +1507,24 @@ export function openBorrower(lending, source, { identity }){
     /** What a read has still to fill, ranges `[from, to)` one after another. @type {number[]} */
     let gaps = [];
     let gapsNext = /** @type {number[]} */ ([]);
-    /** @param {Expected} entry @param {(page: number) => void} visit */
-    const eachPage = (entry, visit)=>{
-        for (let page = Math.floor(entry.address / LEND_PAGE); page * LEND_PAGE < entry.address
-            + entry.length; page++)
-        {
-            visit(page);
-        }
-    };
     /** @param {Expected} entry */
     const forget = entry=>{
-        known.delete(entry.lend);
-        eachPage(entry, page=>{
-            const list = /** @type {Expected[]} */ (onPage.get(page));
-            list.splice(list.indexOf(entry), 1);
-            if (list.length === 0)
-            {
-                onPage.delete(page);
-            }
-        });
+        const slot = entry.lend & (sides.slots - 1);
+        toldIndex.unindex(slot);
+        toldIn[slot] = null;
+        toldCount--;
+    };
+    /** The read under way's mark: `meetSlot` takes an entry once. */
+    let read = 0;
+    /** @param {number} slot @param {number} address @param {number} length */
+    const meetSlot = (slot, address, length)=>{
+        const entry = /** @type {Expected} */ (toldIn[slot]);
+        if (entry.met !== read && entry.address < address + length
+            && entry.address + entry.length > address)
+        {
+            entry.met = read;
+            met.push(entry);
+        }
     };
     /**
      * The entries over `[address, address + length)` in `met`, oldest first; with
@@ -1485,26 +1534,12 @@ export function openBorrower(lending, source, { identity }){
      */
     const meet = (address, length, start)=>{
         met.length = 0;
-        if (known.size === 0)
+        if (toldCount === 0)
         {
             return;
         }
-        const read = ++reads;
-        const end = address + length;
-        for (let page = Math.floor(address / LEND_PAGE); page * LEND_PAGE < end; page++)
-        {
-            const list = onPage.get(page) ?? NO_ENTRIES;
-            for (let k = 0; k < list.length; k++)
-            {
-                const entry = list[k];
-                if (entry.met !== read && entry.address < end && entry.address + entry.length
-                    > address)
-                {
-                    entry.met = read;
-                    met.push(entry);
-                }
-            }
-        }
+        read = ++reads;
+        toldIndex.each(address, length, meetSlot);
         met.sort((x, y)=>x.order - y.order);
         if (!start)
         {
@@ -1660,8 +1695,8 @@ export function openBorrower(lending, source, { identity }){
             {
                 wake(words, s + STATE, SLEEPS);
             }
-            const entry = known.get(lend);
-            if (entry !== undefined)
+            const entry = toldIn[lend & (sides.slots - 1)];
+            if (entry !== null && entry.lend === lend)
             {
                 forget(entry);
             }
@@ -1738,8 +1773,9 @@ export function openBorrower(lending, source, { identity }){
             }
         },
         /**
-         * Lend `lend` of a range, sent and not begun, told to this borrower: indexed by
-         * the pages of its range, for `over`, `readInto` and `viewOf`. False, nothing
+         * Lend `lend` of a range, sent and not begun, told to this borrower: entered in
+         * its index of the lends told (`createLendIndex`), for `over`, `readInto` and
+         * `viewOf`; a lend told before in its slot, not lent now, leaves it. False, nothing
          * indexed, where it is not lent now. (A lend of bytes of the lender's own names
          * no range: it is read by `borrow`.)
          *
@@ -1759,21 +1795,18 @@ export function openBorrower(lending, source, { identity }){
             {
                 return false;
             }
-            if (!known.has(lend))
+            const slot = lend & (sides.slots - 1);
+            const was = toldIn[slot];
+            if (was !== null && was.lend !== lend)
             {
-                const entry = { lend, address, length, order: told++, where: NOT_BEGUN, met: 0 };
-                known.set(lend, entry);
-                eachPage(entry, page=>{
-                    const list = onPage.get(page);
-                    if (list === undefined)
-                    {
-                        onPage.set(page, [entry]);
-                    }
-                    else
-                    {
-                        list.push(entry);
-                    }
-                });
+                // A lend before in the slot, not lent now: its slot is this one's.
+                forget(was);
+            }
+            if (toldIn[slot] === null)
+            {
+                toldIn[slot] = { lend, address, length, order: told++, where: NOT_BEGUN, met: 0 };
+                toldIndex.index(slot, address, length);
+                toldCount++;
             }
             return true;
         },
@@ -1859,7 +1892,7 @@ export function openBorrower(lending, source, { identity }){
         finish(){
             for (const entry of begun)
             {
-                if (known.get(entry.lend) === entry)
+                if (toldIn[entry.lend & (sides.slots - 1)] === entry)
                 {
                     self.done(entry.lend);
                 }
@@ -1876,8 +1909,13 @@ export function openBorrower(lending, source, { identity }){
             check();
             sides.finish([READING, READING_STASHED]);
             sides.end();
-            known.clear();
-            onPage.clear();
+            for (const entry of toldIn)
+            {
+                if (entry !== null)
+                {
+                    forget(entry);
+                }
+            }
             begun.length = 0;
         },
         gone: sides.gone,
