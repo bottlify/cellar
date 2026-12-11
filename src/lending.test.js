@@ -529,6 +529,9 @@ const stopCases = {
     claim: { side: 'lender', work: l=>{
         l.lender.claim(l.from, 4096);
     } },
+    lendBytes: { side: 'lender', work: (l, slots)=>{
+        slots.push(l.lender.lend(0, 700, { bytes: new Uint8Array(700).fill(9) }));
+    } },
     begin: { side: 'borrower', work: (l, slots)=>{
         l.borrower.begin(slots[0]);
     } },
@@ -1170,4 +1173,45 @@ test('where the thread may not block, a lender\'s close with a lend being read t
         await worker.terminate();
         table.gone(id);
     }
+});
+
+test('bytes of a thread\'s own lent: copied into the room at the lend, read stashed, nothing of a'
+    + ' range claimed or pinned; a lender of them closed with leave leaves them for the borrower',
+()=>{
+    const l = lendingOf(4, 8192);
+    const own = expected(3000, 5);
+    const lend = l.lender.lend(0, 3000, { bytes: own });
+    own.fill(0);
+    l.lender.claim(0, 1 << 16);
+    assert.equal(l.lender.figures().stashed, 0, 'no claim stashes it: it is stashed');
+    assert.deepEqual(borrowed(l.borrower, lend), expected(3000, 5), 'the bytes at the lend');
+    for (const [address, length, bytes] of [[1, 3, new Uint8Array(3)], [0, 4, new Uint8Array(3)],
+        [0, 3, [1, 2, 3]]])
+    {
+        assert.throws(()=>l.lender.lend(/** @type {number} */ (address), /** @type {number} */ (
+            length), { bytes: /** @type {any} */ (bytes) }), /a lend of bytes/);
+    }
+    assert.throws(()=>l.lender.lend(0, 3, { bytes: new Uint8Array(3), stash: false }),
+        /a lend of bytes/);
+    const left = l.lender.lend(0, 100, { bytes: expected(100, 1) });
+    l.lender.close({ leave: true });
+    assert.deepEqual(borrowed(l.borrower, left), expected(100, 1), 'left to be read');
+    const next = l.lenderOf();
+    assert.notEqual(next.lend(0, 8192, { bytes: new Uint8Array(8192) }), -1,
+        'what was done given back by the next lender: the whole stash');
+});
+
+test('a lending placed in a SharedArrayBuffer, its sides of no identity: each held for the'
+    + ' lending\'s life, never repaired', ()=>{
+    const memory = new SharedArrayBuffer(lendingBytes({ slots: 4, stash: 4096 }));
+    const lending = createLendingMemory({ memory, at: 0, slots: 4, stash: 4096 });
+    const lender = openLender(lending, {}, { identity: undefined });
+    const borrower = openBorrower(lending, {}, { identity: undefined });
+    assert.throws(()=>openLender(lending, {}, { identity: undefined }), /open already/);
+    const lend = lender.lend(0, 10, { bytes: expected(10, 2) });
+    assert.deepEqual(borrowed(borrower, lend), expected(10, 2));
+    assert.equal(lender.gone(1), false, 'no table to say a side gone');
+    lender.close();
+    borrower.close();
+    openLender(lending, {}, { identity: undefined }).close();
 });

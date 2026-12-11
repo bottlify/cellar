@@ -37,12 +37,23 @@
  *
  * Both sides may be in one thread: a side that waits for an answer from a side
  * of this thread serves that side in place, which only it can do then.
+ *
+ * Bytes cross by where they lie. A view of the link's own memory, which both
+ * sides map, crosses as its range and is read on the other side where it lies;
+ * a view of other shared memory is refused, never copied dead. Private bytes
+ * from `LEND_FROM` up are written once into a stash each way (`lending.js`),
+ * read there in place by the handler, and given back as it settles - or kept
+ * by it until it gives them back; an answer's are copied out as it comes, as
+ * an answer has no handler whose end says when they were read. A value waits
+ * for room in the stash as a record waits for room in the ring.
  */
 
 import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere } from './bell.js';
+import { bufferReaching, bytesOf, placeIn } from './bytes.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { decodeValue, encodeInto, encodeValue, setOwn } from './codec.js';
-import { bytesOf, placeIn } from './bytes.js';
+import { isShared, newBuffer } from './memory64.js';
 import { Fenced, openEnd } from './identity.js';
 import { RingClosed, createRingMemory, openRing, ringBytes } from './ring.js';
 import { createQueue } from './queue.js';
@@ -160,6 +171,18 @@ const READING = 4;
 const ROOM_LOOK_MS = 1;
 /** Thrown inside a send whose time ran out before its record began to go: caught by the call. */
 const NOT_SENT = Symbol('not sent');
+/** Thrown by a lend with no room in the stash inside an encode into the ring's room: given up. */
+const NO_STASH = Symbol('no room in the stash');
+/** A value of a call or an answer that did not decode: the call fails with `error`. */
+class Unread {
+    /** @param {unknown} error */
+    constructor(error){
+        this.error = error;
+    }
+}
+/** A lend handed a handler: held while it runs, or kept by it (`keep`) until it gives it back. */
+const READ = 0;
+const KEPT = 1;
 /**
  * Why a call ended before any of it went, so the other side never runs it:
  * its time ran out waiting for room, or the side was holding as much as it
@@ -202,6 +225,17 @@ const WAITING_LIMIT = 4096;
 
 /** A link's rings, each way, by default: what a call and its values fit in, many times over. */
 const LINK_BYTES = 1 << 20;
+/** A link's stash, each way, by default: bytes lent at once and not yet read. */
+const STASH_BYTES = 1 << 18;
+/**
+ * Private bytes from this many up are lent through the stash, smaller ones copied
+ * through the ring: a call of 1 KiB of bytes and its answer, in one thread, took 2.9
+ * to 3.5 us lent against 4.7 to 5.4 copied, 256 bytes about 3.0 either way (Node 24,
+ * medians of 5, three runs each).
+ */
+const LEND_FROM = 1024;
+/** A stash's slots: as many lends as it holds at the least each. @param {number} stash */
+const stashSlots = stash=>Math.max(1, stash / LEND_FROM);
 
 /** Why a call ended without its answer: the link is closed, or closing, and nothing will answer it. */
 export class LinkClosed extends Error {
@@ -263,21 +297,26 @@ const errorOf = ({ message, ...said })=>{
 /**
  * One side of a link's memory: the ring it writes, the ring it reads (its
  * doorbell this side's), and the words of both sides' word calls, with which
- * of their two calls is this side's.
+ * of their two calls is this side's; the memory the link lies in, and the
+ * stash it lends bytes through and the one it reads them from.
  *
  * @typedef {Object} LinkEnd
  * @property {import('./ring.js').RingMemory} out
  * @property {import('./ring.js').RingMemory} in
  * @property {Int32Array} words  the words of calls in place, in the link's range
  * @property {0 | 1} side
+ * @property {WebAssembly.Memory | SharedArrayBuffer} memory
+ * @property {import('./lending.js').LendingMemory} lendOut
+ * @property {import('./lending.js').LendingMemory} lendIn
  */
 
 /**
- * @typedef {{ capacity?: number, words?: number, slots?: number,
+ * @typedef {{ capacity?: number, words?: number, slots?: number, stash?: number,
  *     bellA?: import('./bell.js').DoorbellMemory, bellB?: import('./bell.js').DoorbellMemory,
  *     memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} LinkOptions
  *     capacity: each ring's bytes (`LINK_BYTES`); words: of a call in place's request, and of
- *     its answer (4); slots: such calls a side has out at once, a power of two (1); memory
+ *     its answer (4); slots: such calls a side has out at once, a power of two (1); stash:
+ *     each way's stash of bytes lent, a power of two from 4 KiB (`STASH_BYTES`); memory
  *     and at: where it is placed
  */
 
@@ -294,49 +333,70 @@ const checkCalls = (words, slots)=>{
     return (HEAD_WORDS + 2 * sideWords(words, slots)) * 4;
 };
 
+/** A stash's bytes, checked: a power of two the lending takes, holding a lend at least. @param {number} stash */
+const checkStash = stash=>{
+    if (!(stash >= LEND_FROM))
+    {
+        throw new RangeError(`link: a stash of ${stash} bytes, under ${LEND_FROM}`);
+    }
+    return lendingBytes({ slots: stashSlots(stash), stash });
+};
+
 /**
  * The bytes a link takes where it is placed (`createLinkMemory`'s `memory` and
- * `at`): its two rings, its two bells and its words of calls in place.
+ * `at`): its two rings, its two bells, its words of calls in place and its two stashes.
  *
  * @param {LinkOptions} [options]
  */
-export const linkBytes = ({ capacity = LINK_BYTES, words = 4, slots = 1 } = {})=>
-    2 * ringBytes({ capacity }) + 2 * doorbellBytes()
-    + Math.ceil(checkCalls(words, slots) / 64) * 64;
+export const linkBytes = ({ capacity = LINK_BYTES, words = 4, slots = 1,
+    stash = STASH_BYTES } = {})=>2 * ringBytes({ capacity }) + 2 * doorbellBytes()
+    + Math.ceil(checkCalls(words, slots) / 64) * 64 + 2 * checkStash(stash);
 
 /**
  * The memory of a new link, as each of its two sides opens it: at byte `at` of
  * `memory` (a range of one shared memory, `linkBytes` long, as every primitive
- * is placed - its rings, its bells and its words one after another), or of its
- * own. A side's doorbell is what it waits on; one handed in may be shared with
- * whatever else the same thread waits for, so one wait serves them all.
+ * is placed - its rings, its bells, its words and its stashes one after
+ * another), or of a buffer of its own, laid out the same: the memory a view
+ * names by range. A side's doorbell is what it waits on; one handed in may be
+ * shared with whatever else the same thread waits for, so one wait serves them all.
  *
  * @param {LinkOptions} [options]
  * @returns {{ a: LinkEnd, b: LinkEnd }}
  */
 export function createLinkMemory(options = {}){
-    const { capacity = LINK_BYTES, words = 4, slots = 1, bellA, bellB, memory, at = 0 } = options;
+    const { capacity = LINK_BYTES, words = 4, slots = 1, stash = STASH_BYTES, bellA,
+        bellB } = options;
     const wordBytes = checkCalls(words, slots);
-    // Placed: each part at its own place in the range, one after another.
+    const memory = options.memory ?? newBuffer(linkBytes(options));
+    const at = options.memory === undefined ? 0 : options.at ?? 0;
+    // Each part at its own place in the range, one after another.
     const ring = ringBytes({ capacity });
-    const placed = memory !== undefined;
     /** @param {number} offset */
-    const there = offset=>(placed ? { memory, at: at + offset } : {});
+    const there = offset=>({ memory, at: at + offset });
     // Each side waits on one word, its bell: the other side's records ring
     // it, and so does room the other side frees in the ring this side writes.
     const forA = bellA ?? createDoorbell(there(2 * ring));
     const forB = bellB ?? createDoorbell(there(2 * ring + doorbellBytes()));
     const toA = createRingMemory({ capacity, bell: forA, roomBell: forB, ...there(0) });
     const toB = createRingMemory({ capacity, bell: forB, roomBell: forA, ...there(ring) });
-    const block = placeIn('link', there(2 * ring + 2 * doorbellBytes()),
-        placed ? Math.ceil(wordBytes / 64) * 64 : wordBytes);
+    const blockAt = 2 * ring + 2 * doorbellBytes();
+    const blockBytes = Math.ceil(wordBytes / 64) * 64;
+    const block = placeIn('link', there(blockAt), blockBytes);
     const shared = new Int32Array(block.buffer, block.at, wordBytes / 4);
     const head = shared;
     head[LAYOUT] = LINK_LAYOUT;
     head[WORDS] = words;
     head[SLOTS] = slots;
-    return { a: { out: toB, in: toA, words: shared, side: 0 },
-        b: { out: toA, in: toB, words: shared, side: 1 } };
+    const lent = checkStash(stash);
+    /** @param {number} k */
+    const stashOf = k=>createLendingMemory({ memory, at: at + blockAt + blockBytes + k * lent,
+        slots: stashSlots(stash), stash });
+    const lendToA = stashOf(0);
+    const lendToB = stashOf(1);
+    return { a: { out: toB, in: toA, words: shared, side: 0, memory, lendOut: lendToB,
+        lendIn: lendToA },
+    b: { out: toA, in: toB, words: shared, side: 1, memory, lendOut: lendToA,
+        lendIn: lendToB } };
 }
 
 /** A side's words of calls in place. @param {number} size @param {number} slots */
@@ -412,15 +472,40 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     // One opening a side at a time: what it was sent and what it sends is its own.
     const guard = openEnd(words, OWNERS_AT + 2 * end.side, OPENINGS, identity,
         `link: side ${end.side === 0 ? 'a' : 'b'}`);
+    // The stashes, each side's end held as the link's: this side lends through the
+    // one it writes and reads the other's.
+    /** @type {ReturnType<typeof openLender>} */
+    let lender;
+    /** @type {ReturnType<typeof openBorrower>} */
+    let borrower;
+    try
+    {
+        lender = openLender(end.lendOut, {}, { identity });
+        try
+        {
+            borrower = openBorrower(end.lendIn, {}, { identity });
+        }
+        catch (e){
+            lender.close();
+            throw e;
+        }
+    }
+    catch (e){
+        guard.release();
+        throw e;
+    }
     const opening = Atomics.add(words, OPENINGS, 1) + 1;
     const stride = sideWords(size, slots);
     const mine = HEAD_WORDS + end.side * stride;
     const theirs = HEAD_WORDS + (1 - end.side) * stride;
     /** Waits look this long, or as the side's waits learnt to (undefined). */
     const look = typeof spinMs === 'function' ? spinMs : ()=>spinMs;
-    /** Its records and word sends, the word sends that woke the other side, its waits that slept. */
+    /**
+     * Its records and word sends, the word sends that woke the other side, its waits that
+     * slept; values lent through the stash and their bytes.
+     */
     const counts = { sent: 0, woke: 0, slept: 0, afterSendFailures: 0, unsentBytesPeak: 0,
-        waitingPeak: 0, refused: 0 };
+        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0 };
     /** `afterSend`, after a send made: what it throws is its own failure, not the call's. */
     const told = ()=>{
         try
@@ -441,6 +526,133 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             counts.woke++;
         }
         told();
+    };
+
+    /** The link's memory, as its views are made: a `SharedArrayBuffer` as a memory of it. */
+    const memory = isShared(end.memory) ? { buffer: end.memory }
+        : /** @type {WebAssembly.Memory} */ (end.memory);
+    /** Where the stashes lie in it, both: a view there is bytes lent, not a range named. */
+    const stashFrom = Math.min(end.lendOut.at, end.lendIn.at);
+    const stashTo = stashFrom + 2 * lendingBytes(end.lendOut);
+    /** Lends the encode under way made, given back where its record is given up. @type {number[]} */
+    const lentNow = [];
+    /**
+     * Bytes the encode under way found no room in the stash for: where each one's
+     * lend goes in its record, and a copy of them, lent before the record goes.
+     *
+     * @type {any[]}
+     */
+    const pendingNow = [];
+    /** Whether the encode under way writes into the ring's room: a stash with no room gives it up. */
+    let inRing = false;
+    /**
+     * The views of the stash this side handed its handlers, by view: each one's
+     * lend; and those lends held, `READ` while their handler runs or `KEPT`.
+     *
+     * @type {WeakMap<ArrayBufferView, number>}
+     */
+    const lendsOf = new WeakMap();
+    /** @type {Map<number, number>} */
+    const held = new Map();
+    /** The lends the record being decoded began, given back as its handler settles. @type {number[] | null} */
+    let takenLends = null;
+    /** Whether the record being decoded has no handler (an answer): its bytes lent are copied out. */
+    let copying = false;
+    /** What the codec writes and reads this side's values through (`CodecPlace`). */
+    const place = {
+        memory,
+        lendFrom: LEND_FROM,
+        lendTo: end.lendOut.stash,
+        copied: 0,
+        /** @param {ArrayBufferView} view */
+        ranged: view=>{
+            if (view.buffer !== memory.buffer && view.buffer !== bufferReaching(memory,
+                view.byteOffset + view.byteLength))
+            {
+                throw new Error('link: a view of shared memory the link cannot name: only one of'
+                    + ' the memory both sides share crosses, as its range, never as a copy');
+            }
+            return view.byteOffset + view.byteLength <= stashFrom || view.byteOffset >= stashTo;
+        },
+        /** @param {Uint8Array} bytes @param {number} at */
+        lend: (bytes, at)=>{
+            const lend = lender.lend(0, bytes.length, { bytes });
+            if (lend >= 0)
+            {
+                lentNow.push(lend);
+                counts.lent++;
+                counts.lentBytes += bytes.length;
+                return lend;
+            }
+            if (inRing)
+            {
+                throw NO_STASH;
+            }
+            pendingNow.push(at, bytes.slice());
+            return -1;
+        },
+        /** @param {number} lend @param {number} length */
+        take: (lend, length)=>{
+            const at = borrower.begin(lend);
+            if (at < 0)
+            {
+                throw new Error(`link: ${length} bytes lent, gone before they were read`);
+            }
+            const view = new Uint8Array(bufferReaching(memory, at + length), at, length);
+            if (copying)
+            {
+                const copy = view.slice();
+                giveBackLend(lend);
+                return copy;
+            }
+            (takenLends ??= []).push(lend);
+            held.set(lend, READ);
+            lendsOf.set(view, lend);
+            return view;
+        },
+    };
+    /** Lend `lend` read: done, and the other side rung, as a send of its may wait for the room. @param {number} lend */
+    const giveBackLend = lend=>{
+        // Let go of the link: the borrower's close made every lend it held done.
+        if (state.let)
+        {
+            return;
+        }
+        held.delete(lend);
+        borrower.done(lend);
+        outbound.bell.ring();
+    };
+    /** The lends a handler was handed given back as it settled, but those it kept. @param {number[] | null} lends */
+    const release = lends=>{
+        if (lends === null || state.let)
+        {
+            return;
+        }
+        for (const lend of lends)
+        {
+            if (held.get(lend) === READ)
+            {
+                giveBackLend(lend);
+            }
+        }
+    };
+    /** Lends a record given up before it went took: back to the stash. @param {number[] | null} lends */
+    const withdrawLends = lends=>{
+        const count = lends === null ? 0 : lends.length;
+        for (let k = 0; k < count; k++)
+        {
+            try
+            {
+                lender.withdraw(/** @type {number[]} */ (lends)[k]);
+            }
+            catch (e){
+                // A thread said gone: its repair gave the stash back.
+                if (!(e instanceof Fenced))
+                {
+                    throw e;
+                }
+            }
+        }
     };
 
     /**
@@ -471,8 +683,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * A record taken back before any of it went leaves by its ticket (`queue.js`).
      *
+     * A record's bytes lent through the stash are its `lends`, given back with it where it
+     * is taken back; those that found no room are `pending`, each where its lend goes in the
+     * record and a copy of the bytes, lent before any of the record goes.
+     *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number,
-     *     expire: (() => void) | null, fresh: boolean }>>}
+     *     expire: (() => void) | null, fresh: boolean, lends: number[] | null,
+     *     pending: any[] | null }>>}
      */
     const unsent = createQueue();
     let unsentAt = 0;
@@ -554,6 +771,81 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             return false;
         }
         unsentBytes -= entry.record.length;
+        withdrawLends(entry.lends);
+        return true;
+    };
+    /** Every record waiting given up: none of it goes, and the stash takes its lends back. */
+    const dropUnsent = ()=>{
+        for (const entry of unsent.takeAll())
+        {
+            withdrawLends(entry.lends);
+        }
+        unsentAt = 0;
+        unsentBytes = 0;
+    };
+    /**
+     * Room in the stash for `bytes`, waited for where the thread may block as room
+     * in the ring is (`roomFor`): what this side reads meanwhile, its handlers
+     * settling, gives the other side's back. The lend.
+     *
+     * @param {Uint8Array} bytes @param {number} until
+     */
+    const stashFor = (bytes, until)=>{
+        for (let again = false; ; again = true)
+        {
+            if (again && performance.now() >= until)
+            {
+                throw NOT_SENT;
+            }
+            const seen = bell.seen();
+            const lend = lender.lend(0, bytes.length, { bytes });
+            if (lend >= 0)
+            {
+                return lend;
+            }
+            const served = servedHere(end.out.control);
+            if (pump() > 0 || served > 0)
+            {
+                continue;
+            }
+            if (served === 0)
+            {
+                throw new Error(`link: ${bytes.length} bytes to lend: the other side is in this`
+                    + ' thread and gave back no room');
+            }
+            const left = until - performance.now();
+            if (left <= 0)
+            {
+                throw NOT_SENT;
+            }
+            bell.wait(seen, Math.min(ROOM_LOOK_MS, left), look());
+        }
+    };
+    /**
+     * The pending bytes of `entry` lent, each lend written where its record says;
+     * where the thread may block, waited for. Whether all were.
+     *
+     * @param {NonNullable<ReturnType<typeof unsent.peek>>} entry @param {boolean} block
+     */
+    const lendPending = (entry, block)=>{
+        const pending = /** @type {any[]} */ (entry.pending);
+        const lendAt = new DataView(entry.record.buffer, entry.record.byteOffset);
+        while (pending.length > 0)
+        {
+            const bytes = pending[pending.length - 1];
+            const lend = block ? stashFor(bytes, entry.until)
+                : lender.lend(0, bytes.length, { bytes });
+            if (lend < 0)
+            {
+                return false;
+            }
+            lendAt.setFloat64(pending[pending.length - 2], lend, true);
+            (entry.lends ??= []).push(lend);
+            counts.lent++;
+            counts.lentBytes += bytes.length;
+            pending.length -= 2;
+        }
+        entry.pending = null;
         return true;
     };
     /**
@@ -586,6 +878,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     unsent.shift();
                     unsentBytes -= record.length;
+                    withdrawLends(entry.lends);
                     entry.expire?.();
                     continue;
                 }
@@ -593,7 +886,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 let expired = false;
                 do {
                     const length = Math.min(outbound.maxRecord - head, record.length - unsentAt);
-                    let at = outbound.reserve(head + length);
+                    // Its bytes in the stash before any of it goes: no room there is as
+                    // no room in the ring.
+                    let at = entry.pending !== null && !lendPending(entry, block) ? -1
+                        : outbound.reserve(head + length);
                     if (at < 0)
                     {
                         entry.fresh = false;
@@ -604,6 +900,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                             {
                                 unsent.shift();
                                 unsentBytes -= record.length;
+                                withdrawLends(entry.lends);
                                 entry.expire?.();
                                 expired = true;
                             }
@@ -640,9 +937,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             if (e instanceof RingClosed)
             {
-                unsent.takeAll();
-                unsentAt = 0;
-                unsentBytes = 0;
+                dropUnsent();
             }
             throw e;
         }
@@ -666,12 +961,25 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {Uint8Array} record @param {number} [until]
      * @param {(() => void) | null} [expire]  what fails its caller if it is not begun by `until`
+     * @param {number[] | null} [lends] @param {any[] | null} [pending]  its bytes in the stash,
+     *     and those yet to be (`unsent`)
      */
-    const send = (record, until = Infinity, expire = null)=>{
-        const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0 });
+    const send = (record, until = Infinity, expire = null, lends = null, pending = null)=>{
+        const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0, lends,
+            pending });
         unsentBytes += record.length;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
-        flush(mayBlock() && unsent.length === 1);
+        try
+        {
+            flush(mayBlock() && unsent.length === 1);
+        }
+        catch (e){
+            // A send that failed - its time ran out, or the other side, in this thread,
+            // read nothing - takes its record back where none of it went: its caller is
+            // told it failed, so the other side never runs it.
+            takeUnsent(ticket);
+            throw e;
+        }
         // A serve asleep has to wait for room for it now: its bell is its one wait.
         if (unsent.length > 0 && state.looping)
         {
@@ -705,31 +1013,46 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 const bytes = outbound.bytes;
                 let written;
+                const copied = place.copied;
                 // A getter of the value that sends meanwhile waits behind this
                 // record, as the room is this one's until it is committed.
                 flushing = true;
+                inRing = true;
                 try
                 {
                     try
                     {
-                        written = encodeInto(value, bytes, at + RECORD_HEAD, at + room);
+                        written = encodeInto(value, bytes, at + RECORD_HEAD, at + room, place);
                     }
                     catch (e){
-                        outbound.abandon();
-                        throw e;
+                        // No room in the stash: the record is made apart, as one past the
+                        // room tried, and waits for it.
+                        if (e !== NO_STASH)
+                        {
+                            outbound.abandon();
+                            withdrawLends(lentNow);
+                            lentNow.length = 0;
+                            throw e;
+                        }
+                        written = -1;
                     }
                     if (written >= 0)
                     {
                         putHead(bytes, at, kind, first, second);
                         outbound.commit(RECORD_HEAD + written);
+                        lentNow.length = 0;
                     }
                     else
                     {
                         outbound.abandon();
+                        withdrawLends(lentNow);
+                        lentNow.length = 0;
+                        place.copied = copied;
                     }
                 }
                 finally
                 {
+                    inRing = false;
                     flushing = false;
                     if (unsent.length > 0)
                     {
@@ -748,13 +1071,25 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 }
             }
         }
-        const record = encodeValue(value, RECORD_HEAD);
+        let record;
+        try
+        {
+            record = encodeValue(value, RECORD_HEAD, place);
+        }
+        catch (e){
+            withdrawLends(lentNow);
+            lentNow.length = 0;
+            pendingNow.length = 0;
+            throw e;
+        }
         putHead(record, 0, kind, first, second);
         while (guess < record.length && guess < outbound.maxRecord)
         {
             guess *= 2;
         }
-        return send(record, until, expire);
+        const lends = lentNow.length > 0 ? lentNow.splice(0) : null;
+        const pending = pendingNow.length > 0 ? pendingNow.splice(0) : null;
+        return send(record, until, expire, lends, pending);
     };
     /**
      * The calls' names this side sent, by target and method: their numbers.
@@ -877,14 +1212,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
+     * A call run and its answer sent: the handler's promise where it made one, its
+     * answer sent as it settles.
+     *
      * @param {number} id @param {[string, string] | number} named  the target and
      *     method its name stood for when the call came, or the number of a name never sent
-     * @param {any[]} args
+     * @param {any[] | Unread} args
+     * @returns {Promise<unknown> | undefined}
      */
     const dispatch = (id, named, args)=>{
         let result;
         try
         {
+            if (args instanceof Unread)
+            {
+                throw args.error;
+            }
             if (typeof named === 'number')
             {
                 throw new Error(`link: a call names ${named}, a name never sent`);
@@ -900,15 +1243,30 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         catch (e){
             answer(id, false, e);
-            return;
+            return undefined;
         }
         if (typeof result?.then === 'function')
         {
-            result.then((/** @type {any} */ value)=>answer(id, true, value),
+            return result.then((/** @type {any} */ value)=>answer(id, true, value),
                 (/** @type {any} */ e)=>answer(id, false, e)).catch(failedLate);
-            return;
         }
         answer(id, true, result);
+        return undefined;
+    };
+    /**
+     * The lends of a call's values given back but those its handler kept, once it
+     * settled and its answer went - which may be those very bytes.
+     *
+     * @param {Promise<unknown> | undefined} settling @param {number[]} lends
+     */
+    const releaseAfter = (settling, lends)=>{
+        if (settling === undefined)
+        {
+            release(lends);
+            return;
+        }
+        const done = ()=>release(lends);
+        settling.then(done, done);
     };
 
     /** The whole of a record coming in parts, and how much of it is in. @type {Uint8Array | null} */
@@ -921,24 +1279,30 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * decoded where they lay: a handler that waits for a call of its own pumps
      * again from inside its record, and goes on from here, where the ring's
      * head would hand it that record a second time. A record that does not
-     * decode is kept as its error, thrown where it would have been handled.
-     * Four entries a record, no object of its own: its kind, its two words and
-     * its value; `takenAt` the next to handle and `takenEnd` past the last. The
-     * list keeps its length, written over from the start once all is handled,
-     * so a record makes no room of it.
+     * decode is kept as its error, thrown where it would have been handled -
+     * but a call's or an answer's value that does not, which fails that call.
+     * Five entries a record, no object of its own: its kind, its two words, its
+     * value and the lends of its bytes in the stash (or null); `takenAt` the
+     * next to handle and `takenEnd` past the last. The list keeps its length,
+     * written over from the start once all is handled, so a record makes no
+     * room of it.
      *
      * @type {any[]}
      */
     const taken = [];
     let takenAt = 0;
     let takenEnd = 0;
-    /** @param {number} kind @param {number} first @param {any} second @param {any} value */
-    const keep = (kind, first, second, value)=>{
+    /**
+     * @param {number} kind @param {number} first @param {any} second @param {any} value
+     * @param {number[] | null} lends
+     */
+    const keepTaken = (kind, first, second, value, lends)=>{
         taken[takenEnd] = kind;
         taken[takenEnd + 1] = first;
         taken[takenEnd + 2] = second;
         taken[takenEnd + 3] = value;
-        takenEnd += 4;
+        taken[takenEnd + 4] = lends;
+        takenEnd += 5;
     };
     /** The names the other side sent, by number: each a target and a method. @type {[string, string][]} */
     const names = [];
@@ -960,7 +1324,25 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         const first = wordAt(bytes, at + 1);
         const second = wordAt(bytes, at + 5);
-        const value = decodeValue(bytes, at + RECORD_HEAD, at + length);
+        // A call's bytes lent are its handler's while it runs; any other's copied out.
+        copying = kind !== CALL;
+        takenLends = null;
+        let value;
+        try
+        {
+            value = decodeValue(bytes, at + RECORD_HEAD, at + length, place);
+        }
+        catch (e){
+            release(takenLends);
+            takenLends = null;
+            // Its head read, a call or an answer whose value does not decode (bytes lent by
+            // a thread said gone) fails that call, not the link.
+            if (kind !== CALL && kind !== ANSWER)
+            {
+                throw e;
+            }
+            value = new Unread(e);
+        }
         if (kind === NAME)
         {
             names[first] = value;
@@ -976,7 +1358,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         // A call keeps the name its number stands for now: a reset and names taken
         // after it, before it is handled, are another opening's.
-        keep(kind, first, kind === CALL ? names[second] ?? second : second, value);
+        keepTaken(kind, first, kind === CALL ? names[second] ?? second : second, value,
+            takenLends);
+        takenLends = null;
     };
     /**
      * A record where it lies in the ring, no view made of it (`drainAt`).
@@ -1009,7 +1393,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
         }
         catch (e){
-            keep(UNREADABLE, 0, 0, e);
+            keepTaken(UNREADABLE, 0, 0, e, null);
         }
     };
     /**
@@ -1017,15 +1401,30 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * number; `second` a call's name, or whether an answer is a value.
      *
      * @param {number} kind @param {number} first @param {number} second @param {any} value
+     * @param {number[] | null} lends
      */
-    const handle = (kind, first, second, value)=>{
+    const handle = (kind, first, second, value, lends)=>{
         if (kind === UNREADABLE)
         {
             throw value;
         }
         if (kind === CALL)
         {
-            dispatch(first, second, value);
+            if (lends === null)
+            {
+                dispatch(first, second, value);
+                return;
+            }
+            // Given back however the handler ends, a throw of its answer's send included.
+            let settling;
+            try
+            {
+                settling = dispatch(first, second, value);
+            }
+            finally
+            {
+                releaseAfter(settling, lends);
+            }
             return;
         }
         if (kind === WORDS_FAILED)
@@ -1040,7 +1439,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             waiting.delete(id);
             timers.clear(id);
-            if (ok)
+            if (value instanceof Unread)
+            {
+                call.reject(/** @type {Error} */ (value.error));
+            }
+            else if (ok)
             {
                 call.resolve(value);
             }
@@ -1303,9 +1706,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         while (takenAt < takenEnd)
         {
             const at = takenAt;
-            takenAt += 4;
+            takenAt += 5;
             const value = taken[at + 3];
+            const lends = taken[at + 4];
             taken[at + 3] = undefined;
+            taken[at + 4] = null;
             const kind = taken[at];
             const first = taken[at + 1];
             const second = taken[at + 2];
@@ -1315,7 +1720,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 takenAt = 0;
                 takenEnd = 0;
             }
-            handle(kind, first, second, value);
+            handle(kind, first, second, value, lends);
         }
         if (wordsHandler !== undefined)
         {
@@ -1403,13 +1808,34 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         guard.check();
     };
-    /** The link's memory let go of, once: the end released, read and written no more. */
+    /**
+     * The link's memory let go of, once: what waited to be sent given up, the stashes'
+     * ends closed - lends sent are left for the other side to read, and those this side
+     * held done - and the end released, read and written no more.
+     */
     const letGo = ()=>{
         if (!state.let)
         {
             state.let = true;
-            guard.release();
-            released.settle();
+            try
+            {
+                dropUnsent();
+                held.clear();
+                lender.close({ leave: true });
+                borrower.close();
+            }
+            catch (e){
+                // A thread said gone: its repair finished both stashes' sides.
+                if (!(e instanceof Fenced))
+                {
+                    throw e;
+                }
+            }
+            finally
+            {
+                guard.release();
+                released.settle();
+            }
         }
     };
     /** What `whenReleased` answers until the side lets go: made at the first asking. */
@@ -1526,9 +1952,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             laterReads[slot] = laterResolves[slot] = laterRejects[slot] = /** @type {any} */ (null);
         }
-        unsent.takeAll();
-        unsentAt = 0;
-        unsentBytes = 0;
         taken.length = 0;
         takenAt = 0;
         takenEnd = 0;
@@ -2261,11 +2684,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * What this side sent, woke and slept (`counts`), how often `afterSend` threw,
          * the most it held unsent for a reader that did not read (bytes) and the
          * most calls it had waiting for an answer, the calls it refused for being
-         * past either bound (`LinkNotSent`), and what it asked with values, the
-         * most waited on first.
+         * past either bound (`LinkNotSent`); the values it lent through the stash and
+         * their bytes, written once, and the bytes it copied into its ring, copied out
+         * again on the other side; the rooms its handlers keep; and what it asked with
+         * values, the most waited on first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
-         *     unsentBytesPeak: number, waitingPeak: number, refused: number, calls: number,
+         *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
+         *     lentBytes: number, copiedBytes: number, kept: number, calls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[] }}
          */
@@ -2275,10 +2701,53 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 .sort((x, y)=>y.waitedMs - x.waitedMs || y.count - x.count);
             return {
                 ...counts,
+                copiedBytes: place.copied,
+                kept: [...held.values()].filter(was=>was === KEPT).length,
                 calls: rows.reduce((sum, row)=>sum + row.count, 0),
                 waitedMs: rows.reduce((sum, row)=>sum + row.waitedMs, 0),
                 asked: rows.slice(0, 16),
             };
+        },
+
+        /**
+         * Keeps the room of `view`, bytes lent this side's handler was handed, past the
+         * handler's end, until `giveBack`: true; false where the bytes are the handler's
+         * own (a copy). Its room given back already, it throws.
+         *
+         * @param {ArrayBufferView} view
+         */
+        keep(view){
+            const lend = lendsOf.get(view);
+            if (lend === undefined)
+            {
+                return false;
+            }
+            if (!held.has(lend))
+            {
+                throw new Error('link: a view kept whose room was given back already');
+            }
+            held.set(lend, KEPT);
+            return true;
+        },
+
+        /**
+         * Gives back the room of `view`, kept (`keep`): true; false where the bytes are
+         * the handler's own. One not kept throws.
+         *
+         * @param {ArrayBufferView} view
+         */
+        giveBack(view){
+            const lend = lendsOf.get(view);
+            if (lend === undefined)
+            {
+                return false;
+            }
+            if (held.get(lend) !== KEPT && !state.let)
+            {
+                throw new Error('link: a view given back that is not kept');
+            }
+            giveBackLend(lend);
+            return true;
         },
 
         /** Whether either side closed the link. */
@@ -2337,7 +2806,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     }
     catch (e){
         withdraw();
-        guard.release();
+        letGo();
         throw e;
     }
     return self;

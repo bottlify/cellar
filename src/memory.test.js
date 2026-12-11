@@ -1064,7 +1064,8 @@ test('a close that throws keeps on its error the count of repairs it dropped', a
         thrown = e;
     }
     assert.ok(thrown instanceof AggregateError);
-    assert.equal(/** @type {any} */ (thrown).dropped, 0);
+    // The link never closed holds the repairs of its two stashes' sides.
+    assert.equal(/** @type {any} */ (thrown).dropped, 2);
     run.close();
 });
 

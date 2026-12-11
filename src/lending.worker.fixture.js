@@ -48,7 +48,7 @@ function lender({ lending, ring, seed, count, from, span, ids }){
     let lent = 0;
     let refused = 0;
     const record = new Uint32Array(4);
-    const bytes = ()=>new Uint8Array(lending.memory.buffer);
+    const bytes = ()=>new Uint8Array(/** @type {WebAssembly.Memory} */ (lending.memory).buffer);
     for (let n = 0; n < count; n++)
     {
         const length = 1 + Math.floor(next() * 3000);

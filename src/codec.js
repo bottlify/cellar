@@ -18,8 +18,18 @@
  * Integers that fit 32 bits take five bytes and every other number nine;
  * a string is its UTF-8 bytes after their count - or, holding a surrogate
  * with no partner, which UTF-8 cannot say, its UTF-16 units.
+ *
+ * Bytes cross by where they lie (`CodecPlace`, a link's). A view of the
+ * shared memory both ends map crosses as its range - its kind, offset and
+ * length - and the other end gets a view of the same memory, never a dead
+ * copy of live memory; a view of shared memory the place cannot name is
+ * refused. Private bytes from the place's `lendFrom` up are lent: written
+ * once into its stash, read there in place. Smaller ones, or with no place,
+ * are copied into the record.
  */
 
+import { bufferReaching } from './bytes.js';
+import { isShared } from './memory64.js';
 import { readText, readUnits, writeText } from './text.js';
 
 const UNDEFINED = 0;
@@ -33,6 +43,71 @@ const BYTES = 7;
 const ARRAY = 8;
 const OBJECT = 9;
 const UNITS = 10;
+/** A view of the place's memory: its kind, its byte offset and its bytes, two floats. */
+const RANGE = 11;
+/** Bytes lent through the place's stash: their kind, their count and the lend, a float. */
+const LENT = 12;
+
+/**
+ * The kinds of view a range or a lend says, by their number: a subclass (a
+ * Node.js `Buffer`) is its base's kind.
+ *
+ * @type {readonly (new (buffer: ArrayBufferLike, at: number, length: number) =>
+ *     ArrayBufferView)[]}
+ */
+const KINDS = [Uint8Array, Int8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array,
+    Uint32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array, DataView];
+/** The number of `view`'s kind. @param {ArrayBufferView} view */
+const kindOf = view=>{
+    for (let kind = 0; kind < KINDS.length; kind++)
+    {
+        if (view instanceof KINDS[kind])
+        {
+            return kind;
+        }
+    }
+    throw new Error(`codec: a ${Object.prototype.toString.call(view)} cannot cross`);
+};
+/**
+ * Whether shared `view` crosses as its range (`CodecPlace.ranged`); with no
+ * place, no shared memory is named, and it is refused.
+ *
+ * @param {ArrayBufferView} view
+ */
+const ranged = view=>{
+    if (place === null)
+    {
+        throw new Error('codec: a view of shared memory crosses only where both ends name it'
+            + ' (a link\'s own memory), never as a dead copy');
+    }
+    return place.ranged(view);
+};
+/** The bytes an item of kind `kind` takes. @param {number} kind */
+const unitOf = kind=>/** @type {any} */ (KINDS[kind]).BYTES_PER_ELEMENT ?? 1;
+
+/**
+ * Where bytes cross by where they lie (a link's two ends): the shared memory
+ * both map, which a view of it names by range; and from `lendFrom` bytes to
+ * `lendTo`, the stash private bytes are lent through. `ranged` says whether a
+ * view of shared memory crosses as its range, or (false) as bytes - those the
+ * place handed on itself, a view of its stash - and throws for one it cannot
+ * name. `lend` lends `bytes` and answers the lend, its float written at `at` of
+ * what is written; `take` answers the bytes of a lend, `length` long, as the
+ * end hands them on (a view of its stash, or its own copy). `copied` counts the
+ * bytes copied into what is written.
+ *
+ * @typedef {{ memory: { buffer: ArrayBufferLike }, lendFrom: number, lendTo: number,
+ *     copied: number, ranged: (view: ArrayBufferView) => boolean,
+ *     lend: (bytes: Uint8Array, at: number) => number,
+ *     take: (lend: number, length: number) => Uint8Array }} CodecPlace
+ */
+/**
+ * The place of the encode or decode under way, null for none. Set by each
+ * call before it reads or writes, so a nested call (a getter's) sets its own.
+ *
+ * @type {CodecPlace | null}
+ */
+let place = null;
 
 /**
  * `object[key] = value` as an own property whatever the key: an assignment
@@ -292,11 +367,33 @@ function put(out, value, depth){
     {
         out.string(value);
     }
+    else if (ArrayBuffer.isView(value) && isShared(value.buffer) && ranged(value))
+    {
+        // Live memory: named, never copied - the other end reads it where it lies.
+        out.u8(RANGE);
+        out.u8(kindOf(value));
+        out.f64(value.byteOffset);
+        out.f64(value.byteLength);
+    }
     else if (value instanceof Uint8Array)
     {
-        out.u8(BYTES);
-        out.u32(value.length);
-        out.raw(value);
+        if (place !== null && value.length >= place.lendFrom && value.length <= place.lendTo)
+        {
+            out.u8(LENT);
+            out.u8(0);
+            out.u32(value.length);
+            out.f64(place.lend(value, out.end()));
+        }
+        else
+        {
+            if (place !== null)
+            {
+                place.copied += value.length;
+            }
+            out.u8(BYTES);
+            out.u32(value.length);
+            out.raw(value);
+        }
     }
     else if (Array.isArray(value))
     {
@@ -327,14 +424,17 @@ function put(out, value, depth){
 
 /**
  * `value` in bytes of its own; with `head`, as many bytes left before it, for
- * a caller that puts its own words there (a link's record).
+ * a caller that puts its own words there (a link's record); with `where`, its
+ * bytes crossing by where they lie (`CodecPlace`).
  *
- * @param {unknown} value @param {number} [head]
+ * @param {unknown} value @param {number} [head] @param {CodecPlace | null} [where]
  * @returns {Uint8Array}
  */
-export function encodeValue(value, head = 0){
+export function encodeValue(value, head = 0, where = null){
     const out = scratch ?? createWriter();
     scratch = null;
+    const outer = place;
+    place = where;
     try
     {
         out.reset(head);
@@ -343,6 +443,7 @@ export function encodeValue(value, head = 0){
     }
     finally
     {
+        place = outer;
         scratch = out.capacity() <= SCRATCH_MOST ? out : null;
     }
 }
@@ -351,14 +452,17 @@ export function encodeValue(value, head = 0){
  * `value` written into `bytes` from `at` as far as `end`, where it lies - a
  * ring's room - with no copy: the bytes written, or -1 where it runs past
  * `end` (what was written before is the caller's to give up). A value the
- * codec does not carry throws, as `encodeValue` does.
+ * codec does not carry throws, as `encodeValue` does. `where` as `encodeValue`'s.
  *
  * @param {unknown} value @param {Uint8Array} bytes @param {number} at @param {number} end
+ * @param {CodecPlace | null} [where]
  * @returns {number}
  */
-export function encodeInto(value, bytes, at, end){
+export function encodeInto(value, bytes, at, end, where = null){
     const out = scratch ?? createWriter();
     scratch = null;
+    const outer = place;
+    place = where;
     try
     {
         out.into(bytes, at, end);
@@ -374,6 +478,7 @@ export function encodeInto(value, bytes, at, end){
     }
     finally
     {
+        place = outer;
         out.reset(0);
         scratch = out;
     }
@@ -454,6 +559,33 @@ const take = ()=>{
             at += length;
             return copy;
         }
+        case RANGE: {
+            left(tag, 17);
+            const kind = bytes[at];
+            const offset = view.getFloat64(base + at + 1, true);
+            const length = view.getFloat64(base + at + 9, true);
+            at += 17;
+            if (place === null || kind >= KINDS.length || length % unitOf(kind) !== 0)
+            {
+                throw new Error(`codec: a range of kind ${kind}, ${length} bytes, read`
+                    + ` ${place === null ? 'with no memory to view' : 'as no view'}`);
+            }
+            return new KINDS[kind](bufferReaching(place.memory, offset + length), offset,
+                length / unitOf(kind));
+        }
+        case LENT: {
+            left(tag, 13);
+            const kind = bytes[at];
+            const length = view.getUint32(base + at + 1, true);
+            const lend = view.getFloat64(base + at + 5, true);
+            at += 13;
+            if (place === null || kind !== 0)
+            {
+                throw new Error(`codec: bytes lent of kind ${kind}, read`
+                    + ` ${place === null ? 'with no stash' : 'as no view'}`);
+            }
+            return place.take(lend, length);
+        }
         case ARRAY: {
             // Each element a tag byte at least.
             const length = lengthOf(tag, 1);
@@ -489,12 +621,14 @@ const take = ()=>{
  * The value `encodeValue` made these bytes from, those from `from` to `to`
  * (all of them by default), read where they lie: a link reads a record's
  * value in its ring. What it holds is its own: byte arrays are copies, not
- * views of `bytes`.
+ * views of `bytes` - but a range, a view of the place's memory, and bytes
+ * lent, as the place takes them (`CodecPlace`).
  *
  * @param {Uint8Array} source @param {number} [from] @param {number} [to]
+ * @param {CodecPlace | null} [where]
  * @returns {any}
  */
-export function decodeValue(source, from = 0, to = source.length){
+export function decodeValue(source, from = 0, to = source.length, where = null){
     // A plain array of the bytes: a subclass's slice (a Node.js Buffer's) is a
     // view, and a byte array handed back would change with the input.
     bytes = source.constructor === Uint8Array ? source
@@ -503,6 +637,8 @@ export function decodeValue(source, from = 0, to = source.length){
     base = source.byteOffset;
     at = from;
     end = to;
+    const outer = place;
+    place = where;
     try
     {
         const value = take();
@@ -515,6 +651,7 @@ export function decodeValue(source, from = 0, to = source.length){
     finally
     {
         // Nothing of the bytes kept past the call.
+        place = outer;
         bytes = EMPTY;
         view = NO_VIEW;
     }

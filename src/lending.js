@@ -88,6 +88,7 @@ import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.j
 import { alignUp, placeIn, viewReaching } from './bytes.js';
 import { buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
+import { isShared } from './memory64.js';
 
 /** A slot's states: the low three bits of its state word. */
 export const LEND = Object.freeze({ FREE: 0, LENT: 1, READING: 2, DONE: 3, STASHED: 4,
@@ -100,8 +101,6 @@ const { FREE, LENT, READING, DONE, STASHED, READING_STASHED } = LEND;
  */
 const STATE_BITS = 7;
 const NUMBER_MASK = 0x1fffffff;
-/** Whether state word `word` is of a lend being read. @param {number} word */
-const beingRead = word=>(word & STATE_BITS) === READING || (word & STATE_BITS) === READING_STASHED;
 
 /** The head's words. */
 const LAYOUT = 0;
@@ -131,6 +130,8 @@ const BORROWER = 16;
 const WITHDRAWN = 18;
 /** Lends the lender withdrew, not read, while it lends on (`withdraw`). */
 const DROPPED = 19;
+/** The count an opening of no identity takes its end's number from (`openEnd`). */
+const OPENINGS = 6;
 const HEAD_WORDS = 20;
 const LENDING_LAYOUT = 0x4c454e46;
 
@@ -236,14 +237,25 @@ export const lendingBytes = ({ slots = 4096, stash = 1 << 24 } = {})=>
  * A lending's memory: a range of the one memory, `lendingBytes` long at byte
  * `at` (a multiple of 64), zeroed when made.
  *
- * @typedef {{ memory: WebAssembly.Memory, at: number, slots: number, stash: number }}
- *     LendingMemory
+ * @typedef {{ memory: WebAssembly.Memory | SharedArrayBuffer, at: number, slots: number,
+ *     stash: number }} LendingMemory
  */
+
+/**
+ * What a lending's views are made over: the memory, or a `SharedArrayBuffer`
+ * as a memory whose buffer it is - every primitive may be placed in either.
+ *
+ * @param {WebAssembly.Memory | SharedArrayBuffer} memory
+ * @returns {{ buffer: ArrayBufferLike }}
+ */
+const holderOf = memory=>(isShared(memory) ? { buffer: memory }
+    : /** @type {WebAssembly.Memory} */ (memory));
 
 /**
  * Makes a lending in a range the host took from the one memory.
  *
- * @param {{ memory: WebAssembly.Memory, at: number, slots?: number, stash?: number }} where
+ * @param {{ memory: WebAssembly.Memory | SharedArrayBuffer, at: number, slots?: number,
+ *     stash?: number }} where
  * @returns {LendingMemory}
  */
 export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 }){
@@ -276,19 +288,22 @@ export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 
  * the slots in use, `gone`, `close`'s end and the figures.
  *
  * @param {LendingMemory} lending @param {LendSource} source
- * @param {import('./identity.js').Identity} identity
+ * @param {import('./identity.js').Identity | undefined} identity  none: the side is this
+ *     opening's for the lending's life, as a link's side of no identity is (`openEnd`)
  * @param {number} side  LENDER or BORROWER: the end this opening takes
  */
 function openSides(lending, source, identity, side){
-    if (typeof identity?.check !== 'function')
+    if (identity !== undefined && typeof identity?.check !== 'function')
     {
-        throw new TypeError('lending: opened with no identity (identity.js\'s join)');
+        throw new TypeError('lending: opened with an identity that is none (identity.js\'s'
+            + ' join)');
     }
     // A zombie opening a side changes nothing and leaves no repair: its fence
     // first, as every entry point that writes the lending's words.
-    identity.check();
+    identity?.check();
     let closed = false;
-    const { memory, at, slots } = lending;
+    const { at, slots } = lending;
+    const memory = holderOf(lending.memory);
     const words = new Int32Array(memory.buffer, at, controlBytes(slots) / 4);
     if (words[LAYOUT] !== LENDING_LAYOUT || words[SLOTS] !== slots
         || words[STASH_BYTES] !== lending.stash)
@@ -389,14 +404,21 @@ function openSides(lending, source, identity, side){
             }
         }
     };
-    const identities = identity.identities;
+    const identities = identity?.identities;
+    /**
+     * Whether side `id` (an end's word) is held by a thread still live: one of no
+     * identity always is, as is one whose table this side cannot ask.
+     *
+     * @param {number} id
+     */
+    const live = id=>id !== 0 && (id < 0 || identities === undefined || identities.live(id));
     /**
      * The side's end, taken from no one or from an identity said gone (whose
      * call under way is waited out); one held by another, live or fenced with
      * its repairs to come, is refused: two openings of one side would split it.
-     * Its counter is never used: a lending's sides always have an identity.
+     * An opening of no identity takes its number from the counter.
      */
-    const guard = openEnd(words, side, -1, identity,
+    const guard = openEnd(words, side, OPENINGS, identity,
         `lending: the ${side === LENDER ? 'lender' : 'borrower'}`);
     /**
      * Whether this side was closed, then its fence: every call's first. Its
@@ -408,7 +430,7 @@ function openSides(lending, source, identity, side){
         {
             throw new Error('lending: this side is closed');
         }
-        identity.check();
+        identity?.check();
     };
     /**
      * Inside a call that writes the lending's words, until `leave`: said in
@@ -425,7 +447,7 @@ function openSides(lending, source, identity, side){
     const sides = {
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, finish, bytesNow, pieceOf, check, identities,
+        slotOf, slotOfLend, numberOf, finish, bytesNow, pieceOf, check, live,
         get pieceLength(){
             return pieceLength;
         },
@@ -444,7 +466,7 @@ function openSides(lending, source, identity, side){
             check();
             const borrower = Atomics.load(words, BORROWER) === id;
             const lender = Atomics.load(words, LENDER) === id;
-            if (!borrower && !lender || id === identity.id)
+            if (identities === undefined || !borrower && !lender || id === identity?.id)
             {
                 return false;
             }
@@ -490,9 +512,10 @@ function openSides(lending, source, identity, side){
                 stashFree: stash - held };
         },
     };
-    const unrepair = identities.onGone(identity.id, id=>{
-        sides.gone(id);
-    });
+    const unrepair = identity === undefined ? ()=>{} : identity.identities.onGone(identity.id,
+        id=>{
+            sides.gone(id);
+        });
     /**
      * This side ended of its own: its repair taken off the identity's table and
      * its end given up, so the next opening takes it and the lending's range
@@ -510,7 +533,7 @@ function openSides(lending, source, identity, side){
  * The lending side: one thread.
  *
  * @param {LendingMemory} lending @param {LendSource} source
- * @param {{ identity: import('./identity.js').Identity, waitLimitMs?: number,
+ * @param {{ identity: import('./identity.js').Identity | undefined, waitLimitMs?: number,
  *     beforeWait?: () => void }} options  `identity`: this thread's, whose fence every call
  *     checks; `beforeWait`: called before a claim waits for a lend with no room still lent,
  *     so the caller sends what it has not sent yet - that lend among it
@@ -803,16 +826,18 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             index(slot, addressOf(words, s), words[s + LENGTH]);
         }
     }
-    /** Whether a lend is being read by a borrower still live: a close would wait for it. */
+    /**
+     * Whether a lend is being read where it was lent by a borrower still live: a
+     * close would wait for it. One read from the stash reads nothing of the range.
+     */
     const readsOut = ()=>{
-        const borrower = Atomics.load(words, BORROWER);
-        if (borrower === 0 || !sides.identities.live(borrower))
+        if (!sides.live(Atomics.load(words, BORROWER)))
         {
             return false;
         }
         for (let slot = 0; slot < slots; slot++)
         {
-            if (beingRead(Atomics.load(words, slotOf(slot) + STATE)))
+            if ((Atomics.load(words, slotOf(slot) + STATE) & STATE_BITS) === READING)
             {
                 return true;
             }
@@ -963,13 +988,26 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * still lent waits for its read, after `beforeWait`, as one being read is
          * waited for: for a batch of lends larger than the stash.
          *
-         * @param {number} address @param {number} length @param {{ stash?: boolean }} [options]
+         * `bytes`: the bytes, `length` of them, lie in no memory the lending reaches
+         * (a thread's own): copied into the room at the lend, the lend stashed from its
+         * start - no range of the memory is lent, so none is pinned or claimed, and
+         * `address` names nothing (0).
+         *
+         * @param {number} address @param {number} length
+         * @param {{ stash?: boolean, bytes?: Uint8Array }} [options]
          */
         lend(address, length, options){
             const roomed = options?.stash ?? true;
+            const own = options?.bytes;
             if (typeof roomed !== 'boolean')
             {
                 throw new TypeError(`lending: a lend's stash of ${String(roomed)}: a boolean`);
+            }
+            if (own !== undefined && (!roomed || !(own instanceof Uint8Array)
+                || own.length !== length || address !== 0))
+            {
+                throw new TypeError(`lending: a lend of bytes of ${String(own?.length)}: a byte`
+                    + ' array, a stash, their length and the address 0');
             }
             whole('lending', 'a length', length, 1, roomed ? stash : 0x7fffffff);
             endWithin(address, length);
@@ -1023,18 +1061,26 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     giveRoom(s);
                 }
-                if (space !== null && space.pin(address, length) !== 'ok')
+                if (own === undefined && space !== null && space.pin(address, length) !== 'ok')
                 {
                     return refuse();
                 }
-                // Indexed where it starts now: a slot kept from a lend done was where that started.
+                // Indexed where it starts now: a slot kept from a lend done was where that
+                // started. Bytes of a thread's own are in no range a claim reaches.
                 unindex(slot);
-                index(slot, address, length);
+                if (own === undefined)
+                {
+                    index(slot, address, length);
+                }
+                else
+                {
+                    bytesNow(stashAt + room + length).set(own, stashAt + room);
+                }
                 words[s + LENGTH] = length;
                 words[s + ADDRESS] = address;
                 // No division below 4 GiB: its quotient, not whole, is a number made.
                 words[s + ADDRESS_HIGH] = address > 0xffffffff ? Math.floor(address / 2 ** 32) : 0;
-                words[s + PINNED] = space !== null ? 1 : 0;
+                words[s + PINNED] = space !== null && own === undefined ? 1 : 0;
                 // The slot's next number: a free slot and one done keep the last.
                 const number = ((Atomics.load(words, s + STATE) >>> 3) + 1) & NUMBER_MASK;
                 // Its bit, then its state: a lender that dies between leaves a slot in
@@ -1043,7 +1089,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     setBit(slot);
                 }
-                Atomics.store(words, s + STATE, (number << 3) | LENT);
+                // The bytes copied first, the state after: stored with a release.
+                Atomics.store(words, s + STATE, (number << 3) | (own === undefined ? LENT
+                    : STASHED));
                 Atomics.store(words, HEAD, (words[HEAD] + 1) | 0);
                 return number * slots + slot;
             }
@@ -1134,14 +1182,26 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         /**
          * This side ends of its own, and never refuses: each lend still out
          * withdrawn where not begun (nobody will read it: a borrower's begin
-         * finds it lost), waited out where being read - serving meanwhile, as
+         * finds it lost), waited out where being read in place - serving meanwhile, as
          * every wait of Cellar does - or taken back at once where the
          * borrower's thread is said gone; every pin let go of; what is done
          * given back; its repair dropped and the side given up. The caller may
          * reuse what it lent once this returns. Calls after it throw.
+         *
+         * `leave`: the side given up and nothing more, every lend left as it is for its
+         * borrower - for a lender of bytes alone (`lend`'s `bytes`), whose lends lie in
+         * the stash and hold nothing of a range: a link's last records, still to be read.
+         * What is done is given back by the next lender.
+         *
+         * @param {{ leave?: boolean }} [options]
          */
-        close(){
+        close(options){
             check();
+            if (options?.leave === true)
+            {
+                sides.end();
+                return;
+            }
             // A lend being read by a borrower still live is waited out: where this thread
             // may not block, refused before anything changes, for a close that may.
             if (!mayBlock() && readsOut())
@@ -1163,12 +1223,12 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                             break;
                         }
                         const s = slotOf(slot);
+                        // Read from the stash, a lend reads nothing of the range: not waited for.
                         for (let word = Atomics.load(words, s + STATE);
-                            beingRead(word);
+                            (word & STATE_BITS) === READING;
                             word = Atomics.load(words, s + STATE))
                         {
-                            const borrower = Atomics.load(words, BORROWER);
-                            if (borrower === 0 || !sides.identities.live(borrower))
+                            if (!sides.live(Atomics.load(words, BORROWER)))
                             {
                                 sides.finish([READING, READING_STASHED]);
                                 break;
@@ -1197,7 +1257,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
  * The borrowing side: one thread at a time.
  *
  * @param {LendingMemory} lending @param {LendSource} source
- * @param {{ identity: import('./identity.js').Identity }} options  `identity`: this
+ * @param {{ identity: import('./identity.js').Identity | undefined }} options  `identity`: this
  *     thread's, whose fence every call checks
  */
 export function openBorrower(lending, source, { identity }){

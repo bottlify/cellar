@@ -1,0 +1,304 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * Bytes over a link by where they lie: a view of the link's memory crosses as
+ * its range, private bytes past `LEND_FROM` are lent through the stash and read
+ * there in place, given back as the handler settles or kept until it gives
+ * them back; a view of other shared memory is refused.
+ */
+
+import { afterEach } from 'node:test';
+import { asOnAPage, test } from './test.fixture.js';
+import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
+import { createLinkMemory, openLink } from './link.js';
+import { identitiesBytes, openIdentities } from './identity.js';
+
+/** @type {Set<{ terminate?: () => any, close?: () => any }>} */
+const left = new Set();
+afterEach(async()=>{
+    for (const each of left)
+    {
+        await (each.terminate?.() ?? each.close?.());
+    }
+    left.clear();
+});
+/** `openLink`, the side ended after the test. @type {typeof openLink} */
+const open = (end, handlers, options)=>{
+    const link = openLink(end, handlers, options);
+    left.add(link);
+    return link;
+};
+
+/** `count` bytes, each its index plus `seed`. @param {number} count @param {number} seed */
+const bytesOf = (count, seed)=>Uint8Array.from({ length: count }, (_, k)=>(k + seed) & 255);
+
+/**
+ * A call of `side`, answered by `other` pumping in this thread.
+ *
+ * @param {any} side @param {any} other @param {string} method @param {any[]} args
+ */
+const callNow = async(side, other, method, args)=>{
+    const answered = side.call('t', method, args);
+    other.pump();
+    side.pump();
+    return answered;
+};
+
+test('a view of the link\'s memory crosses as its range: the other side reads it where it lies,'
+    + ' writes made after included, in another thread', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            let kept;
+            const link = openLink(workerData.end, { t: {
+                take: view=>{ kept = view; return [view.constructor.name, view.byteOffset,
+                    view.length, view.buffer === workerData.end.memory]; },
+                read: ()=>Array.from(kept),
+            } });
+            parentPort.postMessage('ready');
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end: b } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+    const link = open(a, {});
+    const view = new Int32Array(/** @type {SharedArrayBuffer} */ (a.memory), 128, 4);
+    view.set([1, 2, 3, 4]);
+    assert.deepEqual(link.ask('t', 'take', [view]), ['Int32Array', 128, 4, true]);
+    view.set([5, 6, 7, 8]);
+    assert.deepEqual(link.ask('t', 'read'), [5, 6, 7, 8], 'the same memory, not a copy');
+    assert.equal(link.figures().copiedBytes, 0);
+    assert.equal(link.figures().lentBytes, 0);
+});
+
+test('a view of shared memory the link cannot name is refused, never copied', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    const other = open(b, { t: { m: ()=>1 } });
+    const side = open(a, {});
+    const foreign = new Uint8Array(new SharedArrayBuffer(64));
+    await assert.rejects(callNow(side, other, 'm', [foreign]), /cannot name/);
+    await assert.rejects(callNow(side, other, 'm', [{ deep: [new DataView(foreign.buffer)] }]),
+        /cannot name/);
+    assert.equal(await callNow(side, other, 'm', [new Uint8Array(/** @type {SharedArrayBuffer} */ (a.memory), 0, 8)]), 1,
+        'its own memory crosses');
+});
+
+test('private bytes past the threshold are lent: written once, read in the stash, counted as'
+    + ' lent; small ones copied, counted as copied; an answer\'s copied out', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    /** @type {Uint8Array[]} */
+    const seen = [];
+    const other = open(b, { t: { m: (/** @type {Uint8Array} */ v)=>{
+        seen.push(v);
+        return v;
+    } } });
+    const side = open(a, {});
+    const big = bytesOf(5000, 3);
+    const back = await callNow(side, other, 'm', [big]);
+    assert.equal(seen[0].buffer, a.memory, 'read where it lies, in the link\'s memory');
+    assert.deepEqual(back, big, 'the answer is the bytes');
+    assert.ok(!(back.buffer instanceof SharedArrayBuffer), 'an answer\'s bytes are its own');
+    assert.equal(side.figures().lent, 1);
+    assert.equal(side.figures().lentBytes, 5000);
+    assert.equal(side.figures().copiedBytes, 0);
+    // The handler answered with the stash's own bytes: lent again the other way, not named.
+    assert.equal(other.figures().lentBytes, 5000);
+    await callNow(side, other, 'm', [bytesOf(100, 1)]);
+    assert.equal(side.figures().copiedBytes, 100);
+    assert.equal(side.figures().lent, 1);
+});
+
+test('a room is given back as its handler settles and taken by the next lend; a kept one outlives'
+    + ' its handler, unchanged, until it is given back', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    /** @type {Uint8Array[]} */
+    const seen = [];
+    let keep = false;
+    /** @type {(value?: any) => void} */
+    let settle = ()=>{};
+    /** @type {any} */
+    let other;
+    other = open(b, { t: {
+        m: (/** @type {Uint8Array} */ v)=>{
+            seen.push(v);
+            if (keep)
+            {
+                assert.equal(other.keep(v), true);
+            }
+            return 0;
+        },
+        later: (/** @type {Uint8Array} */ v)=>{
+            seen.push(v);
+            return new Promise(resolve=>{
+                settle = resolve;
+            });
+        },
+    } });
+    const side = open(a, {});
+    await callNow(side, other, 'm', [bytesOf(3000, 1)]);
+    await callNow(side, other, 'm', [bytesOf(3000, 2)]);
+    assert.equal(seen[1].byteOffset, seen[0].byteOffset, 'the room given back is taken again');
+    assert.equal(seen[0][0], 2, 'a view past its handler reads the next lend: not to be kept');
+    keep = true;
+    await callNow(side, other, 'm', [bytesOf(3000, 3)]);
+    assert.equal(other.figures().kept, 1);
+    keep = false;
+    await callNow(side, other, 'm', [bytesOf(3000, 4)]);
+    assert.notEqual(seen[3].byteOffset, seen[2].byteOffset, 'a kept room is not taken');
+    assert.deepEqual(seen[2], bytesOf(3000, 3), 'a kept view keeps its bytes');
+    assert.equal(other.giveBack(seen[2]), true);
+    assert.equal(other.figures().kept, 0);
+    assert.throws(()=>other.giveBack(seen[2]), /not kept/);
+    assert.throws(()=>other.keep(seen[2]), /given back already/);
+    assert.equal(other.keep(bytesOf(10, 0)), false, 'bytes of its own: nothing to keep');
+    // An async handler holds its room until its promise settles.
+    const answered = side.call('t', 'later', [bytesOf(3000, 5)]);
+    other.pump();
+    const pending = side.call('t', 'm', [bytesOf(3000, 6)]);
+    other.pump();
+    assert.notEqual(seen[5].byteOffset, seen[4].byteOffset, 'a room held while its handler runs');
+    settle(0);
+    await new Promise(resolve=>setImmediate(resolve));
+    side.pump();
+    await answered;
+    await pending;
+});
+
+test('bytes with no room in the stash wait as a record waits for room: a side that cannot block'
+    + ' sends them once the room is given back; a blocking one whose other side is in its thread'
+    + ' and keeps the room fails, said',
+{ timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    /** @type {Uint8Array[]} */
+    const seen = [];
+    /** @type {any} */
+    let other;
+    other = open(b, { t: { m: (/** @type {Uint8Array} */ v)=>{
+        seen.push(v);
+        other.keep(v);
+        return v[0];
+    } } });
+    const side = open(a, {});
+    assert.equal(await callNow(side, other, 'm', [bytesOf(3000, 1)]), 1);
+    const waiting = asOnAPage(()=>side.call('t', 'm', [bytesOf(3000, 2)]));
+    other.pump();
+    assert.equal(seen.length, 1, 'no room: not sent');
+    asOnAPage(()=>side.pump());
+    other.pump();
+    assert.equal(seen.length, 1, 'still no room');
+    other.giveBack(seen[0]);
+    asOnAPage(()=>side.pump());
+    other.pump();
+    side.pump();
+    assert.equal(await waiting, 2, 'sent once the room came');
+    assert.deepEqual(seen[1], bytesOf(3000, 2), 'its bytes as they were when called');
+    // The other side in this thread, its room kept: no wait could bring it.
+    assert.throws(()=>side.ask('t', 'm', [bytesOf(3000, 3)], 50), /gave back no room/);
+    other.giveBack(seen[1]);
+    assert.equal(side.ask('t', 'm', [bytesOf(3000, 4)], 1000), 4, 'room: sent');
+});
+
+test('a value whose bytes found room in the stash for some and not all gives back what it took'
+    + ' before it waits: the whole stash is free once all is read', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 8192 });
+    /** @type {Uint8Array[]} */
+    let kept = [];
+    let keeping = true;
+    /** @type {any} */
+    let other;
+    other = open(b, { t: { m: (/** @type {Uint8Array[]} */ ...values)=>{
+        if (keeping)
+        {
+            kept = values;
+            values.forEach(value=>other.keep(value));
+        }
+        return values.map(value=>value[1]);
+    } } });
+    const side = open(a, {});
+    // Half the stash kept: of the next two, the first finds a room, the second none.
+    assert.deepEqual(await callNow(side, other, 'm', [bytesOf(3000, 1)]), [2]);
+    keeping = false;
+    const waiting = asOnAPage(()=>side.call('t', 'm', [bytesOf(1500, 2), bytesOf(3000, 3)]));
+    other.pump();
+    other.giveBack(kept[0]);
+    asOnAPage(()=>side.pump());
+    other.pump();
+    side.pump();
+    assert.deepEqual(await waiting, [3, 4]);
+    assert.equal(await callNow(side, other, 'm', [bytesOf(8192, 5)]).then(got=>got[0]), 6,
+        'the whole stash lent at once: nothing of it lost');
+});
+
+test('a receiver said gone while it keeps a room is repaired: the room comes back to the stash',
+    { timeout: 30000 }, async()=>{
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes(8)), at: 0, count: 8 };
+        const table = openIdentities({ ...ids, boundMs: 5 });
+        const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 8192 });
+        const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        Promise.all([import(workerData.link), import(workerData.identity)])
+            .then(([{ openLink }, { openIdentities }])=>{
+                const identity = openIdentities(workerData.ids).join();
+                const link = openLink(workerData.end, { t: { m: view=>{
+                    link.keep(view);
+                    parentPort.postMessage('kept');
+                    return identity.id;
+                } } }, { identity });
+                parentPort.postMessage(identity.id);
+                link.serve();
+            });`, { eval: true, workerData: { link: new URL('./link.js', import.meta.url).href,
+            identity: new URL('./identity.js', import.meta.url).href, ids, end: b } });
+        left.add(worker);
+        const id = await new Promise(resolve=>worker.once('message', resolve));
+        const side = open(a, {}, { identity: table.join() });
+        const kept = new Promise(resolve=>worker.once('message', resolve));
+        assert.equal(side.ask('t', 'm', [bytesOf(6000, 1)]), id);
+        await kept;
+        await worker.terminate();
+        left.delete(worker);
+        assert.equal(table.gone(/** @type {number} */ (id)), true);
+        // The side taken over by a thread of this one: the whole stash is free to lend.
+        const again = open(b, { t: { m: (/** @type {Uint8Array} */ v)=>v.length } },
+            { identity: table.join() });
+        assert.equal(await callNow(side, again, 'm', [bytesOf(8192, 2)]), 8192);
+    });
+
+test('a serve asleep with bytes waiting for room in the stash wakes when the other side gives the'
+    + ' room back, in another thread', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            let kept = null;
+            const link = openLink(workerData.end, { t: { m: view=>{
+                if (kept === null)
+                {
+                    kept = view;
+                    link.keep(view);
+                }
+                return view[0];
+            } } });
+            parentPort.on('message', ()=>link.giveBack(kept));
+            parentPort.postMessage('ready');
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end: b } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+    const side = open(a, {});
+    const served = side.serve();
+    assert.equal(await side.call('t', 'm', [bytesOf(3000, 1)]), 1);
+    const waiting = asOnAPage(()=>side.call('t', 'm', [bytesOf(3000, 2)]));
+    // Asleep on its bell, the record held for room: only the room given back wakes it.
+    await new Promise(resolve=>setTimeout(resolve, 50));
+    worker.postMessage('give');
+    assert.equal(await waiting, 2);
+    side.close();
+    await served;
+});
