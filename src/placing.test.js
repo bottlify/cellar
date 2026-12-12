@@ -20,7 +20,7 @@ import assert from 'node:assert/strict';
 import { GRAIN, UNIT } from './buddy.js';
 import { cacheOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
-import { reserveFlags } from './shared.js';
+import { PLACE_WORDS, P_ID, reserveFlags } from './shared.js';
 
 const KIB = 1024;
 const SEGMENT = 256 * KIB;
@@ -127,13 +127,18 @@ async function work(seed, budget, steps){
         {
             const hot = reader.look(name) === 'hot';
             seen.cold += hot ? 0 : 1;
-            const read = reader.with(name, body=>body.slice(), { wait: true });
-            if (read === undefined && reader.look(name) === 'cold')
+            // Raised by the keeper once, as it can now: a read that waits for a body this
+            // tick's look passed over waits for the keeper's next tick, which this
+            // test's clock gives only at a step.
+            const place = new Int32Array(PLACE_WORDS);
+            if (!hot && !keeper.raise(name, place) && place[P_ID] < 0)
             {
-                // No room to raise it into now: still on the disk.
+                // No room to raise it into now, and said: still on the disk.
+                assert.equal(reader.look(name), 'cold', `${where}: ${name} refused`);
                 seen.unraised++;
                 continue;
             }
+            const read = reader.with(name, body=>body.slice());
             if (read === undefined)
             {
                 // A body that can be made again may go; an only copy never.

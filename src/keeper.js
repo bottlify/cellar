@@ -1597,6 +1597,12 @@ async function keeperOf(options, taking){
      */
     let fruitlessAt = -1;
     let fruitlessTick = -1;
+    /**
+     * Whether the last `room` refused by what the tick's lists showed (`fruitless`),
+     * with no look of its own: a body left unread since may make the room at the
+     * next tick's look, which a busy refusal says (`busyHolds` -1).
+     */
+    let roomRemembered = false;
     /** @type {Set<string>} */
     const fruitless = new Set();
 
@@ -1930,6 +1936,7 @@ async function keeperOf(options, taking){
                 return -1;
             }
         }
+        roomRemembered = false;
         const block = ownSegment || memory ? segmentBytes : blockOf(length);
         /** Blocks found holding a body that cannot leave, or making no room, by segment and offset: each looked at once. */
         /** @type {Set<number> | null} */
@@ -1962,6 +1969,7 @@ async function keeperOf(options, taking){
                 }
                 if (fruitlessAt === roomNow || fruitless.has(asked))
                 {
+                    roomRemembered = true;
                     return -1;
                 }
                 listOldest();
@@ -2104,10 +2112,16 @@ async function keeperOf(options, taking){
         return segment * segmentBytes + offset;
     };
 
-    /** The tick and record spared `busy` was weighed for last, and what it found. */
+    /**
+     * The tick and record spared `busyHolds` was weighed for last, and what it found:
+     * the holds that keep room busy - a reader in a body, a reservation not
+     * committed - or -1 where something passes by itself (a move, a let-go, a
+     * body this tick's look passed over), 0 where nothing is busy.
+     */
     let busyTick = -1;
     let busySpare = -1;
-    let busy = false;
+    let busyRemembered = false;
+    let busyHolds = 0;
     /** The tick a reserve last met no pack open (`REFUSED_NOT_READY`). */
     let notReadyTick = -1;
     /** The pack bodies went to then. */
@@ -2119,7 +2133,9 @@ async function keeperOf(options, taking){
      * that holds room could leave by itself later - read, written, moved,
      * let go of, or able to leave now and passed over by this tick's look
      * (`fruitless`) - so that an urgent reserve waits only where waiting can
-     * help. A walk of the records, once a tick at most, as the look of the
+     * help: how many holds keep it busy is `busyHolds`, which a busy refusal
+     * says (`refusedFor`), for the asker to wait only where some are not its
+     * own. A walk of the records, once a tick at most, as the look of the
      * oldest is: a full cache refusing at every reserve pays it once a tick.
      *
      * @param {number} diskWas @param {number} notOpenWas
@@ -2143,24 +2159,40 @@ async function keeperOf(options, taking){
         {
             return REFUSED_NOT_READY;
         }
-        if (busyTick !== at || busySpare !== spare)
+        if (busyTick !== at || busySpare !== spare || busyRemembered !== roomRemembered)
         {
             busyTick = at;
             busySpare = spare;
-            busy = false;
-            for (let id = 0; id < header[H_COUNT] && !busy; id++)
+            busyRemembered = roomRemembered;
+            busyHolds = 0;
+            for (let id = 0; id < header[H_COUNT] && busyHolds >= 0; id++)
             {
                 const word = stateWordOf(id);
                 const state = stateOf(word);
+                const inside = state === HOT || state === RETIRED ? readersOf(word) : 0;
+                if (inside !== 0)
+                {
+                    busyHolds += inside;
+                }
                 // A claim, retired or not, holds no room to wait for.
-                busy = state === MOVING || state === RETIRED
-                    || (state === RETIRED_WRITING && !claimOnly(id, state))
-                    || (state === WRITING && (get(id, R_FLAGS) & F_HELD) === 0)
+                else if ((state === RETIRED_WRITING && !claimOnly(id, state))
+                    || (state === WRITING && (get(id, R_FLAGS) & F_HELD) === 0))
+                {
+                    busyHolds++;
+                }
+                // A move ends with the keeper's call that made it; a body let go of and
+                // not taken back yet is taken back by the next ask; one unread that the
+                // tick's lists passed over is looked at again at the next tick. A body
+                // that could leave but that a look of this ask found no room by is none.
+                else if (state === MOVING || state === RETIRED
                     || (state === GONE && get(id, R_SEGMENT) >= 0)
-                    || (state === HOT && (readersOf(word) !== 0 || canLeave(id, spare)));
+                    || (roomRemembered && state === HOT && canLeave(id, spare)))
+                {
+                    busyHolds = -1;
+                }
             }
         }
-        return busy ? REFUSED_BUSY : REFUSED_NOTHING;
+        return busyHolds !== 0 ? REFUSED_BUSY : REFUSED_NOTHING;
     };
 
     /**
@@ -3125,18 +3157,22 @@ async function keeperOf(options, taking){
 
     /**
      * Brings cold record `id` back into a segment: true where it is hot
-     * there now.
+     * there now. Refused for room, why is said into `place` as a reserve's
+     * is (`P_ID`, negated), the body cold as it was.
      *
-     * @param {number} id
+     * @param {number} id @param {Int32Array} [place]
      */
-    const raiseRecord = id=>{
+    const raiseRecord = (id, place)=>{
         const length = get(id, R_LENGTH);
         // Saved by a run of a larger budget: no segment of this one holds it.
         if (!fits(length))
         {
             counts.raiseFailed++;
-            return false;
+            return place !== undefined && refusal(place, REFUSED_LARGE);
         }
+        const diskWas = counts.diskFull + counts.diskFailures;
+        const notOpenWas = counts.packNotOpen;
+        const heldWas = counts.segmentFailures;
         store(id, MOVING);
         const found = room(length);
         const segment = segmentOf(found);
@@ -3158,7 +3194,7 @@ async function keeperOf(options, taking){
         {
             store(id, COLD);
             counts.raiseFailed++;
-            return false;
+            return place !== undefined && refusedFor(place, diskWas, notOpenWas, heldWas, id);
         }
         const one = segmentAt(segment);
         /** Bytes read, -1 where the disk threw. */
@@ -3856,8 +3892,26 @@ async function keeperOf(options, taking){
             store(id, HOT);
         }
         counts.refusedRoom++;
-        return refusal(place, heldWas !== counts.segmentFailures ? REFUSED_HELD
-            : whyNoRoom(diskWas, notOpenWas, id));
+        return refusedFor(place, diskWas, notOpenWas, heldWas, id);
+    };
+    /**
+     * Room for record `id` refused, why said into `place` by what the counts were
+     * before it was looked for: the memory refused a range though the budget had it
+     * (`REFUSED_HELD`), else `whyNoRoom`; a busy refusal says in `P_SEGMENT` the
+     * holds that keep it busy (`busyHolds`). A reserve's refusal and a raise's say
+     * it alike.
+     *
+     * @param {Int32Array} place @param {number} diskWas @param {number} notOpenWas
+     * @param {number} heldWas @param {number} id
+     */
+    const refusedFor = (place, diskWas, notOpenWas, heldWas, id)=>{
+        const why = heldWas !== counts.segmentFailures ? REFUSED_HELD
+            : whyNoRoom(diskWas, notOpenWas, id);
+        if (why === REFUSED_BUSY)
+        {
+            place[P_SEGMENT] = busyHolds;
+        }
+        return refusal(place, why);
     };
     /**
      * The room found at `found` for record `id` (its state `word` when the reserve
@@ -3985,11 +4039,11 @@ async function keeperOf(options, taking){
         reserve: (name, length, flags, place, owner)=>keeper.reserve(name, length, flags, place,
             owner),
         claim: (name, owner, place)=>keeper.claim(name, owner, place),
-        raise: name=>keeper.raise(name),
+        raise: (name, place)=>keeper.raise(name, place),
         raiseLater: name=>{
             keeper.raise(name);
         },
-        raiseAsync: async name=>keeper.raise(name),
+        raiseAsync: async(name, place)=>keeper.raise(name, place),
         drop: name=>{
             keeper.drop(name);
         },
@@ -4225,12 +4279,18 @@ async function keeperOf(options, taking){
 
         /**
          * Brings `name`'s cold body back into a segment: true where it is hot
-         * there now.
+         * there now. False where the name has no body, the disk could not give
+         * it back, or there was no room: for room, why is said into `place`
+         * (`P_ID`, negated: `REFUSED_*`, as a reserve's), which is 0 otherwise.
          *
-         * @param {string} name
+         * @param {string} name @param {Int32Array} [place]
          */
-        raise(name){
+        raise(name, place){
             checkName(name);
+            if (place !== undefined)
+            {
+                place[P_ID] = 0;
+            }
             const id = index.find(name);
             if (id < 0)
             {
@@ -4243,7 +4303,7 @@ async function keeperOf(options, taking){
             }
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
-            return raiseRecord(id);
+            return raiseRecord(id, place);
         },
 
         /**

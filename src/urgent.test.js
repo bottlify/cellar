@@ -14,7 +14,7 @@
 
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { bodyOf, cacheOf, openTestKeeper } from './cache.fixture.js';
+import { bodyOf, cacheOf, openTestKeeper, readElsewhere } from './cache.fixture.js';
 import { createReader } from './reader.js';
 import { crashDisk } from './disk.fixture.js';
 import { NoRoom } from './reader.js';
@@ -91,54 +91,42 @@ test('an urgent reserve whose room only a body read now makes waits its bound, t
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY | F_NO_DISK), true);
     }
-    // Read until a promise settles: held past the call, as a reader on another thread holds it.
-    /** @type {(value?: unknown) => void} */
-    let done = ()=>{};
-    const reading = reader.with('a', ()=>new Promise(resolve=>{
-        done = resolve;
-    }));
+    // Read past the call by another thread: holds of the asking thread's own no wait
+    // would end.
+    const leaveA = readElsewhere(keeper, 'a');
     reader.drop('b');
     assert.equal(reader.put('b', bodyOf(LARGE, 2)), true, 'one body that may go, read too');
-    let doneB = /** @type {(value?: unknown) => void} */ (()=>{});
-    const readingB = reader.with('b', ()=>new Promise(resolve=>{
-        doneB = resolve;
-    }));
+    const leaveB = readElsewhere(keeper, 'b');
     const place = new Int32Array(PLACE_WORDS);
     assert.equal(keeper.reserve('e', LARGE, 0, place), false);
     assert.equal(place[P_ID], -REFUSED_BUSY, 'a body read: busy');
     const ms = refusedFor(()=>reader.reserve('e', LARGE, 0, URGENT), 'busy');
     assert.ok(ms >= 990 && ms < 5000, `waited its bound: ${ms.toFixed(0)} ms`);
     assert.equal(reader.look('b'), 'hot', 'the body read kept');
-    doneB();
-    await readingB;
-    done();
-    await reading;
+    leaveB();
+    leaveA();
     assert.ok(reader.reserve('e', LARGE, 0, URGENT) !== null, 'its reader gone, b goes for it');
     assert.equal(reader.look('b'), null);
 });
 
 test('on a thread that may not wait an urgent reserve still makes room by eviction, and where'
     + ' the bodies that would make it are busy refuses at once, saying so', async()=>{
-    const { reader } = await cacheOf(realClock);
+    const { reader, keeper } = await cacheOf(realClock);
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1)), true);
     }
     assert.ok(asOnAPage(()=>reader.reserve('e', LARGE, 0, URGENT)) !== null, 'one evicted');
     reader.commit('e');
-    /** @type {Array<(value?: unknown) => void>} */
-    const done = [];
-    const reads = ['b', 'c', 'd', 'e'].map(name=>reader.with(name, ()=>new Promise(resolve=>{
-        done.push(resolve);
-    })));
+    // Read by another thread: a wait could see them end.
+    const leaves = ['b', 'c', 'd', 'e'].map(name=>readElsewhere(keeper, name));
     const ms = asOnAPage(()=>refusedFor(()=>reader.reserve('f', LARGE, 0, URGENT),
         'cannot-wait'));
     assert.ok(ms < 500, 'not waited');
-    for (const resolve of done)
+    for (const leave of leaves)
     {
-        resolve();
+        leave();
     }
-    await Promise.all(reads);
 });
 
 test('an urgent reserve whose room the disk refused: refused at once as the disk\'s', async()=>{

@@ -53,11 +53,12 @@ import { placeOfId } from './identity.js';
  *     owner?: number) => boolean} reserve
  * @property {(name: string, owner: number, place: Int32Array) => boolean} [claim]
  *     `Keeper.claim`, for `claim`
- * @property {(name: string) => boolean} raise
+ * @property {(name: string, place?: Int32Array) => boolean} raise  refused for room, why
+ *     said in `place` as a reserve's refusal says it (`P_ID`, negated), 0 where it says nothing
  * @property {(name: string) => void} raiseLater
  * @property {(name: string) => void} drop
- * @property {(name: string) => Promise<boolean>} [raiseAsync]  `raise` not blocking, for
- *     `keepLater`
+ * @property {(name: string, place?: Int32Array) => Promise<boolean>} [raiseAsync]  `raise` not
+ *     blocking, for `keepLater`
  * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
  * @property {(prefix: string) => { bodies: number, bytes: number, waiting: number }} [release]
  *     `Keeper.release`, for `dropPrefix`
@@ -80,11 +81,13 @@ const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'bu
 
 /**
  * Room an urgent reserve could not have (`reserve(name, length, flags, { urgent: true })`),
- * and why (`reason`): `'large'`, larger than the budget ever holds; `'record'`, the index
- * has no record left for the name; `'disk'`, the disk refused a body that could leave only
+ * or a cold body waited on (`with`'s `wait`, `keep`) could not be brought back into, and
+ * why (`reason`): `'large'`, larger than the budget ever holds; `'record'`, the index has
+ * no record left for the name; `'disk'`, the disk refused a body that could leave only
  * through it; `'nothing'`, nothing that could leave by itself makes the room (held memory,
  * only copies with no disk, the budget others' takes hold); `'busy'`, the bodies that would
- * make it stayed read, written or moved for the whole wait; `'not-ready'`, a body that could
+ * make it are read, written or moved - by this thread's own holds alone, at once, as no wait
+ * of its own lets them go, else for the whole wait; `'not-ready'`, a body that could
  * leave only through the disk waits for the keeper's first pack to open - at once on the
  * keeper's own thread, whose loop the open ends on, else once the wait ran out;
  * `'held'`, the memory refused the range though the budget has it - its room is other
@@ -114,7 +117,8 @@ const NO_ROOM_SAID = {
     disk: 'the disk refused a body that could leave only through it',
     nothing: 'nothing that could leave by itself makes room (held memory, only copies with no'
         + ' disk, the budget others\' takes hold)',
-    busy: `the bodies that would make room stayed read, written or moved for ${URGENT_MS} ms`,
+    busy: 'the bodies that would make room are read, written or moved: by this thread alone,'
+        + ` which no wait of its own lets go of, or by others past ${URGENT_MS} ms`,
     'not-ready': 'a body that would make room goes only to the disk, and the keeper\'s first'
         + ' pack is not open yet; await `keeper.ready()`, or reserve from another thread than'
         + ' the keeper\'s, whose loop the open ends on',
@@ -122,6 +126,41 @@ const NO_ROOM_SAID = {
         + ' (the pages\' holders: `pages.holders()`)',
     'cannot-wait': 'the bodies that would make room are busy, and this thread may not wait for'
         + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
+};
+
+/**
+ * The holds of this thread's readers of each keeper, by its memory and its
+ * index's root (`keeper.shared`): one count every reader of the same keeper on
+ * this thread moves as its holds move (`held`), read by a busy refusal's
+ * decision (`waits`) - the holds of a thread that waits are let go of by no wait
+ * of its, whichever of its readers holds them. Keyed by the memory object, not
+ * its buffer, which a shared memory makes anew as it grows; readers opened on
+ * two copies of `shared` posted apart count apart, and a refusal their holds
+ * alone make waits its bound as one of another thread's would.
+ *
+ * @type {WeakMap<WebAssembly.Memory, Map<number, { holds: number }>>}
+ */
+const threadHolds = new WeakMap();
+
+/**
+ * This thread's count of holds in the keeper of `shared`.
+ *
+ * @param {{ memory: WebAssembly.Memory, root: number }} shared @returns {{ holds: number }}
+ */
+const threadHoldsOf = ({ memory, root })=>{
+    let byRoot = threadHolds.get(memory);
+    if (byRoot === undefined)
+    {
+        byRoot = new Map();
+        threadHolds.set(memory, byRoot);
+    }
+    let count = byRoot.get(root);
+    if (count === undefined)
+    {
+        count = { holds: 0 };
+        byRoot.set(root, count);
+    }
+    return count;
 };
 
 /** How many times `keep` brings a body back that left again before it was entered. */
@@ -205,6 +244,8 @@ export function createReader({ shared, keeper, identity }){
      * none.
      */
     let places = new Int32Array(PLACE_WORDS * 8);
+    /** Whether the reservation in each slot (by slot / `PLACE_WORDS`) is a hold (`held`): 1 or 0. */
+    let writes = new Uint8Array(8);
     /** Slots given back, for the next reservation. @type {number[]} */
     const freeSlots = [];
     /** Slots ever used, the first included. */
@@ -236,6 +277,22 @@ export function createReader({ shared, keeper, identity }){
     };
     /** Closed (`close`): every call but `close` and `figures` refused from then on. */
     let closed = false;
+    /** This thread's holds in this index, all its readers', and this reader's part of them. */
+    const thread = threadHoldsOf(shared);
+    let heldHere = 0;
+    /**
+     * This reader's holds moved by `by` (`ownHolds`), nothing once it is closed: its
+     * close took its part out at once.
+     *
+     * @param {number} by
+     */
+    const held = by=>{
+        if (!closed)
+        {
+            heldHere += by;
+            thread.holds += by;
+        }
+    };
     /**
      * Throws where this reader is closed: a closed side of a Cellar primitive takes no
      * call, a look included, as a link's and a lending's do.
@@ -349,6 +406,7 @@ export function createReader({ shared, keeper, identity }){
             }
             return state === COLD ? NOT_HERE_COLD : state === MOVING ? MOVED_NOW : NOT_HOT;
         }
+        held(1);
         try
         {
             if (!index.holds(id, found.nameAt, length, found.epoch))
@@ -367,12 +425,21 @@ export function createReader({ shared, keeper, identity }){
             return DONE;
         }
         finally {
+            held(-1);
             if (id >= 0)
             {
                 index.leave(id);
             }
         }
     };
+    /**
+     * The holds of this thread the keeper counts as keeping room busy
+     * (`busyHolds`), every reader of it in this index: a read inside its
+     * callback, held until its promise settles, or kept, and a reservation not
+     * committed (memory held is none: it never leaves). A busy refusal whose
+     * holds are all these can pass by no wait of this thread's.
+     */
+    const ownHolds = ()=>thread.holds;
 
     /**
      * The reads that returned a promise and have not settled: when each
@@ -402,8 +469,10 @@ export function createReader({ shared, keeper, identity }){
         const hold = {};
         holds.set(hold, performance.now());
         counts.held++;
+        held(1);
         const done = ()=>{
             holds.delete(hold);
+            held(-1);
             entries.leave(entry, id);
         };
         return Promise.resolve(pending).then(value=>{
@@ -606,7 +675,7 @@ export function createReader({ shared, keeper, identity }){
         {
             return claim === -2 - LEFT ? ROOM_SUPERSEDED : ROOM_LATE;
         }
-        if (!ask(name, length, flags) && !(urgent && askedAgain(name, length, flags)))
+        if (!ask(name, length, flags) && !(urgent && reservedAgain(name, length, flags)))
         {
             return refusedHere();
         }
@@ -677,32 +746,76 @@ export function createReader({ shared, keeper, identity }){
     };
 
     /**
-     * An urgent reserve refused: asked again while the keeper says the bodies
-     * that would make room are busy, `URGENT_MS` at most, the thread asleep on
+     * The keeper asked to bring `name`'s cold body back, blocking: true where it
+     * answered (the body hot, or none to bring back: the caller looks again),
+     * false where it says nothing of room (a disk that could not give it back,
+     * counted by the keeper). Refused for room, it is asked again as an urgent
+     * reserve is (`askedAgain`): a body that cannot come back throws `NoRoom`,
+     * counted under `count`, never a miss that looks like no body.
+     *
+     * @param {string} name @param {'misses' | 'keepFailed'} count
+     */
+    const raised = (name, count)=>askRaise(name) || (granted[P_ID] < 0
+        && askedAgain(name, lengthOf(name), ()=>askRaise(name) || granted[P_ID] === 0, count));
+    /** @param {string} name */
+    const askRaise = name=>{
+        granted[P_ID] = 0;
+        return keeper.raise(name, granted);
+    };
+    /** The length of `name`'s body as its record says, 0 where it has none. @param {string} name */
+    const lengthOf = name=>{
+        const found = lookUp(name);
+        return found === undefined ? 0 : index.words[index.at(found.id) + R_LENGTH];
+    };
+
+    /**
+     * An urgent reserve refused, asked again (`askedAgain`): a function of its own, so
+     * a reserve that is not urgent makes no closure over its arguments.
+     *
+     * @param {string} name @param {number} length @param {number} flags
+     */
+    const reservedAgain = (name, length, flags)=>askedAgain(name, length,
+        ()=>ask(name, length, flags), 'refused');
+
+    /**
+     * Whether a refusal for room (`why`, none where the keeper said nothing, in
+     * `place`) may pass by waiting. Busy waits only where something not this
+     * reader's keeps it so (`place[P_SEGMENT]`, the keeper's `busyHolds`: past
+     * this reader's own holds, or -1, something that passes by itself): the
+     * holds of a thread waiting are let go of by no wait. Not ready waits as
+     * busy does, but not on the keeper's own thread: the pack opens on a turn of
+     * its loop, which a wait never gives. Room held by others' takes comes back
+     * as they give it: waited for as busy bodies are, never taken past the
+     * account's limit.
+     *
+     * @param {typeof NO_ROOM_REASONS[number]} why @param {Int32Array} place
+     */
+    const waits = (why, place)=>why === undefined || why === 'held'
+        || (why === 'busy' && (place[P_SEGMENT] < 0 || place[P_SEGMENT] > ownHolds()))
+        || (why === 'not-ready' && !keeper.ownThread);
+
+    /**
+     * Room refused (an urgent reserve, a raise waited on): asked again by
+     * `again` while the keeper says the bodies that would make room are busy,
+     * `URGENT_MS` at most, the thread asleep on
      * the commit word between (serving meanwhile, as every wait does) until a
      * commit or the keeper's next tick - a reader's last leave moves no word,
      * so a body it lets go of is found by asking again a tick on, as the keeper
      * itself finds it (`fruitless`). True once granted; `NoRoom` where waiting
-     * cannot help or the time ran out, counted refused.
+     * cannot help or the time ran out, counted under `count`.
      *
-     * @param {string} name @param {number} length @param {number} flags
+     * @param {string} name @param {number} length @param {() => boolean} again
+     * @param {'refused' | 'misses' | 'keepFailed'} count
      * @returns {true}
      */
-    const askedAgain = (name, length, flags)=>{
+    const askedAgain = (name, length, again, count)=>{
         const deadline = deadlineOf(URGENT_MS);
-        const again = ()=>ask(name, length, flags);
         for (;;)
         {
             saidGoneHere();
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
-            // Not ready waits as busy does, but on the keeper's own thread: the
-            // pack opens on a turn of its loop, which this wait never gives.
-            // Room held by others' takes comes back as they give it: waited for as
-            // busy bodies are, never taken past the account's limit.
-            const waits = why === undefined || why === 'busy' || why === 'held'
-                || (why === 'not-ready' && !keeper.ownThread);
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
-            let reason = waits ? null : why;
+            let reason = waits(why, granted) ? null : /** @type {NonNullable<typeof why>} */ (why);
             if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))
             {
                 reason = 'cannot-wait';
@@ -713,7 +826,7 @@ export function createReader({ shared, keeper, identity }){
             }
             if (reason !== null)
             {
-                counts.refused++;
+                counts[count]++;
                 throw new NoRoom(name, length, reason);
             }
             if (waitUntil(index.header, H_COMMITS, H_COMMIT_SLEEPS, again,
@@ -762,9 +875,19 @@ export function createReader({ shared, keeper, identity }){
                 const more = new Int32Array(places.length * 2);
                 more.set(places);
                 places = more;
+                const wider = new Uint8Array(places.length / PLACE_WORDS);
+                wider.set(writes);
+                writes = wider;
             }
         }
-        places[slot + P_ID] = places[GRANTED + P_ID];
+        // A reservation of a body is a hold that keeps room busy; a claim, or memory
+        // held, is none.
+        const id = places[GRANTED + P_ID];
+        const write = places[GRANTED + P_SEGMENT] >= 0
+            && (index.words[index.at(id) + R_FLAGS] & F_HELD) === 0 ? 1 : 0;
+        writes[slot / PLACE_WORDS] = write;
+        held(write);
+        places[slot + P_ID] = id;
         places[slot + P_SEGMENT] = places[GRANTED + P_SEGMENT];
         places[slot + P_OFFSET] = places[GRANTED + P_OFFSET];
         places[slot + P_MARK] = places[GRANTED + P_MARK];
@@ -828,6 +951,8 @@ export function createReader({ shared, keeper, identity }){
     };
     /** `name`'s reservation in `slot` ended here. @param {string} name @param {number} slot */
     const endSlot = (name, slot)=>{
+        held(-writes[slot / PLACE_WORDS]);
+        writes[slot / PLACE_WORDS] = 0;
         writing.set(name, -1);
         freeSlots.push(slot);
         if (writing.size - (slotsUsed - 1 - freeSlots.length) > ENDED_MOST)
@@ -863,6 +988,7 @@ export function createReader({ shared, keeper, identity }){
                 {
                     kept.list.push(entry, found.id);
                 }
+                held(1);
                 return HOT;
             }
             entries.leave(entry, found.id);
@@ -1107,7 +1233,8 @@ export function createReader({ shared, keeper, identity }){
          * promise settles, with no limit in time (`figures().holding`), and
          * `with` answers a promise of what it settled to. With
          * `wait`, a cold body, or one the keeper is moving, is brought back or
-         * waited for first. A miss answers `undefined` and, for a cold or
+         * waited for first; where the keeper has no room for it, `NoRoom` says
+         * why (`raised`), never a miss. A miss answers `undefined` and, for a cold or
          * moving body without `wait`, asks for it to be brought back for later.
          *
          * @template T
@@ -1145,7 +1272,7 @@ export function createReader({ shared, keeper, identity }){
             // The keeper answers once whatever it was doing is done: a body it
             // was moving is hot or cold by then, and a cold one brought back.
             if ((got === NOT_HERE_COLD || got === MOVED_NOW) && wait
-                && keeper.raise(name))
+                && raised(name, 'misses'))
             {
                 counts.raisedWaiting++;
                 known.delete(name);
@@ -1406,8 +1533,9 @@ export function createReader({ shared, keeper, identity }){
          * brought back. The pin is a reader in the body's record, in the shared
          * index: the keeper neither cools nor moves it meanwhile, and a pin never
          * let go of shows in `figures().keeping` here and in the keeper's
-         * `entered`. False where the name has no body or it could not be brought
-         * back (counted, `keepFailed`). Each keep enters the record the name leads to
+         * `entered`. False where the name has no body or the disk could not give
+         * it back (counted, `keepFailed`); `NoRoom` where the keeper has no room
+         * for it (`raised`). Each keep enters the record the name leads to
          * now, so a name written anew while kept is kept again (its retired body
          * stays kept too); `unkeep` lets go of one keep, the oldest first, so a
          * retired body goes before the name's current one.
@@ -1420,7 +1548,7 @@ export function createReader({ shared, keeper, identity }){
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
                 const got = enterKept(name);
-                if (got !== COLD || !keeper.raise(name))
+                if (got !== COLD || !raised(name, 'keepFailed'))
                 {
                     return keptAs(got);
                 }
@@ -1445,8 +1573,18 @@ export function createReader({ shared, keeper, identity }){
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
                 const got = enterKept(name);
-                if (got !== COLD || !await raiseAsync(name))
+                const place = new Int32Array(PLACE_WORDS);
+                if (got !== COLD || !await raiseAsync(name, place))
                 {
+                    // Refused for room where waiting cannot help: said, not a false
+                    // that looks like no body. Bodies others keep busy are a false,
+                    // asked again later.
+                    const why = NO_ROOM_REASONS[-place[P_ID]];
+                    if (place[P_ID] < 0 && !waits(why, place))
+                    {
+                        counts.keepFailed++;
+                        throw new NoRoom(name, lengthOf(name), /** @type {NonNullable<typeof why>} */ (why));
+                    }
                     return keptAs(got);
                 }
             }
@@ -1479,6 +1617,7 @@ export function createReader({ shared, keeper, identity }){
                 kept.head = 0;
             }
             entries.leave(entry, id);
+            held(-1);
             counts.unkept++;
             return true;
         },
@@ -1501,6 +1640,9 @@ export function createReader({ shared, keeper, identity }){
             {
                 return;
             }
+            // Its holds this thread's no longer, whatever settles or ends after.
+            thread.holds -= heldHere;
+            heldHere = 0;
             closed = true;
             holds.clear();
             // The keeps let go of here count as let go of: `keeping` falls to 0.

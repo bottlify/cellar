@@ -26,7 +26,7 @@ const place = await client.reserveLater('texels/1/a', 4096, reserveFlags({ onlyC
 ## Which carrier
 
 - **Channel** for a thread the Keeper's thread never waits on (a worker writing the cache on its own). Requests are out at once up to the channel's slots, more wait for room, and they are served on the Keeper's event loop.
-- **Link** (its [calls in place](link.md#calls-in-place), sized for the longest name with `words`, and `slots` for the calls out at once) for a thread the Keeper's thread calls and waits on. A link's waiting side answers the other's calls inside its wait, so the Keeper's thread answers a reserve while it waits on that thread, and that thread answers the Keeper's calls while it waits for its reserve. Over a channel the two waits would hold each other for good.
+- **Link** (its [calls in place](link.md#calls-in-place), sized for the longest name with `words`, and `slots` for the calls out at once) for a thread the Keeper's thread calls and waits on. A link's waiting side answers the other's calls inside its wait, so the Keeper's thread answers a reserve while it waits on that thread, and that thread answers the Keeper's calls while it waits for its reserve. A channel's server answers inside every blocking wait of the Keeper's thread as well (`serveWhileWaiting`, [Bell](bell.md#serving-while-waiting)), so a worker the Keeper's thread waits on is answered over either carrier.
 
 Both carry the same bytes, and blocking and asynchronous calls use the same format.
 
@@ -55,7 +55,7 @@ An answer is five words, the first its status:
 | Status | | Words after |
 | ---: | --- | --- |
 | 0 | ok | reserve and claim (its segment -1: no room yet): id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its UTF-16 units, as a name goes; release and drop under: bodies, bytes (low, high), waiting |
-| 1 | none | reserve or claim refused, why in the first word after (negated: 1 too large, 2 no record, 3 busy, 4 the disk refused, 5 nothing can leave, 6 no pack open yet, 7 the name being made, 8 a body there, 9 its identity said gone before the grant, 10 the memory's room held by others' takes; [Urgent room](cache.md#urgent-room)), raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
+| 1 | none | reserve or claim refused, why in the first word after and, for busy, the holds that keep it so in the second (-1 where something passes by itself) (negated: 1 too large, 2 no record, 3 busy, 4 the disk refused, 5 nothing can leave, 6 no pack open yet, 7 the name being made, 8 a body there, 9 its identity said gone before the grant, 10 the memory's room held by others' takes; [Urgent room](cache.md#urgent-room)), raise false (refused for room, why in the first word after and the holds in the second, as a reserve's; 0 where it says nothing), own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
 | -1 | unknown op | the byte count of what is said, then its text, in UTF-8 |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says or of an odd count of bytes, flags or a disk policy it does not know |
 | -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, a page where no pages are shared, a drop under a prefix where the Keeper's side gives no `release`, or a claim where it gives no `claim` |

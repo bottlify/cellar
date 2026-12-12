@@ -61,10 +61,15 @@ async function across(carrier, { cache: options = {}, slots = 16, closeAfter = I
     let serving;
     /** @type {import('./link.js').Link | null} */
     let link = null;
+    /** The worker's end of a link asked from here, where the keeper's calls cross a channel. */
+    let askedEnd = null;
     if (carrier === 'channel')
     {
         memory = createChannel({ slots, slotBytes: 256 });
         serving = serveKeeperChannel(memory, answer);
+        const ends = createLinkMemory({ capacity: 1 << 16, slots: 4 });
+        askedEnd = ends.b;
+        link = openLink(ends.a, {});
     }
     else
     {
@@ -75,8 +80,8 @@ async function across(carrier, { cache: options = {}, slots = 16, closeAfter = I
         serving = link;
     }
     const worker = new Worker(new URL('./remote.worker.fixture.js', import.meta.url), {
-        workerData: { carrier, memory, shared: cache.keeper.shared, account: options.account,
-            unsentLimit: clientOptions.unsentLimit } });
+        workerData: { carrier, memory, askedEnd, shared: cache.keeper.shared,
+            account: options.account, unsentLimit: clientOptions.unsentLimit } });
     const messages = /** @type {any[]} */ ([]);
     /** @type {(() => void) | null} */
     let heard = null;
@@ -111,6 +116,10 @@ async function across(carrier, { cache: options = {}, slots = 16, closeAfter = I
         },
         end: async()=>{
             serving.close();
+            if (link !== serving)
+            {
+                link?.close();
+            }
             await self.terminate();
         },
     };
@@ -181,6 +190,37 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
             const refused = await other.run('grow', { bytes: 256 * KIB });
             assert.equal(refused.taken, false, 'past what can be made: refused');
             assert.equal(refused.report.refused, 1);
+        }
+        finally
+        {
+            await other.end();
+        }
+    });
+}
+
+for (const carrier of /** @type {const} */ (['channel', 'link']))
+{
+    test(`a cold body the budget cannot hold, read with a wait from a worker over a ${carrier}:`
+        + ' NoRoom there, why carried from the keeper', { timeout: 20_000 }, async()=>{
+        const other = await across(carrier, { cache: { budget: 128 * KIB,
+            segmentBytes: 64 * KIB } });
+        try
+        {
+            const { reader } = other.cache;
+            for (const name of ['a', 'b', 'c'])
+            {
+                assert.equal(reader.put(name, bodyOf(56 * KIB, 1)), true, name);
+            }
+            assert.ok(reader.hold('held', 100 * KIB));
+            const read = await other.run('read', { name: 'a' });
+            assert.equal(read.look, 'cold');
+            assert.equal(read.reason, 'nothing');
+            assert.equal(read.figures.misses, 1);
+            reader.abandon('held');
+            const again = await other.run('read', { name: 'a' });
+            assert.equal(again.reason, undefined);
+            assert.equal(typeof again.sum, 'number', 'raised once room is there');
+            assert.equal(reader.look('a'), 'hot');
         }
         finally
         {
@@ -260,22 +300,34 @@ test('a body of a segment of its own placed from the worker, read here in place'
         }
     });
 
-test('over a link, a keeper call the worker makes while the keeper\'s thread'
-    + ' waits on it is'
-    + ' answered inside that wait', { timeout: 40_000 }, async()=>{
-    const other = await across('link');
-    try
-    {
-        const link = /** @type {import('./link.js').Link} */ (other.link);
-        const place = link.ask('worker', 'reserveNow', ['nested'], 10_000);
-        assert.equal(place.segment, 0);
-        assert.equal(other.cache.keeper.under('nested').bodies, 1);
-    }
-    finally
-    {
-        await other.end();
-    }
-});
+for (const carrier of /** @type {const} */ (['channel', 'link']))
+{
+    test('the keeper\'s thread asks a worker over a link, and the worker\'s keeper calls over a'
+        + ` ${carrier} - a reserve, and a read that raises a cold body - are answered inside that`
+        + ' wait',
+    { timeout: 20_000 }, async()=>{
+        const other = await across(carrier);
+        try
+        {
+            const link = /** @type {import('./link.js').Link} */ (other.link);
+            const place = link.ask('worker', 'reserveNow', ['nested'], 5_000);
+            assert.ok(place !== null && place.segment >= 0, 'room granted');
+            assert.equal(other.cache.keeper.under('nested').bodies, 1);
+            assert.equal(other.cache.reader.put('cold/1', bodyOf(3000, 5)), true);
+            other.cache.step(150);
+            assert.equal(other.cache.reader.look('cold/1'), 'cold');
+            const read = link.ask('worker', 'readNow', ['cold/1'], 5_000);
+            assert.equal(read, other.cache.reader.with('cold/1', body=>body.length),
+                'raised there');
+            assert.equal(read, 3000);
+            assert.equal(other.cache.keeper.figures().raised, 1);
+        }
+        finally
+        {
+            await other.end();
+        }
+    });
+}
 
 test('a remote reader waits for a name another thread commits: another name\'s commit only'
     + ' wakes it to look again, and a wait whose time runs out answers false', async()=>{
