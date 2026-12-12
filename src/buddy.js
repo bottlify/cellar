@@ -261,7 +261,23 @@ export function createBuddy(bytes, store){
                 at--;
                 addFree(at, start + (1 << at));
             }
-            body(start, order, count, length, owner);
+            // The body made here, not by `body`: inlined into the keeper's loop over
+            // its segments, a call of it made a put of new names 7 to 10% slower
+            // (the same steps as `body`'s, which `placeAt` keeps).
+            for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
+            {
+                if (end - (1 << piece) >= count)
+                {
+                    end -= 1 << piece;
+                    addFree(piece, start + end);
+                }
+            }
+            owners[start] = owner;
+            lengths[start] = count;
+            orders[start] = BODY;
+            counts[GIVEN]++;
+            counts[USED] += count * GRAIN;
+            counts[ASKED] += length;
             return start * GRAIN;
         },
         /**
