@@ -244,3 +244,23 @@ test('10 ms PCM chunks written, peeked and consumed in uneven pieces allocate no
         }, { calls: 4000, empty });
         assert.ok(floats < 16, `${floats.toFixed(1)} bytes a chunk of floats: ${allocatedWhere()}`);
     });
+
+test('the counts of bytes written and consumed go on past 2^31 and 2^32, said unsigned: never'
+    + ' negative, whatever the word reads as an int32', ()=>{
+    const { memory, writer, reader } = ringOf(64);
+    const control = memory.control instanceof Int32Array ? memory.control
+        : new Int32Array(memory.control);
+    // An empty ring whose counts (words 0 and 2) are 8 bytes before each wrap.
+    for (const [at, said] of [[2 ** 31 - 8, 2 ** 31 + 8], [-8, 8]])
+    {
+        control[0] = at;
+        control[2] = at;
+        assert.equal(writer.write(Uint8Array.from({ length: 16 }, (_, k)=>k + 1)), true);
+        assert.equal(writer.written(), said);
+        assert.equal(reader.available(), 16);
+        assert.deepEqual(peekBytes(reader, 0, 16), Uint8Array.from({ length: 16 }, (_, k)=>k + 1));
+        reader.consume(16);
+        assert.equal(reader.consumed(), said);
+        assert.equal(writer.free(), 64);
+    }
+});

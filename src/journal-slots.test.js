@@ -218,9 +218,8 @@ test('a writer lapping a slot while a reader copies it: the reader\'s check fail
 test('a writer stopped after each of its steps: a reader hands on only whole records, waits for'
     + ' one claimed and not done; said gone, a slot it left at work is said lost and taken by'
     + ' the next lap, nothing lost after', ()=>{
-    // Its atomic steps: the claim, the mark, the mark loaded again, the stamp,
-    // the load of the count of waits for a record (`ringWaited`). (Its word in
-    // the table is set and cleared by plain stores between.)
+    // Its atomic steps: the claim, the mark, the mark loaded again, the stamp.
+    // (Its word in the table is set and cleared by plain stores between.)
     for (let stop = 1; ; stop++)
     {
         const { memory, open } = journalOf(4);
@@ -237,14 +236,8 @@ test('a writer stopped after each of its steps: a reader hands on only whole rec
         {
             // It made every step: done.
             assert.equal(get(reader, 4), 444);
-            assert.equal(stop, 6, 'five atomic steps a record');
+            assert.equal(stop, 5, 'four atomic steps a record');
             break;
-        }
-        if (stop === 5)
-        {
-            // Stopped where it would ring a wait, its record stamped: done.
-            assert.equal(get(reader, 4), 444, 'stopped after its stamp: handed on');
-            continue;
         }
         const claimed = reader.written() === 5;
         const atWork = stop === 3 || stop === 4;
