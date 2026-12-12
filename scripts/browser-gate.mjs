@@ -299,18 +299,29 @@ try
     const ask = async(task, inWorker)=>{
         for (let tries = 0; ; tries++)
         {
+            // The page not ready yet is asked again, in its two forms: Chrome opened
+            // it from its command line, and the target is listed before its
+            // navigation commits, so an evaluate then finds no execution context at
+            // all (a protocol error, not an exception of the page); or the context
+            // is there and the page's module has not run: window.gate is not there.
             const got = await cdp('Runtime.evaluate',
                 { expression: `window.gate(${JSON.stringify(task)}, ${inWorker})`,
-                    awaitPromise: true, returnByValue: true });
-            if (!got.exceptionDetails)
+                    awaitPromise: true, returnByValue: true })
+                .catch(e=>(/Cannot find default execution context/.test(String(e)) ? null
+                    : Promise.reject(e)));
+            if (got !== null && !got.exceptionDetails)
             {
                 return got.result.value;
             }
-            // The page's module may not have run yet: window.gate is not there.
-            if (tries < 50 && /window\.gate is not a function/.test(got.exceptionDetails.exception?.description ?? ''))
+            if (tries < 50 && (got === null || /window\.gate is not a function/
+                .test(got.exceptionDetails.exception?.description ?? '')))
             {
                 await new Promise(resolve=>setTimeout(resolve, 100));
                 continue;
+            }
+            if (got === null)
+            {
+                throw new Error('browser gate: the page has no execution context after 5 s');
             }
             return { said: [],
                 fail: `threw: ${got.exceptionDetails.exception?.description

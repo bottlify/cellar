@@ -413,7 +413,10 @@ export function whileWaiting(hook, sliceMs = 1){
  * (`whileWaiting`) runs while it sleeps.
  *
  * @param {Int32Array} words @param {number} index @param {number} seen
- * @param {number} sleeps  the word counting the waits asleep on `index`
+ * @param {number} sleeps  the word counting the waits asleep on `index`, or -1: counted
+ *     nowhere, for a word whose own value says a thread sleeps on it (a lock's state of
+ *     sleepers, `words.js`), whose waker notifies by that value; then it sleeps once and
+ *     answers, the caller looking at the word again, and `bell` is `index`
  * @param {number} [deadline]  on the clock of `performance.now()`; Infinity by default
  * @param {number | Spin} [spinMs]  how long it looks before it sleeps (`SPIN_MS`), 0 sleeps at
  *     once; or a spin that learns (`createSpin`), its side's own
@@ -502,8 +505,13 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
  */
 function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
     let slept = false;
-    while (Atomics.load(words, index) === seen)
+    // Counted nowhere it does not look first: its wait compares the word itself.
+    for (;;)
     {
+        if (sleeps >= 0 && Atomics.load(words, index) !== seen)
+        {
+            break;
+        }
         if (closed >= 0 && Atomics.load(words, closed) !== 0)
         {
             if (Atomics.load(words, index) !== seen)
@@ -545,6 +553,15 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
                 break;
             }
             left = Math.min(left, serving.sliceMs);
+        }
+        if (sleeps < 0)
+        {
+            // Counted nowhere: one sleep, the wait comparing the word itself, and
+            // its caller looks again. A look here, before or after, would be one
+            // more load of a line the other thread is writing, which a lock handed
+            // back and forth pays at every sleep.
+            return Atomics.wait(words, bell, seen, left === Infinity ? undefined : left)
+                === 'not-equal' && !slept ? 'moved' : 'woke';
         }
         Atomics.add(words, sleeps, 1);
         slept = true;
