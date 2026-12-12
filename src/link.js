@@ -669,6 +669,37 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     target: string, method: string }>}
      */
     const waiting = new Map();
+    /**
+     * The ids of calls that went and whose caller stopped waiting - its time ran out, a
+     * wait that threw - while their answer may still come: each held until it does, or
+     * until the other side is opened anew, whose openings answer no call of the one
+     * before. An id taken again while either holds it would hand that answer to
+     * another call.
+     *
+     * @type {Set<number>}
+     */
+    const late = new Set();
+    /**
+     * The next id free: an opening's 20 bits of a word on the wire, starting again past
+     * them, never one a call waiting or a late answer holds. A side holding every id is
+     * refused the call, as one holding as many calls as it admits.
+     *
+     * @param {string} target @param {string} method
+     */
+    const takeId = (target, method)=>{
+        for (let tries = 0; tries < 0xfffff; tries++)
+        {
+            const id = (idBase | nextId) >>> 0;
+            nextId = nextId === 0xfffff ? 1 : nextId + 1;
+            if (!waiting.has(id) && !late.has(id))
+            {
+                return id;
+            }
+        }
+        counts.refused++;
+        throw new LinkNotSent(callName(target, method), 'every id of this opening is held by a'
+            + ' call whose answer may still come');
+    };
     /** The deadline of each timed value call, by id: cleared when it settles. */
     const timers = createTimers();
 
@@ -1431,6 +1462,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             nameNumbers.clear();
             namesSent = 0;
             nameEpoch++;
+            late.clear();
             return;
         }
         // A call keeps the name its number stands for now: a reset and names taken
@@ -1495,7 +1527,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const id = first;
         const ok = second === 1;
         const call = waiting.get(id);
-        if (call)
+        if (call === undefined)
+        {
+            late.delete(id);
+        }
+        else
         {
             waiting.delete(id);
             timers.clear(id);
@@ -2069,6 +2105,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      */
     const ended = ()=>{
         letGo();
+        late.clear();
         for (const [id, call] of [...waiting])
         {
             waiting.delete(id);
@@ -2351,6 +2388,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     reject(notSent(what, timeoutMs));
                     return;
                 }
+                late.add(id);
                 reject(new LinkNotAnswered(what, timeoutMs));
             });
         });
@@ -2595,10 +2633,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             catch (e){
                 return Promise.reject(e);
             }
+            /** @type {number} */
+            let id;
+            try
+            {
+                id = takeId(target, method);
+            }
+            catch (e){
+                return Promise.reject(e);
+            }
             note(target, method, 0);
-            const id = (idBase | nextId) >>> 0;
-            // Ids are a word on the wire, an opening's 20 bits of it: past them they start again.
-            nextId = nextId === 0xfffff ? 1 : nextId + 1;
             // A call with no deadline makes no timer, nor what one needs: a
             // throw in the executor rejects the promise.
             if (timeoutMs === Infinity)
@@ -2671,9 +2715,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw new Error(`link: ${target}.${method}: asked while this side waits to send`
                     + ' a record before it, which it cannot send until this is answered');
             }
-            const id = (idBase | nextId) >>> 0;
-            // Ids are a word on the wire, an opening's 20 bits of it: past them they start again.
-            nextId = nextId === 0xfffff ? 1 : nextId + 1;
+            const id = takeId(target, method);
             const started = performance.now();
             const until = deadlineOf(timeoutMs);
             /** @type {{ value?: any, error?: Error }} */
@@ -2691,13 +2733,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 // Its time ran out with the record still waiting behind others: not sent.
                 if (takeUnsent(ticket))
                 {
+                    waiting.delete(id);
                     throw notSent(`${target}.${method}`, timeoutMs);
                 }
+                // It went, and nobody waits for it now: its answer may still come.
+                if (waiting.delete(id))
+                {
+                    late.add(id);
+                }
                 throw e;
-            }
-            finally
-            {
-                waiting.delete(id);
             }
             note(target, method, performance.now() - started);
             if (got.error !== undefined)
