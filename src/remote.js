@@ -28,7 +28,8 @@
  *
  *     op | a | b | c | name bytes | name...
  *
- *     RESERVE  a: length, c: flags (`reserveFlags`, the record's own; `F_HELD` for `hold`)
+ *     RESERVE  a: length, b: the identity it is made for (0 for none: `R_OWNER`),
+ *              c: flags (`reserveFlags`, the record's own; `F_HELD` for `hold`)
  *     RAISE
  *     DROP
  *     OWN      name: the kind of names an owner is given
@@ -40,15 +41,17 @@
  *     RESTORE  a: the place where the body is read to, in grains, b: its length
  *     COOL     the body cold now (`Keeper.coolNow`)
  *     DROP_UNDER name: a prefix; every body under it goes, whoever put it (`Keeper.release`)
+ *     CLAIM    a: the identity claiming (`Keeper.claim`)
  *
  * An answer: five words, the first its status, or a failure.
  *
- *     OK    RESERVE: id, segment, place (the memory's, in grains: `P_OFFSET`), mark;
+ *     OK    RESERVE, CLAIM: id, segment (-1 for a claim), place (the memory's, in grains:
+ *           `P_OFFSET`), mark;
  *           RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE, COOL: -
- *     NONE  RESERVE refused (why, negated: `REFUSED_*`), RAISE false, OWN or RELEASE
+ *     NONE  RESERVE or CLAIM refused (why, negated: `REFUSED_*`), RAISE false, OWN or RELEASE
  *           nothing to give, ROOM none made, EVICT not out, RESTORE no body, COOL refused
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
@@ -77,6 +80,7 @@ export const EVICT = 7;
 export const RESTORE = 8;
 export const COOL = 9;
 export const DROP_UNDER = 10;
+export const CLAIM = 11;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -137,9 +141,11 @@ const lyingOf = view=>{
  *
  * @typedef {Object} KeeperServed
  * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
- *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow' | 'release'>>}
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow' | 'release'
+ *     | 'claim'>>}
  *     keeper  `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be
- *     cooled from the other side, `release` where they may be dropped by a prefix
+ *     cooled from the other side, `release` where they may be dropped by a prefix, `claim`
+ *     where names may be claimed
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
@@ -249,7 +255,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > DROP_UNDER)
+        if (op < RESERVE || op > CLAIM)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -260,9 +266,15 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         try
         {
             const name = readUnits(request.bytes, HEAD, (length - HEAD) / 2, true);
-            if (op === RESERVE)
+            if (op === RESERVE || op === CLAIM)
             {
-                return keeper.reserve(name, a >>> 0, c, place, writer)
+                if (op === CLAIM && !keeper.claim)
+                {
+                    return sayText(FAILED, 'remote keeper: no names are claimed from here');
+                }
+                return (op === RESERVE ? keeper.reserve(name, a >>> 0, c, place, b, writer)
+                    : /** @type {NonNullable<typeof keeper.claim>} */ (keeper.claim)(name, a,
+                        place, writer))
                     ? say(OK, place[P_ID], place[P_SEGMENT], place[P_OFFSET], place[P_MARK])
                     : say(NONE, place[P_ID]);
             }
@@ -551,13 +563,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         }
         return write(op, name, placeWord(offset), length | 0, flags);
     };
-    /** @param {string} name @param {number} length @param {number} flags */
-    const reserveOf = (name, length, flags)=>{
+    /** @param {string} name @param {number} length @param {number} flags @param {number} owner */
+    const reserveOf = (name, length, flags, owner)=>{
         checkReserve(length, flags);
         // The wire carries a length in a word, and no segment holds even half
         // of one: a longer one goes as the longest, refused as too large there
         // as it would be here.
-        return write(RESERVE, name, Math.min(length, 0xffff_ffff), 0, flags);
+        return write(RESERVE, name, Math.min(length, 0xffff_ffff), owner, flags);
     };
     /**
      * The place a blocking reserve's answer goes to: its asker's, set at each
@@ -566,6 +578,25 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      */
     let into = /** @type {Int32Array} */ (new Int32Array(PLACE_WORDS));
     const intoPlace = { read: (/** @type {Uint8Array} */ answer)=>placeInto(answer, into) };
+    /**
+     * A blocking request whose answer is a place (a reserve's, a claim's), read
+     * into `place`: the asker's, set at each and put back after, as a call a link
+     * serves while one waits may reserve too.
+     *
+     * @param {Uint8Array} sent @param {Int32Array} place
+     */
+    const askPlace = (sent, place)=>{
+        const waiting = into;
+        into = place;
+        try
+        {
+            return carrier.ask(sent, intoPlace);
+        }
+        finally
+        {
+            into = waiting;
+        }
+    };
     const later = { read: placeLater };
     /** Sent and not waited on. @param {Uint8Array} sent */
     const unwaited = sent=>carrier.call(sent, { read: answered }).catch(e=>{
@@ -587,19 +618,9 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         keeper: {
             // The keeper's thread is the other side's.
             ownThread: false,
-            reserve: (name, length, flags, place)=>{
-                const placement = reserveOf(name, length, flags);
-                const waiting = into;
-                into = place;
-                try
-                {
-                    return carrier.ask(placement, intoPlace);
-                }
-                finally
-                {
-                    into = waiting;
-                }
-            },
+            reserve: (name, length, flags, place, owner = 0)=>askPlace(reserveOf(name, length,
+                flags, owner), place),
+            claim: (name, owner, place)=>askPlace(write(CLAIM, name, owner, 0, 0), place),
             raise: name=>carrier.ask(write(RAISE, name, 0, 0, 0), { read: readYes }),
             raiseLater: name=>{
                 if (raising.has(name))
@@ -665,7 +686,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          * @param {string} name @param {number} length @param {number} flags
          * @returns {Promise<Int32Array | null>}
          */
-        reserveLater: (name, length, flags)=>carrier.call(reserveOf(name, length, flags), later),
+        reserveLater: (name, length, flags)=>carrier.call(reserveOf(name, length, flags, 0),
+            later),
 
         /**
          * Room in the keeper's account for `bytes` more (`Keeper.makeRoom`):

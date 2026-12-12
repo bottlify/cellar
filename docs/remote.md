@@ -21,7 +21,7 @@ const place = await client.reserveLater('texels/1/a', 4096, reserveFlags({ onlyC
 | `serveKeeperChannel(memory, answer)` | Serves a channel on the event loop until either side closes it; `ended` once it is, every request sent before the close answered. Where the thread may block, it looks for the next request briefly before it waits on the event loop. |
 | `keeperWords(answer)` | The handler of a link's calls in place (`openLink`'s `words`) on the Keeper's side. |
 | `linkCarrier(link)` | A link's asking side as the client's carrier: its calls in place (`askBytes`, `callBytes`). |
-| `openKeeperClient(carrier, { onFailure })` | `keeper` (`KeeperCalls` for `createReader`, `ownThread` false: the Keeper is the other side's), `reserveLater`, `own`, `release`, `releaseLater`, `room` (the Keeper's `makeRoom`, an [account](account.md)'s `room` on this thread). |
+| `openKeeperClient(carrier, { onFailure })` | `keeper` (`KeeperCalls` for `createReader`, `ownThread` false: the Keeper is the other side's; its `claim` and `reserve` carry the reader's identity, so a claim is made and lifted from a worker as on the Keeper's thread, the repair of its gone running on any thread's reader), `reserveLater`, `own`, `release`, `releaseLater`, `room` (the Keeper's `makeRoom`, an [account](account.md)'s `room` on this thread). |
 
 ## Which carrier
 
@@ -36,7 +36,7 @@ Little-endian 32-bit words. A request is five words, then the name as its UTF-16
 
 | Op | Code | a | b | c | name |
 | --- | ---: | --- | --- | --- | --- |
-| reserve | 1 | length | 0 | flags | the body's |
+| reserve | 1 | length | the identity it is made for, 0 for none | flags | the body's |
 | raise | 2 | 0 | | | the body's |
 | drop | 3 | | | | the body's |
 | own | 4 | | | | the kind of names |
@@ -46,6 +46,7 @@ Little-endian 32-bit words. A request is five words, then the name as its UTF-16
 | restore | 8 | the place it is read to, in grains | its length | | the body's |
 | cool | 9 | | | | the body's: cold now (`coolNow`) |
 | drop under | 10 | | | | a prefix: every body under it goes, whoever put it (`Keeper.release`, a reader's `dropPrefix`) |
+| claim | 11 | the identity claiming | | | the name (`Keeper.claim`, a reader's `claim`) |
 
 Reservation flags: the word `reserveFlags` makes, the record's own flags as the Keeper stores them: 1 only copy, 8 on the disk for this run only (`disk: 'run'`), 16 never on the disk (`'never'`), 32 idle `stay`, 64 memory held (`hold`). Any other bit, or 8 and 16 together, is malformed.
 
@@ -53,11 +54,11 @@ An answer is five words, the first its status:
 
 | Status | | Words after |
 | ---: | --- | --- |
-| 0 | ok | reserve: id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its UTF-16 units, as a name goes; release and drop under: bodies, bytes (low, high), waiting |
-| 1 | none | reserve refused, why in the first word after (negated: 1 too large, 2 no record, 3 busy, 4 the disk refused, 5 nothing can leave, 6 no pack open yet; [Urgent room](cache.md#urgent-room)), raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
+| 0 | ok | reserve and claim (its segment -1: no room yet): id, segment, place (in the memory, in grains of 512 bytes, so a word reaches 2 TiB: `wordPlace`), mark; own: the prefix's byte count, then its UTF-16 units, as a name goes; release and drop under: bodies, bytes (low, high), waiting |
+| 1 | none | reserve or claim refused, why in the first word after (negated: 1 too large, 2 no record, 3 busy, 4 the disk refused, 5 nothing can leave, 6 no pack open yet, 7 the name being made, 8 a body there; [Urgent room](cache.md#urgent-room)), raise false, own or release with nothing to give, room none made, evict not out, restore with no body, cool refused |
 | -1 | unknown op | the byte count of what is said, then its text, in UTF-8 |
 | -2 | malformed | the same: a request shorter than its words, a name of another length than it says or of an odd count of bytes, flags or a disk policy it does not know |
-| -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, a page where no pages are shared, or a drop under a prefix where the Keeper's side gives no `release` |
+| -3 | failed | the same: the Keeper threw, an owner's request where no owners are served, a page where no pages are shared, a drop under a prefix where the Keeper's side gives no `release`, or a claim where it gives no `claim` |
 
 A page is a range of memory both sides share, not bytes carried: `answerKeeper({ keeper, pages })` names that memory on the keeper's side (a `Uint8Array` over it, or the `WebAssembly.Memory` itself, read as long as it is at each request, so a page past where it was when the keeper was served is reached once it grew), and the client's `evict(name, offset, length, flags)`, `restore(name, offset, length)` and their `evictLater` and `restoreLater` name a range of it by offset, in a word each (the memory up to 4 GiB). A range past the memory shared is malformed. The keeper's thread writes the page to the disk from where it lies and reads it back there ([Pages](cache.md#pages-put-out-and-read-back)).
 

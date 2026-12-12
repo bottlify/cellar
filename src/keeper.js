@@ -56,17 +56,18 @@ import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
 import { enteredBytes, openEntries } from './entered.js';
 import {
-    COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
+    CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
     H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
-    H_TABLE_GENERATION, H_TABLE_SLOTS, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
+    H_TABLE_GENERATION, H_TABLE_SLOTS, H_TAKEN_BACK, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
     RECORD_CHUNK, RECORD_CHUNK_WORDS, ROOT_BYTES, ROOT_RECORDS,
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B,
-    R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK,
-    WRITING,
-    P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE,
-    REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, checkFlags, checkName, checkReserve,
-    TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
+    R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_OWNER, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE,
+    R_TICK, WRITING,
+    P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE, REFUSED_MAKING,
+    REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE, checkFlags, checkName,
+    checkReserve, TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex,
+    wordPlace,
 } from './shared.js';
 
 const MIB = 1024 * 1024;
@@ -79,6 +80,19 @@ const MIB = 1024 * 1024;
 const refusal = (place, why)=>{
     place[P_ID] = -why;
     return false;
+};
+
+/**
+ * Throws where `owner` is no identity's id nor 0 (none): what a record names
+ * as whose a claim or a reservation is (`R_OWNER`).
+ *
+ * @param {number} owner
+ */
+const checkOwner = owner=>{
+    if (!(Number.isInteger(owner) && owner >= 0 && owner <= 0x7fffffff))
+    {
+        throw new RangeError(`cache: an owner ${String(owner)}, not an identity's id or 0`);
+    }
 };
 
 /**
@@ -625,7 +639,7 @@ async function keeperOf(options, taking){
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
-        packNotOpen: 0,
+        packNotOpen: 0, claims: 0, claimsRefused: 0,
     };
 
     /**
@@ -661,6 +675,14 @@ async function keeperOf(options, taking){
     };
     /** @param {number} id */
     const stateWordOf = id=>Atomics.load(words, recordAt(id) + R_STATE);
+    /**
+     * Whether record `id`, in `state`, is a claim and no more: claimed, or a
+     * claim retired - no body, no room.
+     *
+     * @param {number} id @param {number} state
+     */
+    const claimOnly = (id, state)=>state === CLAIMED
+        || (state === RETIRED_WRITING && get(id, R_SEGMENT) < 0);
     /** @param {number} id @param {number} state */
     const store = (id, state)=>Atomics.store(words, recordAt(id) + R_STATE, stateWord(state));
 
@@ -709,8 +731,14 @@ async function keeperOf(options, taking){
     let left = 0;
     /** Units of the names in the table: the names a pack keeps, but for a record retired. */
     let namedUnits = 0;
-    /** The mark the next reservation takes (`WRITING`). */
+    /** The mark the next reservation or claim takes (`WRITING`, `CLAIMED`). */
     let nextMark = 1;
+    /** A mark of its own for a reservation or a claim. */
+    const newMark = ()=>{
+        const mark = nextMark;
+        nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
+        return mark;
+    };
     /** The last writer numbered (`newWriter`). */
     let lastWriter = 0;
     /**
@@ -835,11 +863,11 @@ async function keeperOf(options, taking){
         }
         for (;;)
         {
-            // A reservation keeps its mark for its writer's commit; a body read
-            // keeps its readers.
+            // A reservation or a claim keeps its mark for its writer's commit or
+            // give-up; a body read keeps its readers.
             const word = stateWordOf(old);
-            const retired = stateOf(word) === WRITING ? stateWord(RETIRED_WRITING, readersOf(word))
-                : stateWord(RETIRED, readersOf(word));
+            const retired = stateOf(word) === WRITING || stateOf(word) === CLAIMED
+                ? stateWord(RETIRED_WRITING, readersOf(word)) : stateWord(RETIRED, readersOf(word));
             if (Atomics.compareExchange(words, recordAt(old) + R_STATE, word, retired) === word)
             {
                 break;
@@ -2086,7 +2114,9 @@ async function keeperOf(options, taking){
             {
                 const word = stateWordOf(id);
                 const state = stateOf(word);
-                busy = state === MOVING || state === RETIRED || state === RETIRED_WRITING
+                // A claim, retired or not, holds no room to wait for.
+                busy = state === MOVING || state === RETIRED
+                    || (state === RETIRED_WRITING && !claimOnly(id, state))
                     || (state === WRITING && (get(id, R_FLAGS) & F_HELD) === 0)
                     || (state === GONE && get(id, R_SEGMENT) >= 0)
                     || (state === HOT && (readersOf(word) !== 0 || canLeave(id, spare)));
@@ -2281,7 +2311,7 @@ async function keeperOf(options, taking){
      * @param {number} id @param {number} word
      */
     const takeBack = (id, word)=>{
-        const writing = stateOf(word) === WRITING;
+        const writing = stateOf(word) === WRITING || stateOf(word) === CLAIMED;
         if (!writing && stateOf(word) !== RETIRED_WRITING)
         {
             throw new Error(`cache: record ${id} taken back from state ${stateOf(word)}, not a`
@@ -2295,13 +2325,19 @@ async function keeperOf(options, taking){
         }
         if (writing)
         {
-            giveBack(id);
+            // A claim has no room yet.
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                giveBack(id);
+            }
             set(id, R_FLAGS, 0);
         }
         else
         {
             takeRetired(id);
         }
+        // A wait on the name learns its making ended.
+        index.committed();
         return true;
     };
 
@@ -2994,7 +3030,7 @@ async function keeperOf(options, taking){
     const drop = id=>{
         const word = stateWordOf(id);
         const state = stateOf(word);
-        if (state === WRITING)
+        if (state === WRITING || state === CLAIMED)
         {
             // The body being written was made from what the drop says is old.
             set(id, R_FLAGS, get(id, R_FLAGS) | F_DROP);
@@ -3721,7 +3757,9 @@ async function keeperOf(options, taking){
      */
     const calls = {
         ownThread: true,
-        reserve: (name, length, flags, place)=>keeper.reserve(name, length, flags, place),
+        reserve: (name, length, flags, place, owner)=>keeper.reserve(name, length, flags, place,
+            owner),
+        claim: (name, owner, place)=>keeper.claim(name, owner, place),
         raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);
@@ -3784,7 +3822,8 @@ async function keeperOf(options, taking){
                 writers.delete(id);
                 const word = stateWordOf(id);
                 const state = stateOf(word);
-                if ((state === WRITING || state === RETIRED_WRITING) && takeBack(id, word))
+                if ((state === WRITING || state === CLAIMED || state === RETIRED_WRITING)
+                    && takeBack(id, word))
                 {
                     counts.takenBack++;
                 }
@@ -3800,15 +3839,22 @@ async function keeperOf(options, taking){
          * keeps writing and reading in place, never committed and never taken
          * back by `abandonAfterMs` (`Reader.hold`).
          *
+         * A name `owner` claimed (`claim`) has its body placed in the claim's
+         * record, so the name is being made from the claim to the commit; a
+         * name another claimed is written anew, as one being written is.
+         *
          * @param {string} name @param {number} length @param {number} flags
          * @param {Int32Array} place
+         * @param {number} [owner]  the identity reserving (`R_OWNER`), whose gone takes the
+         *     reservation back; 0 for none
          * @param {number} [writer]  whose it is (`newWriter`),
          *     taken back as it goes; 0 the keeper's thread
          * @returns {boolean}
          */
-        reserve(name, length, flags, place, writer = 0){
+        reserve(name, length, flags, place, owner = 0, writer = 0){
             checkName(name);
             checkReserve(length, flags);
+            checkOwner(owner);
             // Refused before anything is moved for it.
             if (!fits(length))
             {
@@ -3823,7 +3869,11 @@ async function keeperOf(options, taking){
             }
             const diskWas = counts.diskFull + counts.diskFailures;
             const notOpenWas = counts.packNotOpen;
-            const state = stateOf(stateWordOf(id));
+            const word = stateWordOf(id);
+            const state = stateOf(word);
+            // The asker's own claim: its record stays claimed, no one's to enter
+            // and the repair's alone to take, until it is the reservation.
+            const ownClaim = state === CLAIMED && owner !== 0 && get(id, R_OWNER) === owner;
             // The body the name has may be written over in place now: a part
             // of it on its way to the disk would be half the old one's.
             giveUpOutgoing(id);
@@ -3877,10 +3927,10 @@ async function keeperOf(options, taking){
                     giveBack(id);
                 }
             }
-            else if (state === HOT || state === WRITING)
+            else if (state === HOT || state === WRITING || (state === CLAIMED && !ownClaim))
             {
-                // A body being read or written is left to those inside, the
-                // name led to a new record.
+                // A body being read or written, or claimed by another, is left
+                // to those inside, the name led to a new record.
                 const fresh = replaceRecord(id);
                 if (fresh < 0)
                 {
@@ -3891,9 +3941,17 @@ async function keeperOf(options, taking){
                 counts.replaced++;
                 id = fresh;
             }
-            forgetDisk(id);
-            set(id, R_FLAGS, flags);
-            store(id, MOVING);
+            if (ownClaim)
+            {
+                // A drop while it was claimed says the body made is old.
+                set(id, R_FLAGS, flags | (get(id, R_FLAGS) & F_DROP));
+            }
+            else
+            {
+                forgetDisk(id);
+                set(id, R_FLAGS, flags);
+                store(id, MOVING);
+            }
             const segment = segmentOf(found);
             const offset = offsetOf(found);
             placeBody(id, segment, offset);
@@ -3901,9 +3959,22 @@ async function keeperOf(options, taking){
             // Now, not the last sweep's tick: a reservation's age, which
             // `abandonAfterMs` takes it back by, counts from when it was made.
             set(id, R_TICK, tick());
-            const mark = nextMark;
-            nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
-            Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+            set(id, R_OWNER, owner);
+            const mark = newMark();
+            if (!ownClaim)
+            {
+                Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+            }
+            else if (Atomics.compareExchange(words, recordAt(id) + R_STATE, word,
+                stateWord(WRITING, mark)) !== word)
+            {
+                // Taken back meanwhile by the repair of its claimer's gone, from
+                // another thread: the room placed goes back here, as no let-go
+                // bit names it any more.
+                giveBack(id);
+                counts.refusedRoom++;
+                return refusal(place, REFUSED_RECORD);
+            }
             if (writer > 0)
             {
                 writers.set(id, writer);
@@ -3916,6 +3987,77 @@ async function keeperOf(options, taking){
             place[P_ID] = id;
             place[P_SEGMENT] = segment;
             place[P_OFFSET] = placeWord(segmentAt(segment).base + offset);
+            place[P_MARK] = mark;
+            return true;
+        },
+
+        /**
+         * `name` claimed for `owner`, an identity, where it has no body and no
+         * one makes it: true with the claim's record and mark in `place`, its
+         * segment -1 (no room until the owner reserves the body: its length is
+         * not known yet); false with why (`REFUSED_MAKING`, another's claim or a
+         * reservation not committed; `REFUSED_THERE`, a body hot, cold or being
+         * moved; `REFUSED_RECORD`, no record for the name). Throws for a name
+         * holding memory (`hold`), which nothing makes. The claim is lifted by
+         * the owner's put of the name or its give-up (`Reader.abandon`), by the
+         * repair of its gone, and as a reservation is taken back - `writerGone`,
+         * `abandonAfterMs`, a release of its prefix.
+         *
+         * @param {string} name @param {number} owner @param {Int32Array} place
+         * @param {number} [writer]  as `reserve`'s
+         * @returns {boolean}
+         */
+        claim(name, owner, place, writer = 0){
+            checkName(name);
+            checkOwner(owner);
+            if (owner === 0)
+            {
+                throw new RangeError('cache: a claim is an identity\'s, not owner 0');
+            }
+            const id = recordOf(name);
+            if (id < 0)
+            {
+                counts.claimsRefused++;
+                return refusal(place, REFUSED_RECORD);
+            }
+            const state = stateOf(stateWordOf(id));
+            if (state === WRITING && (get(id, R_FLAGS) & F_HELD) !== 0)
+            {
+                throw new RangeError(`cache: ${name} holds memory, which nothing makes`);
+            }
+            if (state !== GONE)
+            {
+                counts.claimsRefused++;
+                return refusal(place, state === CLAIMED || state === WRITING ? REFUSED_MAKING
+                    : REFUSED_THERE);
+            }
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                // A reservation let go of: its room back first, as a reserve does.
+                giveBack(id);
+                counts.abandoned++;
+            }
+            // Its owner lies in the word of a copy's place on the disk, which it has none of.
+            forgetDisk(id);
+            set(id, R_FLAGS, 0);
+            set(id, R_LENGTH, 0);
+            set(id, R_OWNER, owner);
+            // Its age (`oldestClaimMs`, `abandonAfterMs`) from now.
+            set(id, R_TICK, tick());
+            const mark = newMark();
+            Atomics.store(words, recordAt(id) + R_STATE, stateWord(CLAIMED, mark));
+            if (writer > 0)
+            {
+                writers.set(id, writer);
+            }
+            else if (writers.size > 0)
+            {
+                writers.delete(id);
+            }
+            counts.claims++;
+            place[P_ID] = id;
+            place[P_SEGMENT] = -1;
+            place[P_OFFSET] = 0;
             place[P_MARK] = mark;
             return true;
         },
@@ -4064,7 +4206,8 @@ async function keeperOf(options, taking){
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
-                if (state !== GONE && namedUnder(id, prefix))
+                // A claim is no body yet.
+                if (state !== GONE && !claimOnly(id, state) && namedUnder(id, prefix))
                 {
                     const length = get(id, R_LENGTH);
                     bodies++;
@@ -4108,6 +4251,13 @@ async function keeperOf(options, taking){
                 let state = stateOf(word);
                 if (state === GONE || !namedUnder(id, prefix))
                 {
+                    continue;
+                }
+                // A claim is no body: the owner going takes it back, as it does a
+                // reservation.
+                if (claimOnly(id, state))
+                {
+                    takeBack(id, word);
                     continue;
                 }
                 bodies++;
@@ -4198,7 +4348,8 @@ async function keeperOf(options, taking){
                 // A reservation committed or let go of in the shared words
                 // tells the keeper nothing: its writer is forgotten as the
                 // sweep passes it, not kept until the writer ends.
-                if (writers.size > 0 && state !== WRITING && state !== RETIRED_WRITING)
+                const writing = state === WRITING || state === CLAIMED || state === RETIRED_WRITING;
+                if (writers.size > 0 && !writing)
                 {
                     writers.delete(id);
                 }
@@ -4207,8 +4358,7 @@ async function keeperOf(options, taking){
                     takeRetired(id);
                     continue;
                 }
-                if ((state === WRITING || state === RETIRED_WRITING)
-                    && (get(id, R_FLAGS) & F_HELD) === 0
+                if (writing && (get(id, R_FLAGS) & F_HELD) === 0
                     && age(at, get(id, R_TICK)) >= abandonAfterMs)
                 {
                     writers.delete(id);
@@ -4550,13 +4700,21 @@ async function keeperOf(options, taking){
             let hot = 0;
             let cold = 0;
             let entered = 0;
+            let claiming = 0;
+            let oldestClaim = -1;
+            const at = tick();
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
                 entered += readersOf(stateWordOf(id)) > 0 && (state === HOT || state === RETIRED)
                     ? 1 : 0;
-                if (state === HOT || state === WRITING || state === RETIRED
-                    || state === RETIRED_WRITING)
+                if (state === CLAIMED)
+                {
+                    claiming++;
+                    oldestClaim = Math.max(oldestClaim, age(at, get(id, R_TICK)));
+                }
+                else if ((state === HOT || state === WRITING || state === RETIRED
+                    || state === RETIRED_WRITING) && !claimOnly(id, state))
                 {
                     hot++;
                     hotBytes += get(id, R_LENGTH);
@@ -4591,6 +4749,13 @@ async function keeperOf(options, taking){
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,
                 writerReservations: writers.size,
+                // Claims held now (`claim`), and how long the oldest has been held,
+                // in the keeper's clock: one never lifted shows here.
+                claiming,
+                oldestClaimMs: oldestClaim < 0 ? null : oldestClaim,
+                // Claims and reservations of threads said gone, taken back by another
+                // thread (the repair of a gone, or a claim that found its claimer gone).
+                takenBackGone: Atomics.load(header, H_TAKEN_BACK),
                 // The shared segments' room lists, beside their memory: 9 bytes a grain.
                 metadataBytes: shares.reduce((sum, one)=>sum + one.metadataBytes(), 0),
                 // The list of the oldest bodies: 12 bytes a record it has room for.

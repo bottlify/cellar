@@ -106,8 +106,14 @@ export const H_NAMES_AT = 12;
  */
 export const H_COMMITS = 13;
 export const H_COMMIT_SLEEPS = 14;
+/**
+ * Claims and reservations of threads said gone taken back by another thread -
+ * the repair of a gone (`viewIndex().takeBackOf`), or a claim that found its
+ * claimer gone - counted where it happened, so the keeper's figures say it.
+ */
+export const H_TAKEN_BACK = 15;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430d04;
+export const CACHE_LAYOUT = 0x43430d05;
 /** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
 export const ROOT_RECORDS = HEADER_WORDS;
 /** The root's words, and its bytes. */
@@ -178,6 +184,15 @@ export const R_NAME_LENGTH = 8;
 export const R_PACK = 9;
 export const R_PACK_OFFSET = 10;
 export const R_FLAGS = 11;
+/**
+ * The identity whose claim or reservation the record is (`Reader.claim`, a
+ * reserve of a reader opened with one), 0 for none: what the repair of that
+ * identity's gone looks for. The word of `R_PACK_OFFSET`, read as this only
+ * while the state is a claim or a reservation (`CLAIMED`, `WRITING`,
+ * `RETIRED_WRITING`): one has no copy on the disk (`R_PACK` -1), and a record
+ * keeps its 48 bytes.
+ */
+export const R_OWNER = R_PACK_OFFSET;
 /** A chunk of records: their words, then their let-go bits, a bit a record. */
 export const RECORD_CHUNK_WORDS = RECORD_CHUNK * RECORD_WORDS + RECORD_CHUNK / 32;
 
@@ -320,6 +335,13 @@ export const REFUSED_NOTHING = 5;
  * the open ends on a turn of the keeper's thread's loop.
  */
 export const REFUSED_NOT_READY = 6;
+/**
+ * Why a claim was refused, as a reserve says why (`Keeper.claim`): the name is
+ * being made - another's claim, or a reservation not committed yet - or it has
+ * a body, hot, cold or being moved.
+ */
+export const REFUSED_MAKING = 7;
+export const REFUSED_THERE = 8;
 
 /**
  * The exact bytes a primitive's memory holds, once: every buffer reachable
@@ -405,6 +427,16 @@ export const RETIRED = 5;
  * writer commits or abandons, or the keeper takes it back.
  */
 export const RETIRED_WRITING = 6;
+/**
+ * Claimed: being made by the identity its record names (`R_OWNER`), with no
+ * room yet, as the body's length is not known until it is made. The low bits
+ * are the claim's mark, as a reservation's are; the claimer's reserve of the
+ * name places the body in this record, which goes on `WRITING`. Lifted, to
+ * `GONE`, by the claimer giving up, a keeper taking it back as it takes back a
+ * reservation, or the repair of the claimer's gone; retired, as a reservation
+ * is, when a write that claimed nothing overtakes it.
+ */
+export const CLAIMED = 7;
 
 const READERS = 0xffffff;
 
@@ -594,6 +626,33 @@ export function viewIndex(place){
         Atomics.or(words, word, 1 << (id & 31));
         Atomics.add(header, H_LET_GO, 1);
     };
+    /** The commit word moved and its waits woken where one is counted (`committed` below). */
+    const committed = ()=>{
+        if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
+        {
+            Atomics.add(header, H_COMMITS, 1);
+            Atomics.notify(header, H_COMMITS);
+        }
+    };
+    /**
+     * Record `id`'s claim or reservation, its state `word` as the caller loaded
+     * it, taken back for a thread said gone: a claim or a reservation gone, its
+     * room the keeper's again as an abandon's is; one retired, left by its
+     * writer. False where the word moved since. Counted (`H_TAKEN_BACK`); the
+     * waits are the caller's to wake.
+     *
+     * @param {number} id @param {number} word
+     */
+    const takeBack = (id, word)=>{
+        const to = stateOf(word) === RETIRED_WRITING ? stateWord(RETIRED) : stateWord(GONE);
+        if (Atomics.compareExchange(cover(id), at(id) + R_STATE, word, to) !== word)
+        {
+            return false;
+        }
+        letGoOf(id);
+        Atomics.add(header, H_TAKEN_BACK, 1);
+        return true;
+    };
     /** The table where the root says it lies now. */
     const tableNow = ()=>{
         const now = Atomics.load(header, H_TABLE_GENERATION);
@@ -758,16 +817,44 @@ export function viewIndex(place){
         },
         letGoOf,
         /**
-         * A name was given a body, its state stored: the commit word moved and its
-         * waits woken, where one is counted - one load where none is.
+         * A name was given a body, or its making ended without one (a claim or a
+         * reservation let go of or taken back), its state stored: the commit word
+         * moved and its waits woken, where one is counted - one load where none is.
          */
-        committed: ()=>{
-            if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
+        committed,
+        /**
+         * Every claim and reservation of `owner`, a thread said gone, taken back -
+         * the repair of its gone, which any thread's reader of an identity runs
+         * (`entered.js`) - and the waits woken where one was. A walk of the records
+         * the index counts: a gone is rare, and a claim held by a thread that died
+         * mid-call names it only in its record.
+         *
+         * @param {number} owner
+         */
+        takeBackOf(owner){
+            let any = false;
+            const count = Atomics.load(header, H_COUNT);
+            for (let id = 0; id < count; id++)
             {
-                Atomics.add(header, H_COMMITS, 1);
-                Atomics.notify(header, H_COMMITS);
+                const view = cover(id);
+                const base = at(id);
+                // The state first, then whose it is: the keeper writes the owner
+                // before it stores the state, and only the state's own exchange
+                // takes it back.
+                const word = Atomics.load(view, base + R_STATE);
+                const state = stateOf(word);
+                if ((state === CLAIMED || state === WRITING || state === RETIRED_WRITING)
+                    && view[base + R_OWNER] === owner && takeBack(id, word))
+                {
+                    any = true;
+                }
+            }
+            if (any)
+            {
+                committed();
             }
         },
+        takeBack,
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),
         /** The names' epoch now (`H_NAMES_EPOCH`): odd while the keeper packs them. */
