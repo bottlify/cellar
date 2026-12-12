@@ -5,15 +5,16 @@
  */
 
 /**
- * The words on one thread: the opening's refusals, each operation against a
- * sequential model in JS and in the guest's wasm alike, the wait. The races
- * are in `words.itest.js`.
+ * The words and their lock on one thread: the opening's refusals, each
+ * operation against a sequential model in JS and in the guest's wasm alike,
+ * and the lock's states and the host calls a guest makes. The races are in
+ * `words.itest.js`.
  */
 
 import { test, asOnAPage } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { CannotWait, whileWaiting } from './bell.js';
-import { openWords, wordsBytes } from './words.js';
+import { LOCK_FREE, LOCK_HELD, LOCK_SLEEPERS, openWords, wordsBytes } from './words.js';
 import { guestOf } from './words-guest.fixture.js';
 
 const wasmMemory = ()=>new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
@@ -49,7 +50,7 @@ test('another opening of the same place is the same words', ()=>{
 test('every operation answers what a sequential model does, in JS and in the guest\'s wasm', ()=>{
     const memory = wasmMemory();
     const words = openWords({ memory, at: 64, count: 8 });
-    const guest = guestOf(memory);
+    const guest = guestOf(memory, {});
     const model = new Int32Array(8);
     let state = 0x2545f491;
     const next = ()=>{
@@ -140,4 +141,74 @@ test('a wait serves the thread\'s hook while it sleeps', ()=>{
         whileWaiting(null);
     }
     assert.equal(served, 3, 'what it served moved the word, and the wait ended');
+});
+
+test('the lock: its three states, by a host\'s compare-exchange and a guest\'s xchg', ()=>{
+    const memory = wasmMemory();
+    const words = openWords({ memory, at: 0, count: 2 });
+    const lock = words.lock(0);
+    assert.equal(lock.byte, 0);
+    assert.equal(lock.tryTake(), true);
+    assert.equal(lock.state(), LOCK_HELD);
+    assert.equal(lock.tryTake(), false);
+    assert.equal(lock.take(5), false, 'held: the time ran out');
+    assert.equal(lock.state(), LOCK_SLEEPERS, 'a taker that waited left its mark');
+    lock.release();
+    assert.equal(lock.state(), LOCK_FREE);
+    assert.throws(()=>lock.release(), /was free/, 'a release of a lock nobody held');
+    assert.equal(lock.state(), LOCK_FREE);
+    words.store(0, 7);
+    assert.throws(()=>lock.release(), /not a lock/);
+    assert.equal(words.load(0), 7, 'a word that is no lock is left as it was');
+    words.store(0, 0);
+    lock.take();
+    assert.throws(()=>asOnAPage(()=>lock.take(1000)), CannotWait);
+    lock.release();
+});
+
+test('an uncontended guest takes and gives back the lock with no host call', ()=>{
+    const memory = wasmMemory();
+    const words = openWords({ memory, at: 0, count: 2 });
+    const lock = words.lock(0);
+    const calls = { contended: 0, wakeOne: 0 };
+    const guest = guestOf(memory, {
+        contended: ()=>{
+            calls.contended++;
+            if (!lock.contended(5))
+            {
+                throw new Error('held');
+            }
+        },
+        wakeOne: ()=>{
+            calls.wakeOne++;
+            lock.wakeOne();
+        },
+    });
+    guest.section(lock.byte, words.byteOf(1), 100_000);
+    assert.equal(words.load(1), 100_000);
+    assert.deepEqual(calls, { contended: 0, wakeOne: 0 });
+    // A guest that finds the lock held calls the host, which hands it the lock.
+    lock.take();
+    words.store(0, LOCK_SLEEPERS);
+    assert.throws(()=>guest.take(lock.byte), /held/, 'nobody gives it back here');
+    assert.equal(calls.contended, 1);
+});
+
+test('a guest\'s release that finds sleepers calls the host to wake one', ()=>{
+    const memory = wasmMemory();
+    const words = openWords({ memory, at: 0, count: 2 });
+    const lock = words.lock(0);
+    let woken = 0;
+    const guest = guestOf(memory, { wakeOne: ()=>{
+        woken++;
+        lock.wakeOne();
+    } });
+    guest.take(lock.byte);
+    guest.release(lock.byte);
+    assert.equal(woken, 0, 'held with no sleeper: no call');
+    guest.take(lock.byte);
+    words.store(0, LOCK_SLEEPERS);
+    guest.release(lock.byte);
+    assert.equal(woken, 1);
+    assert.equal(lock.state(), LOCK_FREE);
 });

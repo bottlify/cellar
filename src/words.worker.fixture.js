@@ -5,9 +5,9 @@
  */
 
 /**
- * One thread of the words' gate (`words.itest.js`): a thread racing the
- * words' read-modify-writes - in wasm (the guest's sequences,
- * `words-guest.fixture.js`) or in JS, by `guest`.
+ * One thread of the words' gates (`words.itest.js`): a taker of the lock, or
+ * a thread racing the words' read-modify-writes - each in wasm (the guest's
+ * sequence, `words-guest.fixture.js`) or in JS, by `guest`.
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
@@ -36,6 +36,50 @@ const meet = ()=>{
 /** The roles, by name: each answers what its gate checks. */
 const roles = {
     /**
+     * `rounds` times the lock taken, a plain increment of the counter word, the
+     * lock given back; the host calls the guest made counted.
+     */
+    lock(){
+        const { words: place, rounds, guest } = workerData;
+        const words = openWords(place);
+        const lock = words.lock(0);
+        const calls = { contended: 0, wakeOne: 0 };
+        if (guest)
+        {
+            const g = guestOf(place.memory, {
+                contended: ()=>{
+                    calls.contended++;
+                    lock.contended();
+                },
+                wakeOne: ()=>{
+                    calls.wakeOne++;
+                    lock.wakeOne();
+                },
+            });
+            meet();
+            g.section(lock.byte, words.byteOf(1), rounds);
+        }
+        else
+        {
+            const counter = words.view;
+            meet();
+            for (let i = 0; i < rounds; i++)
+            {
+                lock.take();
+                counter[1]++;
+                // Held a moment, as a host's section is: the guests meet it held and
+                // sleep on it, rather than one thread running alone while the
+                // others sleep.
+                for (let k = 0; k < 64; k++)
+                {
+                    Atomics.load(counter, 0);
+                }
+                lock.release();
+            }
+        }
+        return calls;
+    },
+    /**
      * Each thread its own bit of word 0, set by `or` and cleared by `and`, the
      * word each answers checked against what this thread alone made of its bit;
      * and word 1 counted up by compare-exchange loops, word 2 by `xchg` tickets.
@@ -44,7 +88,7 @@ const roles = {
         const { words: place, rounds, guest, bit } = workerData;
         const words = openWords(place);
         const ops = guest ? (()=>{
-            const g = guestOf(place.memory);
+            const g = guestOf(place.memory, {});
             return { or: (/** @type {number} */ i, /** @type {number} */ v)=>g.or(words.byteOf(i),
                 v),
             and: (/** @type {number} */ i, /** @type {number} */ v)=>g.and(words.byteOf(i), v),
