@@ -244,6 +244,27 @@ const schemaOf = signature=>{
 const isOf = (code, value)=>(code === F64 ? typeof value === 'number'
     : code === I32 ? Object.is(/** @type {number} */ (value) | 0, value)
         : Object.is(/** @type {number} */ (value) >>> 0, value));
+/**
+ * Whether `list` is a list of `part`'s arguments, each of its type: a loop, no closure
+ * made a call.
+ *
+ * @param {FixedPart} part @param {unknown} list
+ */
+const isList = (part, list)=>{
+    const codes = part.codes;
+    if (!Array.isArray(list) || list.length !== codes.length)
+    {
+        return false;
+    }
+    for (let k = 0; k < codes.length; k++)
+    {
+        if (!isOf(codes[k], list[k]))
+        {
+            return false;
+        }
+    }
+    return true;
+};
 /** @param {FixedPart} part */
 const typesOf = part=>part.codes.map(code=>[...TYPE_CODES.keys()][code]).join(', ');
 /**
@@ -266,11 +287,9 @@ const putFixed = (part, value, view, at, count = 0)=>{
         }
     }
     const lists = count === 0 ? 1 : count;
-    for (let n = 0; n < lists; n++)
+    for (let n = 0; n < lists && !part.single; n++)
     {
-        const list = count === 0 ? value : value[n];
-        if (!part.single && (!Array.isArray(list) || list.length !== codes.length
-            || !codes.every((code, k)=>isOf(code, list[k]))))
+        if (!isList(part, count === 0 ? value : value[n]))
         {
             throw new TypeError(`link: arguments that are not the method's schema's (${
                 typesOf(part)})`);
