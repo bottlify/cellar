@@ -61,7 +61,7 @@
  */
 
 import { ACCOUNT_UNIT } from './account.js';
-import { SPIN_MS, mayBlock } from './bell.js';
+import { SPIN_MS, mayBlock, serveWhileWaiting } from './bell.js';
 import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
@@ -276,12 +276,13 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
                     : /** @type {NonNullable<typeof keeper.claim>} */ (keeper.claim)(name, a,
                         place, writer))
                     ? say(OK, place[P_ID], place[P_SEGMENT], place[P_OFFSET], place[P_MARK])
-                    : say(NONE, place[P_ID]);
+                    : say(NONE, place[P_ID], place[P_SEGMENT]);
             }
             if (op === RAISE)
             {
                 // Refused for room, why said as a reserve's refusal says it.
-                return keeper.raise(name, place) ? say(OK) : say(NONE, place[P_ID]);
+                return keeper.raise(name, place) ? say(OK)
+                    : say(NONE, place[P_ID], place[P_SEGMENT]);
             }
             if (op === DROP)
             {
@@ -351,7 +352,9 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
 /**
  * Serves a remote keeper's channel on this thread's event loop, one wait at a
  * time, until either side closes it: `ended` once it is, every request sent
- * before the close answered. Its answers are written in memory of its own, as
+ * before the close answered. Every blocking wait of this thread answers it too
+ * (`serveWhileWaiting`): a worker this thread asks, which needs the keeper to
+ * answer, is answered inside that wait. Its answers are written in memory of its own, as
  * long as the channel's slot, which the channel copies into it: an answer is
  * bounded by the slot, as over a link.
  *
@@ -377,6 +380,18 @@ export function serveKeeperChannel(memory, answer){
         const length = answer(lying, request.length, out, room);
         return answers[length] ??= out.bytes.subarray(0, length);
     };
+    const servedWhileWaiting = serveWhileWaiting(()=>{
+        try
+        {
+            server.serve(handle, { timeoutMs: 0 });
+        }
+        catch (e){
+            if (!(e instanceof ChannelClosed))
+            {
+                throw e;
+            }
+        }
+    });
     const ended = (async()=>{
         while (!server.closed())
         {
@@ -405,7 +420,7 @@ export function serveKeeperChannel(memory, answer){
         {
             server.serve(handle);
         }
-    })();
+    })().finally(servedWhileWaiting);
     return { close: server.close, ended };
 }
 
@@ -468,13 +483,14 @@ const answered = answer=>{
  */
 const placeInto = (answer, place)=>{
     const words = answered(answer);
-    // Refused, why said negated in the record's word (`REFUSED_*`), as the keeper says it.
+    // Refused, why said negated in the record's word (`REFUSED_*`), as the keeper says it,
+    // and for busy, the holds that keep it so.
     place[P_ID] = words[1];
+    place[P_SEGMENT] = words[2];
     if (words[0] === NONE)
     {
         return false;
     }
-    place[P_SEGMENT] = words[2];
     place[P_OFFSET] = words[3];
     place[P_MARK] = words[4];
     return true;
@@ -495,6 +511,7 @@ const readYes = answer=>answered(answer)[0] === OK;
 const raiseInto = place=>place === undefined ? readYes : (/** @type {Uint8Array} */ answer)=>{
     const words = answered(answer);
     place[P_ID] = words[0] === OK ? 0 : words[1];
+    place[P_SEGMENT] = words[2];
     return words[0] === OK;
 };
 /** @param {Uint8Array} answer */

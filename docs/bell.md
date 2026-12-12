@@ -16,7 +16,7 @@ A thread that blocks still serves what it is asked: `whileWaiting(hook, sliceMs)
 whileWaiting(()=>{ server.serve(answer, { timeoutMs: 0 }); });
 ```
 
-Without it, two threads each waiting on the other wait until one's time runs out. What the hook throws ends the wait it ran in. `whileWaiting(null)` takes it away. The spin before a sleep does not run it: a wait whose word moves within the spin costs nothing more.
+Without it, two threads each waiting on the other wait until one's time runs out. Cellar's own servers of a thread join the same hook without taking the host's place: `serveKeeperChannel` serves its channel in every blocking wait of its thread, before the host's hook, so a keeper's thread that waits on a worker answers that worker's keeper calls whatever carries them. What one of them throws does not keep the others or the host's hook from running: it is thrown once they have, ending the wait as the hook's throw does (several in an `AggregateError`). What the hook throws ends the wait it ran in. `whileWaiting(null)` takes it away. The spin before a sleep does not run it: a wait whose word moves within the spin costs nothing more.
 
 ## Adaptive spin
 

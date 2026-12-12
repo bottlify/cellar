@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { CannotWait, createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait,
     nextLooks, openDoorbell, publish,
-    waitFor, waitForAsync, wake, whileWaiting } from './bell.js';
+    serveWhileWaiting, waitFor, waitForAsync, wake, whileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 const WORD = 0;
@@ -521,6 +521,75 @@ test('a blocking wait runs the thread\'s hook between its sleeps, never inside i
     }
     finally
     {
+        whileWaiting(null);
+    }
+});
+
+test('Cellar\'s own servers run in every blocking wait before the host\'s hook, never in its'
+    + ' place: added or taken away inside a turn safely, a throw kept until the rest ran, and a'
+    + ' turn makes nothing', async()=>{
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    /** @type {string[]} */
+    const ran = [];
+    /** One blocking wait whose word the turn named moves: one turn of the hook. */
+    const turn = ()=>{
+        Atomics.store(words, 0, 0);
+        return waitFor(words, 0, 0, 1, deadlineOf(2000), 0);
+    };
+    whileWaiting(()=>{
+        ran.push('host');
+        Atomics.store(words, 0, 1);
+    });
+    /** @type {() => void} */
+    let removeSecond = ()=>{};
+    /** @type {() => void} */
+    let removeThird = ()=>{};
+    const removeFirst = serveWhileWaiting(()=>{
+        ran.push('first');
+        // Taken away and added inside the turn: the second not run, the third from the next.
+        removeSecond();
+        removeThird = serveWhileWaiting(()=>ran.push('third'));
+    });
+    removeSecond = serveWhileWaiting(()=>ran.push('second'));
+    try
+    {
+        assert.equal(turn(), 'moved');
+        assert.deepEqual(ran, ['first', 'host']);
+        removeFirst();
+        removeFirst();
+        ran.length = 0;
+        assert.equal(turn(), 'moved');
+        assert.deepEqual(ran, ['third', 'host']);
+        removeThird();
+        // A server that throws: the host's hook still runs, the error ends the wait after.
+        const removeFailing = serveWhileWaiting(()=>{
+            throw new Error('a server failed');
+        });
+        ran.length = 0;
+        assert.throws(turn, /a server failed/);
+        assert.deepEqual(ran, ['host'], 'the host served all the same');
+        whileWaiting(()=>{
+            throw new Error('the host failed');
+        });
+        assert.throws(turn, e=>e instanceof AggregateError && e.errors.length === 2
+            && /a server failed/.test(e.errors[0].message) && /the host failed/.test(e.errors[1].message));
+        removeFailing();
+        assert.throws(()=>serveWhileWaiting(/** @type {any} */ (1)), TypeError);
+        // A turn of servers and a host makes nothing of its own.
+        whileWaiting(()=>Atomics.store(words, 0, 1));
+        const quiet = [serveWhileWaiting(()=>{}), serveWhileWaiting(()=>{})];
+        const bytes = await bytesPerCall(()=>{
+            turn();
+            return undefined;
+        }, { calls: 2000 });
+        quiet.forEach(remove=>remove());
+        assert.ok(bytes < 1, `${bytes.toFixed(1)} bytes a turn: ${allocatedWhere()}`);
+    }
+    finally
+    {
+        removeFirst();
+        removeSecond();
+        removeThird();
         whileWaiting(null);
     }
 });

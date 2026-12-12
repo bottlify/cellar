@@ -375,12 +375,60 @@ export class CannotWait extends Error {
 export const NOT_SHARED = 'its memory is not shared, so no other thread moves its word';
 
 /**
- * What this thread serves while it blocks (`whileWaiting`), and how long it
- * sleeps between two turns of it.
+ * What this thread serves while it blocks, and how long it sleeps between two
+ * turns of it: `hook`, the one function every blocking wait runs, made of what
+ * Cellar's own servers of this thread serve (`served`, `serveWhileWaiting`) and
+ * then the host's (`own`, `whileWaiting`). `served` is made anew at each change,
+ * never changed in place: a turn walks the list it began with, a server added
+ * meanwhile runs from the next turn, and one taken away (`live` false) is not
+ * run after.
  *
- * @type {{ hook: (() => void) | null, sliceMs: number, running: boolean }}
+ * @type {{ hook: (() => void) | null, own: (() => void) | null,
+ *     served: readonly { serve: () => void, live: boolean }[], sliceMs: number,
+ *     running: boolean }}
  */
-const serving = { hook: null, sliceMs: 1, running: false };
+const serving = { hook: null, own: null, served: [], sliceMs: 1, running: false };
+
+/**
+ * `serving.hook` made again from what the thread serves, once a change: none
+ * where it serves nothing, the host's hook itself where Cellar serves nothing
+ * here. A turn makes nothing: what a server or the host's hook throws is kept
+ * (an array made only then) while the rest still run, and thrown once all
+ * have, ending the wait as a hook's throw does - one alone as it was, more in
+ * an `AggregateError`.
+ */
+const madeHook = ()=>{
+    const { own: host, served } = serving;
+    serving.hook = served.length === 0 ? host : ()=>{
+        /** @type {unknown[] | null} */
+        let failed = null;
+        for (const one of served)
+        {
+            try
+            {
+                if (one.live)
+                {
+                    one.serve();
+                }
+            }
+            catch (e){
+                (failed ??= []).push(e);
+            }
+        }
+        try
+        {
+            host?.();
+        }
+        catch (e){
+            (failed ??= []).push(e);
+        }
+        if (failed !== null)
+        {
+            throw failed.length === 1 ? failed[0]
+                : new AggregateError(failed, 'bell: what this thread serves while waiting threw');
+        }
+    };
+};
 
 /**
  * Gives this thread something to serve while any blocking wait of Cellar holds
@@ -403,8 +451,38 @@ export function whileWaiting(hook, sliceMs = 1){
     {
         throw new RangeError(`bell: slices of ${sliceMs} ms between turns of the hook`);
     }
-    serving.hook = hook;
+    serving.own = hook;
     serving.sliceMs = sliceMs;
+    madeHook();
+}
+
+/**
+ * Has `serve` run in every blocking wait of this thread, as `whileWaiting`'s
+ * hook does and before it: a server of Cellar's own on this thread (a remote
+ * keeper's channel, `serveKeeperChannel`) answers whoever this thread waits on
+ * and needs it back, whatever the wait and whatever the host's hook. Answers
+ * the function that takes it away again, at once even inside a turn. What it
+ * throws does not keep the others or the host's hook from running; it is
+ * thrown after them and ends the wait (`madeHook`).
+ *
+ * @param {() => void} serve @returns {() => void}
+ */
+export function serveWhileWaiting(serve){
+    if (typeof serve !== 'function')
+    {
+        throw new TypeError('bell: what is served while waiting is a function');
+    }
+    const one = { serve, live: true };
+    serving.served = [...serving.served, one];
+    madeHook();
+    return ()=>{
+        if (one.live)
+        {
+            one.live = false;
+            serving.served = serving.served.filter(other=>other !== one);
+            madeHook();
+        }
+    };
 }
 
 /**

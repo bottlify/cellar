@@ -127,8 +127,9 @@ async function work(seed, budget, steps){
         {
             const hot = reader.look(name) === 'hot';
             seen.cold += hot ? 0 : 1;
-            // Raised by the keeper once, as it can now: a read that waited would wait out
-            // busy bodies only this thread could let go of.
+            // Raised by the keeper once, as it can now: a read that waits for a body this
+            // tick's look passed over waits for the keeper's next tick, which this
+            // test's clock gives only at a step.
             const place = new Int32Array(PLACE_WORDS);
             if (!hot && !keeper.raise(name, place) && place[P_ID] < 0)
             {

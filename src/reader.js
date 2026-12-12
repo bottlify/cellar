@@ -86,7 +86,8 @@ const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'bu
  * no record left for the name; `'disk'`, the disk refused a body that could leave only
  * through it; `'nothing'`, nothing that could leave by itself makes the room (held memory,
  * only copies with no disk, the budget others' takes hold); `'busy'`, the bodies that would
- * make it stayed read, written or moved for the whole wait; `'not-ready'`, a body that could
+ * make it are read, written or moved - by this thread's own holds alone, at once, as no wait
+ * of its own lets them go, else for the whole wait; `'not-ready'`, a body that could
  * leave only through the disk waits for the keeper's first pack to open - at once on the
  * keeper's own thread, whose loop the open ends on, else once the wait ran out;
  * `'held'`, the memory refused the range though the budget has it - its room is other
@@ -116,7 +117,8 @@ const NO_ROOM_SAID = {
     disk: 'the disk refused a body that could leave only through it',
     nothing: 'nothing that could leave by itself makes room (held memory, only copies with no'
         + ' disk, the budget others\' takes hold)',
-    busy: `the bodies that would make room stayed read, written or moved for ${URGENT_MS} ms`,
+    busy: 'the bodies that would make room are read, written or moved: by this thread alone,'
+        + ` which no wait of its own lets go of, or by others past ${URGENT_MS} ms`,
     'not-ready': 'a body that would make room goes only to the disk, and the keeper\'s first'
         + ' pack is not open yet; await `keeper.ready()`, or reserve from another thread than'
         + ' the keeper\'s, whose loop the open ends on',
@@ -351,6 +353,7 @@ export function createReader({ shared, keeper, identity }){
             }
             return state === COLD ? NOT_HERE_COLD : state === MOVING ? MOVED_NOW : NOT_HOT;
         }
+        reading++;
         try
         {
             if (!index.holds(id, found.nameAt, length, found.epoch))
@@ -369,11 +372,38 @@ export function createReader({ shared, keeper, identity }){
             return DONE;
         }
         finally {
+            reading--;
             if (id >= 0)
             {
                 index.leave(id);
             }
         }
+    };
+    /** Reads inside their callback now, one inside another's included (`readHot`). */
+    let reading = 0;
+
+    /**
+     * The holds of this reader the keeper counts as keeping room busy
+     * (`busyHolds`): a read inside its callback, held until its promise
+     * settles, or kept, and a reservation not committed (memory held is
+     * none: it never leaves). A busy refusal whose holds are all these can
+     * pass by no wait of this thread's.
+     */
+    const ownHolds = ()=>{
+        let own = reading + holds.size;
+        for (const kept of keeping.values())
+        {
+            own += (kept.list.length - kept.head) / 2;
+        }
+        for (const slot of writing.values())
+        {
+            if (slot >= 0 && places[slot + P_SEGMENT] >= 0
+                && (index.words[index.at(places[slot + P_ID]) + R_FLAGS] & F_HELD) === 0)
+            {
+                own++;
+            }
+        }
+        return own;
     };
 
     /**
@@ -711,15 +741,20 @@ export function createReader({ shared, keeper, identity }){
         ()=>ask(name, length, flags), 'refused');
 
     /**
-     * Whether a refusal for room (`why`, none where the keeper said nothing) may
-     * pass by waiting. Not ready waits as busy does, but not on the keeper's own
-     * thread: the pack opens on a turn of its loop, which a wait never gives.
-     * Room held by others' takes comes back as they give it: waited for as busy
-     * bodies are, never taken past the account's limit.
+     * Whether a refusal for room (`why`, none where the keeper said nothing, in
+     * `place`) may pass by waiting. Busy waits only where something not this
+     * reader's keeps it so (`place[P_SEGMENT]`, the keeper's `busyHolds`: past
+     * this reader's own holds, or -1, something that passes by itself): the
+     * holds of a thread waiting are let go of by no wait. Not ready waits as
+     * busy does, but not on the keeper's own thread: the pack opens on a turn of
+     * its loop, which a wait never gives. Room held by others' takes comes back
+     * as they give it: waited for as busy bodies are, never taken past the
+     * account's limit.
      *
-     * @param {typeof NO_ROOM_REASONS[number]} why
+     * @param {typeof NO_ROOM_REASONS[number]} why @param {Int32Array} place
      */
-    const waits = why=>why === undefined || why === 'busy' || why === 'held'
+    const waits = (why, place)=>why === undefined || why === 'held'
+        || (why === 'busy' && (place[P_SEGMENT] < 0 || place[P_SEGMENT] > ownHolds()))
         || (why === 'not-ready' && !keeper.ownThread);
 
     /**
@@ -743,7 +778,7 @@ export function createReader({ shared, keeper, identity }){
             saidGoneHere();
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
-            let reason = waits(why) ? null : /** @type {NonNullable<typeof why>} */ (why);
+            let reason = waits(why, granted) ? null : /** @type {NonNullable<typeof why>} */ (why);
             if (reason === null && (!isShared(index.header.buffer) || !mayBlock()))
             {
                 reason = 'cannot-wait';
@@ -1492,9 +1527,10 @@ export function createReader({ shared, keeper, identity }){
                 if (got !== COLD || !await raiseAsync(name, place))
                 {
                     // Refused for room where waiting cannot help: said, not a false
-                    // that looks like no body. Busy bodies are a false, asked again later.
+                    // that looks like no body. Bodies others keep busy are a false,
+                    // asked again later.
                     const why = NO_ROOM_REASONS[-place[P_ID]];
-                    if (place[P_ID] < 0 && !waits(why))
+                    if (place[P_ID] < 0 && !waits(why, place))
                     {
                         counts.keepFailed++;
                         throw new NoRoom(name, lengthOf(name), /** @type {NonNullable<typeof why>} */ (why));

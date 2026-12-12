@@ -19,7 +19,7 @@ import { createReader } from './reader.js';
 import { linkCarrier, openKeeperClient } from './remote.js';
 import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, reserveFlags } from './shared.js';
 
-const { carrier, memory, shared, account, unsentLimit } = workerData;
+const { carrier, memory, askedEnd, shared, account, unsentLimit } = workerData;
 const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPort);
 /** @type {import('./link.js').Link} */
 let link;
@@ -36,6 +36,8 @@ if (carrier === 'link')
 else
 {
     client = openKeeperClient(openClient(memory, { unsentLimit }));
+    // The keeper's thread asks this one over a link of its own.
+    openLink(askedEnd, handlers).serve();
 }
 const reader = createReader({ shared, keeper: client.keeper });
 

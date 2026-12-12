@@ -91,16 +91,18 @@ test('an urgent reserve whose room only a body read now makes waits its bound, t
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1), F_ONLY_COPY | F_NO_DISK), true);
     }
-    // Read until a promise settles: held past the call, as a reader on another thread holds it.
+    // Read until a promise settles by another reader: held past the call, as a reader on
+    // another thread holds it - holds of the asking reader's own no wait would end.
+    const other = createReader({ shared: keeper.shared, keeper: keeper.calls });
     /** @type {(value?: unknown) => void} */
     let done = ()=>{};
-    const reading = reader.with('a', ()=>new Promise(resolve=>{
+    const reading = other.with('a', ()=>new Promise(resolve=>{
         done = resolve;
     }));
     reader.drop('b');
     assert.equal(reader.put('b', bodyOf(LARGE, 2)), true, 'one body that may go, read too');
     let doneB = /** @type {(value?: unknown) => void} */ (()=>{});
-    const readingB = reader.with('b', ()=>new Promise(resolve=>{
+    const readingB = other.with('b', ()=>new Promise(resolve=>{
         doneB = resolve;
     }));
     const place = new Int32Array(PLACE_WORDS);
@@ -119,16 +121,18 @@ test('an urgent reserve whose room only a body read now makes waits its bound, t
 
 test('on a thread that may not wait an urgent reserve still makes room by eviction, and where'
     + ' the bodies that would make it are busy refuses at once, saying so', async()=>{
-    const { reader } = await cacheOf(realClock);
+    const { reader, keeper } = await cacheOf(realClock);
     for (const name of ['a', 'b', 'c', 'd'])
     {
         assert.equal(reader.put(name, bodyOf(LARGE, 1)), true);
     }
+    // Read by another reader, as by another thread: a wait could see them end.
+    const other = createReader({ shared: keeper.shared, keeper: keeper.calls });
     assert.ok(asOnAPage(()=>reader.reserve('e', LARGE, 0, URGENT)) !== null, 'one evicted');
     reader.commit('e');
     /** @type {Array<(value?: unknown) => void>} */
     const done = [];
-    const reads = ['b', 'c', 'd', 'e'].map(name=>reader.with(name, ()=>new Promise(resolve=>{
+    const reads = ['b', 'c', 'd', 'e'].map(name=>other.with(name, ()=>new Promise(resolve=>{
         done.push(resolve);
     })));
     const ms = asOnAPage(()=>refusedFor(()=>reader.reserve('f', LARGE, 0, URGENT),

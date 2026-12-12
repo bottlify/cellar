@@ -164,6 +164,34 @@ test('a cold body the budget cannot hold beside memory held is refused with why:
     assert.equal(reader.with('a', body=>body.length, { wait: true }), 56 * KIB);
 });
 
+test('room kept busy only by this thread\'s own holds is refused at once as busy: a read that'
+    + ' waits, a keep and an urgent reserve, none waiting out a wait no hold of its own ends',
+async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk(), budget: 128 * KIB,
+        segmentBytes: 64 * KIB });
+    for (const name of ['a', 'b', 'c'])
+    {
+        assert.equal(reader.put(name, bodyOf(56 * KIB, 1)), true, name);
+    }
+    assert.equal(reader.look('a'), 'cold');
+    assert.equal(reader.keep('b'), true);
+    assert.equal(reader.keep('c'), true);
+    const started = performance.now();
+    const busy = (/** @type {unknown} */ e)=>e instanceof NoRoom && e.reason === 'busy';
+    assert.throws(()=>reader.with('a', body=>body.length, { wait: true }), busy);
+    assert.throws(()=>reader.keep('a'), busy);
+    assert.throws(()=>reader.reserve('d', 56 * KIB, 0, { urgent: true }), busy);
+    // Read inside its callback, a body is this thread's hold too.
+    reader.unkeep('c');
+    assert.throws(()=>reader.with('c', ()=>reader.with('a', body=>body.length, { wait: true })),
+        busy);
+    assert.ok(performance.now() - started < 500, `${performance.now() - started} ms`);
+    // Let go of, the room is there.
+    reader.unkeep('b');
+    assert.equal(reader.with('a', body=>body.length, { wait: true }), 56 * KIB);
+    assert.equal(keeper.figures().raised, 1);
+});
+
 test('without a disk a body that can be made again goes away, the only copy stays', async()=>{
     const { reader, keeper } = await cacheOf();
     assert.equal(reader.put('kept', bodyOf(32 * KIB, 9), F_ONLY_COPY), true);
