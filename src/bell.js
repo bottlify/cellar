@@ -473,8 +473,12 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
             if (looks >= reach)
             {
                 // A spin the deadline cut short says nothing of how long the
-                // side's waits are.
-                if (spin !== null && looks >= most)
+                // side's waits are - but one that looked past what a sleep teaches it
+                // to shrink to (an eighth less) saw the word stand that long: a
+                // deadline of the spin's own length, read a few microseconds before
+                // the spin began (a serve's look for its next call), cuts its last
+                // block of looks and is the whole spin all the same.
+                if (spin !== null && looks >= most - (most >>> 3))
                 {
                     spin.looks = learnt(spin, looks, true);
                 }
