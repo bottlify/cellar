@@ -55,6 +55,7 @@ import { viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
 import { enteredBytes, openEntries } from './entered.js';
+import { placeOfId } from './identity.js';
 import {
     CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
@@ -65,7 +66,8 @@ import {
     R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_OWNER, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE,
     R_TICK, WRITING,
     P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE, REFUSED_MAKING,
-    REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE, checkFlags, checkName,
+    REFUSED_GONE, REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE, checkFlags,
+    checkName,
     checkReserve, TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex,
     wordPlace,
 } from './shared.js';
@@ -268,6 +270,11 @@ const IO_PIECE = 1 << 20;
  *     Never by default: a writer slow past the span would write on into the next body's
  *     room, so a reservation is taken back when its writer is said gone (`writerGone`)
  * @property {() => number} [now]
+ * @property {import('./identity.js').Identities} [identities]  the table the readers'
+ *     identities are of, opened on the keeper's thread: a claim or a reservation granted to an
+ *     identity said gone by then (its request answered after its thread ended) is taken back
+ *     at once and refused (`REFUSED_GONE`). None: such a grant waits for a lookup of its name
+ *     that finds its owner gone, `writerGone` or `abandonAfterMs`
  * @property {{ places: number, slots: number }} [readers]  entries for readers opened with an
  *     identity (`createReader({ identity })`): `places` as many as the identities' table has,
  *     `slots` the records a reader is inside at most at once; a thread said gone is taken out
@@ -461,6 +468,34 @@ async function keeperOf(options, taking){
     const firstTable = takeRange(FIRST_TABLE * 4);
     const firstNames = takeRange(FIRST_NAMES * 2);
     const readers = options.readers;
+    const identities = options.identities;
+    /**
+     * Whether `owner` was said gone, where the keeper has the identities' table: asked
+     * after its claim or reservation is stored, as the repair of its gone fences first
+     * and walks the records after - one of the two sees the other.
+     *
+     * @param {number} owner
+     */
+    const ownerGone = owner=>owner !== 0 && identities !== undefined
+        && placeOfId(owner) <= identities.count && !identities.live(owner);
+    /**
+     * Record `id`, just granted to `owner` in `word`, taken back where `owner` was
+     * said gone meanwhile: true where it was, the asker refused.
+     *
+     * @param {number} id @param {number} word @param {number} owner
+     */
+    const grantedGone = (id, word, owner)=>{
+        if (!ownerGone(owner))
+        {
+            return false;
+        }
+        // Its room the keeper's again at the next reserve, as an abandon's is.
+        if (index.takeBack(id, word))
+        {
+            index.committed();
+        }
+        return true;
+    };
     const entriesAt = readers === undefined ? 0
         : takeRange(enteredBytes(readers.places, readers.slots));
     if (root < 0 || firstTable < 0 || firstNames < 0 || entriesAt < 0)
@@ -3975,6 +4010,11 @@ async function keeperOf(options, taking){
                 counts.refusedRoom++;
                 return refusal(place, REFUSED_RECORD);
             }
+            if (grantedGone(id, stateWord(WRITING, mark), owner))
+            {
+                counts.refusedRoom++;
+                return refusal(place, REFUSED_GONE);
+            }
             if (writer > 0)
             {
                 writers.set(id, writer);
@@ -4046,6 +4086,11 @@ async function keeperOf(options, taking){
             set(id, R_TICK, tick());
             const mark = newMark();
             Atomics.store(words, recordAt(id) + R_STATE, stateWord(CLAIMED, mark));
+            if (grantedGone(id, stateWord(CLAIMED, mark), owner))
+            {
+                counts.claimsRefused++;
+                return refusal(place, REFUSED_GONE);
+            }
             if (writer > 0)
             {
                 writers.set(id, writer);

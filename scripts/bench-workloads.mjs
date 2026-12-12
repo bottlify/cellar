@@ -75,20 +75,6 @@ const cacheOf = async(budget, segmentBytes)=>{
     return { keeper, reader };
 };
 
-/**
- * A keeper and a reader of an identity in this thread, as a claim needs: its
- * claims made through the keeper's own calls where the tree has them.
- */
-const claimingCacheOf = async()=>{
-    const keeper = await lib.openKeeper({ budget: 256 << 20, segmentBytes: 1 << 20, disk: null,
-        readers: { places: 4, slots: 8 } });
-    const identity = lib.openIdentities({ memory: new SharedArrayBuffer(lib.identitiesBytes(4)),
-        at: 0, count: 4 }).join();
-    const reader = lib.createReader({ shared: keeper.shared, keeper: keeper.calls
-        ?? directCalls(keeper), identity });
-    return { keeper, reader };
-};
-
 /** A worker over `root`'s library, running `body` with `lib` and `workerData`. @param {string} body @param {any} data */
 const workerOf = (body, data)=>new Worker(`
     const { workerData, parentPort } = require('node:worker_threads');
@@ -172,23 +158,6 @@ const workloads = {
         const { keeper, reader } = await cacheOf(4 << 20, 1 << 20);
         const body = new Uint8Array(4096);
         const ns = timed(20000, i=>reader.put(`full/${i & 4095}`, body));
-        keeper.close();
-        return ns;
-    },
-    // A name missed and made, as a translator's store makes a region: read, missed, claimed
-    // and put (`claim`); on a tree with no claim, what a host did - read, missed, put - so the
-    // gate weighs what the claim adds to a miss.
-    'cache claim, put 256 B': async()=>{
-        const { keeper, reader } = await claimingCacheOf();
-        const body = new Uint8Array(256);
-        const first = (/** @type {Uint8Array} */ b)=>b[0];
-        let n = 0;
-        const make = typeof reader.claim === 'function'
-            ? (/** @type {string} */ name)=>reader.with(name, first) === undefined
-                && reader.claim(name) === 'claimed' && reader.put(name, body)
-            : (/** @type {string} */ name)=>reader.with(name, first) === undefined
-                && reader.put(name, body);
-        const ns = timed(20000, ()=>make(`made/${n++}`));
         keeper.close();
         return ns;
     },

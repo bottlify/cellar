@@ -26,7 +26,7 @@
 import {
     CLAIMED, COLD, F_HELD, F_NO_DISK, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT, H_TICK,
     MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
-    P_SEGMENT, REFUSED_MAKING, REFUSED_RECORD, REFUSED_THERE,
+    P_SEGMENT, REFUSED_GONE, REFUSED_MAKING, REFUSED_RECORD, REFUSED_THERE,
     RETIRED, RETIRED_LAST, RETIRED_WRITING, R_FLAGS, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET,
     R_OWNER, R_STATE, R_TICK,
     WRITING,
@@ -150,6 +150,8 @@ const ENDED_MOST = 1 << 12;
 const LATE = 0;
 const ENDED = 1;
 const LEFT = 2;
+/** A claim still its claimer's, or none (`claimLost`). */
+const NOT_LOST = -1;
 
 /**
  * `identity`: this thread's. Each record it holds past a call (a read held until
@@ -221,6 +223,8 @@ export function createReader({ shared, keeper, identity }){
         refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
         held: 0, claimed: 0, making: 0,
     };
+    /** Closed (`close`): it claims nothing more, as it enters nothing more. */
+    let closed = false;
     /** Whose this reader's claims and reservations are (`R_OWNER`): its identity's, 0 for none. */
     const owner = identity?.id ?? 0;
     /**
@@ -522,11 +526,13 @@ export function createReader({ shared, keeper, identity }){
      */
     const lift = slot=>{
         const id = places[slot + P_ID];
-        if (finish(slot, stateWord(GONE)) === ENDED)
+        const ended = finish(slot, stateWord(GONE));
+        if (ended === ENDED)
         {
             index.letGoOf(id);
             index.committed();
         }
+        return ended;
     };
 
     /**
@@ -583,6 +589,7 @@ export function createReader({ shared, keeper, identity }){
         {
             // Refused before anything moved: a claim is still its claimer's.
             counts.refused++;
+            saidGoneHere();
             return false;
         }
         if (claim >= 0)
@@ -634,6 +641,7 @@ export function createReader({ shared, keeper, identity }){
         const again = ()=>ask(name, length, flags);
         for (;;)
         {
+            saidGoneHere();
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
             // Not ready waits as busy does, but on the keeper's own thread: the
             // pack opens on a turn of its loop, which this wait never gives.
@@ -659,6 +667,18 @@ export function createReader({ shared, keeper, identity }){
             {
                 return true;
             }
+        }
+    };
+
+    /**
+     * Throws `Fenced` where the keeper refused the last ask because this thread was
+     * said gone before it was granted (`REFUSED_GONE`): nothing it asks is granted.
+     */
+    const saidGoneHere = ()=>{
+        if (granted[P_ID] === -REFUSED_GONE)
+        {
+            identity?.check();
+            throw new Error('cache: refused as said gone, and this thread is not');
         }
     };
 
@@ -704,19 +724,36 @@ export function createReader({ shared, keeper, identity }){
      * @param {string} name
      */
     const claimOf = name=>{
+        if (claimLost(name) !== NOT_LOST)
+        {
+            return -1;
+        }
+        const slot = writing.get(name);
+        return slot !== undefined && slot >= 0 && places[slot + P_SEGMENT] < 0 ? slot : -1;
+    };
+    /**
+     * How `name`'s claim here was lost, let go of on the way: `LEFT` where a newer
+     * write overtook it (a put that claimed nothing, a page put out), `LATE` where
+     * it was taken back (its prefix released, `abandonAfterMs`) - counted
+     * `superseded` and `late`, as a commit is; `NOT_LOST` where it is still its
+     * claimer's, or it has none.
+     *
+     * @param {string} name
+     */
+    const claimLost = name=>{
         const slot = writing.get(name);
         if (slot === undefined || slot < 0 || places[slot + P_SEGMENT] >= 0)
         {
-            return -1;
+            return NOT_LOST;
         }
         const id = places[slot + P_ID];
-        if (Atomics.load(index.cover(id), index.at(id) + R_STATE) !== reservedWord(slot))
+        if (Atomics.load(index.cover(id), index.at(id) + R_STATE) === reservedWord(slot))
         {
-            lift(slot);
-            endOf(name);
-            return -1;
+            return NOT_LOST;
         }
-        return slot;
+        const ended = lift(slot);
+        endOf(name);
+        return ended;
     };
 
     /**
@@ -835,6 +872,10 @@ export function createReader({ shared, keeper, identity }){
      * @param {string} name @returns {'hot' | 'cold' | 'claimed' | 'making'}
      */
     const claimNow = name=>{
+        if (closed)
+        {
+            throw new Error('cache: this reader is closed');
+        }
         if (identity === undefined)
         {
             throw new TypeError('cache: a claim is an identity\'s: open the reader with one'
@@ -883,6 +924,7 @@ export function createReader({ shared, keeper, identity }){
             {
                 throw new NoRoom(name, 0, 'record');
             }
+            saidGoneHere();
             if (why !== REFUSED_MAKING && why !== REFUSED_THERE)
             {
                 throw new Error(`cache: a claim of ${name} refused, ${why}`);
@@ -1074,7 +1116,8 @@ export function createReader({ shared, keeper, identity }){
 
         /**
          * Room for `name`'s body: a view to write it into, or null where the
-         * keeper has none. The body is not seen by anyone until `commit`.
+         * keeper has none, or where the claim of it here was lost (as `put`
+         * says). The body is not seen by anyone until `commit`.
          * `flags`: what the body asks for (`reserveFlags`), none by default.
          * `urgent`: room that must be had - where the keeper's eviction found
          * none because the bodies that would make it are busy, asked again
@@ -1089,6 +1132,11 @@ export function createReader({ shared, keeper, identity }){
             if ((flags & F_HELD) !== 0)
             {
                 throw new RangeError('cache: a body is reserved, memory held (`hold`)');
+            }
+            // A claim lost meanwhile: the name is a newer write's, or nobody's claim here.
+            if (claimLost(name) !== NOT_LOST)
+            {
+                return null;
             }
             return reserveRoom(name, length, flags, options?.urgent === true) ? keep(name, length)
                 : null;
@@ -1111,6 +1159,10 @@ export function createReader({ shared, keeper, identity }){
          */
         hold(name, length, options){
             checkName(name);
+            if (claimLost(name) !== NOT_LOST)
+            {
+                return null;
+            }
             return reserveRoom(name, length, F_NO_DISK | F_HELD, options?.urgent === true)
                 ? keep(name, length) : null;
         },
@@ -1156,7 +1208,11 @@ export function createReader({ shared, keeper, identity }){
 
         /**
          * `reserve`, a copy of `bytes`, `commit`: false where there was no
-         * room, or the commit came too late.
+         * room, or the commit came too late. A name claimed here (`claim`) whose
+         * claim a newer write overtook meanwhile (a put that claimed nothing, a page
+         * put out) is not written: true, the newer write the name's, counted
+         * `superseded`, as a commit overtaken is; one whose claim was taken back is
+         * too late: false, counted `late`.
          *
          * @param {string} name @param {Uint8Array} bytes @param {number} [flags]  as `reserve`'s
          * @param {{ urgent?: boolean }} [options]  as `reserve`'s
@@ -1169,6 +1225,13 @@ export function createReader({ shared, keeper, identity }){
             }
             // The bytes as long as they are now, which is what is copied.
             const taken = bytesOf(bytes, 'cache');
+            // A claim a newer write overtook: that write is the name's, and this put true,
+            // as a commit a newer write overtook is; one taken back: too late, false.
+            const lost = claimLost(name);
+            if (lost !== NOT_LOST)
+            {
+                return lost === LEFT;
+            }
             // `reserve` and `commit` without a slot or a view: a put holds
             // its reservation only for the copy.
             if (!reserveRoom(name, taken.length, flags, options?.urgent === true))
@@ -1369,6 +1432,7 @@ export function createReader({ shared, keeper, identity }){
          * close never refuses.
          */
         close(){
+            closed = true;
             holds.clear();
             // The keeps let go of here count as let go of: `keeping` falls to 0.
             for (const kept of keeping.values())

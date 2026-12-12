@@ -342,6 +342,12 @@ export const REFUSED_NOT_READY = 6;
  */
 export const REFUSED_MAKING = 7;
 export const REFUSED_THERE = 8;
+/**
+ * The identity a claim or a reservation was asked for was said gone by the
+ * time the keeper granted it (its request answered after its thread ended):
+ * taken back at once (`openKeeper({ identities })`).
+ */
+export const REFUSED_GONE = 9;
 
 /**
  * The exact bytes a primitive's memory holds, once: every buffer reachable

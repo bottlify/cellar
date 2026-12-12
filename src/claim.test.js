@@ -17,6 +17,7 @@ import { bodyOf, openTestKeeper } from './cache.fixture.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { NoRoom, createReader } from './reader.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
 import { CLAIMED, R_OWNER, R_STATE, stateOf, viewIndex } from './shared.js';
 
 const KIB = 1024;
@@ -87,7 +88,12 @@ test('a claimer that gives up, or closes its reader, lifts its claim: the next r
     assert.equal(b.reader.claim('region/2'), 'claimed');
     assert.throws(()=>b.reader.commit('region/2'), /claimed here, not reserved/);
     assert.equal(b.reader.put('region/2', bodyOf(100, 2)), true);
-    assert.equal(a.reader.claim('region/2'), 'hot');
+    assert.equal(b.reader.claim('region/2'), 'hot');
+    // A reader closed claims nothing more, refused as its other calls are.
+    assert.throws(()=>a.reader.claim('region/2'), /cache: this reader is closed/);
+    await assert.rejects(a.reader.claimAsync('region/10', 100), /cache: this reader is closed/);
+    assert.throws(()=>a.reader.with('region/2', ()=>Promise.resolve()),
+        /cache: this reader is closed/, 'the same error a long hold of it meets');
 });
 
 test('a claim whose claimer is said gone is lifted by the repair, whoever says it', async()=>{
@@ -172,8 +178,11 @@ test('a claim taken back by the keeper - abandonAfterMs, a release of its prefix
         clock += 2000;
         keeper.sweep();
         assert.equal(b.reader.claim('other/y'), 'claimed', 'taken back past abandonAfterMs');
-        assert.equal(a.reader.put('other/y', bodyOf(10, 1)), true, 'a put after it writes the'
-            + ' name all the same');
+        const late = a.reader.figures().late;
+        assert.equal(a.reader.put('other/y', bodyOf(10, 1)), false, 'its claim taken back: too'
+            + ' late, nothing written over the claim another holds now');
+        assert.equal(a.reader.figures().late, late + 1);
+        assert.equal(a.reader.claim('other/y'), 'making', 'b\'s claim stands');
     });
 
 test('a hit costs what it did: a read of a body put after a claim, by a reader of claims, makes'
@@ -193,4 +202,28 @@ test('a hit costs what it did: a read of a body put after a claim, by a reader o
     } });
     assert.ok(sum > 0 && around > 0);
     assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a read: ${allocatedWhere()}`);
+});
+
+test('a page put out over a claimed name overtakes the claim, as a newer write: the claimer\'s'
+    + ' put after it writes nothing, answers true and counts it superseded; its reserve is null',
+async()=>{
+    const { keeper, readers: [a, b] } = await claimersOf(2, { disk: memoryDisk() });
+    assert.equal(await keeper.ready(), true);
+    assert.equal(a.reader.claim('page/1'), 'claimed');
+    assert.equal(a.reader.claim('page/2'), 'claimed');
+    const page = bodyOf(512, 9);
+    assert.equal(keeper.evict('page/1', page), true);
+    assert.equal(keeper.evict('page/2', page), true);
+    assert.equal(keeper.figures().claiming, 0);
+    const superseded = a.reader.figures().superseded;
+    assert.equal(a.reader.put('page/1', bodyOf(512, 1)), true);
+    assert.equal(a.reader.reserve('page/2', 512), null);
+    assert.equal(a.reader.figures().superseded, superseded + 2);
+    const back = new Uint8Array(512);
+    assert.equal(keeper.restore('page/1', back), true);
+    assert.deepEqual(back, page, 'the page, not the claimer\'s body');
+    assert.equal(b.reader.claim('page/1'), 'cold');
+    assert.equal(a.reader.put('page/1', bodyOf(512, 1)), true, 'a put after it, its claim'
+        + ' gone, writes as any put');
+    assert.equal(b.reader.with('page/1', body=>body[5]), bodyOf(512, 1)[5]);
 });

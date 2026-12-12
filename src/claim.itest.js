@@ -26,12 +26,16 @@ import { answerKeeper, serveKeeperChannel } from './remote.js';
 const KIB = 1024;
 const COUNT = 16;
 
-/** A keeper on this thread, a table of identities, and workers over channels to it. */
-const gateOf = async()=>{
-    const keeper = await openTestKeeper({ budget: 4096 * KIB, segmentBytes: 256 * KIB,
-        coldAfterMs: 1e9, disk: null, readers: { places: COUNT, slots: 8 } });
+/**
+ * A keeper on this thread, a table of identities, and workers over channels to it.
+ * `keeperKnows`: the keeper given the table, so it refuses a grant to an identity gone.
+ */
+const gateOf = async({ keeperKnows = false } = {})=>{
     const table = new SharedArrayBuffer(identitiesBytes(COUNT));
     const identities = openIdentities({ memory: table, at: 0, count: COUNT, boundMs: 50 });
+    const keeper = await openTestKeeper({ budget: 4096 * KIB, segmentBytes: 256 * KIB,
+        coldAfterMs: 1e9, disk: null, readers: { places: COUNT, slots: 8 },
+        identities: keeperKnows ? identities : undefined });
     // A reader of an identity here: its repair is what a gone said here runs.
     const identity = identities.join();
     const reader = createReader({ shared: keeper.shared, keeper: keeper.calls, identity });
@@ -42,9 +46,18 @@ const gateOf = async()=>{
     const servings = [];
     /** @type {Worker[]} */
     const workers = [];
-    const workerOf = async()=>{
+    /** A worker; its channel served from the first, or once `serve()` is called. */
+    const workerOf = async({ served = true } = {})=>{
         const channel = createChannel({ slots: 4, slotBytes: 256 });
-        servings.push(serveKeeperChannel(channel, answer));
+        const serve = ()=>{
+            const serving = serveKeeperChannel(channel, answer);
+            servings.push(serving);
+            return serving;
+        };
+        if (served)
+        {
+            serve();
+        }
         const worker = new Worker(new URL('./claim.worker.fixture.js', import.meta.url),
             { workerData: { channel, shared: keeper.shared, table, count: COUNT, control } });
         workers.push(worker);
@@ -77,7 +90,7 @@ const gateOf = async()=>{
         };
         const { id } = await next();
         return {
-            id, worker, next,
+            id, worker, next, serve,
             /** @param {string} op @param {any} [data] */
             send: (op, data = {})=>worker.postMessage({ op, ...data }),
             /** @param {string} op @param {any} [data] */
@@ -263,4 +276,44 @@ async()=>{
     // The program met what it is for: names being made as looked up, and claimers dying.
     assert.ok(waits > 0 && deaths > 0, `${waits} lookups told a name is being made, ${deaths}`
         + ' claimers died');
+});
+
+test('a claim or a reserve whose worker was terminated and said gone before the keeper granted'
+    + ' it is taken back at the grant: the keeper knows the identities', async()=>{
+    const gate = await gateOf({ keeperKnows: true });
+    try
+    {
+        for (const [op, name] of [['claim', 'late/1'], ['put', 'late/2']])
+        {
+            const late = await gate.workerOf({ served: false });
+            late.send(op, { name, n: 1, length: 100 });
+            // The request in the channel, nobody answering it yet.
+            await new Promise(resolve=>setTimeout(resolve, 100));
+            await late.worker.terminate();
+            gate.identities.gone(late.id);
+            /** The requests the keeper answered, granted or not. */
+            const asked = ()=>{
+                const { claims, claimsRefused, reserved, refusedRoom } = gate.keeper.figures();
+                return claims + claimsRefused + reserved + refusedRoom;
+            };
+            const before = asked();
+            const taken = gate.keeper.figures().takenBackGone;
+            const serving = late.serve();
+            for (const until = performance.now() + 5000; asked() === before
+                && performance.now() < until;)
+            {
+                await new Promise(resolve=>setTimeout(resolve, 5));
+            }
+            serving.close();
+            assert.notEqual(asked(), before, `${op}: answered once served`);
+            assert.equal(gate.keeper.figures().takenBackGone, taken + 1, `${op}: taken back`);
+            assert.equal(gate.keeper.figures().claiming, 0, op);
+            assert.equal(gate.reader.claim(name), 'claimed', `${op}: no grant left to the dead`);
+            assert.equal(gate.reader.put(name, Uint8Array.of(1, 2, 3)), true);
+        }
+    }
+    finally
+    {
+        await gate.end();
+    }
 });
