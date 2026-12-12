@@ -180,7 +180,9 @@ export function createBuddy(bytes, store){
     /**
      * The block of `order` at `start`, off every list, made a body of `count` grains
      * asked for `length` bytes: the end it leaves free as the blocks that make it up,
-     * largest first - no twin of them is free, the body lying in each.
+     * largest first - no twin of them is free, the body lying in each. `place` writes
+     * these steps again for now, a temporary exception measured there; `placeAt`
+     * calls this.
      *
      * @param {number} start @param {number} order @param {number} count
      * @param {number} length @param {number} owner
@@ -261,9 +263,13 @@ export function createBuddy(bytes, store){
                 at--;
                 addFree(at, start + (1 << at));
             }
-            // The body made here, not by `body`: inlined into the keeper's loop over
-            // its segments, a call of it made a put of new names 7 to 10% slower
-            // (the same steps as `body`'s, which `placeAt` keeps).
+            // A temporary exception: `body`'s steps written here again, not called.
+            // `body` has no cold part to move out (no throw, message or figure), yet
+            // inlined into the keeper's loop over its segments its call made a put of
+            // new names slower (each tree alone, 12 runs in rotation, medians: 3306 ns
+            // shared, 3217 copied, 1.4.2 3090; placeIn 31.5% of the run shared, 25.6%
+            // copied, 24.0% in 1.4.2; Node 24). Removed - `place` calling `body` again -
+            // once an engine inlines it as it inlines these lines (measure put new).
             for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
             {
                 if (end - (1 << piece) >= count)
