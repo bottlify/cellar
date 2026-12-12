@@ -256,3 +256,24 @@ test('a burst told each runs every call in order, in order with the side\'s othe
         assert.equal(got.length, 6);
     }
 });
+
+test('a burst told each of a method of a fixed schema longer than the ring\'s longest record goes'
+    + ' in parts, as any long record', ()=>{
+    const { a, b } = createLinkMemory({ capacity: 1024 });
+    /** @type {number[]} */
+    const got = [];
+    const other = open(b, { t: { note: (/** @type {number} */ n)=>{
+        got.push(n);
+    } } });
+    const side = open(a, {}, { methods: { t: { note: { args: ['i32'], answer: 'void' } } } });
+    // 128 commands of 4 bytes and the record's head: 521 bytes, past 508.
+    const lists = Array.from({ length: 128 }, (_, n)=>[n]);
+    side.tellEach('t', 'note', lists);
+    for (let turns = 0; got.length < 128; turns++)
+    {
+        assert.ok(turns < 100);
+        other.pump();
+        side.pump();
+    }
+    assert.deepEqual(got, lists.flat());
+});

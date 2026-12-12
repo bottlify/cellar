@@ -1357,10 +1357,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null,
         settle = null, fixed = null)=>
     {
-        if (unsent.length === 0 && !flushing)
+        // A record of a fixed schema longer than the ring's longest goes as a long value
+        // does, in parts (`send`).
+        const room = fixed === null ? Math.min(guess, outbound.maxRecord)
+            : RECORD_HEAD + fixed.bytes;
+        if (unsent.length === 0 && !flushing && room <= outbound.maxRecord)
         {
-            const room = fixed === null ? Math.min(guess, outbound.maxRecord)
-                : RECORD_HEAD + fixed.bytes;
             const at = outbound.reserve(room);
             if (at >= 0)
             {
