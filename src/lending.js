@@ -89,7 +89,7 @@
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
-import { alignUp, placeIn, viewReaching } from './bytes.js';
+import { WrongLayout, alignUp, placeIn, viewReaching } from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
@@ -524,7 +524,7 @@ function openSides(lending, source, identity, side){
     if (words[LAYOUT] !== LENDING_LAYOUT || words[SLOTS] !== slots
         || words[STASH_BYTES] !== lending.stash)
     {
-        throw new Error('lending: the memory is not a lending of this layout');
+        throw new WrongLayout('lending');
     }
     const stash = lending.stash;
     const buddy = createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),

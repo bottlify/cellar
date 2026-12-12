@@ -187,7 +187,7 @@ export function placeIn(what, { memory, at = 0 }, bytes){
 /**
  * The one refusal of every primitive opened from memory by its layout word (a
  * ring, a table, a journal, a channel, a link, a seqlock, an account, a run's
- * memory): the memory holds none of it there - zeros,
+ * memory, a lending): the memory holds none of it there - zeros,
  * another primitive, a layout of another version - or one of another shape
  * than the open names. A caller tells it from every other failure by its
  * class, and the primitive by `kind`; nothing of the memory is changed.

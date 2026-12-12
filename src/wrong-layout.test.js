@@ -18,7 +18,9 @@ import { accountBytes, createAccountMemory, openAccount } from './account.js';
 import { channelBytes, createChannel, openClient, openServer } from './channel.js';
 import { OneWriter, SlotJournal, createJournalMemory, journalBytes,
     openJournal } from './journal.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
+import { identity } from './identity.fixture.js';
 import { openMemory } from './memory.js';
 import { createRingMemory, openByteRing, openRing, ringBytes, ringMemoryAt } from './ring.js';
 import { createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
@@ -29,6 +31,7 @@ const LINK = { capacity: 1024, stash: 1 << 16 };
 const TABLE = { rows: 2, columns: ['a', 'b'] };
 const JOURNAL = { records: 4, bytes: 256 };
 const SLOTS = { writers: 2, records: 4, slotBytes: 8 };
+const LENDING = { slots: 4, stash: 1 << 16 };
 
 /**
  * Each primitive opened by its layout word: the bytes it takes, its memory made at
@@ -69,6 +72,10 @@ const PRIMITIVES = [
         make: memory=>createAccountMemory({ limit: 1 << 20, kinds: { a: Infinity }, memory,
             at: AT }),
         opens: [['openAccount', memory=>openAccount(memory)]] },
+    { kind: 'lending', bytes: lendingBytes(LENDING),
+        make: memory=>createLendingMemory({ ...LENDING, memory, at: AT }),
+        opens: [['openLender', memory=>openLender(memory, {}, { identity: identity() })],
+            ['openBorrower', memory=>openBorrower(memory, {}, { identity: identity() })]] },
 ];
 
 /** Whatever an opening holds let go of, where it holds anything. @param {any} opened */
