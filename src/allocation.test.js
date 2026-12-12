@@ -8,7 +8,7 @@
  * What a call of each main path makes on the heap, beside those its own
  * suite measures (the cache's with and put, the channel, the lending, the
  * frames' touch and fault, the arena, a byte ring): a ring's records, a
- * journal of each kind, a link's calls, the pages and the account. Each
+ * journal of each kind, a link's calls and its methods' asks, the pages and the account. Each
  * either makes nothing - under `NOISE_BYTES` a call - or a
  * stated constant: what it hands its caller.
  */
@@ -166,6 +166,25 @@ test('a link\'s word call makes nothing; a call in place makes its promise; a va
     // made where the handler answered at once, 40 (544.0 to 545.9 in 1.4.3).
     assert.ok(valueCall - awaited < 507, `${valueCall.toFixed(1)} bytes a value call, an`
         + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
+});
+
+test('a method\'s ask in place makes the list of arguments the answering side hands its handler'
+    + ' and the clock\'s numbers its wait is counted by, no record or value', async()=>{
+    const { a, b } = createLinkMemory({ words: 4 });
+    openLink(b, { sum: { add: (/** @type {number} */ x, /** @type {number} */ y)=>x + y } });
+    const asking = openLink(a, {}, { methods: { sum: { add: { args: ['i32', 'f64'],
+        answer: 'f64' } } } });
+    const args = [1, 2];
+    let sum = 0;
+    const asked = await measured(()=>{
+        sum += asking.ask('sum', 'add', args);
+        return undefined;
+    });
+    // The list the answering side reads the arguments into, 64 bytes, and the clock's
+    // readings of the ask's wait (`figures().asked`), 18 to 35 sampled: 82.5 to 100.0 in
+    // three runs on Node 24 beside two other agents' work. A value call makes 504 and more.
+    assert.ok(asked < 110, `${asked.toFixed(1)} bytes an ask in place: ${allocatedWhere()}`);
+    assert.ok(sum > 0);
 });
 
 test('a page taken and given back, and an account\'s take and give, make nothing', async()=>{

@@ -25,6 +25,8 @@ const root = pathToFileURL(`${process.argv[2]
 const only = new Set(process.argv.slice(3));
 const lib = await import(`${root}src/index.js`);
 const RUNS = 5;
+/** A method of three numbers answering a number, as both sides of a link declare it. */
+const SUM_METHODS = { k: { add: { args: ['f64', 'f64', 'f64'], answer: 'f64' } } };
 
 /**
  * The median ns an operation of `step` over `count` operations, after a
@@ -80,6 +82,30 @@ const workerOf = (body, data)=>new Worker(`
     const { workerData, parentPort } = require('node:worker_threads');
     import(workerData.root + 'src/index.js').then(lib=>{ ${body} });`,
 { eval: true, workerData: { root, ...data } });
+
+/**
+ * The median ns of a blocking ask of three numbers whose other side, in its worker, answers
+ * their sum: a method of a fixed schema where the tree declares one (`methods`) - in place
+ * where slots of `words` words hold its arguments - a reference's value call where it does not.
+ *
+ * @param {number} words
+ */
+const askSum = async words=>{
+    const { a, b } = lib.createLinkMemory({ capacity: 1 << 16, words });
+    const server = workerOf(`
+        const link = lib.openLink(workerData.end, { k: { add: (x, y, z)=>x + y + z } },
+            { methods: workerData.methods });
+        parentPort.postMessage('ready');
+        link.serve();`, { end: a, methods: SUM_METHODS });
+    await new Promise(resolve=>server.once('message', resolve));
+    const link = lib.openLink(b, {}, { methods: SUM_METHODS });
+    let sum = 0;
+    const ns = timed(50_000, i=>{
+        sum += link.ask('k', 'add', [i, 2, 3]);
+    });
+    await server.terminate();
+    return sum < 0 ? NaN : ns;
+};
 
 /**
  * A lending of `slots`, `stash` bytes and `data` bytes to lend from in one memory, its
@@ -854,6 +880,39 @@ const workloads = {
         const ns = timed(50_000, i=>link.ask('echo', 'back', [i]));
         await server.terminate();
         return ns;
+    },
+    // A blocking ask of three numbers whose other side, in its worker, answers their sum:
+    // a method of a fixed schema where the tree declares one (`methods`), in place where its
+    // slot holds them, a reference's value call where it does not.
+    'link ask 3 numbers': ()=>askSum(8),
+    // The same with slots of 16 bytes, which the 24 of its arguments do not fit: a record of
+    // their bytes where the tree declares the method, a value call where it does not.
+    'link ask 3 numbers, record': ()=>askSum(4),
+    // The same three numbers asked in place: the words the request's bytes are, answered
+    // by the other side's words handler in its worker - the path a protocol of words takes.
+    'link askBytes 12 B': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 16 });
+        const server = workerOf(`
+            const link = lib.openLink(workerData.end, {}, { words: (request, answer)=>{
+                answer[0] = request[0] + request[1] + request[2];
+                return 4;
+            } });
+            parentPort.postMessage('ready');
+            link.serve();`, { end: a });
+        await new Promise(resolve=>server.once('message', resolve));
+        const link = lib.openLink(b, {});
+        const request = new Int32Array(3);
+        request[1] = 2;
+        request[2] = 3;
+        const bytes = new Uint8Array(request.buffer);
+        let sum = 0;
+        const read = (/** @type {Uint8Array} */ answer)=>answer[0];
+        const ns = timed(50_000, i=>{
+            request[0] = i;
+            sum += link.askBytes(bytes, read);
+        });
+        await server.terminate();
+        return sum < 0 ? NaN : ns;
     },
 };
 

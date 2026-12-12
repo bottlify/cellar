@@ -138,21 +138,31 @@ const OWNERS_AT = 3;
 const OPENINGS = 7;
 const HEAD_WORDS = 8;
 /** A word that no zeroed or foreign memory holds: "LNK" and the layout's version. */
-const LINK_LAYOUT = 0x4c4e4b04;
+const LINK_LAYOUT = 0x4c4e4b05;
 /**
  * A side's calls in place: the calls it made and those the other side
- * answered, counts that wrap at 2^32, then its slots, call `n` in slot `n`
+ * answered, counts that wrap at 2^32, and the records it took off the ring it
+ * reads, kept across its openings; then its slots, call `n` in slot `n`
  * modulo their count. A slot: whether its answer is a failure (then sent as
  * a value before the answer's count), the bytes of the request and of the
- * answer, then the request's words and the answer's.
+ * answer, the method it calls (its name's number and 1, 0 for a call of words),
+ * and the records its side sent before it, which the other side handles first;
+ * then the request's words and the answer's.
  */
 const ASKED = 0;
 const ANSWERED = 1;
-const CALLS_HEAD = 2;
+const TAKEN = 2;
+const CALLS_HEAD = 3;
 const FAILED = 0;
 const REQUEST_BYTES = 1;
 const ANSWER_BYTES = 2;
-const SLOT_HEAD = 3;
+const METHOD = 3;
+const MARK = 4;
+const SLOT_HEAD = 5;
+/** The id a call in place of a method is answered by: the call taken, in its slot. */
+const IN_PLACE = -2;
+/** What a call that could not go in place answers: it goes as a record. */
+const NOT_IN_PLACE = Symbol('not in place');
 /**
  * Who takes a slot's answer: nobody (free), a wait, a promise, the word call;
  * or whoever reads it now, which a call made inside that read cannot wait
@@ -163,6 +173,188 @@ const WAITED = 1;
 const LATER = 2;
 const WORD_CALL = 3;
 const READING = 4;
+
+/**
+ * A method of a fixed schema (`openLink`'s `methods`): its arguments and its answer each
+ * of one type named once, so a call carries their bytes in the record as they are - no
+ * value's tags, no tree made or walked - and its answer the same back. The types: 32-bit
+ * integers signed and not, a 64-bit float, and for an answer `void` (undefined).
+ */
+const I32 = 0;
+const U32 = 1;
+const F64 = 2;
+const VOID = 3;
+const TYPE_CODES = new Map([['i32', I32], ['u32', U32], ['f64', F64], ['void', VOID]]);
+const TYPE_BYTES = [4, 4, 8, 0];
+/**
+ * The values a method's record carries, as their types say: its arguments (a list of
+ * `codes.length`), or its answer (`single`, one value, none for `void`), `bytes` long.
+ *
+ * @typedef {{ codes: number[], bytes: number, single: boolean }} FixedPart
+ * @typedef {{ args: FixedPart, answer: FixedPart, signature: string }} FixedSchema
+ */
+/** The schemas met, by signature: made once each. @type {Map<string, FixedSchema>} */
+const schemas = new Map();
+/**
+ * The schema a signature names (`i32,f64>void`, its arguments' types, then its answer's),
+ * as a method declared it or as its name crossed; one that names no schema is refused.
+ *
+ * @param {string} signature
+ * @returns {FixedSchema}
+ */
+const schemaOf = signature=>{
+    const known = schemas.get(signature);
+    if (known !== undefined)
+    {
+        return known;
+    }
+    const [args, answer, more] = String(signature).split('>');
+    /** @param {string} type */
+    const code = type=>{
+        const found = TYPE_CODES.get(type);
+        if (found === undefined)
+        {
+            throw new TypeError(`link: a method's schema names ${type}, no type of a fixed schema`
+                + ' (i32, u32, f64, and void for an answer)');
+        }
+        return found;
+    };
+    const codes = args === '' ? [] : args.split(',').map(code);
+    const answerCode = code(answer);
+    if (more !== undefined || codes.includes(VOID) || codes.length > 64)
+    {
+        throw new TypeError(`link: a method's schema ${signature}`);
+    }
+    const schema = { signature, args: { codes, bytes: codes.reduce((sum, c)=>sum + TYPE_BYTES[c],
+        0), single: false }, answer: { codes: answerCode === VOID ? [] : [answerCode],
+        bytes: TYPE_BYTES[answerCode], single: true } };
+    schemas.set(signature, schema);
+    return schema;
+};
+/**
+ * Whether `value` is one of type `code` exactly, so it comes back the same: an integer of
+ * the type's range (not -0), any number for a float, undefined for none.
+ *
+ * @param {number} code @param {unknown} value
+ */
+const isOf = (code, value)=>(code === F64 ? typeof value === 'number'
+    : code === I32 ? Object.is(/** @type {number} */ (value) | 0, value)
+        : Object.is(/** @type {number} */ (value) >>> 0, value));
+/**
+ * `value` - a part's arguments, or its one answer - written at `at` of `view` as its
+ * types say; a value of another type, or a list of another length, is a `TypeError`,
+ * nothing of it said written.
+ *
+ * @param {FixedPart} part @param {any} value @param {DataView} view @param {number} at
+ */
+const putFixed = (part, value, view, at)=>{
+    const codes = part.codes;
+    if (part.single)
+    {
+        if (codes.length === 0 ? value !== undefined : !isOf(codes[0], value))
+        {
+            throw new TypeError(`link: an answer of ${typeof value} where the method's schema`
+                + ` says ${codes.length === 0 ? 'void' : [...TYPE_CODES.keys()][codes[0]]}`);
+        }
+    }
+    else if (!Array.isArray(value) || value.length !== codes.length
+        || !codes.every((code, k)=>isOf(code, value[k])))
+    {
+        throw new TypeError(`link: arguments that are not the method's schema's (${codes
+            .map(code=>[...TYPE_CODES.keys()][code]).join(', ')})`);
+    }
+    for (let k = 0; k < codes.length; k++)
+    {
+        const one = part.single ? value : value[k];
+        const code = codes[k];
+        if (code === F64)
+        {
+            view.setFloat64(at, one, true);
+            at += 8;
+        }
+        else
+        {
+            view.setInt32(at, one, true);
+            at += 4;
+        }
+    }
+};
+/**
+ * A part's values read at `at` of `view`, `length` bytes: its arguments, a list, or its
+ * one answer; a length the schema does not say is refused.
+ *
+ * @param {FixedPart} part @param {DataView} view @param {number} at @param {number} length
+ */
+const readFixed = (part, view, at, length)=>{
+    if (length !== part.bytes)
+    {
+        throw new Error(`link: a call of a fixed schema of ${length} bytes, not its ${part.bytes}`);
+    }
+    const codes = part.codes;
+    if (part.single)
+    {
+        return codes.length === 0 ? undefined : codes[0] === F64 ? view.getFloat64(at, true)
+            : codes[0] === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
+    }
+    const values = new Array(codes.length);
+    for (let k = 0; k < codes.length; k++)
+    {
+        const code = codes[k];
+        if (code === F64)
+        {
+            values[k] = view.getFloat64(at, true);
+            at += 8;
+        }
+        else
+        {
+            values[k] = code === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
+            at += 4;
+        }
+    }
+    return values;
+};
+/**
+ * A side's methods of a fixed schema, by target and method, checked: what `openLink`'s
+ * `methods` declares, each `{ args: [type, ...], answer: type }`.
+ *
+ * @param {Methods | undefined} methods
+ * @returns {Map<string, Map<string, FixedSchema>>}
+ */
+const declaredOf = methods=>{
+    const declared = new Map();
+    for (const [target, ofTarget] of Object.entries(methods ?? {}))
+    {
+        const byMethod = new Map();
+        for (const [method, { args, answer }] of Object.entries(ofTarget))
+        {
+            if (!Array.isArray(args) || typeof answer !== 'string')
+            {
+                throw new TypeError(`link: ${callName(target, method)}'s schema: args, a list of`
+                    + ' types, and answer, a type');
+            }
+            byMethod.set(method, schemaOf(`${args.join(',')}>${answer}`));
+        }
+        declared.set(target, byMethod);
+    }
+    return declared;
+};
+/**
+ * What makes a DataView of the bytes it is handed, again only for other bytes: one a
+ * side, which sees its ring's bytes nearly always.
+ */
+const viewer = ()=>{
+    /** @type {Uint8Array | null} */
+    let seen = null;
+    let view = /** @type {DataView} */ (new DataView(new ArrayBuffer(0)));
+    return (/** @type {Uint8Array} */ bytes)=>{
+        if (seen !== bytes)
+        {
+            seen = bytes;
+            view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        }
+        return view;
+    };
+};
 
 /** How long a writer waits for room before it looks at what came in again. */
 const ROOM_LOOK_MS = 1;
@@ -402,6 +594,15 @@ export function createLinkMemory(options = {}){
 const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
 
 /**
+ * A side's methods of a fixed schema, by target and method: the types of a call's
+ * arguments and of its answer (`FixedSchema`). Declared by the side that calls; the
+ * schema crosses with the method's name, once.
+ *
+ * @typedef {Record<string, Record<string, { args: readonly ('i32' | 'u32' | 'f64')[],
+ *     answer: 'i32' | 'u32' | 'f64' | 'void' }>>} Methods
+ */
+
+/**
  * What a side answers the other's value calls with: a handler per target and
  * method, which may return a promise, its answer sent when it settles.
  *
@@ -429,7 +630,8 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  * @param {{ words?: WordsHandler, spinMs?: number | (() => number), afterSend?: () => void,
  *     onAfterSendFailure?: (error: unknown) => void, unsentLimit?: number,
  *     waitingLimit?: number, identity?: import('./identity.js').Identity,
- *     onTellFailure?: (error: unknown, target: string, method: string) => void }}
+ *     onTellFailure?: (error: unknown, target: string, method: string) => void,
+ *     methods?: Methods }}
  *     [options]  identity: the opening thread's; a side is open once at a time, and one held
  *     by an identity said gone is taken over by the next opening (`openEnd`); with none, the
  *     side is held by this opening until the link ends. spinMs: how long a blocking wait
@@ -447,14 +649,17 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  *     onTellFailure: what is handed a handler's failure of a call told (`tell`), which has
  *     nobody to answer; with none, it is thrown by the side's next pump, as an answer's
  *     that could not be sent is.
+ *     methods: this side's calls of a fixed schema (`Methods`): their arguments and answers
+ *     cross as the bytes their types say, checked against them as the call is made.
  */
 export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afterSend,
     onAfterSendFailure = e=>{
         throw e;
     }, unsentLimit = UNSENT_RINGS * end.out.data.byteLength,
-    waitingLimit = WAITING_LIMIT, identity, onTellFailure } = {})
+    waitingLimit = WAITING_LIMIT, identity, onTellFailure, methods } = {})
 {
     checkBound('link', 'unsentLimit', unsentLimit);
+    const declared = declaredOf(methods);
     checkBound('link', 'waitingLimit', waitingLimit);
     // The link's own words first: memory of no link is refused as no link, not as
     // the first of its rings.
@@ -505,12 +710,29 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const theirs = HEAD_WORDS + (1 - end.side) * stride;
     /** Waits look this long, or as the side's waits learnt to (undefined). */
     const look = typeof spinMs === 'function' ? spinMs : ()=>spinMs;
+    /** The views records of a fixed schema are written and read through. */
+    const writeView = viewer();
+    const readView = viewer();
+    /**
+     * The schema `target.method` was declared with, or null: a value call.
+     *
+     * @param {string} target @param {string} method
+     */
+    const fixedOf = (target, method)=>declared.get(target)?.get(method) ?? null;
+    /**
+     * The type of the answer a call waiting takes as its schema says, or null where nobody
+     * waits for it (a late answer).
+     *
+     * @param {{ target: string, method: string } | undefined} call
+     */
+    const answerOf = call=>(call === undefined ? null
+        : /** @type {FixedSchema} */ (fixedOf(call.target, call.method)).answer);
     /**
      * Its records and word sends, the word sends that woke the other side, its waits that
      * slept; values lent through the stash and their bytes.
      */
     const counts = { sent: 0, woke: 0, slept: 0, afterSendFailures: 0, unsentBytesPeak: 0,
-        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0 };
+        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0, inPlace: 0 };
     /** The last failure of a handler of a call told (`tell`), null for none. @type {unknown} */
     let lastTellFailure = null;
     /** `afterSend`, after a send made: what it throws is its own failure, not the call's. */
@@ -728,6 +950,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let unsentAt = 0;
     /** Bytes of the records in `unsent`: what this side holds for a reader that does not read. */
     let unsentBytes = 0;
+    /**
+     * The records this opening wrote whole into its ring: a call in place of a method says
+     * how many went before it, and the other side handles those first.
+     */
+    let recordsOut = 0;
     /** Whether this side told its outbound ring it wants room (`wantRoom`). */
     let wantingRoom = false;
     /** Whether a flush is writing: one called from inside it, by what it handles while it waits, leaves the rest to it. */
@@ -995,6 +1222,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     return;
                 }
                 outbound.record.end();
+                recordsOut++;
                 counts.sent += outbound.record.parts();
                 unsent.shift();
                 unsentBytes -= record.length;
@@ -1072,14 +1300,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
      * @param {number} [until] @param {(() => void) | null} [expire]
      * @param {((error?: unknown) => void) | null} [settle]  as `send`'s, for a record that waits
+     * @param {FixedPart | null} [fixed]  the types `value` is written as, by a method's
+     *     fixed schema: its bytes as they are, no codec
      * @returns {number}
      */
     const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null,
-        settle = null)=>
+        settle = null, fixed = null)=>
     {
         if (unsent.length === 0 && !flushing)
         {
-            const room = Math.min(guess, outbound.maxRecord);
+            const room = fixed === null ? Math.min(guess, outbound.maxRecord)
+                : RECORD_HEAD + fixed.bytes;
             const at = outbound.reserve(room);
             if (at >= 0)
             {
@@ -1094,7 +1325,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     try
                     {
-                        written = encodeInto(value, bytes, at + RECORD_HEAD, at + room, place);
+                        if (fixed === null)
+                        {
+                            written = encodeInto(value, bytes, at + RECORD_HEAD, at + room, place);
+                        }
+                        else
+                        {
+                            putFixed(fixed, value, writeView(bytes), at + RECORD_HEAD);
+                            written = fixed.bytes;
+                        }
                     }
                     catch (e){
                         outbound.abandon();
@@ -1107,6 +1346,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     {
                         putHead(bytes, at, kind, first, second);
                         outbound.commit(RECORD_HEAD + written);
+                        recordsOut++;
                     }
                     else
                     {
@@ -1140,7 +1380,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         let record;
         try
         {
-            record = encodeValue(value, RECORD_HEAD, place);
+            if (fixed === null)
+            {
+                record = encodeValue(value, RECORD_HEAD, place);
+            }
+            else
+            {
+                record = new Uint8Array(RECORD_HEAD + fixed.bytes);
+                putFixed(fixed, value, new DataView(record.buffer), RECORD_HEAD);
+            }
         }
         catch (e){
             pendingNow.length = 0;
@@ -1170,8 +1418,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {string} target @param {string} method
      */
     const nameOf = (target, method)=>{
-        let methods = nameNumbers.get(target);
-        const known = methods?.get(method);
+        let ofTarget = nameNumbers.get(target);
+        const known = ofTarget?.get(method);
         if (known !== undefined)
         {
             return known;
@@ -1180,7 +1428,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         // after it, a handler a wait for room serves) names its own with the next.
         const number = namesSent++;
         const epoch = nameEpoch;
-        sendRecord(NAME, number, 0, [target, method]);
+        // A method of a fixed schema names its schema with it: the other side reads its
+        // calls' bytes by it, and answers by it.
+        const fixed = fixedOf(target, method);
+        sendRecord(NAME, number, 0, fixed === null ? [target, method]
+            : [target, method, fixed.signature]);
         // A reset taken while the name went (a send that waited for room pumps)
         // started the numbers again: this one is not kept, so no two names
         // ever share a number here.
@@ -1188,12 +1440,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return number;
         }
-        if (methods === undefined)
+        if (ofTarget === undefined)
         {
-            methods = new Map();
-            nameNumbers.set(target, methods);
+            ofTarget = new Map();
+            nameNumbers.set(target, ofTarget);
         }
-        methods.set(method, number);
+        ofTarget.set(method, number);
         return number;
     };
     /**
@@ -1225,8 +1477,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * answering, which serves every call, goes on.
      *
      * @param {number} id @param {boolean} ok @param {any} value
+     * @param {FixedPart | null} fixed  the answer's type, a method's of a fixed schema
      */
-    const answer = (id, ok, value)=>{
+    const answer = (id, ok, value, fixed)=>{
         // A handler that settles after its side let go of the link's memory answers
         // nobody, and touches nothing of it: its owner may have given it back.
         if (state.let)
@@ -1237,7 +1490,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             try
             {
-                sendRecord(ANSWER, id, ok ? 1 : 0, ok ? value : failureOf(value));
+                // An answer of a fixed schema is said so (2): its asker reads its bytes by
+                // the type the call's schema says.
+                sendRecord(ANSWER, id, !ok ? 0 : fixed === null ? 1 : 2,
+                    ok ? value : failureOf(value), undefined, null, null, ok ? fixed : null);
             }
             catch (e){
                 if (toNobody(e))
@@ -1278,7 +1534,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * A failure of a handler of a call told: counted, kept, and handed to the side's
      * hook, or with none thrown by the next pump - never dropped.
      *
-     * @param {unknown} e @param {[string, string] | number} named
+     * @param {unknown} e @param {Named | number} named
      */
     const tellFailed = (e, named)=>{
         counts.tellFailures++;
@@ -1300,13 +1556,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * Answers call `id` (`ok` false: with its failure), or with `id` -1, a call told,
      * hands its failure on (`tellFailed`).
      *
-     * @param {number} id @param {[string, string] | number} named @param {boolean} ok
+     * @param {number} id @param {Named | number} named @param {boolean} ok
      * @param {any} value
      */
     const settleCall = (id, named, ok, value)=>{
         if (id >= 0)
         {
-            answer(id, ok, value);
+            answer(id, ok, value, typeof named === 'number' ? null : named[2]?.answer ?? null);
+        }
+        else if (id === IN_PLACE)
+        {
+            answerInPlace(ok, value, typeof named === 'number' ? null : named[2]?.answer ?? null);
         }
         else if (!ok)
         {
@@ -1317,7 +1577,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * A call run and its answer sent - a call told (`id` -1) answers nobody: the
      * handler's promise where it made one, its answer sent as it settles.
      *
-     * @param {number} id @param {[string, string] | number} named  the target and
+     * @param {number} id @param {Named | number} named  the target and
      *     method its name stood for when the call came, or the number of a name never sent
      * @param {any[] | Unread} args
      * @returns {Promise<unknown> | undefined}
@@ -1359,7 +1619,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * capture what a call answered at once never makes a context for.
      *
      * @param {Promise<unknown>} result @param {number} id
-     * @param {[string, string] | number} named
+     * @param {Named | number} named
      */
     const settleWhen = (result, id, named)=>result.then(
         (/** @type {any} */ value)=>settleCall(id, named, true, value),
@@ -1412,7 +1672,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         taken[takenEnd + 4] = lends;
         takenEnd += 5;
     };
-    /** The names the other side sent, by number: each a target and a method. @type {[string, string][]} */
+    /**
+     * The records taken off the ring this side reads since the other side's opening (its
+     * reset the first): kept in the side's words, so an opening after this one goes on
+     * from it. A call in place of a method waits for the records sent before it.
+     */
+    let recordsIn = words[mine + TAKEN];
+    /** Whether the other side named a method of a fixed schema: it may call one in place. */
+    let methodsNamed = false;
+    /** The other side's first call in place of its opening: its calls before ask no order. */
+    let slotFloor = Atomics.load(words, theirs + ASKED);
+    /**
+     * The names the other side sent, by number: each a target and a method, and a method's
+     * fixed schema where it has one.
+     *
+     * @type {Named[]}
+     */
     const names = [];
     /**
      * A record read where it lies: its head's words, and its value decoded;
@@ -1438,7 +1713,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         let value;
         try
         {
-            value = decodeValue(bytes, at + RECORD_HEAD, at + length, place);
+            // A call of a method of a fixed schema, or its answer, is its bytes as its types
+            // say: read straight from where they lie, no codec. A late answer of one, its
+            // call no longer waiting, is read by nobody.
+            const fixed = kind === CALL || kind === TELL ? names[second]?.[2]?.args
+                : kind === ANSWER && second === 2 ? answerOf(waiting.get(first))
+                    : undefined;
+            value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place)
+                : fixed === null ? undefined
+                    : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD);
         }
         catch (e){
             release(takenLends);
@@ -1453,11 +1736,21 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         if (kind === NAME)
         {
+            if (value.length > 2)
+            {
+                methodsNamed = true;
+                names[first] = [value[0], value[1], schemaOf(value[2])];
+                return;
+            }
             names[first] = value;
             return;
         }
         if (kind === RESET)
         {
+            // Counted from the reset, the opening's first record; its calls in place from
+            // the first it made.
+            recordsIn = 0;
+            slotFloor = second;
             names.length = 0;
             nameNumbers.clear();
             namesSent = 0;
@@ -1486,6 +1779,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             keepTaken(UNREADABLE, 0, 0, e, null);
         }
+        recordsIn = (recordsIn + 1) | 0;
+        words[mine + TAKEN] = recordsIn;
     };
     /**
      * A record taken: `first` a call's or an answer's id, or a word call's
@@ -1525,7 +1820,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             return;
         }
         const id = first;
-        const ok = second === 1;
+        const ok = second !== 0;
         const call = waiting.get(id);
         if (call === undefined)
         {
@@ -1564,6 +1859,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 size * 4),
             answerBytes: new Uint8Array(words.buffer,
                 words.byteOffset + (at + SLOT_HEAD + size) * 4, size * 4),
+            requestView: new DataView(words.buffer, words.byteOffset + (at + SLOT_HEAD) * 4,
+                size * 4),
+            answerView: new DataView(words.buffer, words.byteOffset
+                + (at + SLOT_HEAD + size) * 4, size * 4),
             /** The answer's bytes as last read, made again only when their length changes. */
             answered: /** @type {Uint8Array} */ (new Uint8Array(0)) };
     });
@@ -1629,40 +1928,154 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** The other side's next call, once one waits and is not taken yet: its request. */
     const takeWordsIn = ()=>{
-        if (holding || Atomics.load(words, theirs + ASKED) === callsTaken)
+        // A call of a method is the link's own to answer (`serveSlots`).
+        if (holding || Atomics.load(words, theirs + ASKED) === callsTaken
+            || words[theirSlots[slotOf(callsTaken)].at + METHOD] !== 0)
         {
             return null;
         }
         holding = true;
         return theirSlots[slotOf(callsTaken)].request;
     };
-    /** Answers every call waiting with the handler: how many. */
-    const serveWords = ()=>{
-        let count = 0;
-        while (takeWords() !== null)
+    /**
+     * Answers the call in place taken (`holding`), a method's: its answer written as its
+     * schema says, or its failure - an answer not of its type is one - sent before the
+     * answer's count. One that settles later, off any pump, rings this side, so a serve
+     * asleep takes the calls behind it.
+     *
+     * @param {boolean} ok @param {any} value @param {FixedPart | null} fixed
+     */
+    const answerInPlace = (ok, value, fixed)=>{
+        if (state.let)
         {
-            const slot = theirSlots[slotOf(callsTaken)];
-            let failure;
-            let length = size * 4;
+            return;
+        }
+        if (ok)
+        {
             try
             {
-                const said = /** @type {WordsHandler} */ (wordsHandler)(slot.request, slot.answer,
-                    words[slot.at + REQUEST_BYTES]);
-                if (said !== undefined)
+                putFixed(/** @type {FixedPart} */ (fixed), value,
+                    theirSlots[slotOf(callsTaken)].answerView, 0);
+                answerWords(undefined, /** @type {FixedPart} */ (fixed).bytes);
+                if (inside === 0)
                 {
-                    if (!(said >= 0 && said <= size * 4))
-                    {
-                        throw new RangeError(
-                            `link: an answer of ${said} bytes, a slot holds ${size * 4}`);
-                    }
-                    length = said;
+                    bell.ring();
                 }
+                return;
             }
             catch (e){
-                failure = e ?? new Error('link: a call in place failed');
+                if (!holding)
+                {
+                    throw e;
+                }
+                value = e;
             }
-            answerWords(failure, length);
+        }
+        answerWords(failureOf(value));
+        if (inside === 0)
+        {
+            bell.ring();
+        }
+    };
+    /**
+     * Answers the call of words in `slot` with the handler.
+     *
+     * @param {ReturnType<typeof slotsOf>[number]} slot
+     */
+    const serveWord = slot=>{
+        holding = true;
+        let failure;
+        let length = size * 4;
+        try
+        {
+            const said = /** @type {WordsHandler} */ (wordsHandler)(slot.request, slot.answer,
+                words[slot.at + REQUEST_BYTES]);
+            if (said !== undefined)
+            {
+                if (!(said >= 0 && said <= size * 4))
+                {
+                    throw new RangeError(
+                        `link: an answer of ${said} bytes, a slot holds ${size * 4}`);
+                }
+                length = said;
+            }
+        }
+        catch (e){
+            failure = e ?? new Error('link: a call in place failed');
+        }
+        answerWords(failure, length);
+    };
+    /**
+     * Runs the call of method `number` in `slot`, its arguments read where they lie; its
+     * answer is written there as it settles (`answerInPlace`).
+     *
+     * @param {ReturnType<typeof slotsOf>[number]} slot @param {number} number
+     */
+    const serveMethod = (slot, number)=>{
+        holding = true;
+        const named = names[number];
+        const fixed = named?.[2];
+        /** @type {any[] | Unread} */
+        let args;
+        try
+        {
+            if (fixed === undefined)
+            {
+                throw new Error(`link: a call in place names ${number}, no method of a fixed`
+                    + ' schema');
+            }
+            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0,
+                words[slot.at + REQUEST_BYTES]));
+        }
+        catch (e){
+            args = new Unread(e);
+        }
+        dispatch(IN_PLACE, named ?? number, args);
+    };
+    /**
+     * Answers the other side's calls in place waiting, in their order: a call of words with
+     * the handler where this side has one (else it waits for `takeWords`), a call of a
+     * method by its handler, once the records its side sent before it are handled - as
+     * a value call it is, in order with the others. How many.
+     */
+    const serveSlots = ()=>{
+        let count = 0;
+        // Each turn looks again: what it ran - a handler that pumps - may take calls.
+        for (;;)
+        {
+            if (holding || Atomics.load(words, theirs + ASKED) === callsTaken)
+            {
+                break;
+            }
+            const slot = theirSlots[slotOf(callsTaken)];
+            const method = words[slot.at + METHOD];
+            if (method === 0)
+            {
+                if (wordsHandler === undefined)
+                {
+                    break;
+                }
+                serveWord(slot);
+                count++;
+                continue;
+            }
+            // Its records before it are in the ring, written before its count: taken
+            // and handled first. A call of an opening before this one's asks no order.
+            const ahead = ((callsTaken - slotFloor) | 0) < 0 ? 0
+                : (words[slot.at + MARK] - recordsIn) | 0;
+            if (ahead > 0)
+            {
+                const got = inbound.drainAt(take, ahead);
+                if (got === 0)
+                {
+                    break;
+                }
+                count += got;
+                handleTaken();
+                continue;
+            }
             count++;
+            serveMethod(slot, method - 1);
         }
         return count;
     };
@@ -1799,6 +2212,28 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         // and the close could both land between the two, and go unread.
         const wasClosed = inbound.closed();
         let count = inbound.drainAt(take);
+        handleTaken();
+        // A call in place of a method comes after its name, which is handled first: a side
+        // sent none and with no handler of words has no call in place to look for.
+        if (wordsHandler !== undefined || methodsNamed)
+        {
+            count += serveSlots();
+        }
+        if (later > 0)
+        {
+            settleLater();
+        }
+        // Closed by the other side, read to its last word: this side ends too,
+        // its calls failed closed, whoever pumps it. A serve ends it as it leaves.
+        if (!state.looping && !state.ended && wasClosed)
+        {
+            stop();
+            endOnce();
+        }
+        return count;
+    };
+    /** The records taken and not handled yet, handled in the order they came. */
+    const handleTaken = ()=>{
         while (takenAt < takenEnd)
         {
             const at = takenAt;
@@ -1818,22 +2253,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             handle(kind, first, second, value, lends);
         }
-        if (wordsHandler !== undefined)
-        {
-            count += serveWords();
-        }
-        if (later > 0)
-        {
-            settleLater();
-        }
-        // Closed by the other side, read to its last word: this side ends too,
-        // its calls failed closed, whoever pumps it. A serve ends it as it leaves.
-        if (!state.looping && !state.ended && wasClosed)
-        {
-            stop();
-            endOnce();
-        }
-        return count;
     };
 
     /**
@@ -1846,17 +2265,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const askedOf = new Map();
     /** @param {string} target @param {string} method @param {number} waitedMs */
     const note = (target, method, waitedMs)=>{
-        let methods = askedOf.get(target);
-        if (methods === undefined)
+        let ofTarget = askedOf.get(target);
+        if (ofTarget === undefined)
         {
-            methods = new Map();
-            askedOf.set(target, methods);
+            ofTarget = new Map();
+            askedOf.set(target, ofTarget);
         }
-        let entry = methods.get(method);
+        let entry = ofTarget.get(method);
         if (entry === undefined)
         {
             entry = { count: 0, waitedMs: 0 };
-            methods.set(method, entry);
+            ofTarget.set(method, entry);
         }
         entry.count++;
         entry.waitedMs += waitedMs;
@@ -2181,14 +2600,18 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /**
      * Sends the request written into `slot`, `length` bytes, its answer taken
-     * by `owner`: the call's number.
+     * by `owner`: the call's number. A call of a method says its name's number and 1,
+     * and the records sent before it, which the other side handles first.
      *
-     * @param {number} slot @param {number} length @param {number} owner
+     * @param {number} slot @param {number} length @param {number} owner @param {number} [method]
      */
-    const sendInPlaceIn = (slot, length, owner)=>{
+    const sendInPlaceIn = (slot, length, owner, method = 0)=>{
         ownSlot(slot);
         const n = callsSent;
-        words[mySlots[slot].at + REQUEST_BYTES] = length;
+        const at = mySlots[slot].at;
+        words[at + REQUEST_BYTES] = length;
+        words[at + METHOD] = method;
+        words[at + MARK] = recordsOut;
         owners[slot] = owner;
         numbers[slot] = n;
         callsSent = (callsSent + 1) | 0;
@@ -2278,11 +2701,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw new LinkNotSent(callName(target, method), `${unsentBytes} bytes wait`
                     + ` for room to go already, the ${unsentLimit} this side admits`);
             }
+            // Its schema, where it has one, is found again by its name as its answer comes:
+            // no word more a call waiting.
+            const fixed = fixedOf(target, method);
             waiting.set(id, { resolve, reject, target, method });
             counts.waitingPeak = Math.max(counts.waitingPeak, waiting.size);
             ticket = sendRecord(CALL, id, nameOf(target, method), args, until,
                 until === Infinity ? null : expiring(id, callName(target, method), reject,
-                    timeoutMs));
+                    timeoutMs), null, fixed === null ? null : fixed.args);
             return ticket;
         }
         catch (e){
@@ -2309,7 +2735,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const sendTell = (target, method, args, settle)=>{
         try
         {
-            return sendRecord(TELL, 0, nameOf(target, method), args, Infinity, null, settle);
+            const fixed = fixedOf(target, method);
+            return sendRecord(TELL, 0, nameOf(target, method), args, Infinity, null, settle,
+                fixed === null ? null : fixed.args);
         }
         catch (e){
             throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
@@ -2470,13 +2898,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     /**
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
      * @param {number} [until] @param {(() => void) | null} [expire]
-     * @param {((error?: unknown) => void) | null} [settle]
+     * @param {((error?: unknown) => void) | null} [settle] @param {FixedPart | null} [fixed]
      */
-    const sendRecord = (kind, first, second, value, until, expire, settle)=>{
+    const sendRecord = (kind, first, second, value, until, expire, settle, fixed)=>{
         enterSide();
         try
         {
-            return sendRecordIn(kind, first, second, value, until, expire, settle);
+            return sendRecordIn(kind, first, second, value, until, expire, settle, fixed);
         }
         finally
         {
@@ -2559,6 +2987,74 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {(() => boolean) | undefined} ready
      */
     const handledNow = ready=>pump() > 0 || ready?.() === true;
+    /** The answer `readInPlace` reads: its type and the slot's view, set just before. */
+    let readPart = /** @type {FixedPart} */ (schemaOf('>void').answer);
+    let answerView = /** @type {DataView} */ (new DataView(new ArrayBuffer(0)));
+    /** A method's answer read in its slot. @param {Uint8Array} bytes */
+    const readInPlace = bytes=>readFixed(readPart, answerView, 0, bytes.length);
+    /**
+     * `ask` of a method of a fixed schema, in place: its arguments written into the next
+     * slot as its types say, its name's number and the records sent before it beside them,
+     * and its answer read there - no record, no value made. Where the slot is not free, or
+     * records wait to go before it (the order of value calls is theirs), it goes as a
+     * record: `NOT_IN_PLACE`.
+     *
+     * @param {string} target @param {string} method @param {any[]} args
+     * @param {number} timeoutMs @param {FixedSchema} fixed
+     */
+    const askInPlace = (target, method, args, timeoutMs, fixed)=>{
+        if (unsent.length > 0 || owners[slotOf(callsSent)] !== FREE || closed())
+        {
+            return NOT_IN_PLACE;
+        }
+        const started = performance.now();
+        const until = deadlineOf(timeoutMs);
+        // Sent as a record before the call, the first time: what it sends meanwhile may
+        // take the slot, or leave records waiting.
+        const number = nameOf(target, method);
+        /** @type {number} */
+        let n;
+        const slot = slotOf(callsSent);
+        enterSide();
+        try
+        {
+            if (unsent.length > 0 || owners[slot] !== FREE)
+            {
+                return NOT_IN_PLACE;
+            }
+            putFixed(fixed.args, args, mySlots[slot].requestView, 0);
+            n = sendInPlaceIn(slot, fixed.args.bytes, WAITED, number + 1);
+            counts.inPlace++;
+        }
+        finally
+        {
+            leaveSide();
+        }
+        if (!callIn(n))
+        {
+            try
+            {
+                waitFor(0, until, target, timeoutMs, n, false, method);
+            }
+            catch (e){
+                // A side that ended meanwhile owns no slot any more.
+                if (!state.ended)
+                {
+                    // Its answer, if one comes, goes to nobody.
+                    owners[slot] = LATER;
+                    later++;
+                    laterReads[slot] = ()=>undefined;
+                    laterResolves[slot] = laterRejects[slot] = ()=>{};
+                }
+                throw e;
+            }
+        }
+        readPart = fixed.answer;
+        answerView = mySlots[slot].answerView;
+        const value = finish(slot, n, readInPlace);
+        note(target, method, performance.now() - started);
+        return value;
+    };
     const self = {
         bell,
         pump,
@@ -2717,6 +3213,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error(`link: ${target}.${method}: asked while this side waits to send`
                     + ' a record before it, which it cannot send until this is answered');
+            }
+            const fixed = fixedOf(target, method);
+            if (fixed !== null && fixed.args.bytes <= size * 4 && fixed.answer.bytes <= size * 4)
+            {
+                const answered = askInPlace(target, method, args, timeoutMs, fixed);
+                if (answered !== NOT_IN_PLACE)
+                {
+                    return answered;
+                }
             }
             const id = takeId(target, method);
             const started = performance.now();
@@ -2971,19 +3476,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * past either bound (`LinkNotSent`); the values it lent through the stash and
          * their bytes, written once, and the bytes it copied into its ring, copied out
          * again on the other side; the rooms its handlers keep; the ids held by calls whose
-         * caller stopped waiting while their answer may still come; the failures of its handlers
+         * caller stopped waiting while their answer may still come; the asks of methods of a
+         * fixed schema it made in place; the failures of its handlers
          * of calls told (`tell`); and what it asked with values, the most waited on first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
          *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
          *     lentBytes: number, copiedBytes: number, kept: number, lateIds: number,
-         *     tellFailures: number,
+         *     tellFailures: number, inPlace: number,
          *     calls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[] }}
          */
         figures(){
-            const rows = [...askedOf].flatMap(([target, methods])=>[...methods]
+            const rows = [...askedOf].flatMap(([target, ofTarget])=>[...ofTarget]
                 .map(([method, entry])=>({ name: callName(target, method), ...entry })))
                 .sort((x, y)=>y.waitedMs - x.waitedMs || y.count - x.count);
             return {
@@ -3090,7 +3596,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     // (the fence, the link closed), the opening holds neither its end nor the server.
     try
     {
-        sendRecord(RESET, opening, 0, undefined);
+        sendRecord(RESET, opening, callsSent, undefined);
     }
     catch (e){
         withdraw();
@@ -3101,5 +3607,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 }
 
 /** @typedef {ReturnType<typeof openLink>} Link */
+/** A name the other side sent: a target, a method, and its fixed schema if it has one. @typedef {[string, string, FixedSchema?]} Named */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */
 /** @typedef {import('./bell.js').WaitQuit} WaitQuit */
