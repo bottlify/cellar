@@ -15,6 +15,8 @@ import { afterEach } from 'node:test';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { LinkClosed, createLinkMemory, openLink } from './link.js';
 
 /** @type {Set<{ terminate?: () => any, close?: () => any }>} */
@@ -309,4 +311,33 @@ test('tellAsync of a method named for the first time never blocks: its name wait
         side.pump();
     }
     assert.deepEqual(side.ask('t', 'got', [], 5000), [1, 2]);
+});
+
+test('bursts told each of a method of a fixed schema keep nothing by their count: a thousand'
+    + ' lengths leave the heap as they found it', ()=>{
+    setFlagsFromString('--expose-gc');
+    const gc = /** @type {() => void} */ (runInNewContext('gc'));
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    let got = 0;
+    const other = open(b, { t: { note: ()=>{
+        got++;
+    } } });
+    const side = open(a, {}, { methods: { t: { note: { args: ['i32', 'f64'], answer: 'void' } } } });
+    const lists = Array.from({ length: 1000 }, (_, n)=>[n, n / 2]);
+    /** @param {number} from @param {number} to */
+    const bursts = (from, to)=>{
+        for (let count = from; count <= to; count++)
+        {
+            side.tellEach('t', 'note', lists.slice(0, count));
+            other.pump();
+        }
+    };
+    bursts(1, 20);
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    bursts(21, 1000);
+    gc();
+    const grown = process.memoryUsage().heapUsed - before;
+    assert.equal(got, 1000 * 1001 / 2);
+    assert.ok(grown < 2 << 20, `${(grown / 2 ** 20).toFixed(1)} MiB left after the bursts`);
 });

@@ -244,55 +244,71 @@ const schemaOf = signature=>{
 const isOf = (code, value)=>(code === F64 ? typeof value === 'number'
     : code === I32 ? Object.is(/** @type {number} */ (value) | 0, value)
         : Object.is(/** @type {number} */ (value) >>> 0, value));
+/** @param {FixedPart} part */
+const typesOf = part=>part.codes.map(code=>[...TYPE_CODES.keys()][code]).join(', ');
 /**
  * `value` - a part's arguments, or its one answer - written at `at` of `view` as its
- * types say; a value of another type, or a list of another length, is a `TypeError`,
- * nothing of it said written.
+ * types say; with `count`, `value` is a list of `count` argument lists written one after
+ * another, as a burst of calls told carries them. A value of another type, or a list of
+ * another length, is a `TypeError`, nothing of it said written.
  *
  * @param {FixedPart} part @param {any} value @param {DataView} view @param {number} at
+ * @param {number} [count]  argument lists in `value`; 0 for one
  */
-const putFixed = (part, value, view, at)=>{
+const putFixed = (part, value, view, at, count = 0)=>{
     const codes = part.codes;
     if (part.single)
     {
         if (codes.length === 0 ? value !== undefined : !isOf(codes[0], value))
         {
             throw new TypeError(`link: an answer of ${typeof value} where the method's schema`
-                + ` says ${codes.length === 0 ? 'void' : [...TYPE_CODES.keys()][codes[0]]}`);
+                + ` says ${codes.length === 0 ? 'void' : typesOf(part)}`);
         }
     }
-    else if (!Array.isArray(value) || value.length !== codes.length
-        || !codes.every((code, k)=>isOf(code, value[k])))
+    const lists = count === 0 ? 1 : count;
+    for (let n = 0; n < lists; n++)
     {
-        throw new TypeError(`link: arguments that are not the method's schema's (${codes
-            .map(code=>[...TYPE_CODES.keys()][code]).join(', ')})`);
-    }
-    for (let k = 0; k < codes.length; k++)
-    {
-        const one = part.single ? value : value[k];
-        const code = codes[k];
-        if (code === F64)
+        const list = count === 0 ? value : value[n];
+        if (!part.single && (!Array.isArray(list) || list.length !== codes.length
+            || !codes.every((code, k)=>isOf(code, list[k]))))
         {
-            view.setFloat64(at, one, true);
-            at += 8;
+            throw new TypeError(`link: arguments that are not the method's schema's (${
+                typesOf(part)})`);
         }
-        else
+    }
+    for (let n = 0; n < lists; n++)
+    {
+        const list = count === 0 ? value : value[n];
+        for (let k = 0; k < codes.length; k++)
         {
-            view.setInt32(at, one, true);
-            at += 4;
+            const one = part.single ? list : list[k];
+            if (codes[k] === F64)
+            {
+                view.setFloat64(at, one, true);
+                at += 8;
+            }
+            else
+            {
+                view.setInt32(at, one, true);
+                at += 4;
+            }
         }
     }
 };
 /**
  * A part's values read at `at` of `view`, `length` bytes: its arguments, a list, or its
- * one answer; a length the schema does not say is refused.
+ * one answer; with `count`, `count` argument lists one after another, a list of them. A
+ * length the schema does not say is refused.
  *
  * @param {FixedPart} part @param {DataView} view @param {number} at @param {number} length
+ * @param {number} [count]  argument lists to read; 0 for one
  */
-const readFixed = (part, view, at, length)=>{
-    if (length !== part.bytes)
+const readFixed = (part, view, at, length, count = 0)=>{
+    const lists = count === 0 ? 1 : count;
+    if (length !== part.bytes * lists)
     {
-        throw new Error(`link: a call of a fixed schema of ${length} bytes, not its ${part.bytes}`);
+        throw new Error(`link: a call of a fixed schema of ${length} bytes, not its`
+            + ` ${part.bytes * lists}`);
     }
     const codes = part.codes;
     if (part.single)
@@ -300,40 +316,31 @@ const readFixed = (part, view, at, length)=>{
         return codes.length === 0 ? undefined : codes[0] === F64 ? view.getFloat64(at, true)
             : codes[0] === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
     }
-    const values = new Array(codes.length);
-    for (let k = 0; k < codes.length; k++)
+    const all = count === 0 ? null : new Array(count);
+    let values = null;
+    for (let n = 0; n < lists; n++)
     {
-        const code = codes[k];
-        if (code === F64)
+        values = new Array(codes.length);
+        for (let k = 0; k < codes.length; k++)
         {
-            values[k] = view.getFloat64(at, true);
-            at += 8;
+            const code = codes[k];
+            if (code === F64)
+            {
+                values[k] = view.getFloat64(at, true);
+                at += 8;
+            }
+            else
+            {
+                values[k] = code === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
+                at += 4;
+            }
         }
-        else
+        if (all !== null)
         {
-            values[k] = code === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
-            at += 4;
+            all[n] = values;
         }
     }
-    return values;
-};
-/**
- * The part of `count` argument lists of `part` one after another, as a burst of calls
- * told carries them: made once a count.
- *
- * @param {FixedPart} part @param {number} count
- * @returns {FixedPart}
- */
-const manyOf = (part, count)=>{
-    const made = /** @type {any} */ (part).many ??= new Map();
-    let many = made.get(count);
-    if (many === undefined)
-    {
-        many = { codes: Array.from({ length: count }, ()=>part.codes).flat(),
-            bytes: count * part.bytes, single: false };
-        made.set(count, many);
-    }
-    return many;
+    return all ?? values;
 };
 
 /**
@@ -1382,16 +1389,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} [until] @param {(() => void) | null} [expire]
      * @param {((error?: unknown) => void) | null} [settle]  as `send`'s, for a record that waits
      * @param {FixedPart | null} [fixed]  the types `value` is written as, by a method's
-     *     fixed schema: its bytes as they are, no codec
+     *     fixed schema: its bytes as they are, no codec - a burst told each (a `TELL` whose
+     *     `first` counts its calls) one list of them a call
      * @returns {number}
      */
     const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null,
         settle = null, fixed = null)=>
     {
+        const repeat = kind === TELL ? first : 0;
+        const fixedBytes = fixed === null ? 0 : fixed.bytes * (repeat === 0 ? 1 : repeat);
         // A record of a fixed schema longer than the ring's longest goes as a long value
         // does, in parts (`send`).
         const room = fixed === null ? Math.min(guess, outbound.maxRecord)
-            : RECORD_HEAD + fixed.bytes;
+            : RECORD_HEAD + fixedBytes;
         if (unsent.length === 0 && !flushing && room <= outbound.maxRecord)
         {
             const at = outbound.reserve(room);
@@ -1414,8 +1424,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                         }
                         else
                         {
-                            putFixed(fixed, value, writeView(bytes), at + RECORD_HEAD);
-                            written = fixed.bytes;
+                            putFixed(fixed, value, writeView(bytes), at + RECORD_HEAD, repeat);
+                            written = fixedBytes;
                         }
                     }
                     catch (e){
@@ -1469,8 +1479,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             else
             {
-                record = new Uint8Array(RECORD_HEAD + fixed.bytes);
-                putFixed(fixed, value, new DataView(record.buffer), RECORD_HEAD);
+                record = new Uint8Array(RECORD_HEAD + fixedBytes);
+                putFixed(fixed, value, new DataView(record.buffer), RECORD_HEAD, repeat);
             }
         }
         catch (e){
@@ -1784,14 +1794,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} count @param {any} named @param {any} value @param {number[] | null} lends
      */
     const tellEach = (count, named, value, lends)=>{
-        const fixed = typeof named === 'number' ? undefined : named[2];
         /** @type {Promise<unknown>[]} */
         const settling = [];
         for (let k = 0; k < count; k++)
         {
-            const args = value instanceof Unread || value === undefined ? value
-                : fixed === undefined ? value[k]
-                    : value.slice(k * fixed.args.codes.length, (k + 1) * fixed.args.codes.length);
+            const args = value instanceof Unread || value === undefined ? value : value[k];
             const one = dispatch(-1, named, args);
             if (one !== undefined)
             {
@@ -1885,10 +1892,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 const named = names[second];
                 fixed = named === undefined ? null : named[2]?.args;
-                if (kind === TELL && first > 0 && fixed !== undefined && fixed !== null)
-                {
-                    fixed = manyOf(fixed, first);
-                }
             }
             else if (kind === ANSWER && second === 2)
             {
@@ -1896,7 +1899,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place)
                 : fixed === null ? undefined
-                    : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD);
+                    : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD,
+                        kind === TELL ? first : 0);
         }
         catch (e){
             release(takenLends);
@@ -2983,11 +2987,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         try
         {
             const fixed = fixedOf(target, method);
-            const part = fixed === null ? null : count === 0 ? fixed.args
-                : manyOf(fixed.args, count);
             const name = nameOf(target, method, settle);
-            return sendRecord(TELL, count, name, count === 0 || part === null ? args : args.flat(),
-                Infinity, null, settle, part);
+            return sendRecord(TELL, count, name, args, Infinity, null, settle,
+                fixed === null ? null : fixed.args);
         }
         catch (e){
             throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
