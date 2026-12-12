@@ -7,7 +7,9 @@
 /**
  * The threads of the lending differential (`lending.itest.js`): a lender that
  * writes ranges, lends them, and writes over ranges at random times after a
- * claim, telling the borrower each lend and the checksum of its bytes as lent;
+ * claim, telling the borrower each lend and the checksum of its bytes as lent - a
+ * claim that does not wait, where it answers a lend still read in place, writing
+ * nothing there, as a host that renames writes elsewhere;
  * and a borrower that reads them at random times and in random order, and
  * checks every byte it is handed.
  */
@@ -39,27 +41,44 @@ const checksum = (bytes, at, length, sum)=>{
 
 /**
  * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
- *     count: number, from: number, span: number, ids: any }} data
+ *     count: number, from: number, span: number, ids: any, most?: number }} data
  */
-function lender({ lending, ring, seed, count, from, span, ids }){
+function lender({ lending, ring, seed, count, from, span, ids, most = 3000 }){
     const next = random(seed);
     const lend = openLender(lending, {}, { identity: openIdentities(ids).join() });
     const out = openRing(ring);
     let lent = 0;
     let refused = 0;
+    let renamed = 0;
+    /**
+     * `[at, at + length)` claimed and written over: by a claim that waits, or half the
+     * time one that does not, which writes nothing where a lend still reads the range.
+     *
+     * @param {number} at @param {number} length @param {(all: Uint8Array) => void} write
+     */
+    const writeOver = (at, length, write)=>{
+        if (next() < 0.5 && lend.claim(at, length, { wait: false }) > 0)
+        {
+            renamed++;
+            return;
+        }
+        lend.claim(at, length);
+        write(bytes());
+    };
     const record = new Uint32Array(4);
     const bytes = ()=>new Uint8Array(/** @type {WebAssembly.Memory} */ (lending.memory).buffer);
     for (let n = 0; n < count; n++)
     {
-        const length = 1 + Math.floor(next() * 3000);
+        const length = 1 + Math.floor(next() * most);
         const address = from + Math.floor(next() * (span - length));
         // Its bytes, written after a claim as every write here is.
-        lend.claim(address, length);
+        writeOver(address, length, memory=>{
+            for (let k = 0; k < length; k++)
+            {
+                memory[address + k] = (n * 31 + k) & 255;
+            }
+        });
         const all = bytes();
-        for (let k = 0; k < length; k++)
-        {
-            all[address + k] = (n * 31 + k) & 255;
-        }
         const slot = lend.lend(address, length);
         if (slot < 0)
         {
@@ -77,12 +96,14 @@ function lender({ lending, ring, seed, count, from, span, ids }){
         {
             const over = 1 + Math.floor(next() * 4000);
             const at = from + Math.floor(next() * (span - over));
-            lend.claim(at, over);
-            bytes().fill(0xee, at, at + over);
+            writeOver(at, over, memory=>memory.fill(0xee, at, at + over));
         }
     }
     out.close();
-    return { lent, refused, figures: lend.figures() };
+    const figures = lend.figures();
+    // The side given up, its lends left for the borrower: the test opens the next.
+    lend.close({ leave: true });
+    return { lent, refused, renamed, figures };
 }
 
 /**

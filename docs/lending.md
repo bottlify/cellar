@@ -7,7 +7,7 @@ One thread lends a range of the one memory to another, which reads it later wher
 | The borrower | The claim |
 | --- | --- |
 | has not begun | copies the bytes into a stash both sides see and points the lend there; the lender writes at once |
-| is reading | waits until the read is done, serving what the thread serves meanwhile ([`whileWaiting`](bell.md#serving-while-waiting)); past its limit it throws `LendTimedOut`, counted, and the range must not be written; on a thread that may not block (a page's own) it throws `CannotWait` at once, and the range must not be written either |
+| is reading | waits until the read is done, serving what the thread serves meanwhile ([`whileWaiting`](bell.md#serving-while-waiting)); past its limit it throws `LendTimedOut`, counted, and the range must not be written; on a thread that may not block (a page's own) it throws `CannotWait` at once, and the range must not be written either. With `wait: false` it waits for nothing and answers the lend as still reading the range ([below](#a-claim-that-does-not-wait)) |
 | is done | nothing |
 
 So neither side waits on the other for longer than a read, and never on a lend not yet sent: a lend's room in the stash is taken when it is lent. A lend with no room (`lend(address, length, { stash: false })`, for a batch larger than the stash) is waited for from its lend on, as one being read is; before such a wait the claim calls the lender's `beforeWait`, so the caller sends its unsent batch first - the lend waited on among it. On a thread that may not block, a claim that would wait throws `CannotWait` before `beforeWait` (no wait follows, so nothing needs sending), and the range must not be written.
@@ -29,6 +29,8 @@ const big = lender.lend(address, length, { stash: false });
 if (lend >= 0) send({ lend, address, length });
 // ... later, before anything here lets the program write there again:
 lender.claim(address, length);
+// or, where the writer may write elsewhere instead of waiting for a read:
+if (lender.claim(address, length, { wait: false }) > 0) writeElsewhere();
 
 // the borrower's thread
 const borrower = openBorrower(lending, { base }, { identity });
@@ -47,7 +49,7 @@ What `lend` answers names the lend: its slot and its number there, the slot's ow
 | Call | What it does |
 | --- | --- |
 | `lend(address, length, { stash, bytes, pieces })` | A slot, its stash room taken; a range of a frame space pinned. What names the lend (an integer of 0 or more, below 2^49), or -1 and counted where no slot, no room or no pin. With `stash: false`, no room: the length up to 2^31 - 1 whatever the stash, a room its slot kept given back to the lists, and a claim of it still lent waits for its read as for one being read (after `beforeWait`); refused only where no slot or no pin. With `bytes` (a `Uint8Array` of `length`, `address` 0): bytes in no memory the lending reaches, a thread's own, copied into the room at the lend and the lend stashed from its start - nothing of a range lent, pinned or claimed; what a [link](link.md#bytes-by-where-they-lie) lends private bytes by. With `pieces: true`, a lend no one room holds, the stash's lends done given back and still none, takes its room as pieces (below), one lend all the same. Makes nothing. |
-| `claim(address, length)` | Every lend the range overlaps made safe to write over (the table above; a lend with no room still lent is waited for, `beforeWait` called first, `LendTimedOut` past the limit). It looks only at the lends that can reach into the range: the lender indexes each lend at the size of its length's class c, in the bucket of 2^(c + 1) addresses it starts in, so one reaching into the range starts in the range's buckets of its class or the one before; a claim looks at those for each class in use, or at the class's lends where they are fewer. Makes nothing. |
+| `claim(address, length, { wait })` | Every lend the range overlaps made safe to write over (the table above; a lend with no room still lent is waited for, `beforeWait` called first, `LendTimedOut` past the limit). With `wait: false`, nothing waited for (below). Answers how many lends still read the range in place: 0 for a claim that waits. It looks only at the lends that can reach into the range: the lender indexes each lend at the size of its length's class c, in the bucket of 2^(c + 1) addresses it starts in, so one reaching into the range starts in the range's buckets of its class or the one before; a claim looks at those for each class in use, or at the class's lends where they are fewer. Makes nothing. |
 | `settled(lend)` | The lender's: whether the borrower is finished with the lend (read and done, withdrawn, or given back). One load: no claim, no copy, nothing waited for - what a lender asks before each write it would otherwise claim for. |
 | `begin(lend)` | Where the bytes lie: an offset of the memory in the stash, whole; `IN_PLACE`, where they were lent; `IN_PIECES`, in pieces of the stash; -1, counted, where the lend is not there. |
 | `done(lend)` | The lend read; a claim waiting on it woken; its slot and room the lender's to give back, whatever lends before it are still out. |
@@ -92,6 +94,19 @@ A lend the borrower meets that answers -1 at its begin is dropped from the index
 ## A lend of pieces
 
 A lend of a few hundred kilobytes (a vertex buffer a frame) finds no one room where the stash has megabytes free in smaller rooms; lends of 64 KiB each, a handshake each, cost a host far more than one (34 frames a second against 9). With `pieces`, such a lend takes the largest room free, as much of the lend as it holds, then the next largest, and so on: as few pieces as the stash's free rooms allow, `MOST_PIECES` (64) at most - past that, or with less free in all, it is refused as a lend with no room is, nothing kept. Its slot's room is then a grain of its own holding the list - each piece's offset in the stash and the bytes of the lend it holds, in order - and the slot says how many. One lend, one state word, one handshake: a claim copies the range into the pieces in order, a borrower reads them in order (`borrow`, `IN_PIECES` from `begin`) or copies them out into one buffer (`copyInto`). Read in place, it is the range where it was lent, as any lend. The pieces and their list go back to the stash's lists together, the list last, where the slot's room is given back - a lend done, a lend that needs another room in its slot, a side said gone and the next lender: no piece is kept for a lend of one room. `scripts/bench-workloads.mjs`'s `lend 400 KB scattered` (a lend, its claim stashing it, the bytes copied out, in a stash of 4 MiB whose free half lies in rooms of 32 KiB): 57.9 to 69.2 us one lend of pieces, against 55.6 to 64.1 one lend of one room in a stash not cut up and 68.1 to 75.4 seven lends of 64 KiB, three runs each, medians of 5, one thread, Node 24 - the copies of 800 KB are most of each.
+
+## A claim that does not wait
+
+A writer that would wait for a read in place (a buffer written again while the previous draw's bytes are still being copied out) waits because one byte of the memory cannot hold two contents: the reader reads the range where it lies, through a view it already has, so it cannot be pointed elsewhere mid-read, and the writer writes the same addresses. No claim lets both go on in that range. What can go on is a writer that writes other memory - the host gives the program fresh memory for the range, as Windows renames a buffer locked with discard - while the lend keeps the old bytes until its read is done. For that a claim must not wait:
+
+`claim(address, length, { wait: false })` stashes, as any claim, every lend over the range not begun that has a room, and answers how many lends still read the range in place - being read, or lent with no room - waiting for none of them, calling no `beforeWait`, and refusing nothing on a thread that may not block.
+
+| Answer | What the lender may do |
+| --- | --- |
+| 0 | write the range: nothing reads it in place |
+| more | not write the range where it lies until those reads end; the host that goes on writes elsewhere. `outOver(address, length)` names the lends, `settled(lend)` says when each is done, and a claim that waits waits them out |
+
+What is guaranteed: a borrower reads every lend's bytes as they were at its lend, so long as the lender writes no range a claim answered more than 0 for, until it is answered 0 or `outOver` is empty; the lends left keep their slot (and, in a frame space, their pin) until done, as every lend does.
 
 ## Order of accesses
 

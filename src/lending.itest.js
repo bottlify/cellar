@@ -9,7 +9,9 @@
  * own, seeded. The lender writes a range, lends it, and writes ranges over at
  * random times, always after a claim; the borrower reads the lends at random
  * times and in random order. Every byte the borrower is handed is the range
- * as it was at its lend: a checksum per lend.
+ * as it was at its lend: a checksum per lend. Half the claims do not wait, and
+ * where one answers a lend still read in place the lender writes nothing there,
+ * as a host that renames writes elsewhere.
  */
 
 import { test } from './test.fixture.js';
@@ -31,6 +33,7 @@ const run = data=>new Promise((resolve, reject)=>{
 
 test('every byte a borrower reads is the range as it was lent, the lender writing over ranges'
     + ' after its claims at random times', { timeout: 40_000 }, async()=>{
+    let renamed = 0;
     for (const [seed, slots, stash] of [[1, 64, 1 << 16], [2, 8, 8192], [3, 256, 1 << 20]])
     {
         const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
@@ -48,9 +51,12 @@ test('every byte a borrower reads is the range as it was lent, the lender writin
         assert.equal(read.wrong, 0, `${said}: lends read not as lent`);
         assert.equal(read.read, lent.lent, `${said}: every lend read`);
         assert.ok(lent.figures.stashed > 0 && lent.figures.waited >= 0, `${said}: some stashed`);
+        renamed += lent.renamed;
         assert.equal(read.figures.outstanding, 0, `${said}: every lend given back`);
         assert.equal(read.figures.stashFree, stash, `${said}: the whole stash free`);
         console.log(`${said}: ${lent.lent} lent (${lent.refused} refused), `
-            + `${lent.figures.stashed} stashed, ${lent.figures.waited} claims waited`);
+            + `${lent.figures.stashed} stashed, ${lent.figures.waited} claims waited, `
+            + `${lent.renamed} written elsewhere`);
     }
+    assert.ok(renamed > 0, 'claims that did not wait met reads');
 });

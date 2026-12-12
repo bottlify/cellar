@@ -14,7 +14,9 @@
  * claims the range first (`claim`). A claim on a lend the borrower has not
  * begun copies the bytes into a stash both sides see and points the lend
  * there; one it is reading waits the read out, serving what this thread
- * serves while it waits (`whileWaiting`); one it has read is done. So neither
+ * serves while it waits (`whileWaiting`) - or, asked not to wait, answers it as
+ * still reading the range, for a host that writes elsewhere meanwhile; one it
+ * has read is done. So neither
  * side waits on the other for longer than a read, and never on a lend not yet
  * sent: a lend's room in the stash is taken at the lend. A lend with no room
  * (`stash: false`, a batch larger than the stash) is waited for from its lend on,
@@ -411,8 +413,10 @@ function createLendIndex(slots){
     /**
      * `visit(slot, address, length)` for each slot in the index whose lend may reach
      * into `[address, address + length)`: the buckets of each class in use it can
-     * start in, or the class's lends where they are fewer. A slot may be visited
-     * twice (two buckets on one chain): `visit` reads the slot and decides.
+     * start in, or the class's lends where they are fewer. Each slot once: a walk of
+     * buckets walks fewer than the class's lends, so fewer than the chains, and
+     * buckets one after another fall on chains one after another, none twice.
+     * `visit` reads the slot and decides.
      *
      * @param {number} address @param {number} length
      * @param {(slot: number, address: number, length: number) => void} visit
@@ -1049,14 +1053,19 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         const from = addressOf(words, s);
         const lend = (word >>> 3) * slots + slot;
         if ((state === LENT || state === READING) && from < address + length
-            && from + words[s + LENGTH] > address && !found.includes(lend))
+            && from + words[s + LENGTH] > address)
         {
             found.push(lend);
         }
     };
+    /** Whether the claim under way waits for the reads it meets (`claim`'s `wait`). */
+    let waiting = true;
+    /** The lends the claim under way leaves reading its range in place. */
+    let left = 0;
     /**
      * Lend in slot `slot` made safe to write `[address, address + length)` over,
-     * where it reaches into it.
+     * where it reaches into it: or, where the claim does not wait, counted in `left`
+     * where it still reads the range in place.
      *
      * @param {number} slot @param {number} address @param {number} length
      */
@@ -1092,13 +1101,18 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         // its unsent batch sent first, so a lend not sent is never waited on.
         if (state === READING || state === LENT)
         {
+            if (!waiting)
+            {
+                left++;
+                return;
+            }
             // Where it may not block, refused before the batch is sent: no wait follows.
             if (!mayBlock())
             {
                 const why = state === LENT ? 'lent with no room' : 'being read';
                 throw new CannotWait(`lending: a claim of ${lent} bytes at ${from}, its lend`
-                    + ` ${why}`, 'a claim from a thread that may block; the range is not to be'
-                    + ' written');
+                    + ` ${why}`, 'a claim from a thread that may block, or one that does not'
+                    + ' wait; the range is not to be written');
             }
             write();
             if (state === LENT)
@@ -1309,18 +1323,36 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * range - for each size class in use, those starting in the range's
          * buckets of its size or the one before - not at every lend out.
          *
-         * @param {number} address @param {number} length
+         * `wait: false`: no read waited for, nothing sent, nothing refused on a thread
+         * that may not block - what is not begun stashed all the same, and the lends
+         * that still read the range in place counted. The range may be written where
+         * that is 0; else it must not be written where it lies until those reads end
+         * (`outOver`, `settled`, or a claim that waits), and the host that goes on
+         * writes elsewhere.
+         *
+         * How many lends still read the range in place: 0 for a claim that waits.
+         *
+         * @param {number} address @param {number} length @param {{ wait?: boolean }} [options]
          */
-        claim(address, length){
+        claim(address, length, options){
             check();
             whole('lending', 'a length', length, 0, 0xffffffff);
             endWithin(address, length);
+            const wait = options?.wait ?? true;
+            if (typeof wait !== 'boolean')
+            {
+                throw new TypeError(`lending: a claim's wait of ${String(wait)}: a boolean`);
+            }
+            waiting = wait;
+            left = 0;
             try
             {
                 claimIn(address, length);
+                return left;
             }
             finally
             {
+                waiting = true;
                 if (claiming)
                 {
                     claiming = false;

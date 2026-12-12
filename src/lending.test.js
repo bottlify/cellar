@@ -1560,7 +1560,7 @@ test('the lender answers which of its lends read a range in place: a lend at a p
     assert.equal(borrower.begin(reading), IN_PLACE);
     assert.deepEqual(lender.outOver(page(30), 4096), [reading]);
     borrower.done(reading);
-    assert.equal(lender.claim(page(0), 4096), undefined);
+    assert.equal(lender.claim(page(0), 4096), 0);
     assert.deepEqual(lender.outOver(page(0), 20 * 4096), [], 'stashed: nothing reads the range');
     assert.equal(lender.figures().outstanding, 1, 'still the borrower\'s to read, from the stash');
     // Withdrawn, and its slot lent again: the new lend is answered by its own name.
@@ -1570,4 +1570,40 @@ test('the lender answers which of its lends read a range in place: a lend at a p
     const again = lender.lend(page(41), 4096);
     assert.deepEqual(lender.outOver(page(40), 2 * 4096), [again]);
     assert.notEqual(again, gone);
+});
+
+test('a claim that may not wait answers how many lends still read the range in place and waits'
+    + ' for none: those not begun stashed, a wait refused nowhere', ()=>{
+    const { from, bytes, lenderOf, borrower } = lendingOf(8, 4096);
+    let asked = 0;
+    const lender = lenderOf({}, 10_000, ()=>{
+        asked++;
+    });
+    fill(bytes(), from, 8000, 1);
+    const reading = lender.lend(from, 100);
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    const waiting = lender.lend(from + 100, 100);
+    const long = lender.lend(from + 200, 5000, { stash: false });
+    assert.equal(lender.claim(from, 8000, { wait: false }), 2, 'one being read, one with no room');
+    assert.deepEqual(lender.outOver(from, 8000).sort(), [reading, long].sort());
+    let figures = lender.figures();
+    assert.deepEqual([figures.waited, figures.stashed, asked], [0, 1, 0]);
+    // The range the answer leaves free written: the lend stashed reads as lent.
+    bytes().fill(0, from + 100, from + 200);
+    assert.deepEqual(borrowed(borrower, waiting), expected(8000, 1).subarray(100, 200));
+    // On a thread that may not block, the same answer, no CannotWait.
+    assert.equal(asOnAPage(()=>lender.claim(from, 100, { wait: false })), 1);
+    assert.equal(asOnAPage(()=>lender.claim(from + 100, 100, { wait: false })), 0);
+    // The reads in place untouched, as lent.
+    const view = new Uint8Array(100);
+    view.set(bytes().subarray(from, from + 100));
+    assert.deepEqual(view, expected(8000, 1).subarray(0, 100));
+    borrower.done(reading);
+    assert.equal(borrowed(borrower, long)?.length, 5000);
+    assert.equal(lender.claim(from, 8000, { wait: false }), 0);
+    assert.equal(lender.claim(from, 8000), 0);
+    figures = lender.figures();
+    assert.deepEqual([figures.waited, figures.outstanding], [0, 0]);
+    assert.throws(()=>lender.claim(from, 1, /** @type {any} */ ({ wait: 0 })),
+        /a claim's wait of 0: a boolean/);
 });
