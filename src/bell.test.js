@@ -374,7 +374,9 @@ test('a deadline shorter than the spin ends the spin early, the spin learning no
 test('a deadline of about the spin\'s length - one taken a few microseconds before the spin began'
     + ' - is the whole spin: a sleep after it is learnt from', ()=>{
     const words = new Int32Array(new SharedArrayBuffer(12));
-    for (const [cut, learns] of [[0.9, true], [0.4, false]])
+    /** @type {[number, boolean][]} */
+    const cases = [[0.9, true], [0.4, false]];
+    for (const [cut, learns] of cases)
     {
         const spin = createSpin(0.05);
         // The clock read once by the wait, at its start: the deadline leaves it `cut` of its

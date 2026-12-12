@@ -322,7 +322,8 @@ test('bursts told each of a method of a fixed schema keep nothing by their count
     const other = open(b, { t: { note: ()=>{
         got++;
     } } });
-    const side = open(a, {}, { methods: { t: { note: { args: ['i32', 'f64'], answer: 'void' } } } });
+    const side = open(a, {},
+        { methods: { t: { note: { args: ['i32', 'f64'], answer: 'void' } } } });
     const lists = Array.from({ length: 1000 }, (_, n)=>[n, n / 2]);
     /** @param {number} from @param {number} to */
     const bursts = (from, to)=>{
