@@ -12,6 +12,7 @@
  * thread stores and any reads, and a cache of bodies in shared memory read
  * in place by name, under one budget, idle ones on the disk (OPFS), its
  * keeper reached from any thread by one binary protocol (remote keeper);
+ * words guest code and host threads share, by one contract for both;
  * and the account that budget is, which counts the memory others hold
  * beside it, any thread taking from it and giving back.
  */
@@ -46,6 +47,7 @@ export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
 export { createJournalMemory, journalBytes, openJournal } from './journal.js';
 export { createTableMemory, openTable, tableBytes } from './table.js';
 export { WriteUnderWay, createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
+export { openWords, wordsBytes } from './words.js';
 export { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
     lendingBytes, openBorrower, openLender } from './lending.js';
 
@@ -92,3 +94,4 @@ export { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemo
 /** @typedef {import('./remote.js').KeeperClient} KeeperClient */
 /** @typedef {import('./table.js').TableMemory} TableMemory */
 /** @typedef {import('./table.js').Table} Table */
+/** @typedef {import('./words.js').Words} Words */

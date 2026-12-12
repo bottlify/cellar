@@ -44,6 +44,7 @@ const ROOT = [
     'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
     'WriteUnderWay', 'createSeqlockMemory', 'openSeqlock', 'seqlockBytes',
     'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',
+    'openWords', 'wordsBytes',
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_GRAIN', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT',
