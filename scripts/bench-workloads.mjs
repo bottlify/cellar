@@ -1069,6 +1069,47 @@ const workloads = {
     // The same with slots of 16 bytes, which the 24 of its arguments do not fit: a record of
     // their bytes where the tree declares the method, a value call where it does not.
     'link ask 3 numbers, record': ()=>askSum(4),
+    // Bursts of 32 calls told to a side handling them in its worker, a round trip every 64
+    // bursts so the sender waits for it: told each in one record where the tree has
+    // `tellEach`, told one by one where it has not (the reference). Ns a call.
+    'link tell burst 32': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 18 });
+        const server = workerOf(`
+            let sum = 0;
+            const link = lib.openLink(workerData.end, { t: { note: (x, y)=>{
+                sum += x + y;
+            }, sum: ()=>sum } });
+            parentPort.postMessage('ready');
+            link.serve();`, { end: a });
+        await new Promise(resolve=>server.once('message', resolve));
+        const link = lib.openLink(b, {});
+        const lists = Array.from({ length: 32 }, (_, k)=>[0, k]);
+        const each = typeof link.tellEach === 'function';
+        let sum = 0;
+        const ns = timed(2_000, i=>{
+            if (each)
+            {
+                for (const list of lists)
+                {
+                    list[0] = i;
+                }
+                link.tellEach('t', 'note', lists);
+            }
+            else
+            {
+                for (let k = 0; k < 32; k++)
+                {
+                    link.tell('t', 'note', [i, k]);
+                }
+            }
+            if ((i & 63) === 63)
+            {
+                sum += link.ask('t', 'sum', []);
+            }
+        }) / 32;
+        await server.terminate();
+        return sum < 0 ? NaN : ns;
+    },
     // Eight calls in place out at once to a side answering them in its worker, each
     // answer read as it comes: ns a call.
     'link answers burst 8': async()=>{

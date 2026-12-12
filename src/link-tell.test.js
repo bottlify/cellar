@@ -210,3 +210,49 @@ test('a call told hands its handler bytes lent, given back as it settles', async
     assert.equal(got[1].byteOffset, got[0].byteOffset, 'the first room given back, taken again');
     assert.equal(got[1][0], 4);
 });
+
+test('a burst told each runs every call in order, in order with the side\'s other calls told and'
+    + ' made, of values or of a method of a fixed schema, each failure handed on alone', async()=>{
+    for (const methods of [undefined, { t: { note: { args: /** @type {const} */ (['i32',
+        'f64']), answer: /** @type {const} */ ('void') } } }])
+    {
+        const { a, b } = createLinkMemory({ capacity: 1 << 14 });
+        /** @type {any[]} */
+        const got = [];
+        /** @type {string[]} */
+        const failed = [];
+        const other = open(b, { t: {
+            note: (/** @type {number} */ n, /** @type {number} */ x)=>{
+                if (n % 5 === 4)
+                {
+                    throw new RangeError(`no ${n}`);
+                }
+                got.push([n, x]);
+            },
+            call: (/** @type {number} */ n)=>{
+                got.push(['call', n]);
+                return n;
+            },
+        } }, { onTellFailure: e=>failed.push(/** @type {Error} */ (e).message) });
+        const side = open(a, {}, { methods });
+        side.tell('t', 'note', [0, 0.5]);
+        side.tellEach('t', 'note', [[1, 1.5], [2, -0], [3, NaN], [4, 4]]);
+        const called = side.call('t', 'call', [5]);
+        side.tellEach('t', 'note', []);
+        side.tellEach('t', 'note', [[6, Infinity]]);
+        other.pump();
+        side.pump();
+        assert.equal(await called, 5);
+        assert.deepEqual(got, [[0, 0.5], [1, 1.5], [2, -0], [3, NaN], ['call', 5], [6, Infinity]]);
+        assert.deepEqual(failed, ['no 4']);
+        assert.equal(other.figures().tellFailures, 1);
+        // Lists that are not each a call's arguments: nothing goes.
+        const wrong = [null, [1, 2], [[1, 2], 3], ...methods ? [[[1, 2, 3]], [[1, 'x']]] : []];
+        for (const lists of wrong)
+        {
+            assert.throws(()=>side.tellEach('t', 'note', /** @type {any} */ (lists)), TypeError);
+        }
+        other.pump();
+        assert.equal(got.length, 6);
+    }
+});

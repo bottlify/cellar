@@ -62,9 +62,10 @@ export const methodsOf = seed=>{
 
 /**
  * One call of a program: told, called for a promise, or asked blocking; its method and
- * arguments.
+ * arguments. Or a burst of calls told of one method (`each`), a list of arguments each.
  *
- * @typedef {{ how: 'tell' | 'call' | 'ask', method: string, args: number[] }} Step
+ * @typedef {{ how: 'tell' | 'call' | 'ask', method: string, args: number[] }
+ *     | { how: 'each', method: string, args: number[][] }} Step
  */
 
 /**
@@ -79,8 +80,14 @@ export const programOf = (seed, count)=>{
     return Array.from({ length: count }, ()=>{
         const method = `m${Math.floor(next() * 6)}`;
         const pick = next();
-        return { how: pick < 0.2 ? 'tell' : pick < 0.45 ? 'call' : 'ask', method,
-            args: methods[method].args.map(type=>valueOf(next, type)) };
+        /** One call's arguments. */
+        const args = ()=>methods[method].args.map(type=>valueOf(next, type));
+        if (pick < 0.1)
+        {
+            return { how: 'each', method, args: Array.from({ length: 1 + Math.floor(next() * 4) },
+                args) };
+        }
+        return { how: pick < 0.25 ? 'tell' : pick < 0.5 ? 'call' : 'ask', method, args: args() };
     });
 };
 

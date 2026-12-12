@@ -6,7 +6,7 @@
 
 /**
  * The gate of methods of a fixed schema: a program of calls made from a seed -
- * told, called, asked - crosses to a side in a worker twice, once declared as
+ * told, told each in bursts, called, asked - crosses to a side in a worker twice, once declared as
  * methods (records of their bytes, asks in place where the slot holds them) and
  * once as value calls. Every answer and failure, the order the worker ran its
  * handlers in and the order this side answered its calls back must be the same.
@@ -43,12 +43,13 @@ afterEach(async()=>{
 
 /**
  * The program of `seed` run over a link to the worker: with its methods declared or
- * not. What every call ended with, the worker's log of its handlers, this side's of the
- * calls it was asked back, and how many asks went in place.
+ * not, and a burst told each (`tellEach`) or `split` into a tell of each call. What every
+ * call ended with, the worker's log of its handlers, this side's of the calls it was
+ * asked back, and how many asks went in place.
  *
- * @param {number} seed @param {boolean} declared
+ * @param {number} seed @param {boolean} declared @param {boolean} [split]
  */
-const run = async(seed, declared)=>{
+const run = async(seed, declared, split = false)=>{
     // Slots of 24 bytes: three numbers of a float's eight, or six of four, go in place.
     const { a, b } = createLinkMemory({ capacity: 1 << 14, words: 6, slots: 2 });
     const worker = new Worker(WORKER, { workerData: { end: b, seed } });
@@ -63,8 +64,22 @@ const run = async(seed, declared)=>{
     left.add(link);
     /** @type {Promise<any>[]} */
     const outcomes = [];
-    for (const { how, method, args } of programOf(seed, STEPS))
+    for (const step of programOf(seed, STEPS))
     {
+        const { method } = step;
+        if (step.how === 'each')
+        {
+            if (split)
+            {
+                step.args.forEach(args=>link.tell('t', method, args));
+            }
+            else
+            {
+                link.tellEach('t', method, step.args);
+            }
+            continue;
+        }
+        const { how, args } = step;
         if (how === 'tell')
         {
             link.tell('t', method, args);
@@ -95,19 +110,23 @@ const run = async(seed, declared)=>{
 };
 
 test('a program of calls made from a seed ends the same declared as methods of a fixed schema'
-    + ' as made of values: answers, failures, and the order each side ran its handlers in',
-async()=>{
+    + ' as made of values, and with its bursts told each as told one by one: answers, failures,'
+    + ' and the order each side ran its handlers in', async()=>{
     let inPlace = 0;
     for (let seed = 1; seed <= SEEDS; seed++)
     {
-        const values = await run(seed, false);
-        const methods = await run(seed, true);
-        assert.equal(values.inPlace, 0);
-        inPlace += methods.inPlace;
-        assert.deepEqual(methods.outcomes, values.outcomes, `seed ${seed}: the answers`);
-        assert.deepEqual(methods.log, values.log, `seed ${seed}: the order the worker ran in`);
-        assert.deepEqual(methods.back, values.back, `seed ${seed}: the order this side ran in`);
-        assert.ok(values.outcomes.some(outcome=>'error' in outcome), `seed ${seed}: a failure`);
+        const told = await run(seed, false, true);
+        assert.equal(told.inPlace, 0);
+        assert.ok(told.outcomes.some(outcome=>'error' in outcome), `seed ${seed}: a failure`);
+        for (const declared of [false, true])
+        {
+            const got = await run(seed, declared);
+            const how = `seed ${seed}, ${declared ? 'methods' : 'values'}`;
+            assert.deepEqual(got.outcomes, told.outcomes, `${how}: the answers`);
+            assert.deepEqual(got.log, told.log, `${how}: the order the worker ran in`);
+            assert.deepEqual(got.back, told.back, `${how}: the order this side ran in`);
+            inPlace += got.inPlace;
+        }
     }
     // The path in place ran, not the records alone.
     assert.ok(inPlace > SEEDS * STEPS / 10, `${inPlace} asks in place`);
@@ -208,8 +227,8 @@ async()=>{
 });
 
 test('calls made for the serving side\'s opening before - sent before the asking side read the new'
-    + ' opening\'s reset - are not run: each is refused as not sent, a call told counted, and the'
-    + ' new opening serves on', async()=>{
+    + ' opening\'s reset - are not run: each is refused as not sent, each call told counted, and'
+    + ' the new opening serves on', async()=>{
     const count = 8;
     const table = new SharedArrayBuffer(identitiesBytes(count));
     const identities = openIdentities({ memory: table, at: 0, count });
@@ -241,7 +260,7 @@ test('calls made for the serving side\'s opening before - sent before the asking
     link.tell('t', 'note', [6]);
     const called = outcomeOf(link.call('t', 'val', [7]));
     const bigCalled = outcomeOf(link.call('t', 'big', [9, 0, 0]));
-    link.tell('t', 'note', [8]);
+    link.tellEach('t', 'note', [[8], [80]]);
     const add = await outcomeOf(()=>link.ask('t', 'add', [10, 0], 5000));
     // Each settles: none waits for an answer that will not come.
     /** @param {Promise<any>} outcome */
@@ -260,6 +279,7 @@ test('calls made for the serving side\'s opening before - sent before the asking
     assert.equal(link.ask('t', 'big', [13, 1, 1]), 15);
     assert.equal(await pumped(link, link.call('t', 'val', [14])), -14);
     again.worker.postMessage('log');
+    const stale = 'LinkNotSent';
     assert.deepEqual(await again.next(), { log: [['note', 11], ['add', 12], ['big', 13],
-        ['val', 14]], staleTells: 2, told: ['LinkNotSent', 'LinkNotSent'], last: 'LinkNotSent' });
+        ['val', 14]], staleTells: 3, told: [stale, stale, stale], last: stale });
 });

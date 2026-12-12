@@ -97,8 +97,9 @@ const NAME = 3;
  */
 const RESET = 4;
 /**
- * A call no one answers (`tell`): a call's record with no id, its name's number
- * and its arguments; no waiting record, no answer.
+ * A call no one answers (`tell`): a call's record with, for an id, the count of a
+ * burst's calls (`tellEach`; 0 for one), its name's number and its arguments; no
+ * waiting record, no answer.
  */
 const TELL = 5;
 const RECORD_HEAD = 9;
@@ -316,6 +317,25 @@ const readFixed = (part, view, at, length)=>{
     }
     return values;
 };
+/**
+ * The part of `count` argument lists of `part` one after another, as a burst of calls
+ * told carries them: made once a count.
+ *
+ * @param {FixedPart} part @param {number} count
+ * @returns {FixedPart}
+ */
+const manyOf = (part, count)=>{
+    const made = /** @type {any} */ (part).many ??= new Map();
+    let many = made.get(count);
+    if (many === undefined)
+    {
+        many = { codes: Array.from({ length: count }, ()=>part.codes).flat(),
+            bytes: count * part.bytes, single: false };
+        made.set(count, many);
+    }
+    return many;
+};
+
 /**
  * A side's methods of a fixed schema, by target and method, checked: what `openLink`'s
  * `methods` declares, each `{ args: [type, ...], answer: type }`.
@@ -1708,6 +1728,32 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         settling.then(done, done);
     };
 
+    /**
+     * A burst of `count` calls told of one method, run in order, each its own: its
+     * arguments a list each, or of a fixed schema all in one list.
+     *
+     * @param {number} count @param {any} named @param {any} value @param {number[] | null} lends
+     */
+    const tellEach = (count, named, value, lends)=>{
+        const fixed = typeof named === 'number' ? undefined : named[2];
+        /** @type {Promise<unknown>[]} */
+        const settling = [];
+        for (let k = 0; k < count; k++)
+        {
+            const args = value instanceof Unread || value === undefined ? value
+                : fixed === undefined ? value[k]
+                    : value.slice(k * fixed.args.codes.length, (k + 1) * fixed.args.codes.length);
+            const one = dispatch(-1, named, args);
+            if (one !== undefined)
+            {
+                settling.push(one);
+            }
+        }
+        if (lends !== null)
+        {
+            releaseAfter(settling.length === 0 ? undefined : Promise.allSettled(settling), lends);
+        }
+    };
     /** The failures of this side's calls in place, by number, come before their answers. @type {Map<number, any>} */
     const failures = new Map();
     /**
@@ -1790,6 +1836,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 const named = names[second];
                 fixed = named === undefined ? null : named[2]?.args;
+                if (kind === TELL && first > 0 && fixed !== undefined && fixed !== null)
+                {
+                    fixed = manyOf(fixed, first);
+                }
             }
             else if (kind === ANSWER && second === 2)
             {
@@ -1868,6 +1918,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (kind === UNREADABLE)
         {
             throw value;
+        }
+        if (kind === TELL && first > 0)
+        {
+            tellEach(first, second, value, lends);
+            return;
         }
         if (kind === CALL || kind === TELL)
         {
@@ -2853,17 +2908,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     /**
      * Sends a call told: no id, no waiting record, so no bound on calls waiting refuses
      * it, nor one on bytes unsent - it waits for room, never dropped. The ticket, -1
-     * where it went at once; a link closed is `LinkClosed`.
+     * where it went at once; a link closed is `LinkClosed`. A burst of them (`tellEach`)
+     * is one record, its first word the count of its calls, its value their lists - for a
+     * method of a fixed schema their arguments one after another.
      *
      * @param {string} target @param {string} method @param {any[]} args
      * @param {((error?: unknown) => void) | null} settle
+     * @param {number} [count]  a burst's calls (`tellEach`), `args` a list of each one's; 0 one
      */
-    const sendTell = (target, method, args, settle)=>{
+    const sendTell = (target, method, args, settle, count = 0)=>{
         try
         {
             const fixed = fixedOf(target, method);
-            return sendRecord(TELL, 0, nameOf(target, method), args, Infinity, null, settle,
-                fixed === null ? null : fixed.args);
+            const part = fixed === null ? null : count === 0 ? fixed.args
+                : manyOf(fixed.args, count);
+            return sendRecord(TELL, count, nameOf(target, method), count === 0 || part === null
+                ? args : args.flat(), Infinity, null, settle, part);
         }
         catch (e){
             throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
@@ -3295,6 +3355,32 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         tell(target, method, args = []){
             checkOpen(target, method);
             sendTell(target, method, args, null);
+        },
+
+        /**
+         * A burst of calls told of one method, one for each list of arguments, gone as one
+         * record: each as `tell` makes it - run in order, in order with this side's other
+         * calls, never refused, its failure handed on alone - but encoded, sent, taken and
+         * read once for all, which a tell of each pays every time. A list that is not an
+         * array (of the schema's length, for a method of a fixed schema) is a `TypeError`,
+         * nothing sent.
+         *
+         * @param {string} target @param {string} method @param {any[][]} lists
+         */
+        tellEach(target, method, lists){
+            checkOpen(target, method);
+            const fixed = fixedOf(target, method);
+            if (!Array.isArray(lists) || !lists.every(list=>Array.isArray(list)
+                && (fixed === null || list.length === fixed.args.codes.length)))
+            {
+                throw new TypeError(`link: ${callName(target, method)} told each of lists that`
+                    + ` are not ${fixed === null ? 'arrays' : `its schema's ${fixed.args.codes
+                        .length} arguments`}`);
+            }
+            if (lists.length > 0)
+            {
+                sendTell(target, method, lists, null, lists.length);
+            }
         },
 
         /**
