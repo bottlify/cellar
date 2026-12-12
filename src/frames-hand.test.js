@@ -13,7 +13,8 @@
  * a space giving for another's demand; over a few pages and over enough that a
  * page word before the RAM's would lie before the head. The pass, a trim's count
  * in the head, passes 2^31 as well: frames trimmed before it are older than those
- * trimmed after.
+ * trimmed after. A frame's generation counts its evictions, reads and frees, and
+ * every value of its word is one: -1, after 2^32 - 1 of them, as well.
  */
 
 import assert from 'node:assert/strict';
@@ -228,4 +229,43 @@ test('frames trimmed in the pass before the pass word reads negative are older t
     {
         assert.equal(s.read(frame * F), frame + 1);
     }
+});
+
+test('a frame on the disk whose generation word reads -1 is read back as any: a fault maps it,'
+    + ' its bytes whole', async()=>{
+    const s = await spaceOf(8, 8);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    s.write(5, 7);
+    s.write(F + 5, 8);
+    // The account's first page is the space's state page: four words a frame, the
+    // generation the second; frame 0's as it reads after 2^32 - 1 of them, before its
+    // copy is written under it.
+    new Int32Array(s.memory.buffer, FIRST_PAGE * F)[1] = -1;
+    assert.equal(s.space.evictNow(0, 2 * F), 2);
+    s.space.settle();
+    assert.equal(s.space.figures().onDisk, 2);
+    assert.equal(s.space.fault(0), 'ok');
+    assert.equal(s.space.figures().restoring, 0, 'not left being read');
+    assert.equal(s.space.figures().onDisk, 1, 'frame 0 read back, frame 1 still out');
+    assert.equal(s.read(5), 7);
+    assert.equal(s.read(F + 5), 8);
+    assert.equal(s.space.evictNow(0, F), 1, 'and evicted again');
+    s.space.settle();
+    assert.equal(s.read(5), 7);
+});
+
+test('the counts in figures() go on past 2^31: looked, which grows as the hand does, is never'
+    + ' said negative', async()=>{
+    const s = await spaceOf(8, 8);
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    // The head's word of looked: the one a trim of 3 moves by 3, the hand's aside.
+    const head = new Int32Array(s.memory.buffer, layoutOf(8, 8).stateAt, 64);
+    const before = Array.from(head);
+    s.space.trim(3);
+    const moved = before.flatMap((word, at)=>(head[at] - word === 3 && at !== HAND ? [at] : []));
+    assert.equal(moved.length, 1, `one word moved by the trim's looks: ${moved}`);
+    assert.equal(head[moved[0]], s.space.figures().looked);
+    head[moved[0]] = 2 ** 31 - 2;
+    s.space.trim(3);
+    assert.equal(s.space.figures().looked, 2 ** 31 + 1);
 });

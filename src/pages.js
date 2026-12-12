@@ -1022,6 +1022,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (Atomics.load(head, H_SPACE_AT + place) === 0)
                 {
                     const word = H_SPACE_AT + 2 * spaces + place;
+                    // A bounded word: it holds an epoch below `epochs`, never past 2^31 - 1.
                     const epoch = (Atomics.load(head, word) + 1) % epochs;
                     Atomics.store(head, word, epoch);
                     Atomics.store(head, H_SPACE_AT + place, -id);
