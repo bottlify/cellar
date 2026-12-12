@@ -144,6 +144,24 @@ const sideOf = workerData=>{
     } };
 };
 
+/**
+ * What `promise`, a call of `link`, settles with, the side pumped until it does.
+ *
+ * @param {import('./link.js').Link} link @param {Promise<any>} promise
+ */
+const pumped = async(link, promise)=>{
+    const settled = { done: false };
+    const value = promise.finally(()=>{
+        settled.done = true;
+    });
+    while (!settled.done)
+    {
+        link.pump();
+        await new Promise(resolve=>setTimeout(resolve, 1));
+    }
+    return value;
+};
+
 /** What a phase from `first` logs on the serving side, in order. @param {number} first */
 const phaseLog = first=>Array.from({ length: 150 }, (_, k)=>[['note', first + k],
     ['add', first + k], ['val', first + k]]).flat();
@@ -178,7 +196,7 @@ async()=>{
     second.go();
     check(await second.next(), 150);
     server.worker.postMessage('log');
-    assert.deepEqual(await server.next(), [...phaseLog(0), ...phaseLog(150)]);
+    assert.deepEqual((await server.next()).log, [...phaseLog(0), ...phaseLog(150)]);
     await server.worker.terminate();
     identities.gone(serverId);
     const again = sideOf({ ...shared, role: 'serve', end: b });
@@ -186,5 +204,62 @@ async()=>{
     second.go();
     check(await second.next(), 300);
     again.worker.postMessage('log');
-    assert.deepEqual(await again.next(), phaseLog(300));
+    assert.deepEqual((await again.next()).log, phaseLog(300));
+});
+
+test('calls made for the serving side\'s opening before - sent before the asking side read the new'
+    + ' opening\'s reset - are not run: each is refused as not sent, a call told counted, and the'
+    + ' new opening serves on', async()=>{
+    const count = 8;
+    const table = new SharedArrayBuffer(identitiesBytes(count));
+    const identities = openIdentities({ memory: table, at: 0, count });
+    // Slots of 16 bytes: `add` asks in place, `big`'s 24 bytes go as a record, as a call does.
+    const { a, b } = createLinkMemory({ capacity: 1 << 14, words: 4 });
+    const first = sideOf({ table, count, role: 'serve', end: b });
+    const firstId = (await first.next()).id;
+    const link = openLink(a, {}, { identity: identities.join(), methods: { t: {
+        add: { args: ['i32', 'i32'], answer: 'i32' },
+        big: { args: ['f64', 'f64', 'f64'], answer: 'f64' } } } });
+    left.add(link);
+    // The first opening's reset read before any name goes: one read after would make this
+    // side forget the names it sent, and send each again.
+    link.pump();
+    // Every name sent to the first opening, which takes it.
+    assert.equal(link.ask('t', 'add', [1, 1]), 2);
+    assert.equal(link.ask('t', 'big', [1, 2, 3]), 6);
+    assert.equal(await pumped(link, link.call('t', 'val', [4])), -4);
+    link.tell('t', 'note', [5]);
+    first.worker.postMessage('log');
+    assert.equal((await first.next()).log.length, 4);
+    await first.worker.terminate();
+    identities.gone(firstId);
+    const again = sideOf({ table, count, role: 'serve', end: b });
+    await again.next();
+    // Its reset is in the ring, not read: these name what the first opening was sent.
+    // Nothing pumps before the ask, whose wait reads the reset: every call before it, the
+    // ask in place too, names what the first opening was sent.
+    link.tell('t', 'note', [6]);
+    const called = outcomeOf(link.call('t', 'val', [7]));
+    const bigCalled = outcomeOf(link.call('t', 'big', [9, 0, 0]));
+    link.tell('t', 'note', [8]);
+    const add = await outcomeOf(()=>link.ask('t', 'add', [10, 0], 5000));
+    // Each settles: none waits for an answer that will not come.
+    /** @param {Promise<any>} outcome */
+    const settled = outcome=>pumped(link, Promise.race([outcome, new Promise(resolve=>
+        setTimeout(()=>resolve('pending'), 5000))]));
+    const val = await settled(called);
+    const big = await settled(bigCalled);
+    for (const [what, got] of [['val', val], ['big', big], ['add', add]])
+    {
+        assert.equal(/** @type {any} */ (got).error, 'LinkNotSent', `${what}: ${JSON.stringify(got)}`);
+        assert.match(/** @type {any} */ (got).message, /opened anew before the call was taken/);
+    }
+    // The reset read, the names sent again: the new opening serves.
+    link.tell('t', 'note', [11]);
+    assert.equal(link.ask('t', 'add', [12, 1]), 13);
+    assert.equal(link.ask('t', 'big', [13, 1, 1]), 15);
+    assert.equal(await pumped(link, link.call('t', 'val', [14])), -14);
+    again.worker.postMessage('log');
+    assert.deepEqual(await again.next(), { log: [['note', 11], ['add', 12], ['big', 13],
+        ['val', 14]], staleTells: 2, told: ['LinkNotSent', 'LinkNotSent'], last: 'LinkNotSent' });
 });

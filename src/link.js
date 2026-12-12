@@ -138,11 +138,13 @@ const OWNERS_AT = 3;
 const OPENINGS = 7;
 const HEAD_WORDS = 8;
 /** A word that no zeroed or foreign memory holds: "LNK" and the layout's version. */
-const LINK_LAYOUT = 0x4c4e4b05;
+const LINK_LAYOUT = 0x4c4e4b06;
 /**
  * A side's calls in place: the calls it made and those the other side
- * answered, counts that wrap at 2^32, and the records it took off the ring it
- * reads, kept across its openings; then its slots, call `n` in slot `n`
+ * answered, counts that wrap at 2^32, the records it took off the ring it
+ * reads, kept across its openings, and whether it ever called a method in place
+ * (the other side looks at its slots only then, or with a handler of words); then
+ * its slots, call `n` in slot `n`
  * modulo their count. A slot: whether its answer is a failure (then sent as
  * a value before the answer's count), the bytes of the request and of the
  * answer, the method it calls (its name's number and 1, 0 for a call of words),
@@ -152,7 +154,8 @@ const LINK_LAYOUT = 0x4c4e4b05;
 const ASKED = 0;
 const ANSWERED = 1;
 const TAKEN = 2;
-const CALLS_HEAD = 3;
+const CALLS_METHODS = 3;
+const CALLS_HEAD = 4;
 const FAILED = 0;
 const REQUEST_BYTES = 1;
 const ANSWER_BYTES = 2;
@@ -389,6 +392,18 @@ export class LinkNotSent extends Error {
 }
 /** @param {string} what @param {number} ms */
 const notSent = (what, ms)=>new LinkNotSent(what, `no room to send it in ${ms} ms`);
+/**
+ * Why a call that went was not run: it names a name the opening that took it was never
+ * sent - its side was opened anew after the caller named it, and the caller had not read
+ * that opening's reset, which makes it send its names again. Its caller may make it again.
+ */
+const NOT_RUN = 'the other side opened anew before the call was taken; it was not run';
+/** An answer's word of a call not run (`NOT_RUN`): no value, the caller says why. */
+const NOT_RUN_ANSWER = 3;
+/** A slot's failed word of a call in place not run: no failure is sent before it. */
+const NOT_RUN_IN_PLACE = 2;
+/** What `answerWords` is handed for a call in place not run. */
+const NOT_RUN_FAILURE = Symbol('not run');
 
 /**
  * Why a call that went was not answered by its time: the other side may run
@@ -744,7 +759,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * slept; values lent through the stash and their bytes.
      */
     const counts = { sent: 0, woke: 0, slept: 0, afterSendFailures: 0, unsentBytesPeak: 0,
-        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0, inPlace: 0 };
+        waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0, inPlace: 0,
+        staleTells: 0 };
     /** The last failure of a handler of a call told (`tell`), null for none. @type {unknown} */
     let lastTellFailure = null;
     /** `afterSend`, after a send made: what it throws is its own failure, not the call's. */
@@ -1595,16 +1611,17 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @returns {Promise<unknown> | undefined}
      */
     const dispatch = (id, named, args)=>{
+        if (typeof named === 'number')
+        {
+            notRun(id, named);
+            return undefined;
+        }
         let result;
         try
         {
             if (args instanceof Unread)
             {
                 throw args.error;
-            }
-            if (typeof named === 'number')
-            {
-                throw new Error(`link: a call names ${named}, a name never sent`);
             }
             const target = named[0];
             const method = named[1];
@@ -1625,6 +1642,43 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         settleCall(id, named, true, result);
         return undefined;
+    };
+    /**
+     * A call that names a name this opening was never sent, so made for the opening
+     * before (`NOT_RUN`): not run. A call is answered so, its caller failed with
+     * `LinkNotSent`; a call told is counted (`staleTells`), kept and handed to the side's
+     * hook - never thrown by a pump, as the new opening serves on.
+     *
+     * @param {number} id @param {number} number  the name it names
+     */
+    const notRun = (id, number)=>{
+        if (state.let)
+        {
+            return;
+        }
+        if (id === IN_PLACE)
+        {
+            answerWords(NOT_RUN_FAILURE);
+            return;
+        }
+        if (id < 0)
+        {
+            counts.staleTells++;
+            const e = new LinkNotSent(`a call told of name ${number}`, NOT_RUN);
+            lastTellFailure = e;
+            onTellFailure?.(e, '', String(number));
+            return;
+        }
+        try
+        {
+            sendRecord(ANSWER, id, NOT_RUN_ANSWER, undefined);
+        }
+        catch (e){
+            if (!toNobody(e))
+            {
+                throw e;
+            }
+        }
     };
     /**
      * A handler's promise settled as `dispatch`'s answer, apart from it: its closures
@@ -1690,8 +1744,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * from it. A call in place of a method waits for the records sent before it.
      */
     let recordsIn = words[mine + TAKEN];
-    /** Whether the other side named a method of a fixed schema: it may call one in place. */
-    let methodsNamed = false;
     /** The other side's first call in place of its opening: its calls before ask no order. */
     let slotFloor = Atomics.load(words, theirs + ASKED);
     /**
@@ -1728,9 +1780,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // A call of a method of a fixed schema, or its answer, is its bytes as its types
             // say: read straight from where they lie, no codec. A late answer of one, its
             // call no longer waiting, is read by nobody.
-            const fixed = kind === CALL || kind === TELL ? names[second]?.[2]?.args
-                : kind === ANSWER && second === 2 ? answerOf(waiting.get(first))
-                    : undefined;
+            // A call that names a name this opening was never sent is not read at all: it
+            // was made for the opening before, and is not run (`notRun`).
+            /** @type {FixedPart | null | undefined} null: none to read */
+            let fixed;
+            if (kind === CALL || kind === TELL)
+            {
+                const named = names[second];
+                fixed = named === undefined ? null : named[2]?.args;
+            }
+            else if (kind === ANSWER && second === 2)
+            {
+                fixed = answerOf(waiting.get(first));
+            }
             value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place)
                 : fixed === null ? undefined
                     : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD);
@@ -1750,7 +1812,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             if (value.length > 2)
             {
-                methodsNamed = true;
                 names[first] = [value[0], value[1], schemaOf(value[2])];
                 return;
             }
@@ -1842,7 +1903,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             waiting.delete(id);
             timers.clear(id);
-            if (value instanceof Unread)
+            if (second === NOT_RUN_ANSWER)
+            {
+                call.reject(new LinkNotSent(callName(call.target, call.method), NOT_RUN));
+            }
+            else if (value instanceof Unread)
             {
                 call.reject(/** @type {Error} */ (value.error));
             }
@@ -1899,7 +1964,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             throw new Error('link: an answer with no call taken');
         }
-        if (failure !== undefined)
+        const notRunHere = failure === NOT_RUN_FAILURE;
+        if (failure !== undefined && !notRunHere)
         {
             try
             {
@@ -1914,7 +1980,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         const at = theirSlots[slotOf(callsTaken)].at;
         holding = false;
-        words[at + FAILED] = failure === undefined ? 0 : 1;
+        words[at + FAILED] = failure === undefined ? 0 : notRunHere ? NOT_RUN_IN_PLACE : 1;
         words[at + ANSWER_BYTES] = failure === undefined ? length : 0;
         callsTaken = (callsTaken + 1) | 0;
         // Within a pass over the calls waiting, the count goes out once, at its end.
@@ -2180,13 +2246,18 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * the slot free again; its failure thrown.
      *
      * @template T @param {number} slot @param {number} n @param {(answer: Uint8Array) => T} read
+     * @param {string} [what]  the call, as a refusal names it
      * @returns {T}
      */
-    const finish = (slot, n, read)=>{
+    const finish = (slot, n, read, what = 'a call in place')=>{
         const one = mySlots[slot];
         if (words[one.at + FAILED] !== 0)
         {
             owners[slot] = FREE;
+            if (words[one.at + FAILED] === NOT_RUN_IN_PLACE)
+            {
+                throw new LinkNotSent(what, NOT_RUN);
+            }
             // Its failure was sent before its answer: with the answer seen, it is in.
             if (!failures.has(n))
             {
@@ -2260,9 +2331,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const wasClosed = inbound.closed();
         let count = inbound.drainAt(take);
         handleTaken();
-        // A call in place of a method comes after its name, which is handled first: a side
-        // sent none and with no handler of words has no call in place to look for.
-        if (wordsHandler !== undefined || methodsNamed)
+        // A side with no handler of words looks at its calls in place only once the other
+        // side said it calls methods there: a plain load, no fence, set before that side's
+        // first such call is counted, so the pump its ring wakes sees it.
+        if (wordsHandler !== undefined || words[theirs + CALLS_METHODS] !== 0)
         {
             count += serveSlots();
         }
@@ -2659,6 +2731,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         words[at + REQUEST_BYTES] = length;
         words[at + METHOD] = method;
         words[at + MARK] = recordsOut;
+        if (method !== 0 && words[mine + CALLS_METHODS] === 0)
+        {
+            words[mine + CALLS_METHODS] = 1;
+        }
         owners[slot] = owner;
         numbers[slot] = n;
         callsSent = (callsSent + 1) | 0;
@@ -3100,7 +3176,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         readPart = fixed.answer;
         answerView = mySlots[slot].answerView;
-        const value = finish(slot, n, readInPlace);
+        const value = finish(slot, n, readInPlace, callName(target, method));
         note(target, method, performance.now() - started);
         return value;
     };
@@ -3526,13 +3602,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * their bytes, written once, and the bytes it copied into its ring, copied out
          * again on the other side; the rooms its handlers keep; the ids held by calls whose
          * caller stopped waiting while their answer may still come; the asks of methods of a
-         * fixed schema it made in place; the failures of its handlers
+         * fixed schema it made in place; the calls told it did not run, made for its side's
+         * opening before (`staleTells`); the failures of its handlers
          * of calls told (`tell`); and what it asked with values, the most waited on first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
          *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
          *     lentBytes: number, copiedBytes: number, kept: number, lateIds: number,
-         *     tellFailures: number, inPlace: number,
+         *     tellFailures: number, inPlace: number, staleTells: number,
          *     calls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[] }}

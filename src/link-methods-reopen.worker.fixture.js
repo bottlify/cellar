@@ -28,6 +28,8 @@ if (role === 'serve')
 {
     /** @type {[string, number][]} */
     const log = [];
+    /** @type {string[]} */
+    const told = [];
     const link = openLink(end, { t: {
         note: (/** @type {number} */ n)=>{
             log.push(['note', n]);
@@ -40,8 +42,14 @@ if (role === 'serve')
             log.push(['val', n]);
             return -n;
         },
-    } }, { identity });
-    port.on('message', ()=>port.postMessage(log));
+        big: (/** @type {number[]} */ ...n)=>{
+            log.push(['big', n[0]]);
+            return n[0] + n[1] + n[2];
+        },
+    } }, { identity, onTellFailure: e=>told.push(/** @type {Error} */ (e).name) });
+    // Asked, it posts what it ran, and its calls told that it did not.
+    port.on('message', ()=>port.postMessage({ log, staleTells: link.figures().staleTells, told,
+        last: /** @type {Error | null} */ (link.lastTellFailure)?.name ?? null }));
     port.postMessage({ id: identity.id });
     void link.serve();
 }
