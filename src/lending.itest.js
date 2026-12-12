@@ -170,3 +170,40 @@ test('a borrower on its own thread told each lend, at random times reading one, 
             + ` ${lent.figures.roomless} with no room`);
     }
 }));
+
+test('a claim asleep on a lend is woken as the borrower\'s thread ends it - done, released being'
+    + ' read, or released with no room for its copy - not at its limit',
+{ timeout: 40_000 }, ending(async()=>{
+    for (const how of ['done', 'release-read', 'release-lent'])
+    {
+        const stash = 4096;
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
+        const lending = createLendingMemory({ memory: arena.memory,
+            at: arena.take(lendingBytes({ slots: 8, stash }), 64), slots: 8, stash });
+        const from = arena.take(1 << 14, 64);
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0, count: 4 };
+        // The worker's words: the lend, told, begun, and one nothing moves.
+        const control = new SharedArrayBuffer(16);
+        const words = new Int32Array(control);
+        const limitMs = 8000;
+        const lender = openLender(lending, {}, { identity: openIdentities(ids).join(),
+            waitLimitMs: limitMs });
+        const ender = run({ role: 'ender', lending, ids, control, how });
+        // Longer than the stash: a claim of it not begun finds no room and waits.
+        const lend = lender.lend(from, how === 'release-lent' ? 6000 : 100);
+        Atomics.store(words, 0, lend);
+        Atomics.store(words, 1, 1);
+        Atomics.notify(words, 1);
+        while (Atomics.load(words, 2) === 0)
+        {
+            Atomics.wait(words, 2, 0, 1);
+        }
+        const start = performance.now();
+        assert.equal(lender.claim(from, 1), 0, how);
+        const tookMs = performance.now() - start;
+        assert.ok(tookMs < limitMs / 4, `${how}: woken after ${tookMs.toFixed(0)} ms`);
+        assert.equal(lender.figures().waited, 1, how);
+        await ender;
+        lender.close();
+    }
+}));

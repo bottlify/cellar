@@ -289,6 +289,47 @@ function teller({ lending, ring, seed, ids }){
     return { ...counts, figures: borrow.figures() };
 }
 
+/**
+ * A borrower that ends a lend a claim of the lender sleeps on, from its own thread: told
+ * the lend, it begins it (but for `release-lent`, a lend whose claim found no room), waits
+ * until the claim counted its wait and a while more, so the claim sleeps, then ends it -
+ * `done` or `release` (a side said gone ends its lends by the same move, `moveFrom`).
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ids: any, control: SharedArrayBuffer,
+ *     how: 'done' | 'release-read' | 'release-lent' }} data
+ */
+function ender({ lending, ids, control, how }){
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const words = new Int32Array(control);
+    Atomics.wait(words, 1, 0);
+    const lend = Atomics.load(words, 0);
+    if (how === 'release-lent')
+    {
+        borrow.expect(lend);
+    }
+    else if (borrow.begin(lend) === -1)
+    {
+        throw new Error('not lent');
+    }
+    const waited = borrow.figures().waited;
+    Atomics.store(words, 2, 1);
+    Atomics.notify(words, 2);
+    while (borrow.figures().waited === waited)
+    {
+        Atomics.wait(words, 3, 0, 1);
+    }
+    Atomics.wait(words, 3, 0, 50);
+    if (how === 'done')
+    {
+        borrow.done(lend);
+    }
+    else if (!borrow.release(lend))
+    {
+        throw new Error('not released');
+    }
+    return { how };
+}
+
 const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower,
-    expecter, teller });
+    expecter, teller, ender });
 parentPort?.postMessage(roles[workerData.role](workerData));
