@@ -20,6 +20,7 @@ import { createArena } from './arena.js';
 import { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
     lendingBytes, openBorrower, openLender } from './lending.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { buddyBytes } from './buddy.js';
 import { CannotWait, whileWaiting } from './bell.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
 import { spaceOf } from './frames.fixture.js';
@@ -118,7 +119,7 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
     assert.deepEqual(borrowed(borrower, slot), expected(100, 1));
     assert.deepEqual(lender.figures(), { outstanding: 0, lent: 1, refused: 0, stashed: 1,
         waited: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, dropped: 0, pieced: 0,
-        roomless: 0, stashFree: 4096 });
+        roomless: 0, idleWalks: 0, stashFree: 4096 });
 });
 
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
@@ -1772,4 +1773,132 @@ test('a borrower that begins while the claim takes a room and copies reads in pl
     borrower.borrow(second, ()=>{});
     borrower.borrow(held, ()=>{});
     assert.equal(lender.figures().stashFree, 4096);
+});
+
+test('a lender gone with the stash\'s lists torn: the next lender makes them again from the slots,'
+    + ' a copy being read kept where it lies, every other room free', ()=>{
+    const l = lendingOf(8, 8192);
+    const dying = l.lenderOf();
+    fill(l.bytes(), l.from, 3000, 4);
+    const read = dying.lend(l.from, 1000);
+    const left = dying.lend(l.from + 1000, 2000);
+    dying.claim(l.from, 3000);
+    const where = l.borrower.begin(read);
+    assert.ok(where >= 0, 'its copy being read');
+    // Its lists as a lender stopped inside a change of them may leave them.
+    const lists = l.lending.at + lendingBytes({ slots: 8, stash: 8192 }) - 8192
+        - Math.ceil(buddyBytes(8192) / 64) * 64;
+    l.bytes().fill(0x55, lists, lists + buddyBytes(8192));
+    assert.equal(l.table.gone(idOf(dying)), true);
+    const lender = l.lenderOf();
+    l.bytes().fill(0, l.from, l.from + 3000);
+    assert.deepEqual(l.bytes().slice(where, where + 1000), expected(3000, 4).subarray(0, 1000),
+        'the copy being read, whole');
+    assert.equal(lender.claim(l.from + 4000, 1, { wait: false }), 0);
+    const other = lender.lend(l.from + 4000, 7000);
+    assert.equal(lender.claim(l.from + 4000, 1, { wait: false }), 1,
+        'the copy being read holds its room: 7000 bytes find none');
+    lender.withdraw(other);
+    l.borrower.done(read);
+    assert.equal(l.borrower.begin(left), -1, 'the lend not being read done by the take-over');
+    assert.equal(wholeStash(lender, l.from), true, 'the whole stash one room once read');
+});
+
+test('claims that find no room again and again walk the slots for idle rooms only where one went'
+    + ' idle since: a copy read, or a room left by a borrower that began first', ()=>{
+    const { from, bytes, lender, borrower } = lendingOf(4096, 4096, 1 << 16);
+    fill(bytes(), from, 8192, 3);
+    const full = lender.lend(from, 4096);
+    assert.equal(lender.claim(from, 4096), 0);
+    const waiting = lender.lend(from + 4096, 4096);
+    for (let k = 0; k < 1000; k++)
+    {
+        assert.equal(lender.claim(from + 4096, 4096, { wait: false }), 1);
+    }
+    let figures = lender.figures();
+    assert.deepEqual([figures.roomless, figures.idleWalks], [1000, 1],
+        'one walk: nothing went idle after it');
+    // The copy read: its room idle, found by one walk more.
+    assert.deepEqual(borrowed(borrower, full), expected(8192, 3).subarray(0, 4096));
+    assert.equal(lender.claim(from + 4096, 4096, { wait: false }), 0);
+    figures = lender.figures();
+    assert.deepEqual([figures.roomless, figures.idleWalks, figures.stashed], [1000, 2, 2]);
+    bytes().fill(0, from, from + 8192);
+    assert.deepEqual(borrowed(borrower, waiting), expected(8192, 3).subarray(4096, 8192));
+});
+
+test('a room goes idle and the next claim with no room walks for it: a copy withdrawn, copies'
+    + ' whose borrower was said gone, a room left by a borrower that began first', ()=>{
+    /**
+     * A lending whose stash holds `copies` copies of 4096 / `copies` bytes not read, and a
+     * walk since that found nothing: a claim with no room must walk again to find one.
+     *
+     * @param {number} copies
+     */
+    const fullAndWalked = copies=>{
+        const l = lendingOf(8, 4096, 1 << 16);
+        fill(l.bytes(), l.from, 16_384, 6);
+        const length = 4096 / copies;
+        const lends = Array.from({ length: copies }, (_, k)=>l.lender.lend(l.from + k * length,
+            length));
+        assert.equal(l.lender.claim(l.from, 4096), 0);
+        const probe = l.lender.lend(l.from + 12_000, 64);
+        assert.equal(l.lender.claim(l.from + 12_000, 64, { wait: false }), 1, 'no room');
+        l.lender.withdraw(probe);
+        return { l, lends, walks: l.lender.figures().idleWalks };
+    };
+    // Withdrawn while stashed; a lend in another slot finds its room by a walk.
+    {
+        const { l, lends, walks } = fullAndWalked(1);
+        const next = l.lender.lend(l.from + 8192, 4096);
+        assert.equal(l.lender.withdraw(lends[0]), true);
+        assert.equal(l.lender.claim(l.from + 8192, 4096, { wait: false }), 0, 'withdrawn: found');
+        assert.equal(l.lender.figures().idleWalks, walks + 1);
+        l.lender.withdraw(next);
+    }
+    // Being read when their borrower is said gone: the next lend's slot keeps half, the
+    // other half found by a walk.
+    {
+        const { l, lends, walks } = fullAndWalked(2);
+        const borrower = l.borrowerOf();
+        assert.ok(lends.every(lend=>borrower.begin(lend) >= 0));
+        assert.equal(l.table.gone(idOf(borrower)), true);
+        l.lender.lend(l.from + 8192, 4096);
+        assert.equal(l.lender.claim(l.from + 8192, 4096, { wait: false }), 0, 'gone: found');
+        assert.equal(l.lender.figures().idleWalks, walks + 1);
+    }
+    // A room left idle by a borrower that began during the copy.
+    {
+        const { l, lends } = fullAndWalked(1);
+        const next = l.borrowerOf();
+        next.borrow(lends[0], ()=>{});
+        const probe = l.lender.lend(l.from + 12_000, 64);
+        const raced = l.lender.lend(l.from + 4096, 4096);
+        const copyWithin = Uint8Array.prototype.copyWithin;
+        let begun = false;
+        /** @param {[number, number, number?]} args @this {Uint8Array} */
+        Uint8Array.prototype.copyWithin = function(...args){
+            if (!begun && this.buffer === l.arena.memory.buffer)
+            {
+                begun = next.begin(raced) === IN_PLACE;
+            }
+            return copyWithin.apply(this, args);
+        };
+        try
+        {
+            whileWaiting(()=>next.done(raced));
+            l.lender.claim(l.from + 4096, 4096);
+        }
+        finally
+        {
+            Uint8Array.prototype.copyWithin = copyWithin;
+            whileWaiting(null);
+        }
+        assert.equal(begun, true);
+        const walks = l.lender.figures().idleWalks;
+        assert.equal(l.lender.claim(l.from + 12_000, 64, { wait: false }), 0,
+            'the room the race left found');
+        assert.equal(l.lender.figures().idleWalks, walks + 1);
+        next.borrow(probe, ()=>{});
+    }
 });

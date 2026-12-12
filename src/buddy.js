@@ -177,6 +177,31 @@ export function createBuddy(bytes, store){
         addFree(order, start);
     };
 
+    /**
+     * The block of `order` at `start`, off every list, made a body of `count` grains
+     * asked for `length` bytes: the end it leaves free as the blocks that make it up,
+     * largest first - no twin of them is free, the body lying in each.
+     *
+     * @param {number} start @param {number} order @param {number} count
+     * @param {number} length @param {number} owner
+     */
+    const body = (start, order, count, length, owner)=>{
+        for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
+        {
+            if (end - (1 << piece) >= count)
+            {
+                end -= 1 << piece;
+                addFree(piece, start + end);
+            }
+        }
+        owners[start] = owner;
+        lengths[start] = count;
+        orders[start] = BODY;
+        counts[GIVEN]++;
+        counts[USED] += count * GRAIN;
+        counts[ASKED] += length;
+    };
+
     if (fresh)
     {
         heads.fill(-1);
@@ -236,23 +261,47 @@ export function createBuddy(bytes, store){
                 at--;
                 addFree(at, start + (1 << at));
             }
-            // The end the body leaves, free as the blocks that make it up,
-            // largest first: no twin of them is free, the body lying in each.
-            for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
-            {
-                if (end - (1 << piece) >= count)
-                {
-                    end -= 1 << piece;
-                    addFree(piece, start + end);
-                }
-            }
-            owners[start] = owner;
-            lengths[start] = count;
-            orders[start] = BODY;
-            counts[GIVEN]++;
-            counts[USED] += count * GRAIN;
-            counts[ASKED] += length;
+            body(start, order, count, length, owner);
             return start * GRAIN;
+        },
+        /**
+         * Room for `length` bytes placed at `offset`, where `place` could have put it:
+         * a multiple of the block it takes, inside a block free now. Whether it was.
+         * What a store whose lists are made again from its own records places by.
+         *
+         * @param {number} offset @param {number} length @param {number} [owner]
+         */
+        placeAt(offset, length, owner = -1){
+            const count = Math.ceil(length / GRAIN);
+            const order = orderOf(count);
+            const start = offset / GRAIN;
+            if (!(length > 0) || !Number.isInteger(start) || start < 0
+                || start + (1 << order) > grains || (start & ((1 << order) - 1)) !== 0)
+            {
+                return false;
+            }
+            // The free block that holds it, of its order or larger.
+            let at = order;
+            while (at <= top && orders[start & -(1 << at)] !== (FREE | at))
+            {
+                at++;
+            }
+            if (at > top)
+            {
+                return false;
+            }
+            let block = start & -(1 << at);
+            takeFree(block);
+            // Split down, the half that does not hold it left free each time.
+            while (at > order)
+            {
+                at--;
+                const upper = block + (1 << at);
+                addFree(at, start >= upper ? block : upper);
+                block = start >= upper ? upper : block;
+            }
+            body(start, order, count, length, owner);
+            return true;
         },
         /**
          * Gives back the body at `offset`, which held `length` bytes.

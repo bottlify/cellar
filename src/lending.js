@@ -139,7 +139,15 @@ const OPENINGS = 6;
 const PIECED = 7;
 /** Claims of a lend not begun whose copy found no room, so waited for its read instead. */
 const ROOMLESS = 20;
-const HEAD_WORDS = 21;
+/**
+ * Copies no longer read from the stash: lends moved from STASHED or
+ * READING_STASHED to DONE, by any side. The lender walks the slots for idle rooms
+ * only where this moved since its last walk (`giveIdleRooms`).
+ */
+const UNSTASHED = 21;
+/** Walks of the slots for idle rooms, for `figures`. */
+const IDLE_WALKS = 22;
+const HEAD_WORDS = 23;
 const LENDING_LAYOUT = 0x4c454e46;
 
 /**
@@ -590,6 +598,19 @@ function openSides(lending, source, identity, side){
      */
     const numberOf = lend=>((lend - (lend & mask)) * perSlot) << 3;
     /**
+     * A copy in the stash no longer read, where state word `was` was a lend's stashed:
+     * counted (`UNSTASHED`), as its room is idle from now.
+     *
+     * @param {number} was
+     */
+    const unstashed = was=>{
+        const state = was & STATE_BITS;
+        if (state === STASHED || state === READING_STASHED)
+        {
+            Atomics.add(words, UNSTASHED, 1);
+        }
+    };
+    /**
      * Moves every lend in use in one of `from` to DONE, waking a claim on it;
      * counts those it moved under `counted` where one is given.
      *
@@ -612,6 +633,7 @@ function openSides(lending, source, identity, side){
                     if (Atomics.compareExchange(words, state, was, (was & ~STATE_BITS) | DONE)
                         === was)
                     {
+                        unstashed(was);
                         wake(words, state, SLEEPS);
                         if (counted >= 0)
                         {
@@ -664,9 +686,12 @@ function openSides(lending, source, identity, side){
         guard.enter();
     };
     const sides = {
+        /** The stash's lists made anew, every room free (`remakeStash`). */
+        freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
+            fresh: true }),
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, finish, bytesNow, pieceOf, check, live, eachPiece,
+        slotOf, slotOfLend, numberOf, finish, unstashed, bytesNow, pieceOf, check, live, eachPiece,
         stashWords,
         get pieceLength(){
             return pieceLength;
@@ -730,6 +755,7 @@ function openSides(lending, source, identity, side){
                 dropped: Atomics.load(words, DROPPED) >>> 0,
                 pieced: Atomics.load(words, PIECED) >>> 0,
                 roomless: Atomics.load(words, ROOMLESS) >>> 0,
+                idleWalks: Atomics.load(words, IDLE_WALKS) >>> 0,
                 stashFree: stash - held };
         },
     };
@@ -765,9 +791,10 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords } = sides;
+        stashWords, unstashed } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
-    // as its gone makes it where an opening of the lending runs that.
+    // as its gone makes it where an opening of the lending runs that; then the
+    // stash's lists made again from the slots (`remakeStash`, below).
     if (sides.took !== 0)
     {
         sides.finish([LENT, STASHED]);
@@ -856,15 +883,16 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     };
     /**
      * Slot `s`'s room given back to the stash's lists: its word cleared first,
-     * so a lender that dies between leaves a room lost, never one given twice.
+     * so a lender that dies between leaves a room recorded nowhere, never one given
+     * twice - which the next lender's `remakeStash` finds free.
      *
      * @param {number} s
      */
     const giveRoom = s=>{
         const room = words[s + ROOM];
         const count = words[s + PIECES];
-        words[s + ROOM] = 0;
-        words[s + PIECES] = 0;
+        Atomics.store(words, s + ROOM, 0);
+        Atomics.store(words, s + PIECES, 0);
         if (room > 0)
         {
             // Read from its list, which goes back last.
@@ -881,8 +909,25 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      * read from there - holds its room; any other slot's is idle, as the borrower
      * reads a slot's room only once it moved the lend from STASHED, and a state
      * moved to STASHED is the lender's own store.
+     *
+     * A walk finds something only where a room went idle since the last: a copy no
+     * longer read (`UNSTASHED` moved) or a room this lender took for a copy whose
+     * lend the borrower began first (`idleSince`). Otherwise it is skipped, so a
+     * claim that finds no room again and again costs no walk of the slots.
      */
+    /** `UNSTASHED` as the last walk read it: none yet, so the first walks. */
+    let unstashedSeen = -1;
+    /** A room taken for a copy and left idle since the last walk. */
+    let idleSince = false;
     const giveIdleRooms = ()=>{
+        const now = Atomics.load(words, UNSTASHED);
+        if (now === unstashedSeen && !idleSince)
+        {
+            return;
+        }
+        unstashedSeen = now;
+        idleSince = false;
+        Atomics.add(words, IDLE_WALKS, 1);
         for (let slot = 0; slot < slots; slot++)
         {
             const s = slotOf(slot);
@@ -947,8 +992,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         const room = length > stash ? -1 : buddy.place(grains, stash, 1);
         if (room >= 0)
         {
-            words[s + ROOM_BYTES] = grains;
-            words[s + ROOM] = room + 1;
+            Atomics.store(words, s + ROOM_BYTES, grains);
+            Atomics.store(words, s + ROOM, room + 1);
             return room;
         }
         const list = pieced ? piecesIn(slot, length) : -1;
@@ -1007,9 +1052,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             stashWords[list / 4 + 2 * count + 1] = piece;
             done += piece;
         }
-        words[s + ROOM_BYTES] = GRAIN;
-        words[s + PIECES] = count;
-        words[s + ROOM] = list + 1;
+        Atomics.store(words, s + ROOM_BYTES, GRAIN);
+        Atomics.store(words, s + PIECES, count);
+        Atomics.store(words, s + ROOM, list + 1);
         return list;
     };
     /** A slot no lend is in: its index, or -1 where every one is in use. */
@@ -1028,6 +1073,47 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         return -1;
     };
+    /**
+     * The stash's lists made again from the slots, the one record of which rooms are
+     * taken, by a lender that took the side from one said gone: that one may have
+     * stopped anywhere - inside a change of the lists, between a room placed and its
+     * record in the slot, between a record cleared and its room given back - so its
+     * lists are not trusted. The take-over made every lend not being read done: only
+     * a copy being read keeps its room, placed where it lies; every other slot's
+     * room, idle, is dropped. A borrower that finishes meanwhile leaves its room
+     * placed and idle, given back as any.
+     */
+    const remakeStash = ()=>{
+        sides.freshStash();
+        /** @param {number} offset @param {number} length */
+        const keep = (offset, length)=>{
+            if (!buddy.placeAt(offset, length, 1))
+            {
+                throw new Error(`lending: a copy being read at ${offset} of the stash, ${length}`
+                    + ' bytes, crosses another: the slots\' records are broken');
+            }
+        };
+        for (let slot = 0; slot < slots; slot++)
+        {
+            const s = slotOf(slot);
+            const room = words[s + ROOM];
+            if ((Atomics.load(words, s + STATE) & STATE_BITS) === READING_STASHED && room > 0)
+            {
+                for (let k = 0, list = (room - 1) / 4; k < words[s + PIECES]; k++)
+                {
+                    keep(stashWords[list + 2 * k], grainsOf(stashWords[list + 2 * k + 1]));
+                }
+                keep(room - 1, words[s + ROOM_BYTES]);
+                continue;
+            }
+            Atomics.store(words, s + ROOM, 0);
+            Atomics.store(words, s + PIECES, 0);
+        }
+    };
+    if (sides.took !== 0)
+    {
+        remakeStash();
+    }
     /** The lends in use, by where they start (`createLendIndex`): for `claim` and `outOver`. */
     const { index, unindex, each } = createLendIndex(slots);
     for (let slot = 0; slot < slots; slot++)
@@ -1133,6 +1219,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     letGo(s);
                     return;
                 }
+                idleSince = true;
                 state = was & STATE_BITS;
             }
             else
@@ -1428,6 +1515,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     if (Atomics.compareExchange(words, s + STATE, word, lendNumber | DONE) === word)
                     {
                         Atomics.add(words, DROPPED, 1);
+                        unstashed(word);
                         giveBack(lend & (slots - 1));
                         return true;
                     }
@@ -1526,7 +1614,7 @@ export function openBorrower(lending, source, { identity }){
     // lend's own number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
     const { words, stashAt, space, base, slotOfLend, numberOf, pieceOf, bytesNow, check,
-        eachPiece } = sides;
+        eachPiece, unstashed } = sides;
     /**
      * A borrow's pieces of the stash handed on: `use` set before each walk, so a
      * borrow makes no closure; and `copyInto`'s `use`, its target and offset set
@@ -1753,6 +1841,7 @@ export function openBorrower(lending, source, { identity }){
             if ((word === (lendNumber | READING) || word === (lendNumber | READING_STASHED))
                 && Atomics.compareExchange(words, s + STATE, word, lendNumber | DONE) === word)
             {
+                unstashed(word);
                 wake(words, s + STATE, SLEEPS);
             }
             const entry = toldIn[lend & (sides.slots - 1)];
