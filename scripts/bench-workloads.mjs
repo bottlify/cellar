@@ -82,13 +82,12 @@ const workerOf = (body, data)=>new Worker(`
 { eval: true, workerData: { root, ...data } });
 
 /**
- * A lending of `stash` bytes and `data` bytes to lend from in one memory, its two
- * sides in this thread, each of an identity of its own.
+ * A lending of `slots`, `stash` bytes and `data` bytes to lend from in one memory, its
+ * two sides in this thread, each of an identity of its own.
  *
- * @param {number} stash @param {number} data
+ * @param {number} stash @param {number} data @param {number} [slots]
  */
-const lendingOf = (stash, data)=>{
-    const slots = 1024;
+const lendingOf = (stash, data, slots = 1024)=>{
     const bytes = lib.lendingBytes({ slots, stash });
     const memory = new WebAssembly.Memory({ initial: Math.ceil((bytes + data) / 65536) + 1,
         maximum: Math.ceil((bytes + data) / 65536) + 1, shared: true });
@@ -125,6 +124,18 @@ const spaceOf = (frames, ram)=>{
     }
     return lib.openFrames({ memory, table, at: stateAt, nullFrame: F, pages, quiet,
         pageFile: null });
+};
+
+/**
+ * How many lends `lender.outOver` answers over a range: its count, of the lends it put
+ * in `into`; a tree whose `outOver` makes its answer (before 1.5.0) answers an array.
+ *
+ * @param {any} lender @param {number} address @param {number} length @param {number[]} into
+ * @returns {number}
+ */
+const outOver = (lender, address, length, into)=>{
+    const answer = lender.outOver(address, length, into);
+    return typeof answer === 'number' ? answer : answer.length;
 };
 
 /** @type {Record<string, () => Promise<number> | number>} */
@@ -588,6 +599,8 @@ const workloads = {
         const span = 1 << 21;
         const { from, lender, borrower } = lendingOf(1 << 22, span);
         const asked = typeof lender.outOver === 'function';
+        /** @type {number[]} */
+        const into = [];
         const count = 256;
         /** @type {number[]} */
         const lends = [];
@@ -617,7 +630,7 @@ const workloads = {
             {
                 if (asked)
                 {
-                    if (lender.outOver(page, 4096).length > 0)
+                    if (outOver(lender, page, 4096, into) > 0)
                     {
                         lender.claim(page, 4096);
                     }
@@ -645,6 +658,112 @@ const workloads = {
                 borrower.borrow(lends[k], none);
             }
         });
+    },
+    // A game's frame and the stores that trap on pages under its lends: 400 textures of
+    // 4 KiB to 1 MiB lent once, 40 never read; then each frame 1000 draws, each lending
+    // a slice of a dynamic vertex buffer and of an index buffer and a constant block at
+    // one of 8 addresses, the borrower reading the frame before and 90% of this one (about
+    // 3300 lends in the slots, 340 out); then 256 pages asked which lends read them in
+    // place, of the two buffers, the constants and the textures. The tree asks `outOver`
+    // (an index that kept a lend done until its slot went back met about 1130 lends at
+    // the page of the constants, 100 of them out, where it meets about 120 once a walk
+    // lets the lends done go); where it has none (the reference), what a host did
+    // instead - its own list of the lends, those of the oldest let go of only from the
+    // first and once read, each question looking through the whole list. ns a frame.
+    'lend outOver per page, a game\'s frame': ()=>{
+        const span = 512 << 20;
+        const { from, lender, borrower } = lendingOf(1 << 24, span, 4096);
+        const asked = typeof lender.outOver === 'function';
+        /** @type {number[]} */
+        const into = [];
+        let seed = 1;
+        const random = (/** @type {number} */ most)=>{
+            seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+            return (seed >>> 8) % most;
+        };
+        const none = ()=>{};
+        /** A lend read, where it was made: a tree whose lends took a room refused some. @param {number} made */
+        const read = made=>{
+            if (made >= 0)
+            {
+                borrower.borrow(made, none);
+            }
+        };
+        /** The reference's list, oldest first from `head`: a lend and where it lies. */
+        /** @type {{ lend: number, from: number, to: number }[]} */
+        let holds = [];
+        let head = 0;
+        /** @param {number} at @param {number} length */
+        const lend = (at, length)=>{
+            const made = lender.lend(at, length);
+            if (!asked && made >= 0)
+            {
+                holds.push({ lend: made, from: at, to: at + length });
+            }
+            return made;
+        };
+        const textures = from + (32 << 20);
+        for (let k = 0, at = textures; k < 400; k++)
+        {
+            const length = 1 << (12 + random(9));
+            const made = lend(at, length);
+            if (k % 10 !== 0)
+            {
+                read(made);
+            }
+            at += length;
+        }
+        const vb = from;
+        const ib = from + (4 << 20);
+        const consts = from + (6 << 20);
+        /** @type {number[]} */
+        let last = [];
+        /** @type {number[]} */
+        const now = [];
+        const pages = Array.from({ length: 64 }, ()=>[vb + 4096 * random(1024),
+            ib + 4096 * random(256), consts, textures + 4096 * random(8192)]).flat();
+        /** @param {number} page */
+        const ask = page=>{
+            if (asked)
+            {
+                return outOver(lender, page, 4096, into);
+            }
+            while (head < holds.length && lender.settled(holds[head].lend))
+            {
+                head++;
+            }
+            holds = holds.slice(head);
+            head = 0;
+            return holds.filter(hold=>hold.from < page + 4096 && hold.to > page
+                && !lender.settled(hold.lend)).length;
+        };
+        let found = 0;
+        // The reference's questions take far longer: fewer of it, to the same ns a frame.
+        const ns = timed(asked ? 20 : 4, ()=>{
+            now.length = 0;
+            for (let d = 0, v = 0, i = 0; d < 1000; d++)
+            {
+                const vl = 256 + random(16384);
+                now.push(lend(vb + v, vl));
+                v += vl;
+                const il = 64 + random(2048);
+                now.push(lend(ib + i, il));
+                i += il;
+                now.push(lend(consts + 512 * random(8), 256 + random(256)));
+            }
+            last.forEach(read);
+            const most = Math.floor(now.length * 0.9);
+            for (let k = 0; k < most; k++)
+            {
+                read(now[k]);
+            }
+            last = now.slice(most);
+            for (const page of pages)
+            {
+                found += ask(page);
+            }
+        });
+        return found < 0 ? NaN : ns;
     },
     // An event sent one way and handled, both sides in this thread: a call told where the
     // tree has one; where it has not (the reference), what a host did instead - a call

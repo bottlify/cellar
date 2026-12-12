@@ -124,6 +124,15 @@ const BEGUN = -1;
  */
 const isIn = (word, number, states)=>(word & ~STATE_BITS) === number
     && (states >>> (word & STATE_BITS) & 1) !== 0;
+/**
+ * Whether a lend in `state` reads its range where it lies: lent and not begun, or
+ * being read in place. A lend that left them - stashed, done, its slot free - never
+ * comes back: only a lend made again in the slot is lent, and the lender, which makes
+ * it, enters it in its index anew.
+ *
+ * @param {number} state
+ */
+const readsInPlace = state=>state === LENT || state === READING;
 
 /** The head's words. */
 const LAYOUT = 0;
@@ -212,6 +221,8 @@ const LOOK_WORDS = 2;
  * c of a lend's length: 2^-(c + 1), a product by it as exact as a quotient.
  */
 const PER_WIDTH = Float64Array.from({ length: 32 }, (_, sized)=>2 ** -(sized + 1));
+/** The size class of every lend shorter than a page of 4 KiB: its bucket a page wide. */
+const PAGE_CLASS = 11;
 /**
  * The most a range's end may be: a safe integer, past every space and memory, so
  * a claim's sums of address and length stay exact.
@@ -236,6 +247,8 @@ const addressOf = (words, s)=>(words[s + ADDRESS] >>> 0) + words[s + ADDRESS_HIG
 
 /** No bytes: where a borrower's copy target rests between copies. @type {Uint8Array} */
 const NO_BYTES = new Uint8Array(0);
+/** No array: where the lender's `found` rests between its `outOver`s, holding no caller's. @type {number[]} */
+const NO_FOUND = [];
 
 /** What `begin` answers for a lend read where it lies. */
 export const IN_PLACE = -2;
@@ -361,13 +374,24 @@ export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 
  * buckets of a class than it has lends walks those. Keyed by slot, in arrays
  * made once: entering and leaving make nothing.
  *
+ * Every lend shorter than a page is of one class, the page's (`PAGE_CLASS`): a
+ * host asks by page - a store that traps on one, a page held - and a page spans
+ * 2^(11 - c) buckets of a class c below it, so a class of short lends of its own
+ * would be walked whole wherever it had fewer lends than that, lends of any
+ * address, and one of more would cost that many chains. At a page's width a
+ * page's question looks at two buckets of it, three at most.
+ *
  * Each side keeps its own, of the lends it knows - the lender those it made, the
  * borrower those it was told of (`expect`) - on its own thread: the lender's lend
  * writes no shared word for it, and neither reads a structure the other changes.
  * Neither trusts an entry past its slot's state word: the lender's walks read the
  * state and the range of each slot found, and the borrower's begin checks the
  * lend's number, so a lend withdrawn, done, or ended by a side said gone, and a
- * slot lent again, is found so where it is met.
+ * slot lent again, is found so where it is met. A walk's `visit` answers true for
+ * an entry its side needs no more - the lender's for a lend that reads its range
+ * in place no longer - and it leaves the index there: a lend made again and again
+ * at one address and done by the borrower would otherwise stay in its bucket
+ * until its slot was given back, and each walk there would meet every one.
  *
  * @param {number} slots
  */
@@ -384,6 +408,8 @@ function createLendIndex(slots){
     const previousOfClass = new Int32Array(slots);
     /** A bit a size class with a lend in use. */
     let classes = 0;
+    /** The entries the walks met, for `figures`: what a walk costs. */
+    let walked = 0;
     /** The chain of the bucket `bucket` of class `sized`. @param {number} sized @param {number} bucket */
     const chainOf = (sized, bucket)=>((bucket | 0) + Math.imul(sized, 0x9e3779b1)) & (slots - 1);
     /**
@@ -422,7 +448,7 @@ function createLendIndex(slots){
     };
     /** Slot `slot`'s lend entered in the index. @param {number} slot @param {number} address @param {number} length */
     const index = (slot, address, length)=>{
-        const sized = 31 - Math.clz32(length);
+        const sized = Math.max(31 - Math.clz32(length), PAGE_CLASS);
         const chain = chainOf(sized, Math.floor(address * PER_WIDTH[sized]));
         chainAt[slot] = chain;
         classAt[slot] = sized;
@@ -451,14 +477,14 @@ function createLendIndex(slots){
     };
     /**
      * `visit(slot, address, length)` for each slot in the index whose lend may reach
-     * into `[address, address + length)`: the buckets of each class in use it can
-     * start in, or the class's lends where they are fewer. Each slot once: a walk of
-     * buckets walks fewer than the class's lends, so fewer than the chains, and
-     * buckets one after another fall on chains one after another, none twice.
-     * `visit` reads the slot and decides.
+     * into `[address, address + length)`: those of the buckets of each class in use it
+     * can start in, or the class's lends where they are fewer; a slot out of the index
+     * where `visit` answers true. Each slot once: a walk of buckets walks fewer than
+     * the class's lends, so fewer than the chains, and buckets one after another fall
+     * on chains one after another, none twice. `visit` reads the slot and decides.
      *
      * @param {number} address @param {number} length
-     * @param {(slot: number, address: number, length: number) => void} visit
+     * @param {(slot: number, address: number, length: number) => boolean | void} visit
      */
     const each = (address, length, visit)=>{
         if (length === 0)
@@ -477,7 +503,11 @@ function createLendIndex(slots){
                 for (let slot = classFirst[sized]; slot >= 0;)
                 {
                     const next = nextOfClass[slot];
-                    visit(slot, address, length);
+                    walked++;
+                    if (visit(slot, address, length) === true)
+                    {
+                        unindex(slot);
+                    }
                     slot = next;
                 }
                 continue;
@@ -487,16 +517,17 @@ function createLendIndex(slots){
                 for (let slot = chains[chainOf(sized, first + k)]; slot >= 0;)
                 {
                     const next = nextIn[slot];
-                    if (classAt[slot] === sized)
+                    walked++;
+                    if (classAt[slot] === sized && visit(slot, address, length) === true)
                     {
-                        visit(slot, address, length);
+                        unindex(slot);
                     }
                     slot = next;
                 }
             }
         }
     };
-    return { index, unindex, each, has: (/** @type {number} */ slot)=>chainAt[slot] >= 0 };
+    return { index, unindex, each, walked: ()=>walked };
 }
 
 /**
@@ -766,9 +797,12 @@ function openSides(lending, source, identity, side){
          * The lends out, and what was lent, refused, stashed, waited for, lost,
          * withdrawn and dropped, the claims whose copy found no room; the stash
          * less the rooms copies are read from. A lend done counts as given back, as
-         * the lender's next lend gives it back.
+         * the lender's next lend gives it back. `walked`: the entries of its index this
+         * side's walks met, its own (`createLendIndex`).
+         *
+         * @param {number} walked
          */
-        figures: ()=>{
+        figures: walked=>{
             let outstanding = 0;
             let held = 0;
             for (let w = 0; w < bitCount; w++)
@@ -798,7 +832,7 @@ function openSides(lending, source, identity, side){
                 pieced: Atomics.load(words, PIECED) >>> 0,
                 roomless: Atomics.load(words, ROOMLESS) >>> 0,
                 idleWalks: Atomics.load(words, IDLE_WALKS) >>> 0,
-                stashFree: stash - held };
+                walked, stashFree: stash - held };
         },
     };
     const unrepair = identity === undefined ? ()=>{} : identity.identities.onGone(identity.id,
@@ -1157,7 +1191,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         remakeStash();
     }
     /** The lends in use, by where they start (`createLendIndex`): for `claim` and `outOver`. */
-    const { index, unindex, each } = createLendIndex(slots);
+    const { index, unindex, each, walked } = createLendIndex(slots);
     for (let slot = 0; slot < slots; slot++)
     {
         const s = slotOf(slot);
@@ -1198,26 +1232,34 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     };
     /** `claim`'s walk: each lend the index finds over the range made safe to write over. @param {number} address @param {number} length */
     const claimIn = (address, length)=>each(address, length, claimSlot);
-    /** What `outOver` found: its answer. @type {number[]} */
-    let found = [];
+    /** Where `outOver` puts what it finds: the caller's array, and how many it holds. */
+    let found = NO_FOUND;
+    let foundCount = 0;
     /**
-     * The lend in slot `slot`, where it is out over `[address, address + length)` and
-     * read there: lent or being read in place - not stashed, which reads the stash, nor
-     * done or withdrawn.
+     * The lend in slot `slot` put in `found`, with its address and length, where it is
+     * out over `[address, address + length)` and read there: lent or being read in
+     * place - not stashed, which reads the stash, nor done or withdrawn. Whether it
+     * reads its range in place no more (`readsInPlace`), so the index lets it go.
      *
      * @param {number} slot @param {number} address @param {number} length
      */
     const outSlot = (slot, address, length)=>{
         const s = slotOf(slot);
         const word = Atomics.load(words, s + STATE);
-        const state = word & STATE_BITS;
-        const from = addressOf(words, s);
-        const lend = (word >>> 3) * slots + slot;
-        if ((state === LENT || state === READING) && from < address + length
-            && from + words[s + LENGTH] > address)
+        if (!readsInPlace(word & STATE_BITS))
         {
-            found.push(lend);
+            return true;
         }
+        const from = addressOf(words, s);
+        const lent = words[s + LENGTH];
+        if (from < address + length && from + lent > address)
+        {
+            found[3 * foundCount] = (word >>> 3) * slots + slot;
+            found[3 * foundCount + 1] = from;
+            found[3 * foundCount + 2] = lent;
+            foundCount++;
+        }
+        return false;
     };
     /** Whether the claim under way waits for the reads it meets (`claim`'s `wait`). */
     let waiting = true;
@@ -1226,7 +1268,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     /**
      * Lend in slot `slot` made safe to write `[address, address + length)` over,
      * where it reaches into it: or, where the claim does not wait, counted in `left`
-     * where it still reads the range in place.
+     * where it still reads the range in place. Whether it reads its range in place no
+     * more (`readsInPlace`), so the index lets it go.
      *
      * @param {number} slot @param {number} address @param {number} length
      */
@@ -1239,7 +1282,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         const lent = words[s + LENGTH];
         if (state === FREE || from >= address + length || from + lent <= address)
         {
-            return;
+            return !readsInPlace(state);
         }
         let roomless = false;
         if (state === LENT)
@@ -1257,7 +1300,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     Atomics.add(words, STASHED_COUNT, 1);
                     letGo(s);
-                    return;
+                    return true;
                 }
                 idleSince = true;
                 // Begun meanwhile, or done: only the lender takes the slot for another lend.
@@ -1276,7 +1319,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             if (!waiting)
             {
                 left++;
-                return;
+                return false;
             }
             // Where it may not block, refused before the batch is sent: no wait follows.
             if (!mayBlock())
@@ -1309,6 +1352,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             write();
             letGo(s);
         }
+        return true;
     };
     /**
      * Copies the lend from `from` into a piece of its room - `offset` of the stash,
@@ -1460,18 +1504,28 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * The lends out over `[address, address + length)` that read it where it lies:
          * lent and not begun, or being read in place - found through the index `claim`
          * walks, not over every slot. Each is out until its borrower is done with it
-         * or a claim stashes it; empty where nothing reads the range in place, so a
-         * write there needs no claim. Makes the array it answers, nothing else.
+         * or a claim stashes it; none where nothing reads the range in place, so a
+         * write there needs no claim. `into` filled with three numbers a lend - the
+         * lend, its address and its length - in no order, and their count answered:
+         * the caller's array, as the borrower's `over` takes it, so a question asked
+         * at every page a store traps on makes nothing once the array held the most.
          *
-         * @param {number} address @param {number} length
+         * @param {number} address @param {number} length @param {number[]} into
          */
-        outOver(address, length){
+        outOver(address, length, into){
             check();
             whole('lending', 'a length', length, 0, 0xffffffff);
             endWithin(address, length);
-            found = [];
+            if (!Array.isArray(into))
+            {
+                throw new TypeError('lending: outOver fills an array of numbers, the caller\'s');
+            }
+            found = into;
+            foundCount = 0;
             each(address, length, outSlot);
-            return found;
+            into.length = 3 * foundCount;
+            found = NO_FOUND;
+            return foundCount;
         },
         /**
          * Before anything on this side lets `[address, address + length)` be
@@ -1627,7 +1681,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             sides.end();
         },
         gone: sides.gone,
-        figures: sides.figures,
+        figures: ()=>sides.figures(walked()),
     };
     return self;
 }
@@ -2181,7 +2235,7 @@ export function openBorrower(lending, source, { identity }){
             begun.length = 0;
         },
         gone: sides.gone,
-        figures: sides.figures,
+        figures: ()=>sides.figures(toldIndex.walked()),
     };
     return self;
 }

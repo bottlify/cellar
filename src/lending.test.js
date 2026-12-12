@@ -77,6 +77,20 @@ export const lendingOf = (slots, stash, data = 1 << 16)=>{
 
 /** @typedef {import('./lending.js').LendSource} LendSource */
 
+/**
+ * The lends a lender's `outOver` answers, each once, its count checked against the
+ * triples it filled.
+ *
+ * @param {ReturnType<typeof openLender>} lender @param {number} address @param {number} length
+ */
+const outOverOf = (lender, address, length)=>{
+    /** @type {number[]} */
+    const into = [-1, -1, -1, -1];
+    const count = lender.outOver(address, length, into);
+    assert.equal(into.length, 3 * count, 'three numbers a lend, nothing past them');
+    return into.filter((_, k)=>k % 3 === 0);
+};
+
 /** Each opening's identity, by the opening. @type {WeakMap<object, number>} */
 const openings = new WeakMap();
 /** `opening`, its identity kept. @template {object} T @param {T} opening @param {number} id */
@@ -133,7 +147,7 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
     assert.deepEqual(borrowed(borrower, slot), expected(100, 1));
     assert.deepEqual(lender.figures(), { outstanding: 0, lent: 1, refused: 0, stashed: 1,
         waited: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, dropped: 0, pieced: 0,
-        roomless: 0, idleWalks: 0, stashFree: 4096 });
+        roomless: 0, idleWalks: 0, walked: 1, stashFree: 4096 });
 });
 
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
@@ -389,7 +403,7 @@ test('positions and slots are integers in their domain', ()=>{
 });
 
 test('lend, claim, begin and done make nothing; nor a claim past 64 lends out, nor the lends over'
-    + ' a range with their ranges', async()=>{
+    + ' a range with their ranges, on either side', async()=>{
     const { from, lender, borrower } = lendingOf(128, 1 << 20, 1 << 20);
     let around = 0;
     const empty = ()=>{
@@ -422,6 +436,17 @@ test('lend, claim, begin and done make nothing; nor a claim past 64 lends out, n
         return undefined;
     }, { calls: 4000, empty });
     assert.ok(claims < 16, `${claims.toFixed(1)} bytes a claim past 64: ${allocatedWhere()}`);
+    // The lender's lends over a range, into the caller's array.
+    /** @type {number[]} */
+    const out = [];
+    const outs = await bytesPerCall(()=>{
+        if (lender.outOver(from + 65536, 64 * 64, out) !== 64)
+        {
+            throw new Error('not every lend out over the range');
+        }
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(outs < 16, `${outs.toFixed(1)} bytes an outOver of 64 lends: ${allocatedWhere()}`);
     // The lends over a range with their ranges, into the caller's array.
     for (const slot of held)
     {
@@ -976,7 +1001,7 @@ test('a claim stashes exactly the lends it overlaps, however many are out and wh
         for (const [address, length] of claims)
         {
             const left = lender.claim(address, length, { wait: false });
-            const reading = lender.outOver(address, length);
+            const reading = outOverOf(lender, address, length);
             assert.equal(left, reading.length, `round ${round}: the lends left in place`);
             roomless += left;
             for (const lent of out)
@@ -1765,34 +1790,110 @@ test('the lender answers which of its lends read a range in place: a lend at a p
     const page = (/** @type {number} */ n)=>from + n * 4096;
     // Ten lends of two pages each, the first never read.
     const lends = Array.from({ length: 10 }, (_, k)=>lender.lend(page(2 * k) + 100, 8192));
-    assert.deepEqual(lender.outOver(page(0), 4096), [lends[0]]);
-    assert.deepEqual(lender.outOver(page(2) + 99, 2).sort(), [lends[0], lends[1]].sort(),
+    assert.deepEqual(outOverOf(lender, page(0), 4096), [lends[0]]);
+    assert.deepEqual(outOverOf(lender, page(2) + 99, 2).sort(), [lends[0], lends[1]].sort(),
         'two lends at a page\'s edge');
-    assert.equal(lender.outOver(page(0), 20 * 4096).length, 10);
+    assert.equal(outOverOf(lender, page(0), 20 * 4096).length, 10);
     // Read and done out of order, all but the first: each out no more as it is done.
     for (const k of [7, 3, 9, 1, 5, 2, 8, 4, 6])
     {
-        assert.equal(lender.outOver(page(2 * k + 1), 1).includes(lends[k]), true);
+        assert.equal(outOverOf(lender, page(2 * k + 1), 1).includes(lends[k]), true);
         borrower.borrow(lends[k], ()=>{});
-        assert.equal(lender.outOver(page(2 * k + 1), 1).includes(lends[k]), false, `${k} done`);
+        assert.equal(outOverOf(lender, page(2 * k + 1), 1).includes(lends[k]), false, `${k} done`);
     }
-    assert.deepEqual(lender.outOver(page(0), 20 * 4096), [lends[0]],
+    assert.deepEqual(outOverOf(lender, page(0), 20 * 4096), [lends[0]],
         'the lend never read holds its own pages, none of the others');
     // Being read in place: out; stashed by a claim: out no more, the read goes on.
     const reading = lender.lend(page(30), 4096);
     assert.equal(borrower.begin(reading), IN_PLACE);
-    assert.deepEqual(lender.outOver(page(30), 4096), [reading]);
+    assert.deepEqual(outOverOf(lender, page(30), 4096), [reading]);
     borrower.done(reading);
     assert.equal(lender.claim(page(0), 4096), 0);
-    assert.deepEqual(lender.outOver(page(0), 20 * 4096), [], 'stashed: nothing reads the range');
+    assert.deepEqual(outOverOf(lender, page(0), 20 * 4096), [], 'stashed: nothing reads the range');
     assert.equal(lender.figures().outstanding, 1, 'still the borrower\'s to read, from the stash');
     // Withdrawn, and its slot lent again: the new lend is answered by its own name.
     const gone = lender.lend(page(40), 4096);
     lender.withdraw(gone);
-    assert.deepEqual(lender.outOver(page(40), 4096), []);
+    assert.deepEqual(outOverOf(lender, page(40), 4096), []);
     const again = lender.lend(page(41), 4096);
-    assert.deepEqual(lender.outOver(page(40), 2 * 4096), [again]);
+    assert.deepEqual(outOverOf(lender, page(40), 2 * 4096), [again]);
     assert.notEqual(again, gone);
+});
+
+test('a page\'s question walks what may cross the page and is out: a lend done leaves the index'
+    + ' as a walk meets it, and short lends elsewhere are not walked, however many', ()=>{
+    const { from, lender, borrower } = lendingOf(4096, 1 << 20, 8 << 20);
+    const page = 4096;
+    /** The entries of the lender's index `ask` met. @param {() => void} ask */
+    const walkOf = ask=>{
+        const before = lender.figures().walked;
+        ask();
+        return lender.figures().walked - before;
+    };
+    // A buffer re-lent at one address, as a game's constants each draw: 1000 lends of
+    // one class.
+    const hot = Array.from({ length: 1000 }, (_, k)=>lender.lend(from, 256 + (k & 255)));
+    // Elsewhere, out: 300 short lends of every class below a page over 2 MiB, and 60
+    // textures of 4 KiB to 256 KiB past them.
+    for (let k = 0; k < 300; k++)
+    {
+        lender.lend(from + (1 << 20) + k * 7000, 16 << (k % 7));
+    }
+    for (let k = 0, at = from + (4 << 20); k < 60; at += 4096 << (k++ % 7))
+    {
+        lender.lend(at, 4096 << (k % 7));
+    }
+    // All but the last 10 read and done by the borrower, none given back yet: the
+    // lender gives a slot back at a lend.
+    hot.slice(0, 990).forEach(lend=>borrower.borrow(lend, ()=>{}));
+    assert.equal(lender.figures().outstanding, 370);
+    // A page nothing crosses: a step or two of chains other classes share, not the
+    // short lends' classes walked whole.
+    assert.ok(walkOf(()=>outOverOf(lender, from + 64 * page, page)) <= 4, 'a page of nothing');
+    // The hot page: the lends done met once, and let go of; the next asks meet the 10.
+    let found = /** @type {number[]} */ ([]);
+    const first = walkOf(()=>{
+        found = outOverOf(lender, from, page);
+    });
+    assert.deepEqual(found.sort(), hot.slice(990).sort());
+    assert.ok(first <= 1000 + 4, `the first ask: ${first}`);
+    for (let k = 0; k < 64; k++)
+    {
+        const walk = walkOf(()=>{
+            found = outOverOf(lender, from + (k & 1) * 100, page - (k & 1) * 100);
+        });
+        assert.equal(found.length, 10);
+        assert.ok(walk <= 10 + 4, `ask ${k}: ${walk} met`);
+    }
+    // A lend met and not crossed is kept, and one read in place met by a claim that
+    // does not wait: each found again.
+    const near = lender.lend(from + 32 * page + 3000, 100);
+    const reading = lender.lend(from + 32 * page + 100, 100);
+    assert.equal(borrower.begin(reading), IN_PLACE);
+    assert.deepEqual(outOverOf(lender, from + 32 * page, 50), []);
+    const stashing = walkOf(()=>{
+        assert.equal(lender.claim(from + 32 * page, page, { wait: false }), 1);
+    });
+    // The lend the claim stashed left the index as it was stashed.
+    assert.equal(walkOf(()=>{
+        assert.deepEqual(outOverOf(lender, from + 32 * page, page), [reading]);
+    }), stashing - 1);
+    assert.ok(borrower.begin(near) >= 0, 'stashed by the claim: read from the stash');
+    borrower.done(near);
+    borrower.done(reading);
+    // A lend done met by a claim leaves the index too.
+    const once = walkOf(()=>lender.claim(from + 32 * page, page));
+    assert.equal(walkOf(()=>lender.claim(from + 32 * page, page)), once - 1);
+    // Each side counts its own index's walks: the borrower's `over` none of the lender's.
+    const told = lender.lend(from + 40 * page, 100);
+    assert.equal(borrower.expect(told), true);
+    const walks = [lender.figures().walked, borrower.figures().walked];
+    assert.deepEqual(lendsOver(borrower, from + 40 * page, 1), [told]);
+    assert.deepEqual([lender.figures().walked, borrower.figures().walked],
+        [walks[0], walks[1] + 1]);
+    assert.throws(()=>lender.outOver(from, 1, /** @type {any} */ (undefined)), TypeError,
+        'an array of the caller\'s');
+    borrower.borrow(told, ()=>{});
 });
 
 test('lends out past the stash are not refused: no room is taken at the lend; a claim takes one'
@@ -1898,7 +1999,7 @@ test('a claim that may not wait answers how many lends still read the range in p
     const waiting = lender.lend(from + 100, 100);
     const long = lender.lend(from + 200, 5000);
     assert.equal(lender.claim(from, 8000, { wait: false }), 2, 'one being read, one too long');
-    assert.deepEqual(lender.outOver(from, 8000).sort(), [reading, long].sort());
+    assert.deepEqual(outOverOf(lender, from, 8000).sort(), [reading, long].sort());
     let figures = lender.figures();
     assert.deepEqual([figures.waited, figures.stashed, figures.roomless, asked], [0, 1, 1, 0]);
     // The range the answer leaves free written: the lend stashed reads as lent.
