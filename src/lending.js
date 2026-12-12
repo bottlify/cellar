@@ -1057,8 +1057,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     };
     /**
      * A room of the stash for `length` bytes in slot `slot`, whose own room is idle:
-     * the one it keeps where that holds them - no change to the stash's lists - else
-     * one placed, recorded in the slot at once, its old room given back first; with
+     * the one it keeps where that holds them in at most twice their grains - no change
+     * to the stash's lists - else one placed, recorded in the slot at once, its old room
+     * given back first; with
      * `pieced`, where no one room holds them, pieces (`piecesIn`). The room's offset,
      * or -1 where the stash has none.
      *
@@ -1067,7 +1068,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const roomFor = (slot, length, pieced)=>{
         const s = slotOf(slot);
         const grains = grainsOf(length);
-        if (words[s + ROOM] > 0 && words[s + PIECES] === 0 && words[s + ROOM_BYTES] >= grains)
+        // A room kept for the next lend that fits it, but not one far larger: a placed room
+        // wastes less than a grain (the buddy gives the rest of its block back), so a short
+        // lend in a long idle room - a room taken and held, or a copy not yet read - would
+        // hold the stash a placed one leaves free. Twice keeps the steady state of lends of
+        // one size, or sizes within a factor of two, off the lists.
+        const kept = words[s + ROOM_BYTES];
+        if (words[s + ROOM] > 0 && words[s + PIECES] === 0 && kept >= grains
+            && kept <= 2 * grains)
         {
             return words[s + ROOM] - 1;
         }

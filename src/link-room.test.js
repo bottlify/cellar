@@ -15,7 +15,7 @@
 import { afterEach } from 'node:test';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { createLinkMemory, openLink } from './link.js';
+import { LinkClosed, createLinkMemory, openLink } from './link.js';
 
 /** @type {Set<{ close: () => any }>} */
 const left = new Set();
@@ -85,6 +85,11 @@ test('a buffer is written where the other side reads it and sent with no copy, o
     all.set(bytesOf(8192, 5));
     assert.equal(await callNow(side, other, 'm', [all]), 6,
         'the whole stash: every room came back');
+    // A closed link hands out no buffer, as it sends nothing; one held went back with it.
+    const held = /** @type {Uint8Array} */ (side.buffer(4096));
+    side.close();
+    assert.throws(()=>side.buffer(1024), LinkClosed);
+    assert.equal(side.giveBack(held), false, 'given back by the close');
 });
 
 test('a buffer in a record kept for room, on a thread that may not block, is the record\'s as it'
@@ -120,6 +125,9 @@ test('a buffer in a record kept for room, on a thread that may not block, is the
     asOnAPage(()=>side.pump());
     other.pump();
     side.pump();
+    // Said at once, not by a wait for an answer that would never come: a room copied
+    // apart would keep the room it was copied from, and its record no room to go in.
+    assert.equal(seen.length, 3, 'sent once the room came');
     assert.deepEqual(await waiting, [3, 4]);
     assert.equal(seen[1].byteOffset, buffer.byteOffset, 'the buffer itself, no copy');
     assert.equal(side.figures().copiedBytes, 0);

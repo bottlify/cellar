@@ -1394,6 +1394,23 @@ test('a room taken and not lent is dropped by a close with leave, which leaves o
     assert.notEqual(l.lenderOf().takeRoom(8192), null, 'the whole stash again');
 });
 
+test('a short lend does not sit in a long idle room: a slot keeps its room for a lend of up to'
+    + ' twice its grains, and else gives it back to the stash and places one that fits', ()=>{
+    const l = lendingOf(2, 8192);
+    const first = l.lender.lend(0, 8192, { bytes: new Uint8Array(8192) });
+    const at = l.borrower.begin(first);
+    l.borrower.done(first);
+    // Within twice: the slot's idle room taken again, nothing placed.
+    const near = l.lender.lend(0, 4097, { bytes: new Uint8Array(4097) });
+    assert.equal(l.borrower.begin(near), at, 'the idle room, reused');
+    l.borrower.done(near);
+    // Short, and held: a room of its own, the long one back in the stash for the next.
+    const room = /** @type {Uint8Array} */ (l.lender.takeRoom(1024));
+    assert.equal(l.lender.figures().stashFree, 8192 - 1024, 'it holds 1 KiB, not 8');
+    assert.notEqual(l.lender.takeRoom(4096), null, 'the rest of the stash free beside it');
+    assert.equal(l.lender.dropRoom(room), true);
+});
+
 test('rooms taken and lent go as bytes of a thread\'s own lent do: over seeded random programs'
     + ' the borrower reads the same bytes, the figures are the same at every step, and every room'
     + ' comes back', ()=>{
