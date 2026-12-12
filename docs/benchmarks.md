@@ -79,6 +79,19 @@ Not taken, 2026-12-12: ringing the doorbell only where the ring was empty before
 
 Not taken, 2026-12-12: the reader giving room back once for a drain's records, not after each. One thread, write and drain, 93 against 115 ns (57 against 80 with a batch); not measured across threads. A `take` that waits on the writer's thread - a link's handler writing its answer into the other ring while that thread waits for room in this one - would hold every record of the drain unreleased: a deadlock a release after each record does not have.
 
+## Link bytes written where the other side reads them
+
+`scripts/bench-workloads.mjs`'s `link filled 4 to 256 KiB`, both arms in one tree (1.5.0 not released, `optshare` on `dev` a72be3d): a producer fills buffers of 4 KiB to 256 KiB in turn (72.6 KiB on average) and tells each to a reader in its worker, which reads two of its bytes where they lie; a stash of 4 MiB. Own bytes: filled in the producer's own buffer, lent - copied into the stash. Buffer: filled in a room of the stash `link.buffer(length)` took, sent with no copy (where it answers null, about 40 of 120 000 sends, the producer's own bytes). Node.js 24.22.3, a shared four-core x86 VM (load about 2: the two threads of the workload), 2026-12-12. Each cell is the median of the runs' medians (each run 20 000 sends, medians of 5), the runs' range after it, the arms alternated.
+
+| The producer fills by | Runs | Own bytes | Buffer |
+| --- | ---: | ---: | ---: |
+| `set` from bytes it made | 10 | 5.58 (5.11-5.88) us | 4.57 (4.10-4.91) us |
+| `set`, 64 KiB each | 6 | 5.01 (4.41-5.25) us | 4.03 (3.68-4.18) us |
+| a store a 32-bit word | 6 | 14.14 (13.53-15.30) us | 11.27 (10.37-12.69) us |
+| `fill` | 4 | 6.02 (4.53-8.65) us | 13.83 (13.79-15.54) us |
+
+The buffer is faster in every pair of `set` and of word stores, by about the copy it saves (1.0 us for 64 KiB), past the spread of either arm (the own-bytes runs of `set` lie within 7 % of their median). `fill` is the other way: V8 fills a typed array over shared memory byte by byte, 8 to 9 us for 64 KiB against 1.1 us over a buffer of its own (Node.js 24, one thread, 20 000 fills), so a producer that fills a buffer with one value fills its own bytes. A store a word costs the same in shared memory and in its own; a `set` into shared memory about 1.3 times as much.
+
 ## Journal
 
 The Journal copy implementation changed in 0.12.2. Use the matching revision when comparing measurements. In the Bottlify log workload reported in `6f605da`, Node.js 22 on an x86 VM, one million records per run, medians of 11, three processes per arm, writing cost 118-122 ns and reading 182-189 ns per record. The prior per-word atomic copy implementation measured 278-313 ns and 307-325 ns respectively. See the [memory-ordering contract](journal.md#memory-ordering).
