@@ -3915,7 +3915,23 @@ async function keeperOf(options, taking){
         {
             return refusedGone(place);
         }
-        return granted(id, found, mark, place, writer);
+        // Answered here, not through `granted`: its bytecode would count against the
+        // budget the engine inlines `placeBody` within.
+        if (writer > 0)
+        {
+            writers.set(id, writer);
+        }
+        else if (writers.size > 0)
+        {
+            writers.delete(id);
+        }
+        counts.reserved++;
+        const segment = segmentOf(found);
+        place[P_ID] = id;
+        place[P_SEGMENT] = segment;
+        place[P_OFFSET] = placeWord(segmentAt(segment).base + offsetOf(found));
+        place[P_MARK] = mark;
+        return true;
     };
     /**
      * Record `id`, read or written now (or another's claim), left to those inside,
