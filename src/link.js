@@ -854,7 +854,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         lend: (bytes, at)=>{
             // A buffer (`buffer`) goes as it is; a room lent already throws here, nothing sent.
             const room = lender.holdsRoom(bytes);
-            pendingNow.push(at, inRing || room ? bytes : bytes.slice());
+            // Copied by Uint8Array's own slice: a Buffer's own makes a view of the same
+            // bytes, which its owner may write again before the record goes.
+            pendingNow.push(at, inRing || room ? bytes : Uint8Array.prototype.slice.call(bytes));
             return -1;
         },
         /**

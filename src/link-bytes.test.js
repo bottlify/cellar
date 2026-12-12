@@ -484,3 +484,34 @@ test('a side lends private bytes from its lendFrom up and copies smaller ones; I
         assert.throws(()=>openLink(a, {}, { lendFrom: /** @type {any} */ (lendFrom) }), RangeError);
     }
 });
+
+test('a Buffer waiting for room in the stash crosses as it was when sent, whatever its owner'
+    + ' writes into it after', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    /** @type {number[][]} */
+    const seen = [];
+    /** @type {Uint8Array[]} */
+    const views = [];
+    /** @type {any} */
+    let other;
+    other = open(b, { t: { m: (/** @type {Uint8Array} */ v)=>{
+        seen.push([v[0], v[2999]]);
+        views.push(v);
+        other.keep(v);
+    } } });
+    const side = open(a, {});
+    // One scratch Buffer, reused: the first fills the stash, the second waits with a copy.
+    const scratch = Buffer.alloc(3000, 1);
+    side.tell('t', 'm', [scratch]);
+    other.pump();
+    scratch.fill(2);
+    const second = side.tellAsync('t', 'm', [scratch]);
+    scratch.fill(9);
+    other.pump();
+    assert.equal(seen.length, 1, 'no room: not sent');
+    other.giveBack(views[0]);
+    side.pump();
+    other.pump();
+    await second;
+    assert.deepEqual(seen, [[1, 1], [2, 2]], 'each as it was when sent');
+});
