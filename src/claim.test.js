@@ -116,7 +116,7 @@ test('a claim found held by a thread said gone, which no repair here took back, 
     const place = new Int32Array(4);
     assert.equal(keeper.claim('region/5', identity.id, place), true);
     identities.fence(identity.id);
-    assert.equal(stateOf(index.words[index.at(place[0]) + R_STATE]), CLAIMED);
+    assert.equal(stateOf(index.cover(place[0])[index.at(place[0]) + R_STATE]), CLAIMED);
     assert.equal(a.reader.claim('region/5'), 'claimed');
     assert.equal(keeper.figures().takenBackGone, 1);
 });
