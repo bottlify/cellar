@@ -77,6 +77,22 @@ const cacheOf = async(budget, segmentBytes)=>{
     return { keeper, reader };
 };
 
+/** What drops an answer nobody reads. */
+const drop = ()=>{};
+/**
+ * How `link` tells a call: `tell` where the tree has it; where it has not (a reference before
+ * 1.5), what a host did instead - a call whose answer nobody reads, its answer taken at
+ * once so the calls waiting stay under the side's bound.
+ *
+ * @param {any} link
+ * @returns {(target: string, method: string, args: any[]) => void}
+ */
+const toldBy = link=>(typeof link.tell === 'function' ? (target, method, args)=>link.tell(
+    target, method, args) : (target, method, args)=>{
+    link.call(target, method, args).catch(drop);
+    link.pump();
+});
+
 /** A worker over `root`'s library, running `body` with `lib` and `workerData`. @param {string} body @param {any} data */
 const workerOf = (body, data)=>new Worker(`
     const { workerData, parentPort } = require('node:worker_threads');
@@ -953,7 +969,6 @@ const workloads = {
         } } });
         const side = lib.openLink(a, {});
         const text = 'x'.repeat(64);
-        const drop = ()=>{};
         const told = typeof side.tell === 'function';
         const ns = timed(200_000, ()=>{
             if (told)
@@ -1009,11 +1024,12 @@ const workloads = {
         const side = lib.openLink(b, {});
         const own = new Uint8Array(256 << 10);
         const made = Uint8Array.from({ length: 256 << 10 }, (_, k)=>k * 7);
+        const tell = toldBy(side);
         const ns = timed(20_000, i=>{
             const length = 4096 << (i % 7);
             const bytes = side.buffer?.(length) ?? own.subarray(0, length);
             bytes.set(made.subarray(0, length));
-            side.tell('r', 'read', [bytes]);
+            tell('r', 'read', [bytes]);
         });
         const sum = side.ask('r', 'sum');
         await reader.terminate();
@@ -1071,7 +1087,7 @@ const workloads = {
     'link ask 3 numbers, record': ()=>askSum(4),
     // Bursts of 32 calls told to a side handling them in its worker, a round trip every 64
     // bursts so the sender waits for it: told each in one record where the tree has
-    // `tellEach`, told one by one where it has not (the reference). Ns a call.
+    // `tellEach`, told one by one where it has not (`toldBy`, the reference). Ns a call.
     'link tell burst 32': async()=>{
         const { a, b } = lib.createLinkMemory({ capacity: 1 << 18 });
         const server = workerOf(`
@@ -1085,6 +1101,7 @@ const workloads = {
         const link = lib.openLink(b, {});
         const lists = Array.from({ length: 32 }, (_, k)=>[0, k]);
         const each = typeof link.tellEach === 'function';
+        const tell = toldBy(link);
         let sum = 0;
         const ns = timed(2_000, i=>{
             if (each)
@@ -1099,7 +1116,7 @@ const workloads = {
             {
                 for (let k = 0; k < 32; k++)
                 {
-                    link.tell('t', 'note', [i, k]);
+                    tell('t', 'note', [i, k]);
                 }
             }
             if ((i & 63) === 63)
@@ -1129,7 +1146,7 @@ const workloads = {
             got.answers++;
             got.sum += answer[0];
         };
-        // Answers settled by the pump count as nothing handled: idle asks this before it waits.
+        // Answers settled by the pump count as nothing handled: asked before each wait.
         const ready = ()=>got.answers >= 8;
         const ns = timed(10_000, i=>{
             got.answers = 0;
@@ -1138,9 +1155,14 @@ const workloads = {
                 request[0] = (i + k) & 0x7f;
                 link.callBytes(request, read);
             }
-            while (got.answers < 8)
+            // A wait of a reference's bell, as `idle` makes it: the count taken first.
+            while (!ready())
             {
-                link.idle(1000, ready);
+                const seen = link.bell.seen();
+                if (link.pump() === 0 && !ready())
+                {
+                    link.bell.wait(seen, 1000);
+                }
             }
         }) / 8;
         await server.terminate();
