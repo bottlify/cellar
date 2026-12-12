@@ -1161,7 +1161,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         const enough = wanted === 0 ? Infinity : wanted;
         for (; looked < looks && begun < enough; looked++)
         {
-            const page = pages.first + Atomics.add(words, H_HAND, 1) % ram;
+            // The hand counts every look, so a long run passes 2^31, where its word reads
+            // negative: taken as unsigned, its page stays the RAM's (at 2^32 it skips on).
+            const page = pages.first + (Atomics.add(words, H_HAND, 1) >>> 0) % ram;
             const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
             // Its words found once for the look and the look again under the lock.
             const its = frame < 0 ? -1 : fw(frame, 0);
@@ -2738,6 +2740,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * @param {number} limit
          */
         evictCold(limit){
+            // Passes compared by their difference as an int32: the pass word of a long
+            // run passes 2^31 and reads negative.
             const pass = Atomics.load(words, H_PASS);
             // The `limit` oldest kept in order: a short list, not one a frame.
             /** @type {number[]} */
@@ -2749,13 +2753,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
                 if (frame < 0 || flagless(frame) !== RESIDENT
                     || (frameBits(table, frame) & FRAME_TRIMMED) === 0
-                    || Atomics.load(words, pw(page, P_STAMP)) - pass >= 0)
+                    || ((Atomics.load(words, pw(page, P_STAMP)) - pass) | 0) >= 0)
                 {
                     continue;
                 }
                 const stamp = Atomics.load(words, pw(page, P_STAMP));
                 let k = stamps.length;
-                while (k > 0 && stamps[k - 1] - stamp > 0)
+                while (k > 0 && ((stamps[k - 1] - stamp) | 0) > 0)
                 {
                     k--;
                 }
