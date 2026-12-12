@@ -40,7 +40,8 @@
  *
  * A slot's state moves LENT -> READING -> DONE on the borrower's side, or
  * LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or
- * LENT or STASHED -> DONE when it is withdrawn; one compareExchange on each
+ * LENT or STASHED -> DONE when it is withdrawn or released unread (and a lend
+ * being read when released); one compareExchange on each
  * side decides which, on a word that holds the state and the lend's number in
  * the slot. Why a borrower that finds a lend stashed reads whole bytes: the
  * lender copies them into the stash first and then moves the state by its
@@ -104,6 +105,25 @@ const { FREE, LENT, READING, DONE, STASHED, READING_STASHED } = LEND;
  */
 const STATE_BITS = 7;
 const NUMBER_MASK = 0x1fffffff;
+/**
+ * Sets of states, a bit a state, for `isIn`: a lend not begun (a claim may move it
+ * from LENT to STASHED at any time), one being read, and one out - either.
+ */
+const NOT_READ = 1 << LENT | 1 << STASHED;
+const BEING_READ = 1 << READING | 1 << READING_STASHED;
+const OUT = NOT_READ | BEING_READ;
+/** `moveFrom`'s target for a read begun: each state to its reading one, the next. */
+const BEGUN = -1;
+/**
+ * Whether state word `word` is lend `number`'s (its number in the slot, shifted to
+ * the word's place) in one of the states `states` (a bit a state): the one test of a
+ * state word against a lend, so a move of its state by the other side between two
+ * looks - a claim's LENT to STASHED - is never taken for another lend.
+ *
+ * @param {number} word @param {number} number @param {number} states
+ */
+const isIn = (word, number, states)=>(word & ~STATE_BITS) === number
+    && (states >>> (word & STATE_BITS) & 1) !== 0;
 
 /** The head's words. */
 const LAYOUT = 0;
@@ -604,25 +624,51 @@ function openSides(lending, source, identity, side){
      */
     const numberOf = lend=>((lend - (lend & mask)) * perSlot) << 3;
     /**
-     * A copy in the stash no longer read, where state word `was` was a lend's stashed:
-     * counted (`UNSTASHED`), as its room is idle from now.
+     * A copy in the stash no longer read, where `state` was a lend's stashed: counted
+     * (`UNSTASHED`), as its room is idle from now.
      *
-     * @param {number} was
+     * @param {number} state
      */
-    const unstashed = was=>{
-        const state = was & STATE_BITS;
+    const unstashed = state=>{
         if (state === STASHED || state === READING_STASHED)
         {
             Atomics.add(words, UNSTASHED, 1);
         }
     };
     /**
-     * Moves every lend in use in one of `from` to DONE, waking a claim on it;
-     * counts those it moved under `counted` where one is given.
+     * Lend `number`'s state in slot `s` moved from one of `states` (`isIn`) to `to`, or
+     * with `BEGUN` to its reading one: one compareExchange from the word read, looked
+     * at again where the other side moved it meanwhile. The state it moved from, or -1
+     * where the slot holds another lend or one in no state of `states`. A move to DONE
+     * counts a copy no longer read and wakes a claim on the lend.
      *
-     * @param {number[]} from @param {number} [counted]
+     * @param {number} s @param {number} number @param {number} states @param {number} to
      */
-    const finish = (from, counted = -1)=>{
+    const moveFrom = (s, number, states, to)=>{
+        for (let word = Atomics.load(words, s + STATE); isIn(word, number, states);
+            word = Atomics.load(words, s + STATE))
+        {
+            const state = word & STATE_BITS;
+            if (Atomics.compareExchange(words, s + STATE, word, number | (to === BEGUN
+                ? state + 1 : to)) === word)
+            {
+                if (to === DONE)
+                {
+                    unstashed(state);
+                    wake(words, s + STATE, SLEEPS);
+                }
+                return state;
+            }
+        }
+        return -1;
+    };
+    /**
+     * Moves every lend in use in one of `states` to DONE (`moveFrom`); counts those
+     * it moved under `counted` where one is given.
+     *
+     * @param {number} states @param {number} [counted]
+     */
+    const finish = (states, counted = -1)=>{
         for (let w = 0; w < bitCount; w++)
         {
             for (let bits = Atomics.load(words, BITS + w); bits !== 0; bits &= bits - 1)
@@ -632,21 +678,11 @@ function openSides(lending, source, identity, side){
                 {
                     break;
                 }
-                const state = slotOf(slot) + STATE;
-                for (let was = Atomics.load(words, state); from.includes(was & STATE_BITS);
-                    was = Atomics.load(words, state))
+                const s = slotOf(slot);
+                if (moveFrom(s, Atomics.load(words, s + STATE) & ~STATE_BITS, states, DONE) >= 0
+                    && counted >= 0)
                 {
-                    if (Atomics.compareExchange(words, state, was, (was & ~STATE_BITS) | DONE)
-                        === was)
-                    {
-                        unstashed(was);
-                        wake(words, state, SLEEPS);
-                        if (counted >= 0)
-                        {
-                            Atomics.add(words, counted, 1);
-                        }
-                        break;
-                    }
+                    Atomics.add(words, counted, 1);
                 }
             }
         }
@@ -697,7 +733,7 @@ function openSides(lending, source, identity, side){
             fresh: true }),
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, finish, unstashed, bytesNow, pieceOf, check, live, eachPiece,
+        slotOf, slotOfLend, numberOf, moveFrom, finish, bytesNow, pieceOf, check, live, eachPiece,
         stashWords,
         get pieceLength(){
             return pieceLength;
@@ -723,7 +759,7 @@ function openSides(lending, source, identity, side){
             }
             identities.fence(id);
             leftEnd(words, borrower ? BORROWER : LENDER, id, identities);
-            finish(borrower ? [LENT, READING, STASHED, READING_STASHED] : [LENT, STASHED]);
+            finish(borrower ? OUT : NOT_READ);
             return true;
         },
         /**
@@ -796,14 +832,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
 {
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
-        slotOfLend, numberOf, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords, unstashed } = sides;
+        slotOfLend, numberOf, moveFrom, pieceOf, bytesNow, check, enter, leave, eachPiece,
+        stashWords } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that; then the
     // stash's lists made again from the slots (`remakeStash`, below).
     if (sides.took !== 0)
     {
-        sides.finish([LENT, STASHED]);
+        sides.finish(NOT_READ);
     }
     /** A refusal counted: the caller copies. */
     const refuse = ()=>{
@@ -1217,16 +1253,15 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             if (room >= 0)
             {
                 eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
-                const was = Atomics.compareExchange(words, s + STATE, lendNumber | LENT,
-                    lendNumber | STASHED);
-                if (was === (lendNumber | LENT))
+                if (moveFrom(s, lendNumber, 1 << LENT, STASHED) === LENT)
                 {
                     Atomics.add(words, STASHED_COUNT, 1);
                     letGo(s);
                     return;
                 }
                 idleSince = true;
-                state = was & STATE_BITS;
+                // Begun meanwhile, or done: only the lender takes the slot for another lend.
+                state = Atomics.load(words, s + STATE) & STATE_BITS;
             }
             else
             {
@@ -1494,10 +1529,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          */
         settled(lend){
             check();
-            const s = slotOfLend(lend);
-            const word = Atomics.load(words, s + STATE);
-            const state = word & STATE_BITS;
-            return (word & ~STATE_BITS) !== numberOf(lend) || state === DONE || state === FREE;
+            return !isIn(Atomics.load(words, slotOfLend(lend) + STATE), numberOf(lend), OUT);
         },
         /**
          * Lend `lend` taken back where it is not being read: done, counted as
@@ -1510,27 +1542,16 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          */
         withdraw(lend){
             const s = slotOfLend(lend);
-            const lendNumber = numberOf(lend);
             enter();
             try
             {
-                for (let word = Atomics.load(words, s + STATE); (word & ~STATE_BITS) === lendNumber;
-                    word = Atomics.load(words, s + STATE))
+                if (moveFrom(s, numberOf(lend), NOT_READ, DONE) < 0)
                 {
-                    const state = word & STATE_BITS;
-                    if (state !== LENT && state !== STASHED)
-                    {
-                        return false;
-                    }
-                    if (Atomics.compareExchange(words, s + STATE, word, lendNumber | DONE) === word)
-                    {
-                        Atomics.add(words, DROPPED, 1);
-                        unstashed(word);
-                        giveBack(lend & (slots - 1));
-                        return true;
-                    }
+                    return false;
                 }
-                return false;
+                Atomics.add(words, DROPPED, 1);
+                giveBack(lend & (slots - 1));
+                return true;
             }
             finally
             {
@@ -1570,7 +1591,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             enter();
             try
             {
-                sides.finish([LENT, STASHED], WITHDRAWN);
+                sides.finish(NOT_READ, WITHDRAWN);
                 for (let w = 0; w < bitCount; w++)
                 {
                     for (let bits = words[BITS + w]; bits !== 0; bits &= bits - 1)
@@ -1588,7 +1609,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                         {
                             if (!sides.live(Atomics.load(words, BORROWER)))
                             {
-                                sides.finish([READING, READING_STASHED]);
+                                sides.finish(BEING_READ);
                                 break;
                             }
                             // A slice at a time: a borrower said gone meanwhile is seen.
@@ -1623,8 +1644,8 @@ export function openBorrower(lending, source, { identity }){
     // Its every change is one compareExchange from the word it read, on the
     // lend's own number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
-    const { words, stashAt, space, base, slotOfLend, numberOf, pieceOf, bytesNow, check,
-        eachPiece, unstashed } = sides;
+    const { words, stashAt, space, base, slotOfLend, numberOf, moveFrom, pieceOf, bytesNow,
+        check, eachPiece } = sides;
     /**
      * A borrow's pieces of the stash handed on: `use` set before each walk, so a
      * borrow makes no closure; and `copyInto`'s `use`, its target and offset set
@@ -1658,8 +1679,15 @@ export function openBorrower(lending, source, { identity }){
     let toldCount = 0;
     let told = 0;
     let reads = 0;
-    /** The entries the read under way met, oldest first. @type {Expected[]} */
+    /**
+     * The entries the read under way met, oldest first: the first `metCount`. The
+     * array is never cut, so a read makes nothing once it held the most a read met;
+     * an entry past the count is the last read's, overwritten by the next.
+     *
+     * @type {Expected[]}
+     */
     const met = [];
+    let metCount = 0;
     /** The entries reads began and `finish` does. @type {Expected[]} */
     const begun = [];
     /** What a read has still to fill, ranges `[from, to)` one after another. @type {number[]} */
@@ -1672,6 +1700,43 @@ export function openBorrower(lending, source, { identity }){
         toldIn[slot] = null;
         toldCount--;
     };
+    /**
+     * `met`'s entry `root` sifted down its heap of the first `end`, the latest told on
+     * top. @param {number} root @param {number} end
+     */
+    const siftDown = (root, end)=>{
+        for (let child = 2 * root + 1; child < end; root = child, child = 2 * root + 1)
+        {
+            if (child + 1 < end && met[child + 1].order > met[child].order)
+            {
+                child++;
+            }
+            if (met[root].order >= met[child].order)
+            {
+                return;
+            }
+            const was = met[root];
+            met[root] = met[child];
+            met[child] = was;
+        }
+    };
+    /**
+     * `met`'s entries put oldest told first, in place (a heap sort): the engine's sort
+     * makes a copy of what it sorts at each call.
+     */
+    const sortMet = ()=>{
+        for (let k = (metCount >>> 1) - 1; k >= 0; k--)
+        {
+            siftDown(k, metCount);
+        }
+        for (let end = metCount - 1; end > 0; end--)
+        {
+            const was = met[0];
+            met[0] = met[end];
+            met[end] = was;
+            siftDown(0, end);
+        }
+    };
     /** The read under way's mark: `meetSlot` takes an entry once. */
     let read = 0;
     /** @param {number} slot @param {number} address @param {number} length */
@@ -1681,7 +1746,7 @@ export function openBorrower(lending, source, { identity }){
             && entry.address + entry.length > address)
         {
             entry.met = read;
-            met.push(entry);
+            met[metCount++] = entry;
         }
     };
     /**
@@ -1691,21 +1756,22 @@ export function openBorrower(lending, source, { identity }){
      * @param {number} address @param {number} length @param {boolean} start
      */
     const meet = (address, length, start)=>{
-        met.length = 0;
+        metCount = 0;
         if (toldCount === 0)
         {
             return;
         }
         read = ++reads;
         toldIndex.each(address, length, meetSlot);
-        met.sort((x, y)=>x.order - y.order);
+        sortMet();
         if (!start)
         {
             return;
         }
         let kept = 0;
-        for (const entry of met)
+        for (let k = 0; k < metCount; k++)
         {
+            const entry = met[k];
             if (entry.where === NOT_BEGUN)
             {
                 entry.where = self.begin(entry.lend);
@@ -1718,7 +1784,7 @@ export function openBorrower(lending, source, { identity }){
             }
             met[kept++] = entry;
         }
-        met.length = kept;
+        metCount = kept;
     };
     /**
      * `length` bytes of the memory from `address` copied into `target` from `to`,
@@ -1810,6 +1876,25 @@ export function openBorrower(lending, source, { identity }){
         return sides.pieceLength < length ? null
             : bytesNow(from + length).subarray(from, from + length);
     };
+    /**
+     * Lend `lend` done from one of `states` (`moveFrom`), and off the index of the
+     * lends told: whether it moved.
+     *
+     * @param {number} lend @param {number} states
+     */
+    const doneFrom = (lend, states)=>{
+        check();
+        // From the word read, not over whatever is there: a zombie past its
+        // fence whose lend the repair ended and the lender lent again in the
+        // slot changes nothing.
+        const was = moveFrom(slotOfLend(lend), numberOf(lend), states, DONE);
+        const entry = toldIn[lend & (sides.slots - 1)];
+        if (entry !== null && entry.lend === lend)
+        {
+            forget(entry);
+        }
+        return was >= 0;
+    };
     const self = {
         /**
          * Lend `lend` begun: where its bytes lie - an offset of the memory, in the
@@ -1822,15 +1907,12 @@ export function openBorrower(lending, source, { identity }){
         begin(lend){
             check();
             const s = slotOfLend(lend);
-            const lendNumber = numberOf(lend);
-            const was = Atomics.compareExchange(words, s + STATE, lendNumber | LENT,
-                lendNumber | READING);
-            if (was === (lendNumber | LENT))
+            const was = moveFrom(s, numberOf(lend), NOT_READ, BEGUN);
+            if (was === LENT)
             {
                 return IN_PLACE;
             }
-            if (was === (lendNumber | STASHED) && Atomics.compareExchange(words, s + STATE,
-                lendNumber | STASHED, lendNumber | READING_STASHED) === (lendNumber | STASHED))
+            if (was === STASHED)
             {
                 return words[s + PIECES] > 0 ? IN_PIECES : stashAt + words[s + ROOM] - 1;
             }
@@ -1844,24 +1926,21 @@ export function openBorrower(lending, source, { identity }){
          * @param {number} lend
          */
         done(lend){
-            check();
-            const s = slotOfLend(lend);
-            const lendNumber = numberOf(lend);
-            // From the word read, not over whatever is there: a zombie past its
-            // fence whose lend the repair ended and the lender lent again in the
-            // slot changes nothing.
-            const word = Atomics.load(words, s + STATE);
-            if ((word === (lendNumber | READING) || word === (lendNumber | READING_STASHED))
-                && Atomics.compareExchange(words, s + STATE, word, lendNumber | DONE) === word)
-            {
-                unstashed(word);
-                wake(words, s + STATE, SLEEPS);
-            }
-            const entry = toldIn[lend & (sides.slots - 1)];
-            if (entry !== null && entry.lend === lend)
-            {
-                forget(entry);
-            }
+            doneFrom(lend, BEING_READ);
+        },
+        /**
+         * Lend `lend` given back unread, as a borrower said gone leaves its lends: done
+         * from whichever state it is out in - not begun (lent, or stashed by a claim, as
+         * it may be meanwhile), or begun by a read not finished - a claim waiting on it
+         * woken, and its slot, room and pin the lender's to give back as for a lend
+         * read; off the index of the lends told. What a borrower does with a lend told
+         * (`expect`) it will not read. Whether it was out: false where it was
+         * withdrawn, done, or its slot is another lend's now.
+         *
+         * @param {number} lend
+         */
+        release(lend){
+            return doneFrom(lend, OUT);
         },
         /**
          * Lend `lend`'s bytes handed to `use` where they lie - the memory, the
@@ -1947,13 +2026,17 @@ export function openBorrower(lending, source, { identity }){
             check();
             const s = slotOfLend(lend);
             const number = numberOf(lend);
-            // Its range read between two loads of its number: a slot lent again
-            // meanwhile is found so, and an acquire orders the range after the lend.
-            const word = Atomics.load(words, s + STATE);
+            // Its range read between two loads of its state word, each its lend's and
+            // not begun: a slot withdrawn or lent again meanwhile is found so, a claim
+            // that stashed it meanwhile (its range unchanged) is not, and an acquire
+            // orders the range after the lend. One being read is one this borrower
+            // began - only a borrower begins, and one that ends finishes its reads -
+            // so it is told before it is read, never after.
+            const first = Atomics.load(words, s + STATE);
             const address = addressOf(words, s);
             const length = words[s + LENGTH];
-            if (((word & STATE_BITS) !== LENT && (word & STATE_BITS) !== STASHED)
-                || (word & ~STATE_BITS) !== number || Atomics.load(words, s + STATE) !== word)
+            if (!isIn(first, number, NOT_READ)
+                || !isIn(Atomics.load(words, s + STATE), number, NOT_READ))
             {
                 return false;
             }
@@ -1974,14 +2057,31 @@ export function openBorrower(lending, source, { identity }){
         },
         /**
          * The lends told (`expect`) and not done that cross `[address, address +
-         * length)`, newest first, begun or not: found on the range's pages.
+         * length)`, newest first, begun or not, found through the index: `into` filled
+         * with three numbers a lend - the lend, its address and its length, as its read
+         * finds them - and their count answered. The caller's array, as `readInto` takes
+         * the caller's target: kept from call to call it grows to the most lends a
+         * range meets and then makes nothing; numbers, as a lend and an address are safe
+         * integers past 32 bits.
          *
-         * @param {number} address @param {number} length
+         * @param {number} address @param {number} length @param {number[]} into
          */
-        over(address, length){
+        over(address, length, into){
             check();
+            if (!Array.isArray(into))
+            {
+                throw new TypeError('lending: over fills an array of numbers, the caller\'s');
+            }
             meet(address, length, false);
-            return met.map(entry=>entry.lend).reverse();
+            into.length = 3 * metCount;
+            for (let k = metCount - 1, at = 0; k >= 0; k--, at += 3)
+            {
+                const entry = met[k];
+                into[at] = entry.lend;
+                into[at + 1] = entry.address;
+                into[at + 2] = entry.length;
+            }
+            return metCount;
         },
         /**
          * `[address, address + length)` as a reader sees it, copied into `target` from
@@ -1998,7 +2098,7 @@ export function openBorrower(lending, source, { identity }){
             gaps.length = 0;
             gaps.push(address, address + length);
             // Newest first, each into what no newer one filled.
-            for (let k = met.length - 1; k >= 0 && gaps.length > 0; k--)
+            for (let k = metCount - 1; k >= 0 && gaps.length > 0; k--)
             {
                 const entry = met[k];
                 const lendEnd = entry.address + entry.length;
@@ -2042,7 +2142,7 @@ export function openBorrower(lending, source, { identity }){
         viewOf(address, length){
             check();
             meet(address, length, true);
-            const newest = met.length === 0 ? null : met[met.length - 1];
+            const newest = metCount === 0 ? null : met[metCount - 1];
             if (newest !== null && (newest.address > address || newest.address + newest.length
                 < address + length))
             {
@@ -2069,7 +2169,7 @@ export function openBorrower(lending, source, { identity }){
          */
         close(){
             check();
-            sides.finish([READING, READING_STASHED]);
+            sides.finish(BEING_READ);
             sides.end();
             for (const entry of toldIn)
             {
