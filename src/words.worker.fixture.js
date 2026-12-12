@@ -5,16 +5,18 @@
  */
 
 /**
- * One thread of the words' gates (`words.itest.js`): a taker of the lock, or
- * a thread racing the words' read-modify-writes - each in wasm (the guest's
- * sequence, `words-guest.fixture.js`) or in JS, by `guest`.
+ * One thread of the words' gates (`words.itest.js`): a writer or the reader
+ * of a ring of many writers, a taker of the lock, or a thread racing the
+ * words' read-modify-writes - each in wasm (the guest's sequence,
+ * `words-guest.fixture.js`) or in JS, by `guest`.
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
 import { openWords } from './words.js';
-import { guestOf } from './words-guest.fixture.js';
+import { guestOf, reading, writing } from './words-guest.fixture.js';
 
 const { role } = workerData;
+const never = ()=>false;
 
 /**
  * The threads of one gate begin together where they are given a meeting word,
@@ -35,6 +37,8 @@ const meet = ()=>{
 
 /** The roles, by name: each answers what its gate checks. */
 const roles = {
+    writer: ()=>writing(workerData, never, workerData.count, meet),
+    reader: ()=>reading(workerData.ring, workerData, never, meet),
     /**
      * `rounds` times the lock taken, a plain increment of the counter word, the
      * lock given back; the host calls the guest made counted.

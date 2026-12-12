@@ -5,17 +5,21 @@
  */
 
 /**
- * The words and their lock on one thread: the opening's refusals, each
- * operation against a sequential model in JS and in the guest's wasm alike,
- * and the lock's states and the host calls a guest makes. The races are in
+ * The words, their lock and the ring of many writers on one thread: the
+ * opening's refusals, each operation against a sequential model in JS and in
+ * the guest's wasm alike, the lock's states and the host calls a guest makes,
+ * and the ring's order, wrap, abandon, close and layout. The races are in
  * `words.itest.js`.
  */
 
 import { test, asOnAPage } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { CannotWait, whileWaiting } from './bell.js';
-import { LOCK_FREE, LOCK_HELD, LOCK_SLEEPERS, openWords, wordsBytes } from './words.js';
-import { guestOf } from './words-guest.fixture.js';
+import { RingClosed, createRingMemory, openRing } from './ring.js';
+import { WrongLayout } from './bytes.js';
+import { LOCK_FREE, LOCK_HELD, LOCK_SLEEPERS, openWords, openWritersRing,
+    wordsBytes } from './words.js';
+import { guestOf, mixOf, recordOf } from './words-guest.fixture.js';
 
 const wasmMemory = ()=>new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
 
@@ -211,4 +215,193 @@ test('a guest\'s release that finds sleepers calls the host to wake one', ()=>{
     guest.release(lock.byte);
     assert.equal(woken, 1);
     assert.equal(lock.state(), LOCK_FREE);
+});
+
+/** A ring of many writers in a wasm memory, and a guest over it. @param {number} capacity */
+const writersRing = (capacity, align = /** @type {4 | 8} */ (4))=>{
+    const memory = new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true });
+    const place = createRingMemory({ mode: 'writers', capacity, memory, at: 1024,
+        align });
+    return { memory, place, ring: openWritersRing(place) };
+};
+
+test('records of JS and guest writers are read in the order they were reserved', ()=>{
+    const { memory, ring } = writersRing(1024);
+    const { read, reserved, closed, bellSleeps, data, capacity } = ring.layout;
+    let rooms = 0;
+    const guest = guestOf(memory, { room: ()=>{
+        rooms++;
+        return 0;
+    } });
+    /** @type {number[]} */
+    const order = [];
+    let sequence = 0;
+    for (let round = 0; round < 300; round++)
+    {
+        for (let k = 0; k < 4; k++)
+        {
+            const { tag, length } = recordOf(k & 1, sequence);
+            if ((k & 1) === 0)
+            {
+                const at = ring.reserve(length);
+                if (at < 0)
+                {
+                    break;
+                }
+                new DataView(ring.bytes.buffer, ring.bytes.byteOffset + at).setInt32(4, tag, true);
+                ring.commit();
+            }
+            else if (guest.write(read, reserved, closed, bellSleeps, data, capacity, length, tag)
+                !== 0)
+            {
+                break;
+            }
+            order.push(tag);
+            sequence++;
+        }
+        ring.drain(record=>{
+            assert.equal(new DataView(record.buffer, record.byteOffset).getInt32(4, true),
+                order.shift());
+        });
+    }
+    assert.equal(order.length, 0);
+    assert.ok(sequence > 1000 && rooms > 10, 'the ring wrapped and filled many times');
+    assert.ok(new Uint8Array(ring.bytes).every(byte=>byte === 0), 'every byte read was zeroed');
+});
+
+test('the reader stops at a record reserved and not published, and goes on once it is', ()=>{
+    const { place, ring } = writersRing(256);
+    const other = openWritersRing(place);
+    const first = ring.reserve(4);
+    other.write([1, 2, 3]);
+    assert.equal(ring.drain(()=>{}), 0, 'the first not published: the second waits behind it');
+    assert.equal(ring.stalled(), true);
+    ring.bytes.set([9, 9, 9, 9], first);
+    ring.commit();
+    /** @type {number[][]} */
+    const got = [];
+    assert.equal(ring.drain(record=>got.push([...record])), 2);
+    assert.deepEqual(got, [[9, 9, 9, 9], [1, 2, 3]]);
+    assert.equal(ring.stalled(), false);
+});
+
+test('a record given up is skipped, and its room comes back', ()=>{
+    const { ring } = writersRing(128);
+    assert.ok(ring.reserve(20) >= 0);
+    ring.abandon();
+    ring.abandon();
+    ring.write([5]);
+    /** @type {number[][]} */
+    const got = [];
+    assert.equal(ring.drain(record=>got.push([...record])), 1);
+    assert.deepEqual(got, [[5]]);
+    assert.equal(ring.held(), 0);
+});
+
+test('a ring of bodies at multiples of 8 wraps whole', ()=>{
+    const { ring } = writersRing(128, 8);
+    assert.equal(ring.layout.align, 8);
+    let written = 0;
+    let read = 0;
+    for (let round = 0; round < 200; round++)
+    {
+        const length = 1 + (round % 37);
+        const record = Uint8Array.from({ length }, (_, i)=>(written + i) & 0xff);
+        if (ring.write(record))
+        {
+            written++;
+        }
+        if (round % 3 === 0)
+        {
+            ring.drain(got=>{
+                assert.equal(got.byteOffset % 8, 0);
+                assert.equal(got[0], read & 0xff);
+                read++;
+            });
+        }
+    }
+    ring.drain(()=>read++);
+    assert.equal(read, written);
+});
+
+test('lengths outside a record\'s domain and a second reservation are refused', ()=>{
+    const { ring } = writersRing(128);
+    assert.throws(()=>ring.reserve(0), RangeError, 'a length word of 0 is a record not ready');
+    assert.throws(()=>ring.reserve(ring.maxRecord + 1), RangeError);
+    assert.throws(()=>ring.waitRoom(0), RangeError);
+    assert.throws(()=>ring.commit(), /nothing reserved/);
+    ring.reserve(4);
+    assert.throws(()=>ring.reserve(4), /reserved again/);
+    ring.commit();
+});
+
+test('a full ring: a write is refused, a waiting one times out, the guest\'s room trap waits',
+    async()=>{
+        const { ring } = writersRing(128);
+        const record = new Uint8Array(41);
+        assert.equal(ring.write(record), true);
+        assert.equal(ring.write(record), true);
+        assert.equal(ring.write(record), false, 'two of 48 bytes in 128: no room for a third');
+        assert.equal(ring.writeWaiting(record, 5), false);
+        assert.equal(await ring.writeWaitingAsync(record, 5), false);
+        assert.equal(ring.waitRoom(41, 5), false);
+        ring.drain(()=>{});
+        assert.equal(ring.waitRoom(41, 5), true);
+        ring.write(record);
+        ring.write(record);
+        assert.throws(()=>asOnAPage(()=>ring.waitRoom(41, 1000)), CannotWait);
+    });
+
+test('a close: writers refused, the reader reads what came before and its wait ends', async()=>{
+    const { memory, ring } = writersRing(256);
+    const { read, reserved, closed, bellSleeps, data, capacity } = ring.layout;
+    const guest = guestOf(memory, {});
+    ring.write([1]);
+    ring.close();
+    assert.throws(()=>ring.write([2]), RingClosed);
+    assert.throws(()=>ring.waitRoom(4), RingClosed);
+    assert.equal(guest.write(read, reserved, closed, bellSleeps, data, capacity, 8, 0), -1,
+        'the guest looks at the closed word first');
+    assert.equal(ring.wait(1000), true);
+    assert.equal(await ring.waitAsync(1000), true);
+    assert.equal(ring.drain(()=>{}), 1);
+    assert.equal(ring.closed(), true);
+});
+
+test('a reader asleep is woken by a guest\'s publish through the host\'s trap', async()=>{
+    const { memory, ring } = writersRing(256);
+    const { read, reserved, closed, bellSleeps, data, capacity } = ring.layout;
+    let rung = 0;
+    const guest = guestOf(memory, { wakeReader: ()=>{
+        rung++;
+        ring.wakeReader();
+    } });
+    const { tag, length } = recordOf(0, 0);
+    assert.equal(guest.write(read, reserved, closed, bellSleeps, data, capacity, length, tag), 0);
+    assert.equal(rung, 0, 'nobody asleep: no host call');
+    ring.drain(()=>{});
+    const waiting = ring.waitAsync(5000);
+    assert.equal(guest.write(read, reserved, closed, bellSleeps, data, capacity, length, tag), 0);
+    assert.equal(rung, 1, 'a wait counted: the guest called the host');
+    assert.equal(await waiting, true);
+});
+
+test('its layout is where the ring\'s words lie, and the guest\'s record is the JS one\'s', ()=>{
+    const { memory, place, ring } = writersRing(256);
+    const words = new Int32Array(memory.buffer);
+    assert.equal(ring.layout.data, place.data.byteOffset);
+    assert.equal(ring.layout.capacity, 256);
+    ring.write(new Uint8Array(12));
+    assert.equal(words[ring.layout.reserved / 4], 16, 'a head of 4 and a body of 12 reserved');
+    ring.close();
+    assert.equal(words[ring.layout.closed / 4], 1);
+    assert.equal(mixOf(1, 2), Math.imul(3, 0x9e3779b1 | 0));
+});
+
+test('a ring of many writers is no ring of one, and the other way round', ()=>{
+    const place = createRingMemory({ mode: 'writers', capacity: 256 });
+    assert.throws(()=>openRing(place), WrongLayout);
+    assert.throws(()=>openWritersRing(createRingMemory({ capacity: 256 })), WrongLayout);
+    assert.throws(()=>createRingMemory({ mode: /** @type {any} */ ('other'), capacity: 64 }),
+        RangeError);
 });

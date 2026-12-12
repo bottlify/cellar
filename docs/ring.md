@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Bell](bell.md) · [Journal](journal.md) · [Benchmarks](benchmarks.md)
 
-A bounded SPSC ring with one writer and one reader. Each record is contiguous; a wrap marker lets a record start again at the beginning of the ring. Unread records are not overwritten.
+A bounded SPSC ring with one writer and one reader. Each record is contiguous; a wrap marker lets a record start again at the beginning of the ring. Unread records are not overwritten. Records of many writers - guest code and host threads alike - to one reader go through a ring of many writers (`createRingMemory({ mode: 'writers' })`, [Words](words.md#the-ring-of-many-writers)), over the same control words, doorbell and wrap.
 
 ## Page and worker
 

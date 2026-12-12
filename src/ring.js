@@ -15,7 +15,8 @@
  * when it has nothing to do it waits on the ring's doorbell rather than on the
  * event loop.
  *
- * One writer and one reader. Nothing written is lost: a record that does not
+ * One writer and one reader (many writers: `openWritersRing`, `words.js`, over
+ * the same control words, bells and wrap). Nothing written is lost: a record that does not
  * fit is refused, and the writer either tries again or waits for the reader
  * to make room. Records are bytes of any length up to `maxRecord`, each one
  * whole in the buffer -- one that would run past the end is put at the start,
@@ -74,11 +75,21 @@ const RING_LAYOUT = 0x524e4704;
 const RING_LAYOUT_8 = RING_LAYOUT | 0x80;
 /** The same of a ring of bytes: a stream, no records (`openByteRing`). */
 const BYTES_LAYOUT = RING_LAYOUT | 0x40;
+/**
+ * The same of a ring of records many writers reserve in, each record's length
+ * word published last (`openWritersRing`, `words.js`), bodies at multiples of 4
+ * or of 8.
+ */
+export const WRITERS_LAYOUT = RING_LAYOUT | 0x20;
+export const WRITERS_LAYOUT_8 = WRITERS_LAYOUT | 0x80;
 /** The word a writer waiting for room sleeps on, for a test of the close. */
 export const ROOM_WORD = ROOM;
 /** The words of the counts, for a test that sets them. */
 export const WRITTEN_WORD = WRITTEN;
 export const READ_WORD = READ;
+/** The word not zero once either side closed the ring, and the layout word: a guest names them. */
+export const CLOSED_WORD = CLOSED;
+export const LAYOUT_WORD = LAYOUT;
 
 /** Why a write, or a wait for room, ended without writing. */
 export class RingClosed extends Error {
@@ -89,7 +100,7 @@ export class RingClosed extends Error {
 }
 
 /** A record's length word that means "the rest of the buffer is unused; go to the start". */
-const WRAP = 0xffffffff;
+export const WRAP = 0xffffffff;
 /**
  * A length word's flags, above any length a part holds (under 2^29): more
  * parts of this record follow; this part goes on a record begun before it;
@@ -122,7 +133,7 @@ const NO_BYTES = new Uint8Array(0);
  */
 
 /** The control words and the ring's own doorbell, before its bytes: three lines. */
-const HEAD_BYTES = CONTROL_WORDS * 4;
+export const HEAD_BYTES = CONTROL_WORDS * 4;
 
 /** @param {number} capacity */
 const ringSize = capacity=>{
@@ -171,6 +182,7 @@ export function ringMemoryAt(memory, at){
     const layout = Atomics.load(control, LAYOUT);
     const size = Atomics.load(control, CAPACITY);
     if (layout !== RING_LAYOUT && layout !== RING_LAYOUT_8 && layout !== BYTES_LAYOUT
+        && layout !== WRITERS_LAYOUT && layout !== WRITERS_LAYOUT_8
         || at + HEAD_BYTES + size > buffer.byteLength)
     {
         throw new WrongLayout('ring', { at });
@@ -186,8 +198,9 @@ export function ringMemoryAt(memory, at){
  *
  * @param {Object} options
  * @param {number} options.capacity  bytes, rounded up to a power of two of at least 64
- * @param {'records' | 'bytes'} [options.mode]  records (`openRing`), or a stream of bytes
- *     (`openByteRing`): what every opening of the memory finds
+ * @param {'records' | 'bytes' | 'writers'} [options.mode]  records (`openRing`), a stream of
+ *     bytes (`openByteRing`), or records of many writers (`openWritersRing`): what every
+ *     opening of the memory finds
  * @param {import('./bell.js').DoorbellMemory} [options.bell]  one shared with other rings;
  *     the ring's own by default, in its range
  * @param {import('./bell.js').DoorbellMemory | null} [options.roomBell]  the writer's
@@ -204,33 +217,36 @@ export function ringMemoryAt(memory, at){
 export function createRingMemory({ capacity, mode = 'records', bell, roomBell = null, memory,
     at, align = 4 } = /** @type {any} */ ({}))
 {
-    if (mode !== 'records' && mode !== 'bytes')
+    if (mode !== 'records' && mode !== 'bytes' && mode !== 'writers')
     {
         throw new RangeError(`ring: a ring of ${mode}`);
     }
-    if (align !== 4 && (align !== 8 || mode !== 'records'))
+    if (align !== 4 && (align !== 8 || mode === 'bytes'))
     {
         throw new RangeError(`ring: an alignment of ${align} for a ring of ${mode}`);
     }
     const size = ringSize(capacity);
     const place = placeIn('ring', { memory, at }, HEAD_BYTES + size);
     const control = new Int32Array(place.buffer, place.at, CONTROL_WORDS);
-    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
+    control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT
+        : mode === 'writers' ? (align === 8 ? WRITERS_LAYOUT_8 : WRITERS_LAYOUT)
+            : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
         bell: bell ?? { buffer: place.buffer, index: place.at / 4 + OWN_BELL }, roomBell };
 }
 
 /**
- * What both modes of a ring are made of: its memory checked as one of `layout`,
+ * What every mode of a ring is made of: its memory checked as one of `layout`,
  * its counts, its bells, the reader's freeing of room as the writer is told of
  * it, the writer's waits for room, and the close. One mechanism; each mode adds
- * the methods it has of its own.
+ * the methods it has of its own - the ring of many writers (`words.js`) too,
+ * whose written count is the count its writers reserve by.
  *
  * @param {RingMemory} memory @param {number} layout @param {number} [other]  a layout
  *     also of this mode
  */
-function openSides(memory, layout, other = layout){
+export function openSides(memory, layout, other = layout){
     const control = memory.control instanceof Int32Array ? memory.control
         : new Int32Array(memory.control);
     const bytes = memory.data instanceof Uint8Array ? memory.data : new Uint8Array(memory.data);

@@ -8,19 +8,24 @@
  * The words' gates, the guest's sequences in wasm (`words-guest.fixture.js`)
  * racing JS host code on threads of their own (`words.worker.fixture.js`):
  *
+ * - a ring of many writers, two in wasm and two in JS, one reader: every
+ *   record read exactly once, whole and in reservation order, and no wait of
+ *   the reader ended by its deadline with a record ready (a wake lost);
  * - the lock under contention, two takers in wasm and two in JS: a plain
  *   increment inside it never lost; and a sleeper woken by a guest's release;
  * - the read-modify-writes racing: each thread's own bit as only it made it,
  *   a count by compare-exchange loops, tickets by `xchg` summing to the last.
  *
- * A gate cannot pass on threads that never met: the lock's must have made the
- * guests call the host for a held lock and to wake a sleeper.
+ * A gate cannot pass on threads that never met: the ring's must have made the
+ * reader sleep and the guests call the host for room and to wake it, and the
+ * lock's must have made the guests call the host for a held lock.
  */
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
+import { createRingMemory } from './ring.js';
 import { LOCK_SLEEPERS, openWords } from './words.js';
 import { guestOf } from './words-guest.fixture.js';
 
@@ -57,6 +62,34 @@ const ending = body=>async(/** @type {import('node:test').TestContext} */ t)=>{
 };
 
 const sharedMemory = ()=>new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true });
+
+test('a ring of many writers, guest and host, loses, tears and reorders no record, and no wake',
+    ending(async()=>{
+        const COUNT = 20_000;
+        const WRITERS = 4;
+        const memory = sharedMemory();
+        // Small, so writers wait for room often and the guests call the host for it.
+        const ring = createRingMemory({ mode: 'writers', capacity: 2048, memory, at: 0 });
+        const meet = meeting(WRITERS + 1);
+        const reader = run({ role: 'reader', ring, writers: WRITERS, most: COUNT * WRITERS,
+            timeoutMs: 500, meet });
+        const writers = Array.from({ length: WRITERS }, (_, id)=>run({ role: 'writer', memory,
+            ring, id, guest: id % 2 === 0, count: COUNT, pauseEvery: id < 2 ? 0 : 400, meet }));
+        // The reader first: one that ended at a record wrong leaves writers waiting
+        // for room, which the test's end stops.
+        const got = await reader;
+        assert.equal(got.read, COUNT * WRITERS, 'every record read');
+        assert.equal(got.torn, 0, 'no record torn');
+        assert.equal(got.disordered, 0, 'each writer\'s records once and in its order');
+        assert.deepEqual(got.perWriter, Array(WRITERS).fill(COUNT));
+        assert.equal(got.lostWakes, 0, 'no wait ended by its deadline with a record ready');
+        assert.ok(got.waits > 20, `the reader slept and was woken (${got.waits} waits)`);
+        const wrote = await Promise.all(writers);
+        const guests = wrote.filter((_, id)=>id % 2 === 0);
+        assert.ok(guests.some(({ traps })=>traps.room > 0), 'a guest called the host for room');
+        assert.ok(guests.some(({ traps })=>traps.wakeReader > 0),
+            'a guest called the host to wake the reader');
+    }));
 
 test('the lock: guest and host takers exclude each other under contention', ending(async()=>{
     const ROUNDS = 50_000;

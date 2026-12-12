@@ -22,6 +22,11 @@
  *   shows this gate can see what the bracket is for.
  * - the journal itself: it must never hand on a torn record, anywhere.
  *
+ * And the ring of many writers (`words.js`): guest writers in generated wasm
+ * and a JS writer racing its one reader, every record checked whole, at the
+ * place its writer reserved and next of its writer - its tear, a reader
+ * reaching a record its writer has not finished, needs no reordering either.
+ *
  * And the frame table's 8-byte entries (`frame-table.js`): a writer remapping
  * them while readers race it, each reading every frame in JS (`placeOf`, an
  * `Atomics.load` of the entry) and by a generated wasm `i64.load`, neither
@@ -51,6 +56,8 @@ export const RACE_MS = 3000;
 /** How long a mutant's race runs. */
 export const MUTANT_RACE_MS = 10_000;
 const READERS = 2;
+/** The ring of many writers' writers: a JS writer and two guests in wasm. */
+const MANY_RING_WRITERS = 3;
 /**
  * A record of many writers' journal: 256 bytes, five lines with its slot's
  * stamp, so a copy is long and most of it lies on lines other than the
@@ -66,6 +73,8 @@ export const MANY_MUTANT_RACE_MS = 30_000;
 const ONE_WRITER = 'the journal never hands on a torn record to readers racing its writer';
 const MANY_WRITERS = 'the journal of many writers never hands on a torn record to readers'
     + ' racing them';
+const MANY_RING = 'the ring of many writers never hands on a record not whole, in its place and'
+    + ' order, guest writers in wasm and a JS writer racing its reader';
 const WIDE = 'an 8-byte frame table never gives a reader a place half of one mapping and half of'
     + ' another, readers in JS and in wasm racing a writer that remaps it';
 /** The wide table's frames, and the null frame its entries were made whole at. */
@@ -116,7 +125,25 @@ export const mutants = [
         required: false },
     { name: 'wide table: the high half stored before FRAME_CHECK', case: WIDE,
         cut: ['wideCheck'], required: true },
+    { name: 'many-writer ring: the guest publishes a record\'s length before its body',
+        case: MANY_RING, cut: ['guestPublishFirst'], required: true },
+    { name: 'many-writer ring: the reader leaves the bytes it consumed', case: MANY_RING,
+        cut: ['ringUncleared'], required: true },
 ];
+
+/**
+ * The memory of the ring of many writers' case: a ring in a shared wasm memory,
+ * the guests' and the JS writer's, its guests publishing each length first where
+ * `publishFirst` (the matched control), as the guest fixture says where not given
+ * (the case, which its mutant cuts there).
+ *
+ * @param {boolean} [publishFirst]
+ */
+const manyRing = publishFirst=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    return { memory, publishFirst,
+        ring: createRingMemory({ mode: 'writers', capacity: 4096, memory, at: 0 }) };
+};
 
 /**
  * Each journal case's matched control and how long its mutants race: the
@@ -146,13 +173,22 @@ export const mutantCases = {
         return { said: [`bare slots: ${bare.torn} torn of ${bare.read} records read,`
             + ` ${bare.missed} lapped as they were read`], torn: bare.torn, read: bare.read };
     } },
+    [MANY_RING]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
+        const bare = await race('manyRing', manyRing(true), ms, MANY_RING_WRITERS, 1);
+        return { said: [`guests publishing each length before its body: ${bare.torn} torn of`
+            + ` ${bare.read} records read`], torn: bare.torn, read: bare.read };
+    } },
     [WIDE]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
         const bare = await race('wideBare', wideMemory(), ms);
         return { said: [`wide entries stored high half first, no FRAME_CHECK: ${bare.torn} torn`
             + ` of ${bare.read} reads`], torn: bare.torn, read: bare.read };
     } },
 };
-/** @type {Record<string, { file: string, line: string }>} */
+/**
+ * Each side a mutant cuts: a line of a file, taken out, or put `with` another.
+ *
+ * @type {Record<string, { file: string, line: string, with?: string }>}
+ */
 const SIDES = {
     reader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 0);\n' },
     writer: { file: 'journal.js',
@@ -162,6 +198,9 @@ const SIDES = {
         line: '            waits = Atomics.load(words, SLEEPS) !== 0;\n' },
     wideCheck: { file: 'frame-table.js',
         line: '            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);\n' },
+    guestPublishFirst: { file: 'words-guest.fixture.js', line: 'const PUBLISH_FIRST = false;\n',
+        with: 'const PUBLISH_FIRST = true;\n' },
+    ringUncleared: { file: 'words.js', line: '                    bytes.fill(0, at, end);\n' },
 };
 
 /** The source file a mutant cuts. @param {{ cut: string[] }} mutant */
@@ -214,7 +253,7 @@ export function cutSource(code, mutant){
     let cut = code;
     for (const side of mutant.cut)
     {
-        const { file, line } = SIDES[side];
+        const { file, line, with: instead = '' } = SIDES[side];
         const found = cut.split(line).length - 1;
         if (found !== 1 || file !== fileOf(mutant))
         {
@@ -222,7 +261,7 @@ export function cutSource(code, mutant){
                 + ` ${found} times in ${file}, not once - the mutant does not cut what it`
                 + ' names');
         }
-        cut = cut.replace(line, '');
+        cut = cut.replace(line, instead);
     }
     if (cut === code || mutant.cut.length === 0)
     {
@@ -356,6 +395,15 @@ export const orderingCases = {
             + ` ${lends.written} lent`];
         return { said, fail: lends.read === 0 ? 'the borrower read no lend'
             : lends.torn > 0 ? `${lends.torn} lends handed on torn` : undefined };
+    },
+    async [MANY_RING](ms){
+        const many = await race('manyRing', manyRing(), ms, MANY_RING_WRITERS, 1);
+        const said = [`ring of many writers: ${many.torn} torn or out of place of ${many.read}`
+            + ` records read, ${many.written} written`];
+        return { said, torn: many.torn, read: many.read,
+            fail: many.read === 0 ? 'the reader read no record'
+                : many.torn > 0 ? `${many.torn} records handed on torn or out of place`
+                    : undefined };
     },
     async [WIDE](ms){
         const wide = await race('wide', wideMemory(), ms);
