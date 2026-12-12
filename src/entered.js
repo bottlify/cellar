@@ -467,7 +467,12 @@ export function readerEntries(index, identity){
         slots: header[H_ENTRY_SLOTS] });
     const own = entries.of(identity);
     const identities = identity.identities;
-    const off = identities.onGone(identity.id, id=>entries.takeOut(identities, id));
+    // One repair for all a thread holds in the index: the records it read past a
+    // call, and what it claimed or reserved and did not commit.
+    const off = identities.onGone(identity.id, id=>{
+        entries.takeOut(identities, id);
+        index.takeBackOf(id);
+    });
     return {
         enter: own.enter,
         adopt: own.adopt,

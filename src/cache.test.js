@@ -1183,7 +1183,7 @@ async()=>{
     const { keeper, step } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writerOf = (/** @type {number} */ writer)=>createReader({
         shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
-            keeper.reserve(name, length, flags, place, writer),
+            keeper.reserve(name, length, flags, place, 0, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     const first = keeper.newWriter();
     const second = keeper.newWriter();
@@ -1213,7 +1213,7 @@ test('a numbered writer\'s reservation is tracked while it is written, and not p
     const writer = keeper.newWriter();
     const remote = createReader({
         shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
-            keeper.reserve(name, length, flags, place, writer),
+            keeper.reserve(name, length, flags, place, 0, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     for (let i = 0; i < 2000; i++)
     {

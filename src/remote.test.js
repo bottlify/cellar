@@ -198,6 +198,8 @@ test('an op it does not know is a failure, never another call; a request not of 
         assert.deepEqual(calls, [], 'nothing done for any of them');
         assert.deepEqual(said(raw([4, 0, 0, 0, 2], [0x61, 0])), { status: -3,
             text: 'remote keeper: no owners are given names here' });
+        assert.deepEqual(said(raw([11, 5, 0, 0, 2], [0x61, 0])), { status: -3,
+            text: 'remote keeper: no names are claimed from here' });
         assert.equal(said(raw([3, 0, 0, 0, 2], [0x61, 0])).status, 0, 'the next answered');
         assert.deepEqual(calls, [['drop', 'a']]);
 
