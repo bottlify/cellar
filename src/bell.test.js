@@ -531,10 +531,13 @@ test('Cellar\'s own servers run in every blocking wait before the host\'s hook, 
     const words = new Int32Array(new SharedArrayBuffer(8));
     /** @type {string[]} */
     const ran = [];
-    /** One blocking wait whose word the turn named moves: one turn of the hook. */
-    const turn = ()=>{
+    /**
+     * One blocking wait whose word the turn moves: one turn of the hook. With no
+     * deadline (a turn the host's hook ends), whose clock reading is a number made.
+     */
+    const turn = (deadline = deadlineOf(2000))=>{
         Atomics.store(words, 0, 0);
-        return waitFor(words, 0, 0, 1, deadlineOf(2000), 0);
+        return waitFor(words, 0, 0, 1, deadline, 0);
     };
     whileWaiting(()=>{
         ran.push('host');
@@ -579,9 +582,9 @@ test('Cellar\'s own servers run in every blocking wait before the host\'s hook, 
         whileWaiting(()=>Atomics.store(words, 0, 1));
         const quiet = [serveWhileWaiting(()=>{}), serveWhileWaiting(()=>{})];
         const bytes = await bytesPerCall(()=>{
-            turn();
+            turn(Infinity);
             return undefined;
-        }, { calls: 2000 });
+        }, { calls: 2000, empty: ()=>undefined });
         quiet.forEach(remove=>remove());
         assert.ok(bytes < 1, `${bytes.toFixed(1)} bytes a turn: ${allocatedWhere()}`);
     }

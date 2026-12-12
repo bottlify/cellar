@@ -8,10 +8,11 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
+import { whileWaiting } from './bell.js';
 import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
 import { NoRoom, createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
-import { bodyOf, cacheOf, openTestKeeper, placeOf } from './cache.fixture.js';
+import { bodyOf, cacheOf, openTestKeeper, placeOf, readElsewhere } from './cache.fixture.js';
 import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
 import { BASE, chunkWriter, readIndexFile } from './index-file.js';
 import {
@@ -174,13 +175,23 @@ async()=>{
         assert.equal(reader.put(name, bodyOf(56 * KIB, 1)), true, name);
     }
     assert.equal(reader.look('a'), 'cold');
+    // Two readers of this thread: their holds are the thread's, whichever holds them.
+    const second = createReader({ shared: keeper.shared, keeper: keeper.calls });
     assert.equal(reader.keep('b'), true);
-    assert.equal(reader.keep('c'), true);
+    assert.equal(second.keep('c'), true);
     const started = performance.now();
     const busy = (/** @type {unknown} */ e)=>e instanceof NoRoom && e.reason === 'busy';
     assert.throws(()=>reader.with('a', body=>body.length, { wait: true }), busy);
     assert.throws(()=>reader.keep('a'), busy);
+    assert.throws(()=>second.with('a', body=>body.length, { wait: true }), busy);
     assert.throws(()=>reader.reserve('d', 56 * KIB, 0, { urgent: true }), busy);
+    // Closed, its keep is this thread's no more: the body read elsewhere now, as by
+    // another thread, is waited for.
+    second.close();
+    const leaveC = readElsewhere(keeper, 'c');
+    leaveC();
+    assert.equal(second.figures().keeping, 0);
+    assert.equal(reader.keep('c'), true);
     // Read inside its callback, a body is this thread's hold too.
     reader.unkeep('c');
     assert.throws(()=>reader.with('c', ()=>reader.with('a', body=>body.length, { wait: true })),
@@ -190,6 +201,87 @@ async()=>{
     reader.unkeep('b');
     assert.equal(reader.with('a', body=>body.length, { wait: true }), 56 * KIB);
     assert.equal(keeper.figures().raised, 1);
+});
+
+test('a busy refusal waits where waiting can help: bodies another thread reads, until it lets'
+    + ' go; a body let go of, taken back by the next ask; a body the tick\'s look passed over,'
+    + ' looked at again at the next tick', async()=>{
+    /**
+     * The first of `count` bodies of `length`, cold, raised by a read that waits
+     * while the rest are read elsewhere and `turn(n)` runs at each turn of the
+     * wait, as another thread would act meanwhile: its length, turns, refusals.
+     *
+     * @param {(cache: Awaited<ReturnType<typeof cacheOf>>, leaves: (() => void)[], n: number)
+     *     => void} turn
+     * @param {{ length?: number, count?: number, drop?: boolean,
+     *     before?: (cache: Awaited<ReturnType<typeof cacheOf>>, leaves: (() => void)[]) => void }}
+     *     [options]  `drop`: the second dropped while read elsewhere; `before`, run before the
+     *     read
+     */
+    const raisedWhile = async(turn, options = {})=>{
+        const { length = 56 * KIB, count = 3, drop = false, before = ()=>{} } = options;
+        const cache = await cacheOf({ disk: memoryDisk(), budget: 128 * KIB,
+            segmentBytes: 64 * KIB });
+        const names = Array.from({ length: count }, (_, n)=>`n${n}`);
+        for (const name of names)
+        {
+            assert.equal(cache.reader.put(name, bodyOf(length, 1)), true, name);
+        }
+        assert.equal(cache.reader.look('n0'), 'cold');
+        const leaves = names.slice(1).map(name=>readElsewhere(cache.keeper, name));
+        if (drop)
+        {
+            cache.reader.drop('n1');
+        }
+        before(cache, leaves);
+        let turns = 0;
+        whileWaiting(()=>turn(cache, leaves, ++turns));
+        try
+        {
+            const failed = cache.keeper.figures().raiseFailed;
+            const read = cache.reader.with('n0', body=>body.length, { wait: true });
+            return { length: read, turns, refused: cache.keeper.figures().raiseFailed - failed };
+        }
+        finally
+        {
+            whileWaiting(null);
+            leaves.forEach(leave=>leave());
+        }
+    };
+    // Read by another thread, let go of at the second turn: waited for, then raised.
+    const read = await raisedWhile((_, leaves, n)=>{
+        if (n === 2)
+        {
+            leaves.forEach(leave=>leave());
+        }
+    });
+    assert.equal(read.length, 56 * KIB);
+    assert.ok(read.turns >= 2 && read.refused >= 1, JSON.stringify(read));
+    // Dropped while read elsewhere: its last reader's leave lets its room go, which the
+    // next ask takes back before it looks for room.
+    const dropped = await raisedWhile((_, leaves, n)=>{
+        if (n === 2)
+        {
+            leaves[0]();
+        }
+    }, { drop: true });
+    assert.equal(dropped.length, 56 * KIB);
+    assert.ok(dropped.refused >= 1, JSON.stringify(dropped));
+    // Shared bodies let go of within the tick whose look found nothing unread: asked again
+    // in that tick, the room is refused by what that look remembered, and the bodies now
+    // unread say wait (no hold keeps them: refused as nothing otherwise); the next tick's
+    // look raises.
+    const passed = await raisedWhile((cache, _, n)=>{
+        if (n === 3)
+        {
+            cache.step(1);
+        }
+    }, { length: 16 * KIB, count: 9, before: (cache, leaves)=>{
+        assert.equal(cache.keeper.raise('n0'), false, 'every other body read: no room');
+        leaves.forEach(leave=>leave());
+    } });
+    assert.equal(passed.length, 16 * KIB);
+    assert.ok(passed.turns >= 3 && passed.refused >= 2, JSON.stringify(passed));
 });
 
 test('without a disk a body that can be made again goes away, the only copy stays', async()=>{

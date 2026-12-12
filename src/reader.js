@@ -128,6 +128,41 @@ const NO_ROOM_SAID = {
         + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
 };
 
+/**
+ * The holds of this thread's readers of each keeper, by its memory and its
+ * index's root (`keeper.shared`): one count every reader of the same keeper on
+ * this thread moves as its holds move (`held`), read by a busy refusal's
+ * decision (`waits`) - the holds of a thread that waits are let go of by no wait
+ * of its, whichever of its readers holds them. Keyed by the memory object, not
+ * its buffer, which a shared memory makes anew as it grows; readers opened on
+ * two copies of `shared` posted apart count apart, and a refusal their holds
+ * alone make waits its bound as one of another thread's would.
+ *
+ * @type {WeakMap<WebAssembly.Memory, Map<number, { holds: number }>>}
+ */
+const threadHolds = new WeakMap();
+
+/**
+ * This thread's count of holds in the keeper of `shared`.
+ *
+ * @param {{ memory: WebAssembly.Memory, root: number }} shared @returns {{ holds: number }}
+ */
+const threadHoldsOf = ({ memory, root })=>{
+    let byRoot = threadHolds.get(memory);
+    if (byRoot === undefined)
+    {
+        byRoot = new Map();
+        threadHolds.set(memory, byRoot);
+    }
+    let count = byRoot.get(root);
+    if (count === undefined)
+    {
+        count = { holds: 0 };
+        byRoot.set(root, count);
+    }
+    return count;
+};
+
 /** How many times `keep` brings a body back that left again before it was entered. */
 const KEEP_TRIES = 8;
 
@@ -209,6 +244,8 @@ export function createReader({ shared, keeper, identity }){
      * none.
      */
     let places = new Int32Array(PLACE_WORDS * 8);
+    /** Whether the reservation in each slot (by slot / `PLACE_WORDS`) is a hold (`held`): 1 or 0. */
+    let writes = new Uint8Array(8);
     /** Slots given back, for the next reservation. @type {number[]} */
     const freeSlots = [];
     /** Slots ever used, the first included. */
@@ -240,6 +277,22 @@ export function createReader({ shared, keeper, identity }){
     };
     /** Closed (`close`): every call but `close` and `figures` refused from then on. */
     let closed = false;
+    /** This thread's holds in this index, all its readers', and this reader's part of them. */
+    const thread = threadHoldsOf(shared);
+    let heldHere = 0;
+    /**
+     * This reader's holds moved by `by` (`ownHolds`), nothing once it is closed: its
+     * close took its part out at once.
+     *
+     * @param {number} by
+     */
+    const held = by=>{
+        if (!closed)
+        {
+            heldHere += by;
+            thread.holds += by;
+        }
+    };
     /**
      * Throws where this reader is closed: a closed side of a Cellar primitive takes no
      * call, a look included, as a link's and a lending's do.
@@ -353,7 +406,7 @@ export function createReader({ shared, keeper, identity }){
             }
             return state === COLD ? NOT_HERE_COLD : state === MOVING ? MOVED_NOW : NOT_HOT;
         }
-        reading++;
+        held(1);
         try
         {
             if (!index.holds(id, found.nameAt, length, found.epoch))
@@ -372,39 +425,21 @@ export function createReader({ shared, keeper, identity }){
             return DONE;
         }
         finally {
-            reading--;
+            held(-1);
             if (id >= 0)
             {
                 index.leave(id);
             }
         }
     };
-    /** Reads inside their callback now, one inside another's included (`readHot`). */
-    let reading = 0;
-
     /**
-     * The holds of this reader the keeper counts as keeping room busy
-     * (`busyHolds`): a read inside its callback, held until its promise
-     * settles, or kept, and a reservation not committed (memory held is
-     * none: it never leaves). A busy refusal whose holds are all these can
-     * pass by no wait of this thread's.
+     * The holds of this thread the keeper counts as keeping room busy
+     * (`busyHolds`), every reader of it in this index: a read inside its
+     * callback, held until its promise settles, or kept, and a reservation not
+     * committed (memory held is none: it never leaves). A busy refusal whose
+     * holds are all these can pass by no wait of this thread's.
      */
-    const ownHolds = ()=>{
-        let own = reading + holds.size;
-        for (const kept of keeping.values())
-        {
-            own += (kept.list.length - kept.head) / 2;
-        }
-        for (const slot of writing.values())
-        {
-            if (slot >= 0 && places[slot + P_SEGMENT] >= 0
-                && (index.words[index.at(places[slot + P_ID]) + R_FLAGS] & F_HELD) === 0)
-            {
-                own++;
-            }
-        }
-        return own;
-    };
+    const ownHolds = ()=>thread.holds;
 
     /**
      * The reads that returned a promise and have not settled: when each
@@ -434,8 +469,10 @@ export function createReader({ shared, keeper, identity }){
         const hold = {};
         holds.set(hold, performance.now());
         counts.held++;
+        held(1);
         const done = ()=>{
             holds.delete(hold);
+            held(-1);
             entries.leave(entry, id);
         };
         return Promise.resolve(pending).then(value=>{
@@ -838,9 +875,19 @@ export function createReader({ shared, keeper, identity }){
                 const more = new Int32Array(places.length * 2);
                 more.set(places);
                 places = more;
+                const wider = new Uint8Array(places.length / PLACE_WORDS);
+                wider.set(writes);
+                writes = wider;
             }
         }
-        places[slot + P_ID] = places[GRANTED + P_ID];
+        // A reservation of a body is a hold that keeps room busy; a claim, or memory
+        // held, is none.
+        const id = places[GRANTED + P_ID];
+        const write = places[GRANTED + P_SEGMENT] >= 0
+            && (index.words[index.at(id) + R_FLAGS] & F_HELD) === 0 ? 1 : 0;
+        writes[slot / PLACE_WORDS] = write;
+        held(write);
+        places[slot + P_ID] = id;
         places[slot + P_SEGMENT] = places[GRANTED + P_SEGMENT];
         places[slot + P_OFFSET] = places[GRANTED + P_OFFSET];
         places[slot + P_MARK] = places[GRANTED + P_MARK];
@@ -904,6 +951,8 @@ export function createReader({ shared, keeper, identity }){
     };
     /** `name`'s reservation in `slot` ended here. @param {string} name @param {number} slot */
     const endSlot = (name, slot)=>{
+        held(-writes[slot / PLACE_WORDS]);
+        writes[slot / PLACE_WORDS] = 0;
         writing.set(name, -1);
         freeSlots.push(slot);
         if (writing.size - (slotsUsed - 1 - freeSlots.length) > ENDED_MOST)
@@ -939,6 +988,7 @@ export function createReader({ shared, keeper, identity }){
                 {
                     kept.list.push(entry, found.id);
                 }
+                held(1);
                 return HOT;
             }
             entries.leave(entry, found.id);
@@ -1567,6 +1617,7 @@ export function createReader({ shared, keeper, identity }){
                 kept.head = 0;
             }
             entries.leave(entry, id);
+            held(-1);
             counts.unkept++;
             return true;
         },
@@ -1589,6 +1640,9 @@ export function createReader({ shared, keeper, identity }){
             {
                 return;
             }
+            // Its holds this thread's no longer, whatever settles or ends after.
+            thread.holds -= heldHere;
+            heldHere = 0;
             closed = true;
             holds.clear();
             // The keeps let go of here count as let go of: `keeping` falls to 0.

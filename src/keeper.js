@@ -1597,6 +1597,12 @@ async function keeperOf(options, taking){
      */
     let fruitlessAt = -1;
     let fruitlessTick = -1;
+    /**
+     * Whether the last `room` refused by what the tick's lists showed (`fruitless`),
+     * with no look of its own: a body left unread since may make the room at the
+     * next tick's look, which a busy refusal says (`busyHolds` -1).
+     */
+    let roomRemembered = false;
     /** @type {Set<string>} */
     const fruitless = new Set();
 
@@ -1930,6 +1936,7 @@ async function keeperOf(options, taking){
                 return -1;
             }
         }
+        roomRemembered = false;
         const block = ownSegment || memory ? segmentBytes : blockOf(length);
         /** Blocks found holding a body that cannot leave, or making no room, by segment and offset: each looked at once. */
         /** @type {Set<number> | null} */
@@ -1962,6 +1969,7 @@ async function keeperOf(options, taking){
                 }
                 if (fruitlessAt === roomNow || fruitless.has(asked))
                 {
+                    roomRemembered = true;
                     return -1;
                 }
                 listOldest();
@@ -2112,6 +2120,7 @@ async function keeperOf(options, taking){
      */
     let busyTick = -1;
     let busySpare = -1;
+    let busyRemembered = false;
     let busyHolds = 0;
     /** The tick a reserve last met no pack open (`REFUSED_NOT_READY`). */
     let notReadyTick = -1;
@@ -2150,10 +2159,11 @@ async function keeperOf(options, taking){
         {
             return REFUSED_NOT_READY;
         }
-        if (busyTick !== at || busySpare !== spare)
+        if (busyTick !== at || busySpare !== spare || busyRemembered !== roomRemembered)
         {
             busyTick = at;
             busySpare = spare;
+            busyRemembered = roomRemembered;
             busyHolds = 0;
             for (let id = 0; id < header[H_COUNT] && busyHolds >= 0; id++)
             {
@@ -2170,9 +2180,13 @@ async function keeperOf(options, taking){
                 {
                     busyHolds++;
                 }
+                // A move ends with the keeper's call that made it; a body let go of and
+                // not taken back yet is taken back by the next ask; one unread that the
+                // tick's lists passed over is looked at again at the next tick. A body
+                // that could leave but that a look of this ask found no room by is none.
                 else if (state === MOVING || state === RETIRED
                     || (state === GONE && get(id, R_SEGMENT) >= 0)
-                    || (state === HOT && canLeave(id, spare)))
+                    || (roomRemembered && state === HOT && canLeave(id, spare)))
                 {
                     busyHolds = -1;
                 }
