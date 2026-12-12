@@ -572,12 +572,20 @@ export function createReader({ shared, keeper, identity }){
             // Stamped and left with no call between them and the publish: a
             // worker terminated stops at a call, so none ends inside it for
             // good (only one starved there), as a synchronous read's is bounded.
-            words[base + R_TICK] = Atomics.load(header, H_TICK);
+            // The keeper's clock read plain: a stamp is an age, and a tick it
+            // stored a moment ago or now is the same age; an atomic load was an
+            // ordered read no rule here needs (about 9 ns, Node 24, x86-64).
+            words[base + R_TICK] = header[H_TICK];
             if (Atomics.sub(words, base + R_STATE, 1) === RETIRED_LAST)
             {
                 index.letGoOf(id);
             }
-            index.committed();
+            // The commit word moved only where a wait is counted: one ordered load
+            // where none is, here, with no call (`committed` loads it again).
+            if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
+            {
+                index.committed();
+            }
         }
         return ended !== LATE;
     };
