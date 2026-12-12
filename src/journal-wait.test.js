@@ -158,6 +158,79 @@ test('a reader asleep on another thread is woken by the writer\'s commit', { tim
         assert.ok(said[1].at - committed < 2000, 'woken by the commit, not its time');
     });
 
+for (const [layout, before] of /** @type {const} */ ([['one', 0], ['one', 1], ['many', 0],
+    ['many', 1]]))
+{
+    test(`${layout === 'one' ? 'one writer' : 'many writers'}, ${before} records before: a wait`
+        + ' counted just after the writer loaded the count of waits, and looking before the'
+        + ' commit, finds the record begun and looks again soon: no ring comes for it',
+    { timeout: 30_000 }, async()=>{
+        const memory = layout === 'one' ? createJournalMemory({ records: 16, bytes: 1024 })
+            : createJournalMemory({ writers: 2, records: 16, slotBytes: 8 });
+        const go = new Int32Array(new SharedArrayBuffer(4));
+        const reader = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        import(workerData.url).then(({ openJournal })=>{
+            const journal = openJournal(workerData.memory);
+            Atomics.wait(workerData.go, 0, 0);
+            const found = journal.waitFor(workerData.before, 10_000);
+            parentPort.postMessage({ found, at: performance.timeOrigin + performance.now() });
+        });`, { eval: true, workerData: { url: new URL('./journal.js', import.meta.url).href,
+            memory, go, before } });
+        const answer = new Promise((resolve, reject)=>{
+            reader.once('message', resolve);
+            reader.once('error', reject);
+        });
+        await new Promise(resolve=>setTimeout(resolve, 100));
+        const writer = layout === 'one' ? openJournal(memory)
+            : openJournal(memory, { identity: tableOf(4, 5).join() });
+        // Records before it: the end of the records committed is past the start.
+        for (let n = 0; n < before; n++)
+        {
+            writer.draft(8);
+            writer.commit();
+        }
+        const words = new Int32Array(memory.buffer, memory.at ?? 0, 16);
+        const load = Atomics.load;
+        // At the writer's load of the count of waits: none counted yet. Then the
+        // wait counts itself and looks while the record is begun, before the commit.
+        /** @type {any} */ (Atomics).load = (/** @type {Int32Array} */ array, /** @type {number} */ index)=>{
+            const got = load(array, index);
+            if (array.buffer === memory.buffer && index === SLEEPS && got === 0)
+            {
+                Atomics.load = load;
+                Atomics.store(go, 0, 1);
+                Atomics.notify(go, 0);
+                while (load(words, SLEEPS) === 0)
+                {
+                    // Until the wait is counted.
+                }
+                const until = performance.now() + 50;
+                while (performance.now() < until)
+                {
+                    // Its look made, asleep.
+                }
+            }
+            return got;
+        };
+        writer.draft(8);
+        const committed = performance.timeOrigin + performance.now();
+        try
+        {
+            writer.commit();
+        }
+        finally
+        {
+            Atomics.load = load;
+        }
+        const said = /** @type {any} */ (await answer);
+        await reader.terminate();
+        assert.equal(said.found, true);
+        assert.ok(said.at - committed < 2000, `looked again, not slept its time: ${said.at
+            - committed} ms`);
+    });
+}
+
 test('a journal of 1.4.3\'s layout is refused: its writer rings no doorbell', ()=>{
     for (const memory of [createJournalMemory({ records: 4 }),
         createJournalMemory({ writers: 1, records: 4, slotBytes: 8 })])
