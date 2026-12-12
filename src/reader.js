@@ -223,8 +223,18 @@ export function createReader({ shared, keeper, identity }){
         refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
         held: 0, claimed: 0, making: 0,
     };
-    /** Closed (`close`): it claims nothing more, as it enters nothing more. */
+    /** Closed (`close`): every call but `close` and `figures` refused from then on. */
     let closed = false;
+    /**
+     * Throws where this reader is closed: a closed side of a Cellar primitive takes no
+     * call, a look included, as a link's and a lending's do.
+     */
+    const usable = ()=>{
+        if (closed)
+        {
+            throw new Error('cache: this reader is closed');
+        }
+    };
     /** Whose this reader's claims and reservations are (`R_OWNER`): its identity's, 0 for none. */
     const owner = identity?.id ?? 0;
     /**
@@ -872,10 +882,6 @@ export function createReader({ shared, keeper, identity }){
      * @param {string} name @returns {'hot' | 'cold' | 'claimed' | 'making'}
      */
     const claimNow = name=>{
-        if (closed)
-        {
-            throw new Error('cache: this reader is closed');
-        }
         if (identity === undefined)
         {
             throw new TypeError('cache: a claim is an identity\'s: open the reader with one'
@@ -941,6 +947,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name @returns {'hot' | 'cold' | null}
          */
         look(name){
+            usable();
             checkName(name);
             const remembered = known.get(name);
             if (remembered !== undefined)
@@ -968,6 +975,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name @param {number} timeoutMs
          */
         waitFor(name, timeoutMs){
+            usable();
             checkName(name);
             return self.look(name) !== null || waitUntil(index.header, H_COMMITS,
                 H_COMMIT_SLEEPS, ()=>self.look(name) !== null, deadlineOf(timeoutMs),
@@ -980,6 +988,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name @param {number} timeoutMs @returns {Promise<boolean>}
          */
         async waitForAsync(name, timeoutMs){
+            usable();
             checkName(name);
             return self.look(name) !== null || waitUntilAsync(index.header, H_COMMITS,
                 H_COMMIT_SLEEPS, ()=>self.look(name) !== null, deadlineOf(timeoutMs));
@@ -1007,6 +1016,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {'hot' | 'cold' | 'claimed' | 'making'}
          */
         claim(name, timeoutMs = 0){
+            usable();
             checkName(name);
             const deadline = deadlineOf(timeoutMs);
             for (;;)
@@ -1028,6 +1038,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {Promise<'hot' | 'cold' | 'claimed' | 'making'>}
          */
         async claimAsync(name, timeoutMs = 0){
+            usable();
             checkName(name);
             const deadline = deadlineOf(timeoutMs);
             for (;;)
@@ -1056,6 +1067,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {T | undefined}
          */
         with(name, read, options){
+            usable();
             checkName(name);
             let found = known.get(name);
             let got = NOT_HOT;
@@ -1128,6 +1140,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {{ urgent?: boolean }} [options]
          */
         reserve(name, length, flags = 0, options){
+            usable();
             checkName(name);
             if ((flags & F_HELD) !== 0)
             {
@@ -1158,6 +1171,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {Uint8Array | null}
          */
         hold(name, length, options){
+            usable();
             checkName(name);
             if (claimLost(name) !== NOT_LOST)
             {
@@ -1177,6 +1191,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name @returns {boolean}
          */
         commit(name){
+            usable();
             if (claimOf(name) >= 0)
             {
                 throw new Error(`cache: ${name} is claimed here, not reserved: its body is put or`
@@ -1199,6 +1214,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name
          */
         abandon(name){
+            usable();
             const slot = endOf(name);
             if (slot >= 0)
             {
@@ -1218,6 +1234,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {{ urgent?: boolean }} [options]  as `reserve`'s
          */
         put(name, bytes, flags = 0, options){
+            usable();
             checkName(name);
             if ((flags & F_HELD) !== 0)
             {
@@ -1258,6 +1275,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name
          */
         drop(name){
+            usable();
             checkName(name);
             keeper.drop(name);
         },
@@ -1277,6 +1295,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {string[]}
          */
         names(prefix){
+            usable();
             checkName(prefix);
             for (;;)
             {
@@ -1315,6 +1334,7 @@ export function createReader({ shared, keeper, identity }){
          * @returns {{ bodies: number, bytes: number, waiting: number }}
          */
         dropPrefix(prefix){
+            usable();
             checkName(prefix);
             if (keeper.release === undefined)
             {
@@ -1331,6 +1351,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name
          */
         coolNow(name){
+            usable();
             checkName(name);
             if (keeper.coolNow === undefined)
             {
@@ -1354,6 +1375,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name
          */
         keep(name){
+            usable();
             checkName(name);
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
@@ -1372,6 +1394,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name @returns {Promise<boolean>}
          */
         async keepLater(name){
+            usable();
             checkName(name);
             const raiseAsync = keeper.raiseAsync;
             if (raiseAsync === undefined)
@@ -1396,6 +1419,7 @@ export function createReader({ shared, keeper, identity }){
          * @param {string} name
          */
         unkeep(name){
+            usable();
             const kept = keeping.get(name);
             if (kept === undefined)
             {
@@ -1427,11 +1451,16 @@ export function createReader({ shared, keeper, identity }){
          */
         /**
          * Done with: every record this reader is still inside is left - reads
-         * held until a promise settles, keeps - and it enters none again; its
-         * claims are lifted, and its thread's repair taken off its identities. A
-         * close never refuses.
+         * held until a promise settles, keeps - what it reserved, held or claimed
+         * and did not commit is given up, and its thread's repair taken off its
+         * identities. Every call after it but `figures` (and `close` again) throws.
+         * A close never refuses.
          */
         close(){
+            if (closed)
+            {
+                return;
+            }
             closed = true;
             holds.clear();
             // The keeps let go of here count as let go of: `keeping` falls to 0.
@@ -1441,10 +1470,11 @@ export function createReader({ shared, keeper, identity }){
             }
             keeping.clear();
             entries.close();
-            // Its claims lifted: a reader closed makes none of those names.
+            // What it reserved, held or claimed and did not commit given up: a reader
+            // closed commits nothing, and its room would wait for its thread's gone.
             for (const [name, slot] of writing)
             {
-                if (slot >= 0 && places[slot + P_SEGMENT] < 0)
+                if (slot >= 0)
                 {
                     lift(slot);
                     endOf(name);

@@ -227,3 +227,53 @@ async()=>{
         + ' gone, writes as any put');
     assert.equal(b.reader.with('page/1', body=>body[5]), bodyOf(512, 1)[5]);
 });
+
+test('a closed reader refuses every call, a look included, with one error; what it reserved,'
+    + ' held or claimed is given up, and figures still answer', async()=>{
+    const { keeper, readers: [a, b] } = await claimersOf();
+    assert.equal(a.reader.put('closed/body', bodyOf(100, 1)), true);
+    assert.ok(a.reader.reserve('closed/reserved', 100));
+    assert.ok(a.reader.hold('closed/held', 100));
+    assert.equal(a.reader.claim('closed/claimed'), 'claimed');
+    a.reader.close();
+    a.reader.close();
+    assert.equal(keeper.figures().claiming, 0);
+    for (const name of ['closed/reserved', 'closed/held', 'closed/claimed'])
+    {
+        assert.equal(b.reader.claim(name), 'claimed', `${name} given up`);
+    }
+    const closed = /cache: this reader is closed/;
+    const body = bodyOf(10, 2);
+    /** @type {[string, () => unknown][]} */
+    const calls = [
+        ['look', ()=>a.reader.look('closed/body')],
+        ['with', ()=>a.reader.with('closed/body', read=>read.length)],
+        ['names', ()=>a.reader.names('closed/')],
+        ['waitFor', ()=>a.reader.waitFor('closed/body', 10)],
+        ['claim', ()=>a.reader.claim('closed/other')],
+        ['reserve', ()=>a.reader.reserve('closed/other', 10)],
+        ['hold', ()=>a.reader.hold('closed/other', 10)],
+        ['put', ()=>a.reader.put('closed/other', body)],
+        ['commit', ()=>a.reader.commit('closed/reserved')],
+        ['abandon', ()=>a.reader.abandon('closed/reserved')],
+        ['drop', ()=>a.reader.drop('closed/body')],
+        ['dropPrefix', ()=>a.reader.dropPrefix('closed/')],
+        ['coolNow', ()=>a.reader.coolNow('closed/body')],
+        ['keep', ()=>a.reader.keep('closed/body')],
+        ['unkeep', ()=>a.reader.unkeep('closed/body')],
+    ];
+    for (const [what, call] of calls)
+    {
+        assert.throws(call, closed, what);
+    }
+    for (const [what, call] of /** @type {[string, () => Promise<unknown>][]} */ ([
+        ['waitForAsync', ()=>a.reader.waitForAsync('closed/body', 10)],
+        ['claimAsync', ()=>a.reader.claimAsync('closed/other', 10)],
+        ['keepLater', ()=>a.reader.keepLater('closed/body')],
+    ]))
+    {
+        await assert.rejects(call(), closed, what);
+    }
+    assert.equal(typeof a.reader.figures().claimed, 'number');
+    assert.equal(b.reader.look('closed/body'), 'hot', 'the body stays: a close drops nothing');
+});
