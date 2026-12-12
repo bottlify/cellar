@@ -7,8 +7,8 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { ROOM_WORD, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
-    from './ring.js';
+import { READ_WORD, ROOM_WORD, RingClosed, WRITTEN_WORD, createRingMemory, openRing, ringBytes,
+    ringMemoryAt } from './ring.js';
 import { createDoorbell, openDoorbell } from './bell.js';
 
 /** @param {number} seed */
@@ -775,8 +775,8 @@ test('a writer whose wait for room ran out takes a last look: room made while it
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
             const control = /** @type {Int32Array} */ (memory.control);
-            const freeAll = ()=>Atomics.store(control, 2, Atomics.load(control,
-                0));   // read = written
+            const freeAll = ()=>Atomics.store(control, READ_WORD, Atomics.load(control,
+                WRITTEN_WORD));   // read = written
             const wait = Atomics.wait;
             const waitAsync = /** @type {any} */ (Atomics).waitAsync;
             Atomics.wait = (...args)=>{
@@ -912,7 +912,8 @@ test('a ring placed in a memory is opened elsewhere from its place alone; no rin
         read.push([...bytes]);
     });
     assert.deepEqual(read, [[4, 5]]);
-    assert.throws(()=>ringMemoryAt(memory, at + ringBytes({ capacity: 256 })),
-        /^WrongLayout: ring: the memory at 1344 is not a ring of this layout$/);
+    const after = at + ringBytes({ capacity: 256 });
+    assert.throws(()=>ringMemoryAt(memory, after),
+        new RegExp(`^WrongLayout: ring: the memory at ${after} is not a ring of this layout$`));
     assert.throws(()=>ringMemoryAt(memory, 30), /a place of 30/);
 });

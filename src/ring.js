@@ -42,37 +42,43 @@ import { createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync, whole,
 import { WrongLayout, alignUp, bytesOf, placeIn } from './bytes.js';
 
 /**
- * Words of the control block: bytes ever written and the writer's waits
- * asleep on `ROOM`; bytes ever read and a count the reader moves when it frees
- * room; not zero once either side closed the ring; the layout and the
- * capacity, checked by every opening; not zero while a writer waiting on its
- * doorbell wants room (`wantRoom`). On one cache line: the two sides' words
- * on lines of their own streamed 20 M records of 8 bytes no faster (3.00
- * against 3.01 M a second, 8 runs each, x86).
+ * Words of the control block, on three cache lines by who writes them. The
+ * first, seldom written, both sides read: the writer's waits asleep on
+ * `ROOM`, not zero once either side closed the ring, the layout and the
+ * capacity every opening checks, not zero while a writer waiting on its
+ * doorbell wants room (`wantRoom`). The second is the writer's: bytes ever
+ * written, and the ring's own doorbell, which the writer rings. The third is
+ * the reader's: bytes ever read, and a count it moves when it frees room. On
+ * one line, every word either side wrote took the line from the other's core.
  */
-const WRITTEN = 0;
 const ROOM_SLEEPS = 1;
-const READ = 2;
-const ROOM = 3;
 const CLOSED = 4;
 const LAYOUT = 5;
 const CAPACITY = 6;
 const ROOM_WANTED = 7;
-const CONTROL_WORDS = 8;
+const WRITTEN = 16;
+const OWN_BELL = 17;
+const READ = 32;
+const ROOM = 33;
+const CONTROL_WORDS = 48;
 /**
  * A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records.
- * Version 3: a length word carries the flags of a record's parts.
+ * Version 3: a length word carries the flags of a record's parts. Version 4: each side's
+ * words on a line of its own.
  */
-const RING_LAYOUT = 0x524e4703;
+const RING_LAYOUT = 0x524e4704;
 /**
  * The same of a ring of records whose bodies lie at multiples of 8, not 4
  * (`createRingMemory`'s `align`): a reader views 8-byte elements in place.
  */
 const RING_LAYOUT_8 = RING_LAYOUT | 0x80;
 /** The same of a ring of bytes: a stream, no records (`openByteRing`). */
-const BYTES_LAYOUT = 0x524e4742;
+const BYTES_LAYOUT = RING_LAYOUT | 0x40;
 /** The word a writer waiting for room sleeps on, for a test of the close. */
 export const ROOM_WORD = ROOM;
+/** The words of the counts, for a test that sets them. */
+export const WRITTEN_WORD = WRITTEN;
+export const READ_WORD = READ;
 
 /** Why a write, or a wait for room, ended without writing. */
 export class RingClosed extends Error {
@@ -115,8 +121,8 @@ const NO_BYTES = new Uint8Array(0);
  *     is freed, or none
  */
 
-/** The control words and the ring's own doorbell, before its bytes: a line. */
-const HEAD_BYTES = 64;
+/** The control words and the ring's own doorbell, before its bytes: three lines. */
+const HEAD_BYTES = CONTROL_WORDS * 4;
 
 /** @param {number} capacity */
 const ringSize = capacity=>{
@@ -170,7 +176,7 @@ export function ringMemoryAt(memory, at){
         throw new WrongLayout('ring', { at });
     }
     return { control, data: new Uint8Array(buffer, at + HEAD_BYTES, size),
-        bell: { buffer, index: at / 4 + CONTROL_WORDS }, roomBell: null };
+        bell: { buffer, index: at / 4 + OWN_BELL }, roomBell: null };
 }
 
 /**
@@ -212,7 +218,7 @@ export function createRingMemory({ capacity, mode = 'records', bell, roomBell = 
     control[LAYOUT] = mode === 'bytes' ? BYTES_LAYOUT : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
-        bell: bell ?? { buffer: place.buffer, index: place.at / 4 + CONTROL_WORDS }, roomBell };
+        bell: bell ?? { buffer: place.buffer, index: place.at / 4 + OWN_BELL }, roomBell };
 }
 
 /**
@@ -251,6 +257,25 @@ function openSides(memory, layout, other = layout){
     const roomSpin = createSpin();
     return {
         control, bytes, capacity, mask: capacity - 1, bell, roomSpin, load,
+        /**
+         * The writer's: the written count moved to `written`, what lies
+         * before it published, and the doorbell rung. `RingClosed` where the
+         * ring was closed by the time it was out: it may not be read. Open
+         * then, a reader that closes looks at the count after, and reads it.
+         *
+         * @param {number} written
+         */
+        wrote(written){
+            // The records are published by the count, and the count by the
+            // store being atomic: a reader that sees the new count sees the
+            // bytes.
+            Atomics.store(control, WRITTEN, written | 0);
+            if (Atomics.load(control, CLOSED) !== 0)
+            {
+                throw new RingClosed();
+            }
+            bell.ring();
+        },
         /**
          * The reader's: the read count moved to `read`, room freed, and a writer
          * waiting for it told - on its word, and on its room bell where it wants.
@@ -638,9 +663,9 @@ export function openRing(memory){
      * Publishes the room placed at `from`, past a tail of `skip`, as a record
      * (or a part) of `length` bytes behind a head of `room` bytes (its length
      * word, and a length a first part says), the word `head`, and rings the
-     * doorbell. `RingClosed` where the ring was closed by the time it was out:
-     * it may not be read. One that returns is read by a reader that drains
-     * after it saw the close.
+     * doorbell (`sides.wrote`). `RingClosed` where the ring was closed by
+     * the time it was out: it may not be read. One that returns is read by a
+     * reader that drains after it saw the close.
      *
      * @param {number} from @param {number} skip @param {number} head @param {number} length
      * @param {number} room
@@ -658,17 +683,7 @@ export function openRing(memory){
             words.setUint32(at, WRAP, true);
         }
         words.setUint32((at + skip) & mask, head, true);
-        // The record is published by the index, and the index by the store
-        // being atomic: a reader that sees the new count sees the bytes.
-        Atomics.store(control, WRITTEN, (from + skip + room + aligned(length)) | 0);
-        // And again once the count is out: open then, a reader that closes
-        // looks at the count after and reads this record; closed, the reader
-        // may have drained before it, and the writer is told.
-        if (Atomics.load(control, CLOSED) !== 0)
-        {
-            throw new RingClosed();
-        }
-        bell.ring();
+        sides.wrote(from + skip + room + aligned(length));
     };
 
     /**
@@ -1571,12 +1586,13 @@ export function openByteRing(memory){
                 throw new Error('ring: reserved again before the last reservation was committed');
             }
             whole('ring', 'a reservation of bytes', length, 0, capacity);
+            const written = load(WRITTEN);
             if (length > free())
             {
                 return -1;
             }
             reserved = length;
-            return load(WRITTEN) & mask;
+            return written & mask;
         },
         /**
          * The writer's: publishes the first `length` bytes `reserve` gave (all of
@@ -1598,12 +1614,7 @@ export function openByteRing(memory){
             }
             // Published by the count, as a record is: a reader that sees it sees
             // the bytes stored before it.
-            Atomics.store(control, WRITTEN, (load(WRITTEN) + length) | 0);
-            if (Atomics.load(control, CLOSED) !== 0)
-            {
-                throw new RingClosed();
-            }
-            sides.bell.ring();
+            sides.wrote(load(WRITTEN) + length);
         },
         /** The writer's: gives back the room `reserve` gave, nothing published. */
         abandon(){

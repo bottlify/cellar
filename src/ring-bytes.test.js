@@ -14,7 +14,8 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { RingClosed, createRingMemory, openByteRing, openRing } from './ring.js';
+import { READ_WORD, RingClosed, WRITTEN_WORD, createRingMemory, openByteRing, openRing }
+    from './ring.js';
 import { createDoorbell } from './bell.js';
 
 /** A byte ring and its memory. @param {number} [capacity] */
@@ -134,8 +135,8 @@ test('the counts wrap at 2^32', ()=>{
     const { memory, writer, reader } = ringOf(64);
     const control = /** @type {Int32Array} */ (memory.control);
     // Both counts 20 bytes short of 2^32.
-    control[0] = -20;
-    control[2] = -20;
+    control[WRITTEN_WORD] = -20;
+    control[READ_WORD] = -20;
     const data = Uint8Array.from({ length: 50 }, (_, k)=>k + 1);
     assert.equal(writer.write(data), true);
     assert.equal(reader.available(), 50);
@@ -250,11 +251,11 @@ test('the counts of bytes written and consumed go on past 2^31 and 2^32, said un
     const { memory, writer, reader } = ringOf(64);
     const control = memory.control instanceof Int32Array ? memory.control
         : new Int32Array(memory.control);
-    // An empty ring whose counts (words 0 and 2) are 8 bytes before each wrap.
+    // An empty ring whose counts are 8 bytes before each wrap.
     for (const [at, said] of [[2 ** 31 - 8, 2 ** 31 + 8], [-8, 8]])
     {
-        control[0] = at;
-        control[2] = at;
+        control[WRITTEN_WORD] = at;
+        control[READ_WORD] = at;
         assert.equal(writer.write(Uint8Array.from({ length: 16 }, (_, k)=>k + 1)), true);
         assert.equal(writer.written(), said);
         assert.equal(reader.available(), 16);
