@@ -162,5 +162,49 @@ function borrower({ lending, ring, seed, ids }){
     return { read, wrong, figures: borrow.figures() };
 }
 
-const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower });
+/**
+ * The words of the race between a claim and `expect` (`lending.itest.js` names them the
+ * same): the lend, the round it was lent in, the round the borrower spins on, the round claimed.
+ */
+const LENT_LEND = 0;
+const LENT_ROUND = 1;
+const SPUN = 2;
+const CLAIMED = 3;
+
+/**
+ * The borrower of that race: each round it is told a lend and asks `expect` of it again
+ * and again while the lender claims it, then reads it - every answer true, the bytes as
+ * lent.
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ids: any, control: SharedArrayBuffer,
+ *     rounds: number, from: number, length: number }} data
+ */
+function expecter({ lending, ids, control, rounds, from, length }){
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const words = new Int32Array(control);
+    const read = new Uint8Array(length);
+    let refused = 0;
+    let wrong = 0;
+    let asked = 0;
+    for (let round = 1; round <= rounds; round++)
+    {
+        Atomics.wait(words, LENT_ROUND, round - 1);
+        const lend = Atomics.load(words, LENT_LEND);
+        Atomics.store(words, SPUN, round);
+        Atomics.notify(words, SPUN);
+        // Once more after the claim, as well as while it is made.
+        for (let last = false; !last; asked++)
+        {
+            last = Atomics.load(words, CLAIMED) === round;
+            refused += borrow.expect(lend) ? 0 : 1;
+        }
+        borrow.readInto(from, length, read);
+        borrow.finish();
+        wrong += read.every(byte=>byte === (round & 255)) ? 0 : 1;
+    }
+    return { refused, wrong, asked, figures: borrow.figures() };
+}
+
+const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower,
+    expecter });
 parentPort?.postMessage(roles[workerData.role](workerData));

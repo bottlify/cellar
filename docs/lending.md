@@ -83,13 +83,13 @@ A borrower told of lends ahead of the call that reads them (a recorded call play
 
 | Call | What it does |
 | --- | --- |
-| `expect(lend)` | A lend of a range, sent and not begun, told: entered in the borrower's index, in the order told; a lend told before in the same slot, not lent now, leaves it. False, nothing entered, where it is not lent now. |
+| `expect(lend)` | A lend of a range, sent and not begun, told: entered in the borrower's index, in the order told; a lend told before in the same slot, not lent now, leaves it. Lent or stashed by a claim, before or as it is told, it is the same lend. False, nothing entered, where it is not lent now, or where this borrower began it already (`begin`, `borrow`, a read): a lend is told before it is read. |
 | `over(address, length)` | The lends told and not done that cross the range, newest first, begun or not. |
 | `readInto(address, length, target, offset)` | The range copied into `target`, each byte from the newest lend told that holds it - in place, stashed, or in pieces - else from the memory where it lies (a frame space's through `where`, as a lend's); each byte copied once. Every lend the range reaches is begun. |
 | `viewOf(address, length)` | The range where it lies, as `readInto` would copy it: a view of the newest lend over it where that holds all of it as one run (in place, whole in the stash, within one of its pieces), or of the memory where no lend reaches it; else null, and the reader copies. Begins what it reaches, as `readInto` does. |
 | `finish()` | Every lend the reads began done: the call that read them is over. `done(lend)` does one, and takes it off the index. |
 
-A lend the borrower meets that answers -1 at its begin is dropped from the index there, its bytes the memory's. `expect` reads a slot's range between two loads of its state word, so a slot lent again meanwhile is not entered. A read of 2 MiB over 128 lends of 3000 bytes told ahead, each over the edge of a page of 4 KiB (`lend read over 128 lends`, the 128 lends included): 0.57 to 0.95 ms by the index, against 131 to 139 ms by lists of the lends walked for each page of 4 KiB and a page covered in part read byte by byte, as a host read before (runs of medians of 5, rough: Node 24.22.3, a shared 4-core VM).
+A lend the borrower meets that answers -1 at its begin is dropped from the index there, its bytes the memory's. `expect` reads a slot's range between two loads of its state word, each asked whether it is the lend's number in a state not begun - the one test of a state word against a lend every call of either side makes, never the whole word - so a slot withdrawn or lent again meanwhile is not entered, and a lend a claim stashed meanwhile, its range the same, is. A read of 2 MiB over 128 lends of 3000 bytes told ahead, each over the edge of a page of 4 KiB (`lend read over 128 lends`, the 128 lends included): 0.57 to 0.95 ms by the index, against 131 to 139 ms by lists of the lends walked for each page of 4 KiB and a page covered in part read byte by byte, as a host read before (runs of medians of 5, rough: Node 24.22.3, a shared 4-core VM).
 
 ## A lend of pieces
 

@@ -74,3 +74,45 @@ test('every byte a borrower reads is the range as it was lent, the lender writin
     }
     assert.ok(renamed > 0, 'claims that did not wait met reads');
 });
+
+test('a borrower asks expect of a lend again and again while the lender claims it on its own'
+    + ' thread: every answer true, the bytes read as lent', { timeout: 20_000 }, async()=>{
+    const slots = 8;
+    const stash = 1 << 16;
+    const length = 4096;
+    const rounds = 400;
+    const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
+    const lending = createLendingMemory({ memory: arena.memory,
+        at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
+    const from = arena.take(length, 64);
+    const ids = { memory: new SharedArrayBuffer(identitiesBytes(3)), at: 0, count: 3 };
+    // The worker's words (`lending.worker.fixture.js`): the lend, the round lent, the
+    // round spun on, the round claimed.
+    const control = new SharedArrayBuffer(16);
+    const words = new Int32Array(control);
+    const lender = openLender(lending, {}, { identity: openIdentities(ids).join() });
+    const reading = run({ role: 'expecter', lending, ids, control, rounds, from, length });
+    const bytes = new Uint8Array(arena.memory.buffer);
+    for (let round = 1; round <= rounds; round++)
+    {
+        lender.claim(from, length);
+        bytes.fill(round & 255, from, from + length);
+        Atomics.store(words, 0, lender.lend(from, length));
+        Atomics.store(words, 1, round);
+        Atomics.notify(words, 1);
+        // Claimed once the borrower spins on expect: the copy and its compareExchange
+        // fall anywhere among its loads.
+        while (Atomics.load(words, 2) !== round)
+        {
+            Atomics.wait(words, 2, round - 1, 1);
+        }
+        lender.claim(from, length);
+        bytes.fill(0xee, from, from + length);
+        Atomics.store(words, 3, round);
+    }
+    const read = await reading;
+    assert.equal(read.wrong, 0, 'every lend read as lent');
+    assert.equal(read.refused, 0, `expect answered false ${read.refused} times of ${read.asked}`);
+    assert.equal(lender.figures().stashed, rounds, 'each claimed before its read');
+    lender.close();
+});

@@ -1526,6 +1526,92 @@ test('which lends cross a range, newest first, found on its pages: a lend at a p
     borrower.done(again);
 });
 
+/**
+ * Runs `meanwhile` once, as the lender's thread would, right after the first load
+ * of a lend's state word that finds it lent - inside `call` - and before the next.
+ *
+ * @param {ReturnType<typeof lendingOf>} l @param {() => void} meanwhile @param {() => T} call
+ * @returns {T}
+ * @template T
+ */
+const afterLentLoad = (l, meanwhile, call)=>{
+    const load = Atomics.load;
+    let ran = false;
+    /** @param {Int32Array} array @param {number} at */
+    const once = (array, at)=>{
+        const word = load(array, at);
+        if (array.buffer === l.arena.memory.buffer && array.byteOffset === l.lending.at
+            && (word & 7) === LEND.LENT)
+        {
+            Atomics.load = load;
+            ran = true;
+            meanwhile();
+        }
+        return word;
+    };
+    Atomics.load = /** @type {any} */ (once);
+    try
+    {
+        return call();
+    }
+    finally
+    {
+        Atomics.load = load;
+        assert.ok(ran, 'the lender acted between the loads');
+    }
+};
+
+test('a lend told while the lender acts on it: claimed between expect\'s loads of its state word'
+    + ' it is still its lend, told, and read as lent; withdrawn, or its slot lent again, it is'
+    + ' not; one this borrower began is told no more', ()=>{
+    const l = lendingOf(8, 1 << 16, PAGE);
+    const { from, lender, borrower } = l;
+    fill(l.bytes(), from, 300, 1);
+    const claimed = lender.lend(from, 300);
+    assert.equal(afterLentLoad(l, ()=>{
+        lender.claim(from, 300);
+        l.bytes().fill(0xee, from, from + 300);
+    }, ()=>borrower.expect(claimed)), true, 'stashed meanwhile: the same lend, told');
+    assert.deepEqual(borrower.over(from, 1), [claimed]);
+    const read = new Uint8Array(300);
+    borrower.readInto(from, 300, read);
+    assert.deepEqual(read, expected(300, 1), 'read from the stash as lent');
+    borrower.finish();
+    // Claimed before it is told: told all the same.
+    const before = lender.lend(from, 10);
+    lender.claim(from, 10);
+    assert.equal(borrower.expect(before), true, 'stashed before: told');
+    borrower.readInto(from, 10, new Uint8Array(10));
+    borrower.finish();
+    // Begun as a claim stashes it: begun from the stash.
+    fill(l.bytes(), from, 300, 2);
+    const begun = lender.lend(from, 300);
+    const where = afterLentLoad(l, ()=>{
+        lender.claim(from, 300);
+        l.bytes().fill(0xee, from, from + 300);
+    }, ()=>borrower.begin(begun));
+    assert.ok(where >= 0, `begun from the stash, not lost: ${where}`);
+    assert.deepEqual(l.bytes().slice(where, where + 300), expected(300, 2));
+    borrower.done(begun);
+    const withdrawn = lender.lend(from, 10);
+    assert.equal(afterLentLoad(l, ()=>lender.withdraw(withdrawn),
+        ()=>borrower.expect(withdrawn)), false, 'withdrawn meanwhile: not lent now');
+    const relent = lender.lend(from, 10);
+    /** @type {number} */
+    let again = -1;
+    assert.equal(afterLentLoad(l, ()=>{
+        lender.withdraw(relent);
+        again = lender.lend(from + 100, 10);
+    }, ()=>borrower.expect(relent)), false, 'its slot another lend\'s meanwhile');
+    assert.equal(again & 7, relent & 7, 'the same slot');
+    assert.deepEqual(borrower.over(from, PAGE), [], 'nothing told');
+    // Begun by this borrower: a lend is told before it is read, never after.
+    assert.equal(borrower.begin(again), IN_PLACE);
+    assert.equal(borrower.expect(again), false, 'being read by this borrower: not told');
+    borrower.done(again);
+    assert.equal(lender.figures().outstanding, 0);
+});
+
 test('a view where one source holds the whole range: the memory with no lend over it, the newest'
     + ' lend in place, whole in the stash or within a piece; none across two sources or two pieces',
 ()=>{
