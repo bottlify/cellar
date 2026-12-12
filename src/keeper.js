@@ -270,8 +270,9 @@ const IO_PIECE = 1 << 20;
  *     Never by default: a writer slow past the span would write on into the next body's
  *     room, so a reservation is taken back when its writer is said gone (`writerGone`)
  * @property {() => number} [now]
- * @property {import('./identity.js').Identities} [identities]  the table the readers'
- *     identities are of, opened on the keeper's thread: a claim or a reservation granted to an
+ * @property {{ count: number, live: (id: number) => boolean }} [identities]  the table the
+ *     readers' identities are of (`openIdentities`), opened on the keeper's thread: a claim
+ *     or a reservation granted to an
  *     identity said gone by then (its request answered after its thread ended) is taken back
  *     at once and refused (`REFUSED_GONE`). None: such a grant waits for a lookup of its name
  *     that finds its owner gone, `writerGone` or `abandonAfterMs`
