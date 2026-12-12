@@ -333,10 +333,26 @@ export function openMemory(memory, { id } = {}){
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
-        // Its place and its pages' opening given back: a thread that failed to
-        // open holds nothing of the run's.
-        pages?.close();
-        identity.part();
+        // Its pages' opening closed, then its place given back: a thread that failed
+        // to open holds nothing of the run's, and parts only once its pages' opening
+        // is closed (or it is fenced: its gone closes it). What stops is said with
+        // the failure, its rest left to its gone.
+        const leaving = resumable([
+            ['closing its pages\' opening', ()=>{
+                pages?.close();
+            }],
+            ['parting', ()=>{
+                identity.part();
+            }],
+        ], f=>f instanceof Fenced && identity.fenced());
+        try
+        {
+            leaving.run('an open that failed', 'its gone');
+        }
+        catch (_e){
+            throw new AggregateError([e, _e], `memory: it did not open (${messageOf(e)}), and`
+                + ` ${messageOf(_e)}`, { cause: _e });
+        }
         throw e;
     }
 }
@@ -757,8 +773,9 @@ function handleOf(memory, directory, identities, identity, pages){
                 try
                 {
                     one.close();
-                    // Closed inside its own pump, a link stays until that pump leaves.
-                    if (/** @type {any} */ (one).whenReleased?.() == null)
+                    // Each leaves once closed for good; a link let go of leaves a turn
+                    // later (`whenReleased`), so here at once.
+                    if (/** @type {any} */ (one).whenReleased?.() === null)
                     {
                         opened.delete(one);
                     }
@@ -776,11 +793,13 @@ function handleOf(memory, directory, identities, identity, pages){
                     + ` close${failed.map(e=>`: ${messageOf(e)}`).join('')}`);
             }
             // A link closed from inside its own pump (this close made in one of its
-            // handlers) reads its range until that pump leaves.
+            // handlers) reads its range until that pump leaves; a keeper being opened
+            // takes pages until its open settles.
             if (opened.size > 0 && !identity.fenced())
             {
-                throw new Error(`${opened.size} link closed inside its own pump, finished`
-                    + ' once that pump has left');
+                throw new Error(`${opened.size} still closing (a link closed inside its own`
+                    + ' pump, a keeper being opened): finished once that pump has left or'
+                    + ' that open settled');
             }
             opened.clear();
         }],
@@ -1049,6 +1068,24 @@ function handleOf(memory, directory, identities, identity, pages){
                 }],
             ], ownFence);
             const end = ()=>ending.run('a keeper\'s close', 'its next close (the memory\'s too)');
+            /** Whether its open settled: its end runs only from then on. */
+            let ready = false;
+            /**
+             * A close of `one`, the keeper in what this thread opened: it leaves only
+             * once its end is done. @param {{ close: () => boolean }} one
+             */
+            const closeOf = one=>()=>{
+                if (ready && end())
+                {
+                    opened.delete(one);
+                }
+                return said;
+            };
+            // In what this thread opened from its claim on: the thread's close while it
+            // opens stops for it, and the close after the open settled resumes its end.
+            const held = { close: ()=>false };
+            held.close = closeOf(held);
+            opened.add(held);
             // Its own arena: what it took is given back whole at its close, as the
             // root that led to it is cleared and nothing reaches it any more.
             try
@@ -1074,26 +1111,22 @@ function handleOf(memory, directory, identities, identity, pages){
                 word = root;
             }
             catch (e){
+                ready = true;
                 try
                 {
-                    end();
+                    held.close();
                 }
                 catch (_e){
-                    // Its claim still this thread's: its close's give back of its ranges
-                    // ends it (`reclaim`), and its gone.
+                    // Still in what this thread opened: its close resumes the end.
                     throw new AggregateError([e, _e], `memory: its keeper did not open`
                         + ` (${messageOf(e)}), and ${messageOf(_e)}`, { cause: _e });
                 }
                 throw e;
             }
+            ready = true;
+            opened.delete(held);
             const opening = keeper;
-            opening.close = ()=>{
-                if (end())
-                {
-                    opened.delete(opening);
-                }
-                return said;
-            };
+            opening.close = closeOf(opening);
             opened.add(opening);
             return opening;
         },

@@ -1170,8 +1170,7 @@ test('a close made inside a handler of a link this thread opened stops before it
     other.call('t', 'm', []).catch(()=>{});
     side.pump();
     assert.match(String(/** @type {any} */ (thrown)?.message),
-        new RegExp('a close stopped at closing what it opened, resumed by the next close: 1'
-            + ' link closed inside its own pump'));
+        /a close stopped at closing what it opened, resumed by the next close: 1 still closing/);
     assert.equal(holder.figures().places.runs, before.places.runs + 1, 'its range held');
     assert.equal(side.whenReleased(), null, 'released as its pump left');
     assert.equal(run.close(), 0, 'finished');
@@ -1412,5 +1411,87 @@ test('a keeper whose open fails and whose claim\'s give back meets a lock held s
     const keeper = await holder.openKeeper();
     keeper.close();
     holder.close();
+    run.close();
+});
+
+test('a close while its keeper opens stops for it; the open fails as closed, and where its end'
+    + ' meets a lock held the keeper stays the thread\'s to close: the next close ends it',
+async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const here = openMemory(run.memory);
+    const free = run.pages.free();
+    const live = holder.figures().identities.live;
+    /** @type {(value?: unknown) => void} */
+    let letOpen = ()=>{};
+    const gate = new Promise(resolve=>{
+        letOpen = resolve;
+    });
+    const base = memoryDisk();
+    const disk = { ...base, open: async(/** @type {string} */ name)=>{
+        await gate;
+        return base.open(name);
+    } };
+    const opening = here.openKeeper({ disk, budget: 4 * MIB, segmentBytes: 256 * 1024 });
+    opening.catch(()=>{});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.throws(()=>here.close(), new RegExp('a close stopped at closing what it opened,'
+        + ' resumed by the next close: 1 still closing'));
+    assert.equal(holder.figures().identities.live, live, 'not parted while its keeper opens');
+    // The open settles with the places' lock held by a live thread: its end stops at
+    // giving back its place.
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    letOpen();
+    try
+    {
+        await assert.rejects(opening, (/** @type {any} */ e)=>e instanceof AggregateError
+            && /closed while its keeper was being opened/.test(e.message)
+            && /a keeper's close stopped at giving back its place/.test(e.message));
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    assert.ok(run.pages.free() < free, 'its pages still held');
+    assert.equal(here.close(), 0, 'the next close ends the keeper, then parts');
+    assert.equal(run.pages.free(), free, 'every page back');
+    assert.equal(holder.figures().identities.live, live - 1);
+    const keeper = await holder.openKeeper();
+    keeper.close();
+    holder.close();
+    run.close();
+});
+
+test('an open of the memory that fails after its pages\' opening gives back its place: the'
+    + ' thread\'s failure thrown, its place free', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const live = run.figures().identities.live;
+    // The directory in the head made to place the runs' records off a word: the
+    // thread's object fails after its pages opened.
+    const head = new Int32Array(run.memory.buffer, 0, 16);
+    const bytes = new Uint8Array(run.memory.buffer);
+    const text = new TextDecoder().decode(bytes.slice(64, 64 + head[3]));
+    const directory = JSON.parse(text);
+    directory.runs.at += 2;
+    const broken = new TextEncoder().encode(JSON.stringify(directory));
+    bytes.set(broken, 64);
+    head[3] = broken.length;
+    try
+    {
+        for (let attempt = 0; attempt < 3; attempt++)
+        {
+            assert.throws(()=>openMemory(run.memory), RangeError);
+            assert.equal(run.figures().identities.live, live, `attempt ${attempt}: its place free`);
+        }
+    }
+    finally
+    {
+        const whole = new TextEncoder().encode(text);
+        bytes.fill(0, 64, 64 + broken.length);
+        bytes.set(whole, 64);
+        head[3] = whole.length;
+    }
+    openMemory(run.memory).close();
     run.close();
 });
