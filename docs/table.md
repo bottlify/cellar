@@ -30,7 +30,7 @@ worker.onmessage = ({ data })=>{
 
 ## API
 
-`createTableMemory({ rows, columns, counting, slots, memory, at })` makes the memory: `{ buffer, at, rows, columns, slots, counting }` (`counting` the columns that only grow), a `SharedArrayBuffer` of its own or the range at `memory`, `at` (`tableBytes`), and a copy of the names; post it as it is. `openTable(memory)` opens it on any thread; memory not made as a table of that shape (its layout word, rows, columns and slots are in its header) is refused with a `RangeError`.
+`createTableMemory({ rows, columns, counting, slots, memory, at })` makes the memory: `{ buffer, at, rows, columns, slots, counting }` (`counting` the columns that only grow), a `SharedArrayBuffer` of its own or the range at `memory`, `at` (`tableBytes`), and a copy of the names; post it as it is. `openTable(memory)` opens it on any thread, by the columns it was made with; memory not made as a table of that shape is refused with `WrongLayout` (a `RangeError`): its header keeps its layout word, rows, width, slots and one word of its columns' names and which of them count, so a table opened under other names, in another order or with other counting columns is refused, never read under the wrong names.
 
 - Writing: `set(row, column, value)` and `add(row, column, amount)`. `use(count)` publishes how many rows carry something. `advance()` takes the next row of a ring and returns its index; until the ring is full it also counts the row as in use. The ring keeps its place and whether it lapped in words of their own, not in `written()`, so they hold however long it runs: `written()` wraps at 32 bits, the place and the rows in use do not. `use` and `advance` are for two kinds of table (one written by row, one a ring); `advance` after `use` goes on from where the last `advance` left off.
 - Reading: `get(row, column)`, `used()`, `written()` (rows ever taken by `advance`, an unsigned 32-bit count that wraps; a diagnostic, not the ring's place), `row(index)` as an object by column name, `all()` the rows in use, oldest first once a ring has lapped.
@@ -39,7 +39,7 @@ The table does not grow: its shape is fixed when it is made. A row or column out
 
 ## Slots
 
-`createTableMemory({ rows, columns, slots: true })` makes a table of slots: rows any thread claims and releases, such as a table of handles to objects shared across threads. Its columns are `type` and `owner`, then `columns`.
+`createTableMemory({ rows, columns, slots: true })` makes a table of slots: rows any thread claims and releases, such as a table of handles to objects shared across threads. Its rows' columns are `type` and `owner`, then `columns` (`table.columns` says all of them); the memory names `columns` as given, and `openTable` adds the two in the one place `createTableMemory` does, so a table of slots is opened by the columns it was made with, the same form as any table. A description that names `type` and `owner` itself is refused.
 
 ```js
 const memory = createTableMemory({ rows: 4096, columns: ['object'], slots: true });

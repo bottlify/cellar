@@ -140,7 +140,7 @@ test('a table of another shape at its place is WrongLayout, naming the shape ask
     const buffer = new SharedArrayBuffer(4096);
     createTableMemory({ rows: 3, columns: ['a'], memory: buffer, at: AT });
     assert.throws(()=>openTable({ buffer, at: AT, rows: 2, columns: ['a'] }),
-        /^WrongLayout: table: the memory at 128 is not a table of this layout \(2 rows of 1 columns asked\)$/);
+        /^WrongLayout: table: the memory at 128 is not a table of this layout \(2 rows of 1 columns \(a\) asked\)$/);
 });
 
 test('a journal whose layout word is right and whose shape is not, of either layout, or opened as'

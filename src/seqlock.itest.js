@@ -86,6 +86,31 @@ test('readers on three threads copy only whole blocks of a writer on a fourth', 
     }
 }));
 
+test('writers on two threads race by begin(expected): one wins a generation, no write lost or torn',
+    ending(async t=>{
+        const words = 7;
+        const memory = createSeqlockMemory({ words });
+        const done = new SharedArrayBuffer(8);
+        const racers = [1, 2].map(seed=>start({ role: 'racer', memory, seed, done,
+            minimum: 50_000 }));
+        const counts = await Promise.all(racers.map(first));
+        const into = new Int32Array(words);
+        const lock = openSeqlock(memory);
+        const generation = lock.read(into);
+        const wins = counts.reduce((sum, { wins: w })=>sum + w, 0);
+        for (const { torn } of counts)
+        {
+            assert.equal(torn, 0, 'no copy of two writes');
+        }
+        assert.equal(generation, 2 * wins, 'each win one write, ended');
+        assert.equal(into[0], wins, 'each win one on from the write it read: none from the'
+            + ' same generation as another');
+        if (counts.every(({ losses })=>losses === 0))
+        {
+            t.skip('not measured: no begin lost, the two threads did not run at once');
+        }
+    }));
+
 test('a writer stopped inside a write: a reader asleep on it wakes at a take-over',
     ending(async()=>{
         const memory = createSeqlockMemory({ words: 4 });

@@ -11,7 +11,11 @@
  * seed - until the reader count it is told stops. A reader copies the block
  * (`read`, or `tryRead` where it answers a copy) and checks every word follows
  * from the first: a copy with words of two writes fails it. `stop` begins a
- * write and never ends it: a writer stopped inside.
+ * write and never ends it: a writer stopped inside. A `racer` reads the block,
+ * and writes the next of what it read only where its begin from that copy's
+ * generation wins (`begin(expected)`), `minimum` times: every copy whole, and
+ * every win one on from the write it read, so two wins from one generation leave
+ * the count of wins past the block's value.
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
@@ -112,6 +116,43 @@ else if (role === 'reader')
     }
     Atomics.sub(flags, 0, 1);
     parentPort?.postMessage({ copies, torn, missed, generations });
+}
+else if (role === 'racer')
+{
+    const into = new Int32Array(words);
+    let wins = 0;
+    let losses = 0;
+    let torn = 0;
+    while (wins < minimum)
+    {
+        const read = lock.tryRead(into);
+        if (read < 0)
+        {
+            continue;
+        }
+        // The block as made, zeros, is no write's: its value 0 all the same.
+        for (let i = 1; i < words; i++)
+        {
+            if (read > 0 && into[i] !== mixOf(into[0], i))
+            {
+                torn++;
+                break;
+            }
+        }
+        if (!lock.begin(read))
+        {
+            losses++;
+            continue;
+        }
+        const value = (into[0] + 1) | 0;
+        for (let i = 0; i < words; i++)
+        {
+            lock.store(i, mixOf(value, i));
+        }
+        lock.end();
+        wins++;
+    }
+    parentPort?.postMessage({ wins, losses, torn });
 }
 else if (role === 'stop')
 {
