@@ -154,26 +154,34 @@ const stoppedAt = (buffer, stop, work)=>{
     }
 };
 
-for (const step of /** @type {const} */ (['detach', 'release', 'releaseAll']))
+for (const [step, hops] of /** @type {const} */ ([['detach', 1], ['release', 1], ['releaseAll', 1],
+    ['detach', 2], ['release', 2], ['releaseAll', 2], ['release', 3]]))
 {
-    test(`an opening stopped after every change of a ${step} of frames moved, then said gone:`
-        + ' the space is whole, the old bytes read or given back', async()=>{
+    // More hops: the frames moved to are detached in turn, a chain of entries.
+    const chain = hops > 1 ? `, its frames moved to moved on (${hops} hops)` : '';
+    const frames = 4 + 2 * hops;
+    test(`an opening stopped after every change of a ${step} of frames moved${chain}, then said`
+        + ' gone: the space is whole, the old bytes read or given back', async()=>{
         for (let stop = 1; ; stop++)
         {
-            const s = await spaceOf(8, 6);
-            const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper)).space;
+            const s = await spaceOf(frames, 6);
+            const dead = openSpace(s.memory, frames, 6, keeperFile(s.keeper)).space;
             assert.equal(s.space.map(0, 2 * F), 'ok');
             s.write(10, 7);
             assert.equal(s.space.pin(0, 2 * F), 'ok');
             const epoch = s.space.epoch();
-            if (step !== 'detach')
+            // The detaches made before the one stopped, then the step: the last hop.
+            const moves = [[0, 4 * F], [4 * F, 6 * F], [6 * F, 8 * F]].slice(0, hops);
+            const live = step === 'detach' ? moves.slice(0, -1) : moves;
+            for (const [from, to] of live)
             {
-                assert.equal(s.space.detach(0, 2 * F, 4 * F), 'ok');
+                assert.equal(s.space.detach(from, 2 * F, to), 'ok');
             }
+            const [last, lastTo] = moves[hops - 1];
             const stopped = stoppedAt(s.memory.buffer, stop, ()=>(step === 'detach'
-                ? dead.detach(0, 2 * F, 4 * F) : step === 'release' ? dead.release(0, 2 * F, epoch)
-                    : dead.releaseAll()));
-            const said = `${step}, stopped at change ${stop}`;
+                ? dead.detach(last, 2 * F, lastTo)
+                : step === 'release' ? dead.release(0, 2 * F, epoch) : dead.releaseAll()));
+            const said = `${step} over ${hops} hops, stopped at change ${stop}`;
             if (stopped)
             {
                 s.space.gone(dead.id);
@@ -205,7 +213,7 @@ for (const step of /** @type {const} */ (['detach', 'release', 'releaseAll']))
             const looks = s.space.figures().movedLooks;
             s.space.where(10, epoch - 1);
             assert.equal(s.space.figures().movedLooks, looks, `${said}: no frame left marked`);
-            assert.equal(s.space.unmap(0, 8 * F), true, `${said}: every frame unmapped`);
+            assert.equal(s.space.unmap(0, frames * F), true, `${said}: every frame unmapped`);
             whole(s, `${said}, all given back`);
             assert.equal(s.taken(), 0, `${said}: no page left taken`);
             s.keeper.close();
@@ -341,5 +349,66 @@ test('releaseAll after detaches: the pins where they went let go of, each frame 
         assert.equal(s.space.map(to * F, F), 'ok', `frame ${to} moved to is free again`);
     }
     assert.deepEqual([s.read(5), s.read(4 * F + 5)], [0, 0], 'the frames detached read zeros');
+    s.keeper.close();
+});
+
+test('a frame moved to, detached again and again: the pin taken before the first detach reads its'
+    + ' page and lets it go by its epoch, however many hops later', async()=>{
+    const s = await spaceOf(16, 12);
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(5, 1);
+    const before = s.space.figures().pages.committed;
+    assert.equal(s.space.pin(0, 10), 'ok');
+    const e0 = s.space.epoch();
+    const page = s.space.where(5);
+    // The chain: frame 0 to 4, 4 to 8, 8 to 12 - each detach after the one before.
+    for (const [from, to] of [[0, 4], [4, 8], [8, 12]])
+    {
+        assert.equal(s.space.detach(from * F, F, to * F), 'ok', `${from} to ${to}`);
+    }
+    assert.equal(s.space.epoch(), e0 + 3);
+    whole(s, 'three hops');
+    assert.equal(s.space.where(5, e0), page, 'the pin reads the page it pinned');
+    assert.equal(byteAt(s, s.space.where(5, e0)), 1);
+    assert.equal(s.space.runEnd(5, 10, e0), 10);
+    assert.equal(s.space.where(5, e0), s.space.where(12 * F + 5), 'which lies in frame 12 now');
+    assert.equal(s.space.release(0, 10, e0), true, 'let go of where it went');
+    whole(s, 'released three hops on');
+    assert.equal(s.space.figures().pinsNow, 0);
+    // Frames 0, 4 and 8 each left mapped with no page by its detach; 12 unmapped.
+    assert.deepEqual([s.taken(), s.space.figures().pages.committed], [0, before + 2]);
+    const looks = s.space.figures().movedLooks;
+    s.space.where(5, e0);
+    assert.equal(s.space.figures().movedLooks, looks, 'every entry of the chain freed');
+    assert.equal(s.space.map(12 * F, F), 'ok', 'the last frame moved to is free again');
+    assert.equal(s.space.release(0, 10, e0), false, 'nothing left to let go of');
+    s.keeper.close();
+});
+
+test('hops whose epochs a corrupt table makes a circle end within the entries in use', async()=>{
+    const s = await spaceOf(16, 12);
+    assert.equal(s.space.map(0, F), 'ok');
+    assert.equal(s.space.pin(0, 10), 'ok');
+    for (const [from, to] of [[0, 4], [4, 8], [8, 12]])
+    {
+        assert.equal(s.space.detach(from * F, F, to * F), 'ok');
+    }
+    // The three entries found by their words (frame + 1, epoch, frame moved to), then
+    // written as a circle 0 to 4 to 8 to 0 whose epochs each follow the one before,
+    // as they do across the wrap at 2^32.
+    const words = new Int32Array(s.memory.buffer, 0, F / 4);
+    /** @param {number} frame @param {number} epoch @param {number} to */
+    const entryOf = (frame, epoch, to)=>words.findIndex((word, i)=>word === frame + 1
+        && words[i + 1] === epoch && words[i + 2] === to);
+    const entries = [entryOf(0, 1, 4), entryOf(4, 2, 8), entryOf(8, 3, 12)];
+    assert.ok(entries.every(entry=>entry > 0), 'each entry found');
+    words[entries[0] + 1] = 0;
+    words[entries[1] + 1] = 1_400_000_000;
+    words[entries[2] + 1] = 2_800_000_000 | 0;
+    words[entries[2] + 2] = 0;
+    const looks = s.space.figures().movedLooks;
+    assert.ok(s.space.where(5, -1) >= 0, 'a look that ends');
+    assert.equal(s.space.figures().movedLooks, looks + 1);
+    assert.equal(typeof s.space.release(0, 10, -1), 'boolean', 'and a release');
     s.keeper.close();
 });
