@@ -3842,6 +3842,107 @@ async function keeperOf(options, taking){
         return granted(id, found, mark, place, writer);
     };
     /**
+     * A reserve of record `id` refused for room, its name's body as it was (`held`: a
+     * hot body held while room was looked for, hot again), why said into `place`: a
+     * function of its own, so the path a reserve granted takes stays small enough for
+     * the engine to inline its callees into it (a refusal's walk is not on it).
+     *
+     * @param {number} id @param {boolean} held @param {Int32Array} place
+     * @param {number} diskWas @param {number} notOpenWas @param {number} heldWas
+     */
+    const refusedRoom = (id, held, place, diskWas, notOpenWas, heldWas)=>{
+        if (held)
+        {
+            store(id, HOT);
+        }
+        counts.refusedRoom++;
+        return refusal(place, heldWas !== counts.segmentFailures ? REFUSED_HELD
+            : whyNoRoom(diskWas, notOpenWas, id));
+    };
+    /**
+     * The room found at `found` for record `id` (its state `word` when the reserve
+     * looked; `held`, a hot body held while room was looked for) made the
+     * reservation, answered into `place`. The second half of `reserve`, a function of
+     * its own: each half small enough for the engine to inline its own callees within
+     * its budget, which the whole outgrew (a reserve of 1291 bytes of bytecode inlined
+     * neither `placeBody` nor its buddy's `own`, 1.4.2's of 1012 did).
+     *
+     * @param {number} id @param {number} word @param {boolean} held @param {boolean} ownClaim
+     * @param {number} found @param {number} length @param {number} flags
+     * @param {Int32Array} place @param {number} owner @param {number} writer
+     */
+    const placeReserved = (id, word, held, ownClaim, found, length, flags, place, owner,
+        writer)=>
+    {
+        if (held)
+        {
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                giveBack(id);
+            }
+        }
+        else if (stateOf(word) === HOT || stateOf(word) === WRITING
+            || (stateOf(word) === CLAIMED && !ownClaim))
+        {
+            id = replacedFor(id, found, length);
+            if (id < 0)
+            {
+                return refusal(place, REFUSED_RECORD);
+            }
+        }
+        if (ownClaim)
+        {
+            return placeInClaim(id, word, found, length, flags, place, owner, writer);
+        }
+        forgetDisk(id);
+        set(id, R_FLAGS, flags);
+        store(id, MOVING);
+        placeBody(id, segmentOf(found), offsetOf(found));
+        set(id, R_LENGTH, length);
+        // Now, not the last sweep's tick: a reservation's age, which
+        // `abandonAfterMs` takes it back by, counts from when it was made.
+        set(id, R_TICK, tick());
+        if (owner !== 0)
+        {
+            set(id, R_OWNER, owner);
+            set(id, R_FLAGS, flags | F_OWNED);
+        }
+        const mark = nextMark;
+        nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
+        Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+        // Asked only for a reservation of an identity: a writer of none pays nothing.
+        if (owner !== 0 && grantedGone(id, stateWord(WRITING, mark), owner))
+        {
+            return refusedGone(place);
+        }
+        return granted(id, found, mark, place, writer);
+    };
+    /**
+     * Record `id`, read or written now (or another's claim), left to those inside,
+     * its name led to a new record for a body placed at `found`: the new one's id, or
+     * -1 where the records are full, the room given back and the refusal counted. Off
+     * a reserve's own path, so it stays small enough for the engine to inline its
+     * callees into it.
+     *
+     * @param {number} id @param {number} found @param {number} length
+     */
+    const replacedFor = (id, found, length)=>{
+        const fresh = replaceRecord(id);
+        if (fresh < 0)
+        {
+            giveRoom(segmentOf(found), offsetOf(found), length);
+            counts.refusedRoom++;
+            return -1;
+        }
+        counts.replaced++;
+        return fresh;
+    };
+    /** Record `id`, gone with room let go of and not given back yet: given back now. @param {number} id */
+    const abandoned = id=>{
+        giveBack(id);
+        counts.abandoned++;
+    };
+    /**
      * Whether record `id`, claimed, is `owner`'s claim: off a reserve's own path, so a
      * writer of no identity pays one test of the state for claims.
      *
@@ -3993,8 +4094,7 @@ async function keeperOf(options, taking){
             takeLetGo();
             if (state === GONE && get(id, R_SEGMENT) >= 0)
             {
-                giveBack(id);
-                counts.abandoned++;
+                abandoned(id);
             }
             // A hot body no one is in is held while room is found, so that a
             // reservation refused leaves the name's body as it was.
@@ -4025,60 +4125,10 @@ async function keeperOf(options, taking){
             }
             if (found < 0)
             {
-                if (held)
-                {
-                    store(id, HOT);
-                }
-                counts.refusedRoom++;
-                return refusal(place, heldWas !== counts.segmentFailures ? REFUSED_HELD
-                    : whyNoRoom(diskWas, notOpenWas, id));
+                return refusedRoom(id, held, place, diskWas, notOpenWas, heldWas);
             }
-            if (held)
-            {
-                if (get(id, R_SEGMENT) >= 0)
-                {
-                    giveBack(id);
-                }
-            }
-            else if (state === HOT || state === WRITING || (state === CLAIMED && !ownClaim))
-            {
-                // A body being read or written, or claimed by another, is left
-                // to those inside, the name led to a new record.
-                const fresh = replaceRecord(id);
-                if (fresh < 0)
-                {
-                    giveRoom(segmentOf(found), offsetOf(found), length);
-                    counts.refusedRoom++;
-                    return refusal(place, REFUSED_RECORD);
-                }
-                counts.replaced++;
-                id = fresh;
-            }
-            if (ownClaim)
-            {
-                return placeInClaim(id, word, found, length, flags, place, owner, writer);
-            }
-            forgetDisk(id);
-            set(id, R_FLAGS, flags);
-            store(id, MOVING);
-            placeBody(id, segmentOf(found), offsetOf(found));
-            set(id, R_LENGTH, length);
-            // Now, not the last sweep's tick: a reservation's age, which
-            // `abandonAfterMs` takes it back by, counts from when it was made.
-            set(id, R_TICK, tick());
-            if (owner !== 0)
-            {
-                set(id, R_OWNER, owner);
-                set(id, R_FLAGS, flags | F_OWNED);
-            }
-            const mark = newMark();
-            Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
-            // Asked only for a reservation of an identity: a writer of none pays nothing.
-            if (owner !== 0 && grantedGone(id, stateWord(WRITING, mark), owner))
-            {
-                return refusedGone(place);
-            }
-            return granted(id, found, mark, place, writer);
+            return placeReserved(id, word, held, ownClaim, found, length, flags, place, owner,
+                writer);
         },
 
         /**

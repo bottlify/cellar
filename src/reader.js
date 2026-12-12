@@ -601,44 +601,18 @@ export function createReader({ shared, keeper, identity }){
         // The name's slot here looked up once: a writer that claims nothing pays the
         // one lookup a reserve always made.
         const slot = writing.get(name);
-        let claim = -1;
-        if (slot !== undefined && slot >= 0)
+        const claim = slot === undefined || slot < 0 ? -1 : slotBefore(name, slot);
+        if (claim < -1)
         {
-            if (places[slot + P_SEGMENT] >= 0)
-            {
-                // A second reserve of a name not committed yet replaces the first.
-                counts.abandoned++;
-                lift(slot);
-                endSlot(name, slot);
-            }
-            else
-            {
-                // A claim here is kept until its body is placed in its record, so the
-                // name is never left unclaimed between - unless it was lost meanwhile.
-                const lost = claimLostAt(name, slot);
-                if (lost !== NOT_LOST)
-                {
-                    return lost === LEFT ? ROOM_SUPERSEDED : ROOM_LATE;
-                }
-                claim = slot;
-            }
+            return claim === -2 - LEFT ? ROOM_SUPERSEDED : ROOM_LATE;
         }
         if (!ask(name, length, flags) && !(urgent && askedAgain(name, length, flags)))
         {
-            // Refused before anything moved: a claim is still its claimer's.
-            counts.refused++;
-            saidGoneHere();
-            return ROOM_REFUSED;
+            return refusedHere();
         }
         if (claim >= 0)
         {
-            // Placed in its record, or the name written anew where another's write
-            // overtook the claim: then the claim retired is let go of here.
-            if (places[claim + P_ID] !== granted[P_ID])
-            {
-                lift(claim);
-            }
-            endSlot(name, claim);
+            claimPlaced(name, claim);
         }
         places.set(granted, GRANTED);
         if (!stillReserved(GRANTED))
@@ -649,6 +623,46 @@ export function createReader({ shared, keeper, identity }){
         }
         counts.reserved++;
         return ROOM_GRANTED;
+    };
+
+    /**
+     * What `name`'s slot here before a reserve comes to - functions of their own, off
+     * the path of a writer that holds none, so that path stays small enough for the
+     * engine to inline it: a reservation not committed replaced (-1); a claim kept until
+     * its body is placed in its record, so the name is never left unclaimed between (its
+     * slot); a claim lost meanwhile (-2 less `LEFT` or `LATE`).
+     *
+     * @param {string} name @param {number} slot
+     */
+    const slotBefore = (name, slot)=>{
+        if (places[slot + P_SEGMENT] >= 0)
+        {
+            counts.abandoned++;
+            lift(slot);
+            endSlot(name, slot);
+            return -1;
+        }
+        const lost = claimLostAt(name, slot);
+        return lost === NOT_LOST ? slot : -2 - lost;
+    };
+    /**
+     * The claim in `slot` ended by its reservation: placed in its record, or the name
+     * written anew where another's write overtook it, the claim retired let go of here.
+     *
+     * @param {string} name @param {number} claim
+     */
+    const claimPlaced = (name, claim)=>{
+        if (places[claim + P_ID] !== granted[P_ID])
+        {
+            lift(claim);
+        }
+        endSlot(name, claim);
+    };
+    /** A reserve refused before anything moved, counted: a claim is still its claimer's. */
+    const refusedHere = ()=>{
+        counts.refused++;
+        saidGoneHere();
+        return ROOM_REFUSED;
     };
 
     /**
