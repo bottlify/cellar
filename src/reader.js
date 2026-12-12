@@ -27,7 +27,7 @@ import {
     CLAIMED, COLD, F_HELD, F_NO_DISK, F_OWNED, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT,
     H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT, REFUSED_GONE, REFUSED_MAKING, REFUSED_RECORD, REFUSED_THERE,
-    RETIRED, RETIRED_LAST, RETIRED_WRITING, R_FLAGS, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET,
+    RETIRED, RETIRED_WRITING, R_FLAGS, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET,
     R_OWNER, R_STATE, R_TICK,
     WRITING,
     checkName,
@@ -559,39 +559,29 @@ export function createReader({ shared, keeper, identity }){
 
     /**
      * The body written at the place in `slot` made readable: false where it
-     * came too late, the reservation taken back. Published entered, as a reader
-     * enters it, and stamped before it is left: a record no one is in can be
-     * taken back and given to the next reservation, whose age a stamp landing
-     * late would set to the last sweep's. A record retired meanwhile no name
-     * leads to: nothing stamps it.
+     * came too late, the reservation taken back. Stamped before it is published,
+     * while it is still its writer's: a record published can be taken back at
+     * once and given to the next reservation, whose age a stamp landing after
+     * would set. A stamp landing in a record taken back meanwhile (its writer
+     * past `abandonAfterMs`, its owner gone) gives the reservation made there
+     * since the same age, near enough: the keeper's clock read now. Published
+     * with no reader in it, in one exchange.
      *
      * @param {number} slot @returns {boolean}
      */
     const publish = slot=>{
         const id = places[slot + P_ID];
         const words = index.cover(id);
-        const base = index.at(id);
         const header = index.header;
-        const ended = finish(slot, stateWord(HOT, 1), stateWord(WRITING, places[slot + P_MARK]));
-        if (ended === ENDED)
+        // The keeper's clock read plain: a stamp is an age, and a tick it stored a
+        // moment ago or now is the same age.
+        words[index.at(id) + R_TICK] = header[H_TICK];
+        const ended = finish(slot, stateWord(HOT), stateWord(WRITING, places[slot + P_MARK]));
+        // The commit word moved only where a wait is counted: one ordered load where
+        // none is, here, with no call (`committed` loads it again).
+        if (ended === ENDED && Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
         {
-            // Stamped and left with no call between them and the publish: a
-            // worker terminated stops at a call, so none ends inside it for
-            // good (only one starved there), as a synchronous read's is bounded.
-            // The keeper's clock read plain: a stamp is an age, and a tick it
-            // stored a moment ago or now is the same age; an atomic load was an
-            // ordered read no rule here needs (about 9 ns, Node 24, x86-64).
-            words[base + R_TICK] = header[H_TICK];
-            if (Atomics.sub(words, base + R_STATE, 1) === RETIRED_LAST)
-            {
-                index.letGoOf(id);
-            }
-            // The commit word moved only where a wait is counted: one ordered load
-            // where none is, here, with no call (`committed` loads it again).
-            if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
-            {
-                index.committed();
-            }
+            index.committed();
         }
         return ended !== LATE;
     };
