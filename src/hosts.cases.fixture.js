@@ -542,8 +542,9 @@ export const hostCases = {
                 return { said, fail: `a place said "${placed}", not "${wantPlace}", and left`
                     + ` ${left.join(', ')}` };
             }
-            // A claim of a lend lent with no room: here CannotWait, nothing sent; where
-            // the thread may block, its batch sent and the read waited for to its limit.
+            // A claim of a lend longer than the stash, whose copy finds no room: here
+            // CannotWait, nothing sent; where the thread may block, its batch sent and the
+            // read waited for to its limit.
             const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
             const lending = createLendingMemory({ memory: arena.memory, slots: 4, stash: 4096,
                 at: arena.take(lendingBytes({ slots: 4, stash: 4096 }), 64) });
@@ -554,8 +555,8 @@ export const hostCases = {
                 waitLimitMs: 30, beforeWait: ()=>{
                     sent++;
                 } });
-            const from = arena.take(4096, 64);
-            const lend = lender.lend(from, 64, { stash: false });
+            const from = arena.take(8192, 64);
+            const lend = lender.lend(from, 8192);
             let claimed = 'returned';
             try
             {
