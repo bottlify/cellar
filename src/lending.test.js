@@ -2708,8 +2708,13 @@ test('a lend with its room of pieces where no one room holds it: held from the l
     assert.notEqual(lend, -1);
     assert.equal(l.lender.figures().pieced, 1);
     assert.equal(l.lender.figures().stashFree, 8192 - 4096 - 3072 - 512);
+    const walks = l.lender.figures().idleWalks;
     assert.equal(l.lender.claim(l.from + 9000, 3000, { wait: false }), 0);
     l.bytes().fill(0, l.from + 9000, l.from + 12_000);
+    // The copy made into the pieces held: none given back and taken again, no walk.
+    assert.deepEqual([l.lender.figures().pieced, l.lender.figures().idleWalks,
+        l.lender.figures().stashFree], [1, walks, 8192 - 4096 - 3072 - 512],
+    'the claim took no room');
     assert.equal(l.lender.figures().roomless, 0);
     const into = new Uint8Array(3000);
     assert.equal(l.borrower.copyInto(lend, into), true);
@@ -2752,4 +2757,63 @@ test('readsInPlace: true while a lend is lent or read in place, false once stash
     assert.equal(lender.readsInPlace(first), false);
     assert.throws(()=>lender.readsInPlace(-1), RangeError);
     assert.throws(()=>lender.readsInPlace(2 ** 29), RangeError, 'past every lend of one slot');
+});
+
+test('a lend with its room over a frame space whose pin is refused: -1 and counted, its room'
+    + ' given back by the next walk, so a lend with its room of the whole stash is lent', async()=>{
+    const F = 65536;
+    const s = await spaceOf(8, 4);
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    const lending = createLendingMemory({ memory: s.memory, at: 0x8000, slots: 8, stash: 4096 });
+    const lender = openLender(lending, { space: s.space }, { identity: tableOf(2).join() });
+    const from = 2 * F;
+    // A first walk for idle rooms: the next comes only where a room went idle since.
+    assert.equal(lender.lend(from, 4097, { room: true }), -1);
+    assert.equal(lender.figures().idleWalks, 1);
+    // Frames not mapped: the room is taken, then the pin refused.
+    assert.equal(lender.lend(5 * F, 100, { room: true }), -1);
+    assert.deepEqual([lender.figures().refused, lender.figures().outstanding,
+        lender.figures().stashFree, s.space.figures().pinsNow], [2, 0, 4096, 0]);
+    // A lend with no room in the slot the refused one took a room in; then one of the
+    // whole stash finds it only by a walk.
+    const plain = lender.lend(from, 10);
+    const whole = lender.lend(from, 4096, { room: true });
+    assert.ok(whole >= 0, 'the refused lend\'s room given back');
+    assert.deepEqual([lender.figures().idleWalks, lender.figures().stashFree], [2, 0]);
+    assert.equal(lender.withdraw(whole), true);
+    assert.equal(lender.withdraw(plain), true);
+    assert.equal(s.space.figures().pinsNow, 0);
+    s.keeper.close();
+});
+
+test('a lend with its room left by a close with leave keeps its room held for its borrower, the'
+    + ' next lender\'s walk passing over it, and gives it back once read or its borrower said'
+    + ' gone', ()=>{
+    for (const how of ['read', 'gone'])
+    {
+        const l = lendingOf(8, 4096);
+        const leaving = l.lenderOf();
+        fill(l.bytes(), l.from, 1000, 5);
+        const lend = leaving.lend(l.from, 1000, { room: true });
+        assert.notEqual(lend, -1, how);
+        leaving.close({ leave: true });
+        const borrower = l.borrower;
+        assert.deepEqual([borrower.figures().outstanding, borrower.figures().stashFree],
+            [1, 4096 - 1024], `${how}: held for its borrower`);
+        const lender = l.lenderOf();
+        assert.equal(lender.lend(l.from + 2000, 4096, { room: true }), -1,
+            `${how}: the next lender's walk keeps it`);
+        assert.equal(lender.figures().stashFree, 4096 - 1024, how);
+        if (how === 'read')
+        {
+            assert.deepEqual(borrowed(borrower, lend), expected(1000, 5));
+        }
+        else
+        {
+            assert.equal(l.table.gone(idOf(borrower)), true);
+        }
+        assert.deepEqual([lender.figures().outstanding, lender.figures().stashFree], [0, 4096],
+            `${how}: given back`);
+        assert.equal(roomBack(lender, l.from, 4096), true, `${how}: the room back in use`);
+    }
 });
