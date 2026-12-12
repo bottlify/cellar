@@ -316,6 +316,106 @@ const outOver = (lender, address, length, into)=>{
     return typeof answer === 'number' ? answer : answer.length;
 };
 
+
+/**
+ * The three-state lock of a word as a host wrote one by hand before Cellar had
+ * one (`words.lock`): what the reference arm of the lock's workloads takes and
+ * gives, the same algorithm, a compare-exchange from free, `xchg 2` and a wait
+ * where held, `xchg 0` and a notify where it was 2.
+ */
+const HAND_LOCK = `({
+    take(words, i){
+        if (Atomics.compareExchange(words, i, 0, 1) !== 0)
+        {
+            while (Atomics.exchange(words, i, 2) !== 0)
+            {
+                Atomics.wait(words, i, 2);
+            }
+        }
+    },
+    release(words, i){
+        if (Atomics.exchange(words, i, 0) === 2)
+        {
+            Atomics.notify(words, i, 1);
+        }
+    },
+})`;
+// The same source in this thread as in the workers given it.
+const handLock = (0, eval)(HAND_LOCK);
+
+/**
+ * A lock of one word in shared memory taken and given on this thread: the
+ * words' lock where the tree has one, else the hand-written one over the same
+ * word. `counter` is incremented inside it.
+ *
+ * @param {SharedArrayBuffer} buffer
+ */
+const lockOver = buffer=>{
+    const view = new Int32Array(buffer);
+    if (typeof lib.openWords === 'function')
+    {
+        const lock = lib.openWords({ memory: buffer, at: 0, count: 2 }).lock(0);
+        return ()=>{
+            lock.take();
+            view[1]++;
+            lock.release();
+        };
+    }
+    return ()=>{
+        handLock.take(view, 0);
+        view[1]++;
+        handLock.release(view, 0);
+    };
+};
+
+/**
+ * The body of a worker that takes and gives the same lock as `lockOver` until
+ * word 3 is set, as a thread contending with this one.
+ */
+const LOCK_TAKER = `
+    const view = new Int32Array(workerData.buffer);
+    const hand = ${HAND_LOCK};
+    const lock = typeof lib.openWords === 'function'
+        ? lib.openWords({ memory: workerData.buffer, at: 0, count: 2 }).lock(0) : null;
+    parentPort.postMessage('ready');
+    while (Atomics.load(view, 3) === 0)
+    {
+        lock ? lock.take() : hand.take(view, 0);
+        view[1]++;
+        lock ? lock.release() : hand.release(view, 0);
+    }
+    parentPort.postMessage('done');`;
+
+/**
+ * The body of a worker that writes 32-byte records into a ring several threads
+ * share until word 0 of `stop` is set: a ring of many writers where the tree has
+ * one, else a ring of one writer each write of which takes a lock of the
+ * ring's (word 1 of `stop`), as a host shared one before.
+ */
+const RING_WRITER = `
+    const stop = new Int32Array(workerData.stop);
+    const hand = ${HAND_LOCK};
+    const record = new Uint8Array(32);
+    const many = typeof lib.openWritersRing === 'function';
+    const ring = many ? lib.openWritersRing(workerData.ring) : lib.openRing(workerData.ring);
+    parentPort.postMessage('ready');
+    while (Atomics.load(stop, 0) === 0)
+    {
+        if (many)
+        {
+            ring.writeWaiting(record, 10);
+            continue;
+        }
+        hand.take(stop, 1);
+        const written = ring.write(record);
+        hand.release(stop, 1);
+        if (!written)
+        {
+            Atomics.wait(stop, 0, 0, 0.01);
+        }
+    }
+    parentPort.postMessage('done');`;
+
 /** @type {Record<string, () => Promise<number> | number>} */
 const workloads = {
     // A body put under names never written, into a cache with room.
@@ -1063,6 +1163,53 @@ const workloads = {
             Atomics.store(words, 0, 0);
             sum += into[0];
         });
+        return sum < 0 ? NaN : ns;
+    },
+    // The words' lock taken and given with no other thread at it: the guest's and
+    // a host's free path, one compare-exchange and one exchange. The reference: the
+    // same lock written by hand (`HAND_LOCK`).
+    'words lock uncontended': ()=>{
+        const step = lockOver(new SharedArrayBuffer(16));
+        return timed(1_000_000, step);
+    },
+    // The same with a worker taking and giving it as fast: each take may wait.
+    'words lock contended, 2 threads': async()=>{
+        const buffer = new SharedArrayBuffer(16);
+        const step = lockOver(buffer);
+        const taker = workerOf(LOCK_TAKER, { buffer });
+        await new Promise(resolve=>taker.once('message', resolve));
+        const ns = timed(200_000, step);
+        Atomics.store(new Int32Array(buffer), 3, 1);
+        await new Promise(resolve=>taker.once('message', resolve));
+        await taker.terminate();
+        return ns;
+    },
+    // Three writer threads writing 32-byte records into one ring, this thread its
+    // reader: a record read, the time of each. A ring of many writers where the tree
+    // has one; the reference: a ring of one writer each write of which takes a lock.
+    'writers ring 3 writers 32 B': async()=>{
+        const many = typeof lib.openWritersRing === 'function';
+        const ring = lib.createRingMemory({ capacity: 1 << 14, ...(many ? { mode: 'writers' }
+            : {}) });
+        const stop = new SharedArrayBuffer(8);
+        const writers = [0, 1, 2].map(()=>workerOf(RING_WRITER, { ring, stop }));
+        await Promise.all(writers.map(writer=>new Promise(resolve=>writer.once('message',
+            resolve))));
+        const reader = many ? lib.openWritersRing(ring) : lib.openRing(ring);
+        let sum = 0;
+        const take = (/** @type {Uint8Array} */ record)=>{
+            sum += record.length;
+        };
+        const ns = timed(200_000, ()=>{
+            while (reader.drain(take, 1) === 0)
+            {
+                // Spun: the writers are never far.
+            }
+        });
+        Atomics.store(new Int32Array(stop), 0, 1);
+        await Promise.all(writers.map(writer=>new Promise(resolve=>writer.once('message',
+            resolve))));
+        await Promise.all(writers.map(writer=>writer.terminate()));
         return sum < 0 ? NaN : ns;
     },
     // A blocking ask of a link whose other side answers in its worker.
