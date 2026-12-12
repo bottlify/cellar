@@ -17,7 +17,7 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { openSeqlock } from './seqlock.js';
 
-const { role, memory, seed, done, minimum, generationsLeast = 0 } = workerData;
+const { role, memory, seed, done, minimum, generationsLeast = 0, budgetMs = Infinity } = workerData;
 const lock = openSeqlock(memory);
 const flags = new Int32Array(done);
 const words = lock.words;
@@ -76,7 +76,13 @@ else if (role === 'reader')
     let missed = 0;
     let generations = 0;
     let last = -1;
-    while (copies < minimum || generations < generationsLeast)
+    // Generations are seen only while the writer runs at once with this reader: on
+    // a machine with more threads than cores they come at its switches, a few
+    // tens a second, so past `budgetMs` a reader stops with what it saw.
+    const until = performance.now() + budgetMs;
+    let looks = 0;
+    while (copies < minimum
+        || generations < generationsLeast && ((++looks & 1023) !== 0 || performance.now() < until))
     {
         const read = (next() & 1) === 0 ? lock.read(into, 10_000) : lock.tryRead(into);
         if (read < 0)

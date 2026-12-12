@@ -66,7 +66,11 @@ const ops = {
         }
         const started = performance.now();
         const got = reader.claim(name, timeoutMs);
-        return { got, ms: performance.now() - started };
+        const ended = performance.now();
+        // `at`: when it answered on a clock every thread of the process shares (to
+        // a millisecond: each thread's origin is read from the wall clock), so a
+        // test orders it against what another thread did.
+        return { got, ms: ended - started, at: performance.timeOrigin + ended };
     },
     put: ({ name, n, length })=>({ put: reader.put(name, bodyOf(n, length)) }),
     abandon: ({ name })=>{

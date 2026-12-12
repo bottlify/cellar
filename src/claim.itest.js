@@ -170,10 +170,16 @@ test('a claimer that gives up, or whose claim the keeper takes back, wakes the w
         assert.equal((await claimer.run('claim', { name: 'up/1' })).got, 'claimed');
         waiter.send('claim', { name: 'up/1', timeoutMs: 10_000 });
         await new Promise(resolve=>setTimeout(resolve, 50));
+        // Claimed only after the give-up was asked for, whenever the waiter's claim
+        // began: an overloaded machine may start it late, so how long it waited is no
+        // measure of it (the threads' shared clock agrees to a millisecond).
+        const givingUp = performance.timeOrigin + performance.now();
         await claimer.run('abandon', { name: 'up/1' });
         const waited = (await waiter.next()).said;
         assert.equal(waited.got, 'claimed');
-        assert.ok(waited.ms >= 40 && waited.ms < 5000, `woken by the give-up: ${waited.ms} ms`);
+        assert.ok(waited.at >= givingUp - 1, `claimed ${givingUp - waited.at} ms before the`
+            + ' give-up was asked for');
+        assert.ok(waited.ms < 5000, `woken by the give-up: ${waited.ms} ms`);
         assert.deepEqual(await waiter.run('put', { name: 'up/1', n: 1, length: 100 }),
             { put: true });
         assert.equal((await claimer.run('claim', { name: 'up/1' })).got, 'hot');
