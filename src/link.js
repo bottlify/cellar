@@ -1788,26 +1788,58 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * A burst of `count` calls told of one method, run in order, each its own: its
-     * arguments a list each, or of a fixed schema all in one list.
-     *
-     * @param {number} count @param {any} named @param {any} value @param {number[] | null} lends
+     * The next call of the burst told each at the head of the records taken (`taken`),
+     * and what the calls run of it so far settle: the burst stays at the head while its
+     * calls run, so a handler that pumps goes on with the burst before any record after
+     * it. The list made only at the first call that settles later. `bursts` counts the
+     * bursts run to their end, so a run of one sees a pump inside it finish it.
      */
-    const tellEach = (count, named, value, lends)=>{
-        /** @type {Promise<unknown>[]} */
-        const settling = [];
-        for (let k = 0; k < count; k++)
+    let burstNext = 0;
+    /** @type {Promise<unknown>[] | null} */
+    let burstSettling = null;
+    let bursts = 0;
+    /**
+     * Runs the burst at `at`, the head of the records taken - `count` calls of one method,
+     * each its own list of arguments - from its next call to its end, here or in a pump a
+     * handler of it makes. Before its last call the burst leaves the head, and its lends
+     * are given back once every call settled.
+     *
+     * @param {number} at
+     */
+    const runBurst = at=>{
+        const count = taken[at + 1];
+        const named = taken[at + 2];
+        const value = taken[at + 3];
+        const lists = !(value instanceof Unread) && value !== undefined;
+        for (const run = bursts; bursts === run;)
         {
-            const args = value instanceof Unread || value === undefined ? value : value[k];
-            const one = dispatch(-1, named, args);
-            if (one !== undefined)
+            const k = burstNext++;
+            const args = lists ? value[k] : value;
+            if (burstNext < count)
             {
-                settling.push(one);
+                const one = dispatch(-1, named, args);
+                if (one !== undefined)
+                {
+                    (burstSettling ??= []).push(one);
+                }
+                continue;
             }
-        }
-        if (lends !== null)
-        {
-            releaseAfter(settling.length === 0 ? undefined : Promise.allSettled(settling), lends);
+            const lends = taken[at + 4];
+            const settling = burstSettling;
+            burstNext = 0;
+            burstSettling = null;
+            bursts++;
+            leaveHead(at);
+            const one = dispatch(-1, named, args);
+            if (lends !== null)
+            {
+                const all = settling ?? [];
+                if (one !== undefined)
+                {
+                    all.push(one);
+                }
+                releaseAfter(all.length === 0 ? undefined : Promise.allSettled(all), lends);
+            }
         }
     };
     /** The failures of this side's calls in place, by number, come before their answers. @type {Map<number, any>} */
@@ -1971,11 +2003,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (kind === UNREADABLE)
         {
             throw value;
-        }
-        if (kind === TELL && first > 0)
-        {
-            tellEach(first, second, value, lends);
-            return;
         }
         if (kind === CALL || kind === TELL)
         {
@@ -2470,24 +2497,38 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** The records taken and not handled yet, handled in the order they came. */
     const handleTaken = ()=>{
-        while (takenAt < takenEnd)
+        // Each turn looks again: a handler's own pump moves the head (`leaveHead`).
+        for (let at = takenAt; at < takenEnd; at = takenAt)
         {
-            const at = takenAt;
-            takenAt += 5;
-            const value = taken[at + 3];
-            const lends = taken[at + 4];
-            taken[at + 3] = undefined;
-            taken[at + 4] = null;
             const kind = taken[at];
             const first = taken[at + 1];
-            const second = taken[at + 2];
-            // All handled: the list starts again, for what a handler's own pump takes.
-            if (takenAt === takenEnd)
+            // A burst told each runs at the head, a call at a time (`runBurst`).
+            if (kind === TELL && first > 0)
             {
-                takenAt = 0;
-                takenEnd = 0;
+                runBurst(at);
+                continue;
             }
+            const second = taken[at + 2];
+            const value = taken[at + 3];
+            const lends = taken[at + 4];
+            leaveHead(at);
             handle(kind, first, second, value, lends);
+        }
+    };
+    /**
+     * The record at the head of those taken, `at`, handled: what it held let go of, and
+     * where all is handled the list starts again, for what a handler's own pump takes.
+     *
+     * @param {number} at
+     */
+    const leaveHead = at=>{
+        taken[at + 3] = undefined;
+        taken[at + 4] = null;
+        takenAt = at + 5;
+        if (takenAt === takenEnd)
+        {
+            takenAt = 0;
+            takenEnd = 0;
         }
     };
 
@@ -2784,6 +2825,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         taken.length = 0;
         takenAt = 0;
         takenEnd = 0;
+        burstNext = 0;
+        burstSettling = null;
     };
 
     /**

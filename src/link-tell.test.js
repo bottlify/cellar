@@ -342,3 +342,29 @@ test('bursts told each of a method of a fixed schema keep nothing by their count
     assert.equal(got, 1000 * 1001 / 2);
     assert.ok(grown < 2 << 20, `${(grown / 2 ** 20).toFixed(1)} MiB left after the bursts`);
 });
+
+test('a handler inside a burst told each that pumps goes on with the burst before the records'
+    + ' after it, of values or of a method of a fixed schema', ()=>{
+    for (const methods of [undefined, { t: { m: { args: /** @type {const} */ (['i32']),
+        answer: /** @type {const} */ ('void') } } }])
+    {
+        const { a, b } = createLinkMemory({ capacity: 1 << 14 });
+        /** @type {number[]} */
+        const got = [];
+        /** @type {any} */
+        let other;
+        other = open(b, { t: { m: (/** @type {number} */ n)=>{
+            got.push(n);
+            if (n === 1)
+            {
+                other.pump();
+            }
+        } } });
+        const side = open(a, {}, { methods });
+        side.tellEach('t', 'm', [[1], [2]]);
+        side.tell('t', 'm', [3]);
+        side.tellEach('t', 'm', [[4], [5]]);
+        other.pump();
+        assert.deepEqual(got, [1, 2, 3, 4, 5], methods === undefined ? 'values' : 'fixed');
+    }
+});
