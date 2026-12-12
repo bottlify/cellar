@@ -154,7 +154,7 @@ const stoppedAt = (buffer, stop, work)=>{
     }
 };
 
-for (const step of /** @type {const} */ (['detach', 'release']))
+for (const step of /** @type {const} */ (['detach', 'release', 'releaseAll']))
 {
     test(`an opening stopped after every change of a ${step} of frames moved, then said gone:`
         + ' the space is whole, the old bytes read or given back', async()=>{
@@ -166,12 +166,13 @@ for (const step of /** @type {const} */ (['detach', 'release']))
             s.write(10, 7);
             assert.equal(s.space.pin(0, 2 * F), 'ok');
             const epoch = s.space.epoch();
-            if (step === 'release')
+            if (step !== 'detach')
             {
                 assert.equal(s.space.detach(0, 2 * F, 4 * F), 'ok');
             }
             const stopped = stoppedAt(s.memory.buffer, stop, ()=>(step === 'detach'
-                ? dead.detach(0, 2 * F, 4 * F) : dead.release(0, 2 * F, epoch)));
+                ? dead.detach(0, 2 * F, 4 * F) : step === 'release' ? dead.release(0, 2 * F, epoch)
+                    : dead.releaseAll()));
             const said = `${step}, stopped at change ${stop}`;
             if (stopped)
             {
@@ -183,6 +184,11 @@ for (const step of /** @type {const} */ (['detach', 'release']))
                 // Moved or not, the pin's holder reads its bytes and lets them go.
                 assert.equal(byteAt(s, s.space.where(10, epoch)), 7, `${said}: read as pinned`);
                 assert.equal(s.space.release(0, 2 * F, epoch), true, `${said}: let go of`);
+            }
+            else if (step === 'releaseAll')
+            {
+                // What it had not let go of yet, let go of by the host the same way.
+                s.space.releaseAll();
             }
             else
             {
@@ -297,4 +303,43 @@ async()=>{
         whole(s, `raced in ${asked}`);
         s.keeper.close();
     }
+});
+
+test('releaseAll after detaches: the pins where they went let go of, each frame moved to freed and'
+    + ' its old page given back, the table emptied, the charge balanced', async()=>{
+    const s = await spaceOf(16, 12);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(5, 1);
+    const before = { taken: s.taken(), committed: s.space.figures().pages.committed };
+    assert.equal(s.space.pin(0, 3 * F), 'ok');
+    const first = s.space.epoch();
+    assert.equal(s.space.detach(0, 2 * F, 4 * F), 'ok');
+    // Pinned again after: the guest's fresh frame, detached again elsewhere.
+    s.write(5, 2);
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.detach(0, F, 8 * F), 'ok');
+    // A frame moved to, itself moved on: its entry's frame holds no page of its own.
+    assert.equal(s.space.pin(4 * F, F), 'ok');
+    assert.equal(s.space.detach(4 * F, F, 10 * F), 'ok');
+    assert.equal(byteAt(s, s.space.where(5, first)), 1);
+    whole(s, 'three detaches under pins');
+    assert.equal(s.space.figures().pinsNow, 6);
+    assert.equal(s.space.releaseAll(), 6);
+    // Frames 0 and 1 detached hold no page now; frame 4, moved on by its own detach, is
+    // left mapped with its contents gone, as a detach leaves its range. Given back at
+    // once, as nothing holds a delta.
+    assert.deepEqual([s.taken(), s.space.figures().pages.committed],
+        [before.taken - 2, before.committed + 1], 'the pages moved given back, their charge too');
+    whole(s, 'every pin let go of');
+    assert.deepEqual([s.space.figures().pinsNow, s.space.figures().pinned], [0, 0]);
+    const looks = s.space.figures().movedLooks;
+    s.space.where(5, first);
+    assert.equal(s.space.figures().movedLooks, looks, 'no entry left: no frame marked');
+    for (const to of [5, 8, 10])
+    {
+        assert.equal(s.space.map(to * F, F), 'ok', `frame ${to} moved to is free again`);
+    }
+    assert.deepEqual([s.read(5), s.read(4 * F + 5)], [0, 0], 'the frames detached read zeros');
+    s.keeper.close();
 });

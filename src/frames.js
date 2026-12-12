@@ -1719,6 +1719,52 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         return true;
     };
     let movedFreed = 0;
+    /**
+     * Every pin on the space's frames let go of, under the lock: how many. A pinned
+     * frame always holds a page (a pin reads its frame back, a detach moves the page
+     * with the pins), so the RAM's pages are walked, not the space's frames, and the
+     * walk ends once it met as many pinned frames as are counted. A frame a detach
+     * moved pins to lets go of its page as at its last release (`unpinSince`); with
+     * every pin gone, every entry of the table goes.
+     */
+    const unpinAll = ()=>{
+        let left = Atomics.load(words, H_PINNED);
+        let pins = 0;
+        let page = pages.first;
+        for (; page < pages.first + ram && left > 0; page++)
+        {
+            const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+            const state = frame >= 0 ? stateOf(frame) : 0;
+            if (state >= PIN)
+            {
+                left--;
+                pins += state >>> PIN_SHIFT;
+                setState(frame, state & (PIN - 1));
+            }
+        }
+        count1('looked', page - pages.first);
+        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_SLOTS
+            && Atomics.load(words, DETACHED_IN_USE) > 0; entry += 3)
+        {
+            const frame = Atomics.load(words, entry) - 1;
+            if (frame < 0)
+            {
+                continue;
+            }
+            // A frame moved to that a detach since moved on holds no page of its own.
+            const to = Atomics.load(words, entry + 2);
+            if ((stateOf(to) & KIND) === RESIDENT && owns(pageOf(to), to))
+            {
+                put(to, F_GEN, get(to, F_GEN) + 1);
+                mapFrame(table, nullFrame, to, -1);
+                giveWhenQuiet(pageOf(to));
+                setState(to, FREE);
+                movedFreed++;
+            }
+            freeEntryOf(frame, to);
+        }
+        return pins;
+    };
     /** The table's slots all never used again: no entry is in use. */
     const emptyTable = ()=>{
         for (let slot = 0; slot < DETACHED_SLOTS; slot++)
@@ -2801,6 +2847,34 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         },
 
         /**
+         * Lets go of every pin on the space's frames, whoever took it and at whatever
+         * epoch - for a host that holds them all: at its process's exit before
+         * `close({ end })`, or once the threads that pinned are gone (`pinsAtGone`).
+         * A pin names no holder (one thread pins, another releases), so it is all of
+         * the space's or none. Walks the RAM's pages, not the space's frames, and ends
+         * at the last pinned one. How many pins it let go of.
+         *
+         * @returns {number}
+         */
+        releaseAll(){
+            check();
+            movedFreed = 0;
+            const pins = locked(unpinAll);
+            count1('releases', pins);
+            if (movedFreed > 0)
+            {
+                count1('freed', movedFreed);
+                settle();
+            }
+            for (const sets of revokers.values())
+            {
+                sets.flat().forEach(revoke=>revoke());
+            }
+            revokers.clear();
+            return pins;
+        },
+
+        /**
          * The bytes of `[from, from + length)` of the space for plain JS: the frames
          * pinned (read back where paged out) and their bytes answered where they lie:
          * an array of pieces, each a `Uint8Array` over the memory - one where the
@@ -3243,7 +3317,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 if (pins > 0)
                 {
                     throw new Error(`frames: the space cannot end with ${pins} pins on its`
-                        + ' frames: release them, then close again');
+                        + ' frames: release them (releaseAll), then close again');
                 }
                 frames.discard(0, count * FRAME_BYTES);
                 Atomics.compareExchange(words, H_ENDING, 0, 1);
