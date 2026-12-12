@@ -989,19 +989,44 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * A record's bytes to lend through the stash are `pending`, each where its lend goes in
      * the record and a copy of the bytes, all lent before any of the record goes (`lendRecord`):
-     * then they are its `lends`, given back with it where it is taken back.
+     * then they are its `lends`, given back with it where it is taken back. `held` is the
+     * bytes of those copies this side keeps of its own (not rooms of the stash), counted
+     * with the record as unsent until they are lent or copied into the record.
      *
      * A record whose sender awaits its going (`tellAsync`) has `settle`, called once it is
      * all in the ring, or with the failure that ended it.
      *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number,
      *     expire: (() => void) | null, fresh: boolean, lends: number[] | null,
-     *     pending: any[] | null, settle: ((error?: unknown) => void) | null }>>}
+     *     pending: any[] | null, held: number, settle: ((error?: unknown) => void) | null }>>}
      */
     const unsent = createQueue();
     let unsentAt = 0;
-    /** Bytes of the records in `unsent`: what this side holds for a reader that does not read. */
+    /**
+     * Bytes of the records in `unsent` and of the copies they keep for the stash (`held`):
+     * what this side holds for a reader that does not read.
+     */
     let unsentBytes = 0;
+    /**
+     * The bytes `pending` keeps of this side's own: its copies, not the rooms of the stash
+     * a sender wrote in place (`buffer`).
+     *
+     * @param {any[] | null} pending
+     */
+    const heldBy = pending=>{
+        let bytes = 0;
+        const count = pending === null ? 0 : pending.length;
+        for (let k = 1; k < count; k += 2)
+        {
+            const copy = /** @type {any[]} */ (pending)[k];
+            bytes += lender.holdsRoom(copy) ? 0 : copy.length;
+        }
+        return bytes;
+    };
+    /** `entry` out of `unsent`: its record and the copies it held no longer counted. @param {{ record: Uint8Array, held: number }} entry */
+    const leftUnsent = entry=>{
+        unsentBytes -= entry.record.length + entry.held;
+    };
     /**
      * The records this opening wrote whole into its ring: a call in place of a method says
      * how many went before it, and the other side handles those first.
@@ -1086,7 +1111,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return false;
         }
-        unsentBytes -= entry.record.length;
+        leftUnsent(entry);
         withdrawLends(entry.lends);
         return true;
     };
@@ -1185,6 +1210,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 sleep(seen, Math.min(ROOM_LOOK_MS, left), look());
                 continue;
             }
+            // Lent or copied into the record: its copies are no longer this side's to hold.
+            unsentBytes -= entry.held;
+            entry.held = 0;
             entry.pending = null;
             return true;
         }
@@ -1217,7 +1245,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     && performance.now() >= entry.until)
                 {
                     unsent.shift();
-                    unsentBytes -= entry.record.length;
+                    leftUnsent(entry);
                     withdrawLends(entry.lends);
                     entry.expire?.();
                     continue;
@@ -1248,7 +1276,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                                 && performance.now() >= entry.until)
                             {
                                 unsent.shift();
-                                unsentBytes -= record.length;
+                                leftUnsent(entry);
                                 withdrawLends(entry.lends);
                                 entry.expire?.();
                                 expired = true;
@@ -1277,7 +1305,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 recordsOut++;
                 counts.sent += outbound.record.parts();
                 unsent.shift();
-                unsentBytes -= record.length;
+                leftUnsent(entry);
                 unsentAt = 0;
                 entry.settle?.();
             }
@@ -1314,9 +1342,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     then it never blocks
      */
     const send = (record, until = Infinity, expire = null, pending = null, settle = null)=>{
+        const copies = heldBy(pending);
         const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0,
-            lends: null, pending, settle });
-        unsentBytes += record.length;
+            lends: null, pending, held: copies, settle });
+        unsentBytes += record.length + copies;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         try
         {

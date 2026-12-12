@@ -515,3 +515,40 @@ test('a Buffer waiting for room in the stash crosses as it was when sent, whatev
     await second;
     assert.deepEqual(seen, [[1, 1], [2, 2]], 'each as it was when sent');
 });
+
+test('bytes kept for the stash count as unsent: a side holding its limit in them refuses the next'
+    + ' call, and gives the count back as they go', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 16, stash: 4096 });
+    /** @type {Uint8Array[]} */
+    const views = [];
+    /** @type {any} */
+    let other;
+    other = open(b, { t: { m: (/** @type {Uint8Array} */ v)=>{
+        views.push(v);
+        other.keep(v);
+        return v[0];
+    } } });
+    const side = open(a, {}, { unsentLimit: 1024 });
+    assert.equal(await callNow(side, other, 'm', [bytesOf(3000, 1)]), 1);
+    // The stash is full: the next call's bytes wait in a copy of this side's own.
+    const waiting = asOnAPage(()=>side.call('t', 'm', [bytesOf(3000, 2)]));
+    assert.ok(side.figures().unsentBytesPeak >= 3000, `${side.figures().unsentBytesPeak} counted`);
+    await assert.rejects(asOnAPage(()=>side.call('t', 'm', [bytesOf(10, 3)])),
+        (/** @type {any} */ e)=>e.name === 'LinkNotSent' && /bytes wait/.test(e.message),
+        'refused: the limit is held in bytes waiting for the stash');
+    other.giveBack(views[0]);
+    asOnAPage(()=>side.pump());
+    other.pump();
+    side.pump();
+    assert.equal(await waiting, 2);
+    assert.equal(await callNow(side, other, 'm', [bytesOf(10, 4)]), 4, 'given back as they went');
+    // A call whose time ran out waiting for the stash gives its copy's count back too.
+    const timed = asOnAPage(()=>side.call('t', 'm', [bytesOf(3000, 5)], 20));
+    other.pump();
+    await assert.rejects(timed, (/** @type {any} */ e)=>e.name === 'LinkNotSent');
+    asOnAPage(()=>side.pump());
+    const after = asOnAPage(()=>side.call('t', 'm', [bytesOf(10, 6)]));
+    other.pump();
+    side.pump();
+    assert.equal(await after, 6, 'not refused: the timed-out copy no longer counts');
+});
