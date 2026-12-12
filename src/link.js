@@ -2576,10 +2576,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     const leaveSide = ()=>{
         guard.leave();
-        if (--inside === 0 && state.closeLater)
-        {
-            finishClose();
-        }
+        leaveInside();
     };
     /**
      * A blocking wait on the side's bell, inside the side as a pump is.
