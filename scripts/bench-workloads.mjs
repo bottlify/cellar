@@ -528,26 +528,20 @@ const workloads = {
         });
     },
     // Where a pinned byte lies (`Frames.where`), read with the epoch its pin was taken
-    // at, with 0, 16 and 256 frames detached and not let go of (`detach`), the frame read
-    // one of them where any are: what a lend of a frame space pays for each run it reads.
-    // Where the tree cannot detach (the reference), the same read with nothing moved.
-    ...Object.fromEntries([0, 16, 256].map(moved=>[`frames where, ${moved} moved`, ()=>{
+    // at and nothing detached: what a lend of a frame space pays for each run it reads.
+    // Where the tree takes no epoch (the reference), the same read.
+    'frames where, 0 moved': ()=>{
         const F = lib.FRAME_BYTES;
-        const frames = 600;
-        const space = spaceOf(frames, 2 * 256 + 16);
+        const space = spaceOf(600, 300);
         space.map(0, 256 * F);
         space.pin(0, 256 * F);
         const epoch = typeof space.epoch === 'function' ? space.epoch() : 0;
-        if (moved > 0 && typeof space.detach === 'function')
-        {
-            space.detach(0, moved * F, 300 * F);
-        }
         let sum = 0;
         const ns = timed(1_000_000, i=>{
-            sum += space.where((i % Math.max(moved, 1)) * F + 64, epoch);
+            sum += space.where((i & 255) * F + 64, epoch);
         });
         return sum < 0 ? NaN : ns;
-    }])),
+    },
     // A frame of 256 lends of 8 KiB, 2 MiB out at once past a stash of 1 MiB, one in 16
     // claimed before it is read (most never are), then every lend read: the tree lends
     // each, a claim taking a room for its copy; where a lend is refused (the reference,

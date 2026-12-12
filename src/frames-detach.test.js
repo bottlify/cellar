@@ -57,6 +57,9 @@ test('a pinned frame detached: the guest writes a fresh page, the pin\'s holder 
     assert.deepEqual([s.taken(), s.space.figures().pinsNow, s.space.figures().pages.committed],
         [before.taken, 0, before.committed], 'the old pages given back, the charge with them');
     assert.equal(s.space.figures().detached, 2);
+    const looks = s.space.figures().movedLooks;
+    s.space.where(10, epoch);
+    assert.equal(s.space.figures().movedLooks, looks, 'the mark cleared with the last entry');
     assert.equal(s.space.map(4 * F, 2 * F), 'ok', 'the frames moved to are free again');
     s.keeper.close();
 });
@@ -192,6 +195,10 @@ for (const step of /** @type {const} */ (['detach', 'release']))
             }
             whole(s, `${said}, every pin let go of`);
             assert.equal(s.space.figures().pinsNow, 0, said);
+            // Nothing moved out: a read of the frame by any epoch looks at no table.
+            const looks = s.space.figures().movedLooks;
+            s.space.where(10, epoch - 1);
+            assert.equal(s.space.figures().movedLooks, looks, `${said}: no frame left marked`);
             assert.equal(s.space.unmap(0, 8 * F), true, `${said}: every frame unmapped`);
             whole(s, `${said}, all given back`);
             assert.equal(s.taken(), 0, `${said}: no page left taken`);
