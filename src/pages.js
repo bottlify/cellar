@@ -155,6 +155,12 @@ const aligned = (index, unit, first)=>(unit === 1 ? index
  * @property {(page: number) => number} uncharge  room page `page`'s charge given back, as
  *     its range is: 1; 0 where it has none; -1 where its charge was not placed with the
  *     range's mark any more (given by a host by hand), left as it is and its record cleared
+ * @property {() => { free: number, frames: number, placed: number, marks: Map<number, number>,
+ *     taken: Map<number, number> }} holders  who holds the account's pages now, one walk of
+ *     the words read as they are - a figure, for a taker refused to say whom it waits for
+ *     (an urgent reserve's `'held'`): the pages free; those every space's frames hold; those
+ *     placed with no mark (the frames' among them); by mark, those placed with one (a
+ *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
  * @property {(page: number) => number} markOf  the mark page `page` is placed with (-2 or
  *     less), 0 for a page free, taken, or placed with none
  * @property {(mark: number) => number[]} marked  the account's pages placed with `mark` (-2
@@ -860,6 +866,36 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
             }
             return found;
+        },
+        holders(){
+            /** @type {Map<number, number>} */
+            const marks = new Map();
+            /** @type {Map<number, number>} */
+            const taken = new Map();
+            let placed = 0;
+            let free = 0;
+            // Plain reads, one walk: a figure of now, as `marked` is.
+            for (let index = 0; index < count; index++)
+            {
+                const word = takers[index];
+                if (word === 0)
+                {
+                    free++;
+                }
+                else if (word === PLACED)
+                {
+                    placed++;
+                }
+                else if (word < PLACED)
+                {
+                    marks.set(word, (marks.get(word) ?? 0) + 1);
+                }
+                else
+                {
+                    taken.set(word, (taken.get(word) ?? 0) + 1);
+                }
+            }
+            return { free, frames: self.heldByOthers(-1), placed, marks, taken };
         },
         markOf: page=>{
             const word = page >= first && page < first + total

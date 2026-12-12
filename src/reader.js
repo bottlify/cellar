@@ -76,7 +76,7 @@ const URGENT_MS = 1000;
 
 /** What a refusal of the keeper's says (`REFUSED_*`), by its code. */
 const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'busy', 'disk',
-    'nothing', 'not-ready']);
+    'nothing', 'not-ready', undefined, undefined, undefined, 'held']);
 
 /**
  * Room an urgent reserve could not have (`reserve(name, length, flags, { urgent: true })`),
@@ -87,13 +87,17 @@ const NO_ROOM_REASONS = /** @type {const} */ ([undefined, 'large', 'record', 'bu
  * make it stayed read, written or moved for the whole wait; `'not-ready'`, a body that could
  * leave only through the disk waits for the keeper's first pack to open - at once on the
  * keeper's own thread, whose loop the open ends on, else once the wait ran out;
+ * `'held'`, the memory refused the range though the budget has it - its room is other
+ * takers' (pages placed or taken by others), none given back within the wait; the account's
+ * limit is never passed for it, as it is the one bound of the memory;
  * `'cannot-wait'`, they are busy and this thread may not block for them (a page's own
  * thread).
  */
 export class NoRoom extends RangeError {
     /**
      * @param {string} name @param {number} length
-     * @param {'large' | 'record' | 'disk' | 'nothing' | 'busy' | 'not-ready' | 'cannot-wait'}
+     * @param {'large' | 'record' | 'disk' | 'nothing' | 'busy' | 'not-ready' | 'held'
+     *     | 'cannot-wait'}
      *     reason
      */
     constructor(name, length, reason){
@@ -114,6 +118,8 @@ const NO_ROOM_SAID = {
     'not-ready': 'a body that would make room goes only to the disk, and the keeper\'s first'
         + ' pack is not open yet; await `keeper.ready()`, or reserve from another thread than'
         + ' the keeper\'s, whose loop the open ends on',
+    held: `the memory's room is held by others' takes, none given back for ${URGENT_MS} ms`
+        + ' (the pages\' holders: `pages.holders()`)',
     'cannot-wait': 'the bodies that would make room are busy, and this thread may not wait for'
         + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
 };
@@ -687,7 +693,9 @@ export function createReader({ shared, keeper, identity }){
             const why = granted[P_ID] < 0 ? NO_ROOM_REASONS[-granted[P_ID]] : undefined;
             // Not ready waits as busy does, but on the keeper's own thread: the
             // pack opens on a turn of its loop, which this wait never gives.
-            const waits = why === undefined || why === 'busy'
+            // Room held by others' takes comes back as they give it: waited for as
+            // busy bodies are, never taken past the account's limit.
+            const waits = why === undefined || why === 'busy' || why === 'held'
                 || (why === 'not-ready' && !keeper.ownThread);
             /** @type {ConstructorParameters<typeof NoRoom>[2] | null} */
             let reason = waits ? null : why;
@@ -697,7 +705,7 @@ export function createReader({ shared, keeper, identity }){
             }
             if (reason === null && performance.now() >= deadline)
             {
-                reason = why === 'not-ready' ? 'not-ready' : 'busy';
+                reason = why === 'not-ready' || why === 'held' ? why : 'busy';
             }
             if (reason !== null)
             {

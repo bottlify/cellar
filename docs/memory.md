@@ -90,7 +90,9 @@ The pages come at a space's own next slow path, as all its giving does: a space 
 sleep gives nothing. Refused - no space holds a page, the thread may not wait, or the second ran
 out - the place or reach throws as before, saying which, and leaves no demand behind. The keeper's
 arena does not wait: it makes room from its own bodies first, and its thread serves the page file
-the frames write out to.
+the frames write out to. Its refusal says the room is held (`'held'`): an urgent reserve's reader
+asks again while a second runs, as others give their pages back, and `pages.holders()` says whose
+they are ([Urgent room](cache.md#urgent-room)).
 
 ## Commit
 

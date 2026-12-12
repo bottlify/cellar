@@ -67,7 +67,8 @@ import {
     R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_OWNER, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE,
     R_TICK, WRITING,
     P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE, REFUSED_MAKING,
-    REFUSED_GONE, REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE, checkFlags,
+    REFUSED_GONE, REFUSED_HELD, REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE,
+    checkFlags,
     checkName,
     checkReserve, TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex,
     wordPlace,
@@ -3979,6 +3980,7 @@ async function keeperOf(options, taking){
             }
             const diskWas = counts.diskFull + counts.diskFailures;
             const notOpenWas = counts.packNotOpen;
+            const heldWas = counts.segmentFailures;
             const word = stateWordOf(id);
             const state = stateOf(word);
             // The asker's own claim: its record stays claimed, no one's to enter
@@ -4028,7 +4030,8 @@ async function keeperOf(options, taking){
                     store(id, HOT);
                 }
                 counts.refusedRoom++;
-                return refusal(place, whyNoRoom(diskWas, notOpenWas, id));
+                return refusal(place, heldWas !== counts.segmentFailures ? REFUSED_HELD
+                    : whyNoRoom(diskWas, notOpenWas, id));
             }
             if (held)
             {

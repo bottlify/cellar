@@ -354,6 +354,11 @@ export const REFUSED_THERE = 8;
  * taken back at once (`openKeeper({ identities })`).
  */
 export const REFUSED_GONE = 9;
+/**
+ * The memory refused the range a body needs though the budget has room (its arena
+ * had no free pages): the room is held by others' takes, given back as they give it.
+ */
+export const REFUSED_HELD = 10;
 
 /**
  * The exact bytes a primitive's memory holds, once: every buffer reachable

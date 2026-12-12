@@ -1319,3 +1319,54 @@ test('a thread fenced inside a grow, broken free of the account\'s lock and the 
     }
     assert.equal(Atomics.load(lock, 0), other.id, 'the other\'s lock still its own');
 });
+
+test('an urgent put whose room the pages refuse, every page another taker\'s, waits for that'
+    + ' taker to give, and where it does not, says NoRoom held, the pages\' holders named',
+async()=>{
+    const count = 16;
+    const memory = memoryOf(count);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const keeper = await openKeeper({ budget: 4 << 20, segmentBytes: 64 << 10, disk: null,
+        memory: pageArena(memory, pages) });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+    // A body first: the index has its chunk of records, so a name has a record later.
+    assert.equal(reader.put('first', Uint8Array.of(1)), true);
+    // Another taker holds every page left: its run placed under its mark, given back by it.
+    const other = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const left = other.free();
+    const run = /** @type {{ page: number }} */ (other.takeRun(left));
+    other.placed(run.page, left, -5);
+    const body = Uint8Array.from({ length: 100_000 }, (_, i)=>i & 255);
+    const before = performance.now();
+    assert.throws(()=>reader.put('wanted', body, 0, { urgent: true }), e=>{
+        assert.equal(/** @type {any} */ (e).reason, 'held');
+        assert.match(String(e), /held by others/);
+        return true;
+    });
+    assert.ok(performance.now() - before >= 900, 'waited for a give, a second');
+    assert.equal(reader.put('wanted', body), false, 'not urgent: refused at once');
+    const holders = pages.holders();
+    assert.equal(holders.marks.get(-5), left, 'the taker\'s run named by its mark');
+    assert.equal(holders.free, 0);
+    // Given back while an urgent put waits, from another thread: the put is granted.
+    const source = `
+        const { workerData } = require('node:worker_threads');
+        import(workerData.url).then(({ openPages, openIdentities })=>{
+            const identity = openIdentities(workerData.ids).join();
+            const pages = openPages({ identity, memory: workerData.memory, at: 0, first: 1,
+                count: workerData.count });
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200);
+            for (let page = workerData.page; page < workerData.page + workerData.left; page++)
+            {
+                pages.retake(page, -5);
+                pages.give(page);
+            }
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { memory, ids: idsWhere, count,
+        page: run.page, left, url: new URL('./index.js', import.meta.url).href } });
+    await new Promise(resolve=>setTimeout(resolve, 50));
+    assert.equal(reader.put('wanted', body, 0, { urgent: true }), true);
+    assert.deepEqual(reader.with('wanted', view=>view.slice()), body);
+    await worker.terminate();
+    keeper.close();
+});
