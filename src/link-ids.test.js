@@ -14,6 +14,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { LinkNotAnswered, createLinkMemory, openLink } from './link.js';
+import { identitiesBytes, openIdentities } from './identity.js';
 
 /** The calls of one whole wrap of an opening's ids, but the one held. */
 const WRAP = 0xfffff - 1;
@@ -129,4 +130,44 @@ test('a blocking ask that threw after its call went keeps its id while its answe
     assert.deepEqual(await within(next, 1000), { value: 99 });
     link.side.close();
     link.other.close();
+});
+
+test('the ids held late are counted (`lateIds`): one held while its answer may come, let go as the'
+    + ' answer comes, as the other side is opened anew, and at the side\'s end', async()=>{
+    const identities = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0,
+        count: 4 });
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    /** @type {(() => void)[]} */
+    const frees = [];
+    const handlers = { slow: { hold: (/** @type {number} */ n)=>new Promise(resolve=>{
+        frees.push(()=>resolve(n));
+    }) } };
+    const there = identities.join();
+    let other = openLink(b, handlers, { identity: there });
+    const side = openLink(a, {});
+    /** A call of `slow.hold` whose time runs out before it is answered. */
+    const timedOut = async()=>{
+        const call = side.call('slow', 'hold', [1], 10);
+        other.pump();
+        assert.ok((await within(call, 2000)).error instanceof LinkNotAnswered);
+    };
+    await timedOut();
+    await timedOut();
+    assert.equal(side.figures().lateIds, 2);
+    // One answer comes late: its id is let go of.
+    /** @type {() => void} */ (frees.shift())();
+    await Promise.resolve();
+    other.pump();
+    side.pump();
+    assert.equal(side.figures().lateIds, 1);
+    // The other side opened anew answers nothing of the opening before.
+    identities.gone(there.id);
+    other = openLink(b, handlers, { identity: identities.join() });
+    side.pump();
+    assert.equal(side.figures().lateIds, 0);
+    await timedOut();
+    assert.equal(side.figures().lateIds, 1);
+    side.close();
+    assert.equal(side.figures().lateIds, 0);
+    other.close();
 });

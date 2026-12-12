@@ -2970,12 +2970,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * most calls it had waiting for an answer, the calls it refused for being
          * past either bound (`LinkNotSent`); the values it lent through the stash and
          * their bytes, written once, and the bytes it copied into its ring, copied out
-         * again on the other side; the rooms its handlers keep; the failures of its handlers
+         * again on the other side; the rooms its handlers keep; the ids held by calls whose
+         * caller stopped waiting while their answer may still come; the failures of its handlers
          * of calls told (`tell`); and what it asked with values, the most waited on first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
          *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
-         *     lentBytes: number, copiedBytes: number, kept: number, tellFailures: number,
+         *     lentBytes: number, copiedBytes: number, kept: number, lateIds: number,
+         *     tellFailures: number,
          *     calls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[] }}
@@ -2988,6 +2990,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 ...counts,
                 copiedBytes: place.copied,
                 kept: [...held.values()].filter(was=>was === KEPT).length,
+                lateIds: late.size,
                 calls: rows.reduce((sum, row)=>sum + row.count, 0),
                 waitedMs: rows.reduce((sum, row)=>sum + row.waitedMs, 0),
                 asked: rows.slice(0, 16),
