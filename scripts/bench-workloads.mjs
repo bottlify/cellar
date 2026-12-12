@@ -888,6 +888,42 @@ const workloads = {
     // The same with slots of 16 bytes, which the 24 of its arguments do not fit: a record of
     // their bytes where the tree declares the method, a value call where it does not.
     'link ask 3 numbers, record': ()=>askSum(4),
+    // Eight calls in place out at once to a side answering them in its worker, each
+    // answer read as it comes: ns a call.
+    'link answers burst 8': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 16, words: 2, slots: 8 });
+        const server = workerOf(`
+            const link = lib.openLink(workerData.end, {}, { words: (request, answer)=>{
+                answer[0] = request[0] + 1;
+                return 4;
+            } });
+            parentPort.postMessage('ready');
+            link.serve();`, { end: a });
+        await new Promise(resolve=>server.once('message', resolve));
+        const link = lib.openLink(b, {});
+        const request = new Uint8Array(8);
+        const got = { answers: 0, sum: 0 };
+        const read = (/** @type {Uint8Array} */ answer)=>{
+            got.answers++;
+            got.sum += answer[0];
+        };
+        // Answers settled by the pump count as nothing handled: idle asks this before it waits.
+        const ready = ()=>got.answers >= 8;
+        const ns = timed(10_000, i=>{
+            got.answers = 0;
+            for (let k = 0; k < 8; k++)
+            {
+                request[0] = (i + k) & 0x7f;
+                link.callBytes(request, read);
+            }
+            while (got.answers < 8)
+            {
+                link.idle(1000, ready);
+            }
+        }) / 8;
+        await server.terminate();
+        return got.sum < 0 ? NaN : ns;
+    },
     // The same three numbers asked in place: the words the request's bytes are, answered
     // by the other side's words handler in its worker - the path a protocol of words takes.
     'link askBytes 12 B': async()=>{

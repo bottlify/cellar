@@ -194,12 +194,13 @@ It compares the threads' fill, not Cellar: the frame is one shared buffer, each 
 
 ## Link
 
-Calls of a few numbers between two sides of a link, 2026-12-12, Node.js 24.22.3, four-core x86 VM shared with two other builds (load 3 to 9). Each arm runs in its own process, alternating with the reference (dev a72be3d), five rounds; each round's number is the median of 7 timed passes of 200,000 calls. Both sides are in one thread, so each number is the CPU cost of a call and its answer: two threads would only add the machine's own handoff. The cross-thread workloads (`link ask 3 numbers`, `link ask 3 numbers, record`, `link askBytes 12 B` in `scripts/bench-workloads.mjs`, a worker serving) moved by 2x between rounds under that load, so they are not reported here: they wait for a quiet machine.
+Calls of a few numbers, and calls in place in bursts, between two sides of a link, 2026-12-12, Node.js 24.22.3, four-core x86 VM shared with two other builds (load 3 to 9). Each arm runs in its own process, alternating with the reference (dev a72be3d), five rounds; each round's number is the median of 7 timed passes of 200,000 calls. Both sides are in one thread, so each number is the CPU cost of a call and its answer: two threads would only add the machine's own handoff. The cross-thread workloads (`link ask 3 numbers`, `link ask 3 numbers, record`, `link askBytes 12 B`, `link answers burst 8` in `scripts/bench-workloads.mjs`, a worker serving) moved by 2x between rounds under that load, so they are not reported here: they wait for a quiet machine.
 
 | Three numbers asked, their sum answered | This tree, median (range) | a72be3d, median (range) |
 | --- | ---: | ---: |
 | [Method](link.md#methods-of-a-fixed-schema) asked in place (slots of 8 words) | 0.69 µs (0.68-0.73) | 1.45 µs (1.39-2.26), a value call |
 | Method sent as a record of its bytes (slots of 4 words, too small) | 1.23 µs (1.15-1.76) | 1.35 µs (1.32-1.66), a value call |
+| Eight `callBytes` out at once, answered in one pass (a call, of 8; and of 32 with 32 slots) | 0.25 µs (0.25-0.26); 0.26 (0.25-0.26) | 0.29 µs (0.28-0.30); 0.30 (0.29-0.30), published one by one |
 | `askBytes` of 12 bytes, a words handler (unchanged path) | 0.48 µs (0.47-0.75) | 0.47 µs (0.43-0.73) |
 
 An ask in place of a method costs 1.4 times the bare `askBytes` round trip: the extra is the name and argument checks, the method's handler called with a list of its arguments, and the count of records sent before it, which keeps it in order with value calls. As a record, only the encoding and decoding of the values is saved. The ring's and the link's own machinery is kept, so that path is 9% cheaper, not twice.

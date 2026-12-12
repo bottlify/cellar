@@ -1905,8 +1905,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         words[at + FAILED] = failure === undefined ? 0 : 1;
         words[at + ANSWER_BYTES] = failure === undefined ? length : 0;
         callsTaken = (callsTaken + 1) | 0;
+        // Within a pass over the calls waiting, the count goes out once, at its end.
+        if (passing)
+        {
+            answersOwed = true;
+            return;
+        }
         publishAnswers();
     };
+    /**
+     * Whether a pass over the calls in place waiting runs (`serveSlots`): the answers it
+     * gives are published together, one count and one ring, as it ends - or before
+     * anything of this side waits meanwhile, as the other side may need one of them to
+     * answer what this side waits for: every wait pumps first, and a pump's flush
+     * publishes what is owed (`flushIn`).
+     */
+    let passing = false;
     /** Whether answers in place are given and their count not published yet. */
     let answersOwed = false;
     /**
@@ -2039,6 +2053,27 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * a value call it is, in order with the others. How many.
      */
     const serveSlots = ()=>{
+        // A pass inside a pass - a handler that pumps - leaves the publishing to the outer.
+        if (passing)
+        {
+            return serveSlotsIn();
+        }
+        passing = true;
+        try
+        {
+            return serveSlotsIn();
+        }
+        finally
+        {
+            passing = false;
+            if (answersOwed && unsent.length === 0)
+            {
+                publishAnswers();
+            }
+        }
+    };
+    /** `serveSlots`'s pass itself. */
+    const serveSlotsIn = ()=>{
         let count = 0;
         // Each turn looks again: what it ran - a handler that pumps - may take calls.
         for (;;)
