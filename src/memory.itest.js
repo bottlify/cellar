@@ -19,7 +19,7 @@
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { asOnAPage, test } from './test.fixture.js';
-import { createMemory } from './memory.js';
+import { createMemory, openMemory } from './memory.js';
 import { openRing, ringMemoryAt } from './ring.js';
 import { framesBytes, openFrames } from './frames.js';
 import { openQuiet, quietBytes } from './quiet.js';
@@ -225,6 +225,35 @@ test('a worker whose link fails to open after its memory did gives its place bac
         assert.equal(run.figures().identities.live, before);
         run.close();
     });
+
+test('a worker whose link fails to open and whose close then meets a lock held says both: its'
+    + ' join settles, and its end gives its place back', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * 2 ** 20 }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const before = run.figures().identities.live;
+    const bad = started({ role: 'badLink' });
+    const attaching = run.attach(bad.worker, { timeoutMs: 5000 });
+    // The places' lock held by a live thread once the attach has posted: the worker's
+    // close, giving back its ranges, is LockHeld past the bound.
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    try
+    {
+        await until(()=>bad.said.some(message=>message?.failed !== undefined), 'its failure');
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+        await bad.worker.terminate();
+    }
+    const failed = bad.said.find(message=>message?.failed !== undefined)?.failed;
+    assert.match(failed, /unsentLimit -1/);
+    assert.match(failed, /a close stopped at giving back its ranges/);
+    await assert.rejects(attaching, /ended before it joined/);
+    assert.equal(run.figures().identities.live, before, 'its place given back by its end');
+    holder.close();
+    run.close();
+});
 
 /**
  * A space of frames over the run's own pages, its state, table, quiet and null

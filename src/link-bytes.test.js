@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createLinkMemory, openLink } from './link.js';
 import { identitiesBytes, openIdentities } from './identity.js';
+import { ringBytes } from './ring.js';
 
 /** @type {Set<{ terminate?: () => any, close?: () => any }>} */
 const left = new Set();
@@ -68,9 +69,12 @@ test('a view of the link\'s memory crosses as its range: the other side reads it
     left.add(worker);
     await new Promise(resolve=>worker.once('message', resolve));
     const link = open(a, {});
-    const view = new Int32Array(/** @type {SharedArrayBuffer} */ (a.memory), 128, 4);
+    // The last bytes of the first ring's buffer: the link's memory, and none of its few records
+    // reach them.
+    const at = ringBytes({ capacity: 1 << 16 }) - 64;
+    const view = new Int32Array(/** @type {SharedArrayBuffer} */ (a.memory), at, 4);
     view.set([1, 2, 3, 4]);
-    assert.deepEqual(link.ask('t', 'take', [view]), ['Int32Array', 128, 4, true]);
+    assert.deepEqual(link.ask('t', 'take', [view]), ['Int32Array', at, 4, true]);
     view.set([5, 6, 7, 8]);
     assert.deepEqual(link.ask('t', 'read'), [5, 6, 7, 8], 'the same memory, not a copy');
     assert.equal(link.figures().copiedBytes, 0);
