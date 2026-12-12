@@ -411,9 +411,10 @@ function handleOf(memory, directory, identities, identity, pages){
     const bellOf = place=>openDoorbell({ buffer: /** @type {any} */ (memory.buffer),
         index: (directory.bells.at + (place - 1) * doorbellBytes()) / 4 });
     /**
-     * What this thread opened through the object, closed at its close in the
-     * order opened; a set, so one closed before (a worker's link at its end)
-     * leaves it at once however many are open.
+     * What this thread opened through the object and is still open, closed at its
+     * close in the order opened: each leaves it once closed for good (a keeper's
+     * close done, a reader's close, a link let go of), so the memory neither closes
+     * it again nor holds it.
      *
      * @type {Set<{ close: () => unknown }>}
      */
@@ -1101,6 +1102,13 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             const reader = createReader({ shared: { memory, root: word * PAGE_BYTES }, keeper,
                 identity });
+            // Closed by its own close (which never refuses), it leaves what the memory
+            // closes and holds.
+            const close = reader.close;
+            reader.close = ()=>{
+                close();
+                opened.delete(reader);
+            };
             opened.add(reader);
             return reader;
         },
@@ -1114,6 +1122,9 @@ function handleOf(memory, directory, identities, identity, pages){
         link(end, handlers, options){
             open();
             const link = openLink(end, handlers, { ...options, identity });
+            // Let go of - closed, at once or as its own pump leaves, or ended by the
+            // other side - it leaves what the memory closes and holds.
+            link.whenReleased()?.then(()=>opened.delete(link));
             opened.add(link);
             return link;
         },

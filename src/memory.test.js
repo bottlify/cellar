@@ -1334,3 +1334,51 @@ test('a keeper whose close stopped is resumed by the memory\'s close: its place 
     holder.close();
     run.close();
 });
+
+test('a reader or a link closed on its own leaves the memory: the memory\'s close closes it not'
+    + ' again, and the memory holds it not', async()=>{
+    const { Session } = await import('node:inspector/promises');
+    const session = new Session();
+    session.connect();
+    const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });
+    const keeper = await run.openKeeper();
+    let closes = 0;
+    /** @type {WeakRef<object>[]} */
+    const refs = [];
+    /** @param {{ close: () => unknown }} one */
+    const counted = one=>{
+        const close = one.close;
+        one.close = ()=>{
+            closes++;
+            return close();
+        };
+        refs.push(new WeakRef(one));
+        return one;
+    };
+    for (let n = 0; n < 100; n++)
+    {
+        counted(run.reader(callsOf(keeper))).close();
+    }
+    for (let n = 0; n < 10; n++)
+    {
+        counted(run.link(createLinkMemory().a)).close();
+    }
+    // A link closed inside its own handler, released as its pump leaves.
+    const ends = createLinkMemory();
+    const other = openLink(ends.b);
+    counted(run.link(ends.a, { t: { m: ()=>{
+        /** @type {any} */ (refs.at(-1)).deref().close();
+        return 1;
+    } } }));
+    other.call('t', 'm', []).catch(()=>{});
+    /** @type {any} */ (refs.at(-1)).deref().pump();
+    other.close();
+    await new Promise(resolve=>setImmediate(resolve));
+    await session.post('HeapProfiler.collectGarbage');
+    assert.equal(refs.filter(ref=>ref.deref() !== undefined).length, 0,
+        'no reader or link closed held by the memory');
+    keeper.close();
+    run.close();
+    assert.equal(closes, 111, 'each closed once');
+    session.disconnect();
+});
