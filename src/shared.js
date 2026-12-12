@@ -189,8 +189,8 @@ export const R_FLAGS = 11;
  * reserve of a reader opened with one), 0 for none: what the repair of that
  * identity's gone looks for. The word of `R_PACK_OFFSET`, read as this only
  * while the state is a claim or a reservation (`CLAIMED`, `WRITING`,
- * `RETIRED_WRITING`): one has no copy on the disk (`R_PACK` -1), and a record
- * keeps its 48 bytes.
+ * `RETIRED_WRITING`) and its flags say `F_OWNED`: one has no copy on the disk
+ * (`R_PACK` -1), and a record keeps its 48 bytes.
  */
 export const R_OWNER = R_PACK_OFFSET;
 /** A chunk of records: their words, then their let-go bits, a bit a record. */
@@ -218,6 +218,12 @@ export const F_FOR_ROOM = 32;
  * run's alone, as every reservation is.
  */
 export const F_HELD = 64;
+/**
+ * A claim or a reservation of an identity's, whose `R_OWNER` names it: the
+ * keeper's, never asked for. A reservation of none leaves the word as it was (a
+ * copy's place once), so a writer of no identity writes nothing more for it.
+ */
+export const F_OWNED = 128;
 
 /**
  * What a reservation may ask for, as a word (`reserveFlags`): its record's own
@@ -850,7 +856,8 @@ export function viewIndex(place){
                 const word = Atomics.load(view, base + R_STATE);
                 const state = stateOf(word);
                 if ((state === CLAIMED || state === WRITING || state === RETIRED_WRITING)
-                    && view[base + R_OWNER] === owner && takeBack(id, word))
+                    && (view[base + R_FLAGS] & F_OWNED) !== 0 && view[base + R_OWNER] === owner
+                    && takeBack(id, word))
                 {
                     any = true;
                 }

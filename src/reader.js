@@ -24,8 +24,8 @@
  */
 
 import {
-    CLAIMED, COLD, F_HELD, F_NO_DISK, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT, H_TICK,
-    MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
+    CLAIMED, COLD, F_HELD, F_NO_DISK, F_OWNED, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT,
+    H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT, REFUSED_GONE, REFUSED_MAKING, REFUSED_RECORD, REFUSED_THERE,
     RETIRED, RETIRED_LAST, RETIRED_WRITING, R_FLAGS, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET,
     R_OWNER, R_STATE, R_TICK,
@@ -152,6 +152,11 @@ const ENDED = 1;
 const LEFT = 2;
 /** A claim still its claimer's, or none (`claimLost`). */
 const NOT_LOST = -1;
+/** What `reserveRoom` came to: granted; refused; a claim here lost to a newer write, or late. */
+const ROOM_GRANTED = 1;
+const ROOM_REFUSED = 0;
+const ROOM_SUPERSEDED = 2;
+const ROOM_LATE = 3;
 
 /**
  * `identity`: this thread's. Each record it holds past a call (a read held until
@@ -475,7 +480,8 @@ export function createReader({ shared, keeper, identity }){
         const id = places[slot + P_ID];
         const mark = places[slot + P_MARK];
         const word = Atomics.load(index.cover(id), index.at(id) + R_STATE);
-        return word === reservedWord(slot) || word === stateWord(RETIRED_WRITING, mark);
+        // A place granted is room, never a claim.
+        return word === stateWord(WRITING, mark) || word === stateWord(RETIRED_WRITING, mark);
     };
     /**
      * The state word of the reservation in `slot` while it is its writer's: a
@@ -491,15 +497,15 @@ export function createReader({ shared, keeper, identity }){
      * published, entered once; or gone, for an abandon): `ENDED`, or `LEFT`
      * where the name was written anew meanwhile and the newer write is the
      * name's, the record retired and only its writer let out of it; `LATE`
-     * where the keeper took it back, its writer too late.
+     * where the keeper took it back, its writer too late. `mine`: its word while
+     * it is its writer's, a publish's room's said by the caller.
      *
-     * @param {number} slot @param {number} word
+     * @param {number} slot @param {number} word @param {number} [mine]
      */
-    const finish = (slot, word)=>{
+    const finish = (slot, word, mine = reservedWord(slot))=>{
         const id = places[slot + P_ID];
         const words = index.cover(id);
         const at = index.at(id) + R_STATE;
-        const mine = reservedWord(slot);
         if (Atomics.compareExchange(words, at, mine, word) === mine)
         {
             return ENDED;
@@ -560,7 +566,7 @@ export function createReader({ shared, keeper, identity }){
         const words = index.cover(id);
         const base = index.at(id);
         const header = index.header;
-        const ended = finish(slot, stateWord(HOT, 1));
+        const ended = finish(slot, stateWord(HOT, 1), stateWord(WRITING, places[slot + P_MARK]));
         if (ended === ENDED)
         {
             // Stamped and left with no call between them and the publish: a
@@ -578,29 +584,47 @@ export function createReader({ shared, keeper, identity }){
 
     /**
      * Room for `name`'s body from the keeper, an earlier reservation of the
-     * name here let go of first: true with the place in `GRANTED`, or false
-     * with why counted.
+     * name here let go of first: `ROOM_GRANTED` with the place in `GRANTED`, or
+     * why not, counted (`ROOM_REFUSED`, a claim here lost: `ROOM_SUPERSEDED`,
+     * `ROOM_LATE`).
      *
      * @param {string} name @param {number} length @param {number} flags
-     * @returns {boolean}
+     * @returns {number}
      */
     const reserveRoom = (name, length, flags, urgent = false)=>{
         // A request that is none changes nothing: the reservation it would replace stays.
         checkReserve(length, flags);
-        // A claim here is kept until its body is placed in its record, so the name
-        // is never left unclaimed between; a second reserve of a name not
-        // committed yet replaces the first.
-        const claim = claimOf(name);
-        if (claim < 0)
+        // The name's slot here looked up once: a writer that claims nothing pays the
+        // one lookup a reserve always made.
+        const slot = writing.get(name);
+        let claim = -1;
+        if (slot !== undefined && slot >= 0)
         {
-            self.abandon(name);
+            if (places[slot + P_SEGMENT] >= 0)
+            {
+                // A second reserve of a name not committed yet replaces the first.
+                counts.abandoned++;
+                lift(slot);
+                endSlot(name, slot);
+            }
+            else
+            {
+                // A claim here is kept until its body is placed in its record, so the
+                // name is never left unclaimed between - unless it was lost meanwhile.
+                const lost = claimLostAt(name, slot);
+                if (lost !== NOT_LOST)
+                {
+                    return lost === LEFT ? ROOM_SUPERSEDED : ROOM_LATE;
+                }
+                claim = slot;
+            }
         }
         if (!ask(name, length, flags) && !(urgent && askedAgain(name, length, flags)))
         {
             // Refused before anything moved: a claim is still its claimer's.
             counts.refused++;
             saidGoneHere();
-            return false;
+            return ROOM_REFUSED;
         }
         if (claim >= 0)
         {
@@ -610,17 +634,17 @@ export function createReader({ shared, keeper, identity }){
             {
                 lift(claim);
             }
-            endOf(name);
+            endSlot(name, claim);
         }
         places.set(granted, GRANTED);
         if (!stillReserved(GRANTED))
         {
             // Taken back before a byte was written: nothing to give back.
             counts.late++;
-            return false;
+            return ROOM_LATE;
         }
         counts.reserved++;
-        return true;
+        return ROOM_GRANTED;
     };
 
     /**
@@ -752,17 +776,18 @@ export function createReader({ shared, keeper, identity }){
      */
     const claimLost = name=>{
         const slot = writing.get(name);
-        if (slot === undefined || slot < 0 || places[slot + P_SEGMENT] >= 0)
-        {
-            return NOT_LOST;
-        }
+        return slot === undefined || slot < 0 || places[slot + P_SEGMENT] >= 0 ? NOT_LOST
+            : claimLostAt(name, slot);
+    };
+    /** `claimLost` of the claim in `slot`. @param {string} name @param {number} slot */
+    const claimLostAt = (name, slot)=>{
         const id = places[slot + P_ID];
         if (Atomics.load(index.cover(id), index.at(id) + R_STATE) === reservedWord(slot))
         {
             return NOT_LOST;
         }
         const ended = lift(slot);
-        endOf(name);
+        endSlot(name, slot);
         return ended;
     };
 
@@ -778,13 +803,17 @@ export function createReader({ shared, keeper, identity }){
         {
             return -1;
         }
+        endSlot(name, slot);
+        return slot;
+    };
+    /** `name`'s reservation in `slot` ended here. @param {string} name @param {number} slot */
+    const endSlot = (name, slot)=>{
         writing.set(name, -1);
         freeSlots.push(slot);
         if (writing.size - (slotsUsed - 1 - freeSlots.length) > ENDED_MOST)
         {
             writing = new Map([...writing].filter(([, kept])=>kept >= 0));
         }
-        return slot;
     };
 
     /**
@@ -866,7 +895,7 @@ export function createReader({ shared, keeper, identity }){
         {
             return false;
         }
-        const whose = view[base + R_OWNER];
+        const whose = (view[base + R_FLAGS] & F_OWNED) !== 0 ? view[base + R_OWNER] : 0;
         if (whose !== 0 && whose !== owner && saidGone(whose) && index.takeBack(id, word))
         {
             index.committed();
@@ -1146,13 +1175,9 @@ export function createReader({ shared, keeper, identity }){
             {
                 throw new RangeError('cache: a body is reserved, memory held (`hold`)');
             }
-            // A claim lost meanwhile: the name is a newer write's, or nobody's claim here.
-            if (claimLost(name) !== NOT_LOST)
-            {
-                return null;
-            }
-            return reserveRoom(name, length, flags, options?.urgent === true) ? keep(name, length)
-                : null;
+            // Null too where a claim here was lost meanwhile: the name is a newer write's.
+            return reserveRoom(name, length, flags, options?.urgent === true) === ROOM_GRANTED
+                ? keep(name, length) : null;
         },
 
         /**
@@ -1173,12 +1198,8 @@ export function createReader({ shared, keeper, identity }){
         hold(name, length, options){
             usable();
             checkName(name);
-            if (claimLost(name) !== NOT_LOST)
-            {
-                return null;
-            }
             return reserveRoom(name, length, F_NO_DISK | F_HELD, options?.urgent === true)
-                ? keep(name, length) : null;
+                === ROOM_GRANTED ? keep(name, length) : null;
         },
 
         /**
@@ -1192,16 +1213,19 @@ export function createReader({ shared, keeper, identity }){
          */
         commit(name){
             usable();
-            if (claimOf(name) >= 0)
+            // The name's slot looked up once, as a commit always did.
+            const slot = writing.get(name);
+            if (slot !== undefined && slot >= 0 && places[slot + P_SEGMENT] < 0
+                && claimLostAt(name, slot) === NOT_LOST)
             {
                 throw new Error(`cache: ${name} is claimed here, not reserved: its body is put or`
                     + ' reserved first');
             }
-            const slot = endOf(name);
-            if (slot < 0)
+            if (slot === undefined || slot < 0 || places[slot + P_SEGMENT] < 0)
             {
                 throw new Error(`cache: ${name} was not reserved here`);
             }
+            endSlot(name, slot);
             return publish(slot);
         },
 
@@ -1242,18 +1266,14 @@ export function createReader({ shared, keeper, identity }){
             }
             // The bytes as long as they are now, which is what is copied.
             const taken = bytesOf(bytes, 'cache');
-            // A claim a newer write overtook: that write is the name's, and this put true,
-            // as a commit a newer write overtook is; one taken back: too late, false.
-            const lost = claimLost(name);
-            if (lost !== NOT_LOST)
-            {
-                return lost === LEFT;
-            }
             // `reserve` and `commit` without a slot or a view: a put holds
-            // its reservation only for the copy.
-            if (!reserveRoom(name, taken.length, flags, options?.urgent === true))
+            // its reservation only for the copy. A claim here a newer write overtook:
+            // that write is the name's, and this put true, as a commit a newer write
+            // overtook is; one taken back: too late, false.
+            const room = reserveRoom(name, taken.length, flags, options?.urgent === true);
+            if (room !== ROOM_GRANTED)
             {
-                return false;
+                return room === ROOM_SUPERSEDED;
             }
             try
             {

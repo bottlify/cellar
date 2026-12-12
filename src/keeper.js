@@ -57,7 +57,8 @@ import { isShared } from './memory64.js';
 import { enteredBytes, openEntries } from './entered.js';
 import { placeOfId } from './identity.js';
 import {
-    CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
+    CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
+    F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
     H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
     H_TABLE_GENERATION, H_TABLE_SLOTS, H_TAKEN_BACK, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
@@ -3783,6 +3784,76 @@ async function keeperOf(options, taking){
     }
 
     /**
+     * Reservation `id`, placed at `found` and stored writing with `mark`, answered:
+     * its writer kept (`newWriter`), its place written into `place`.
+     *
+     * @param {number} id @param {number} found @param {number} mark @param {Int32Array} place
+     * @param {number} writer
+     */
+    const granted = (id, found, mark, place, writer)=>{
+        if (writer > 0)
+        {
+            writers.set(id, writer);
+        }
+        else if (writers.size > 0)
+        {
+            writers.delete(id);
+        }
+        counts.reserved++;
+        const segment = segmentOf(found);
+        place[P_ID] = id;
+        place[P_SEGMENT] = segment;
+        place[P_OFFSET] = placeWord(segmentAt(segment).base + offsetOf(found));
+        place[P_MARK] = mark;
+        return true;
+    };
+
+    /**
+     * `owner`'s claim, record `id` in `word`, made its reservation: the body placed
+     * at `found` in the claim's record, which goes from claimed to writing in one
+     * exchange, so the name is never unclaimed between. Apart from a reserve's own
+     * path, which a writer that claimed nothing takes at what it cost before.
+     *
+     * @param {number} id @param {number} word @param {number} found @param {number} length
+     * @param {number} flags @param {Int32Array} place @param {number} owner
+     * @param {number} writer
+     */
+    const placeInClaim = (id, word, found, length, flags, place, owner, writer)=>{
+        // A drop while it was claimed says the body made is old.
+        set(id, R_FLAGS, flags | (get(id, R_FLAGS) & (F_DROP | F_OWNED)));
+        placeBody(id, segmentOf(found), offsetOf(found));
+        set(id, R_LENGTH, length);
+        set(id, R_TICK, tick());
+        const mark = newMark();
+        if (Atomics.compareExchange(words, recordAt(id) + R_STATE, word,
+            stateWord(WRITING, mark)) !== word)
+        {
+            // Taken back meanwhile by the repair of its claimer's gone, from another
+            // thread: the room placed goes back here, as no let-go bit names it any more.
+            giveBack(id);
+            counts.refusedRoom++;
+            return refusal(place, REFUSED_RECORD);
+        }
+        if (grantedGone(id, stateWord(WRITING, mark), owner))
+        {
+            return refusedGone(place);
+        }
+        return granted(id, found, mark, place, writer);
+    };
+    /**
+     * Whether record `id`, claimed, is `owner`'s claim: off a reserve's own path, so a
+     * writer of no identity pays one test of the state for claims.
+     *
+     * @param {number} id @param {number} owner
+     */
+    const isOwnClaim = (id, owner)=>owner !== 0 && get(id, R_OWNER) === owner;
+    /** A reservation refused, its identity said gone before the grant. @param {Int32Array} place */
+    const refusedGone = place=>{
+        counts.refusedRoom++;
+        return refusal(place, REFUSED_GONE);
+    };
+
+    /**
      * What a reader on the keeper's own thread calls it by
      * (`createReader({ shared: keeper.shared, keeper: keeper.calls })`), as a
      * remote client's `keeper` is on another: made once. A raise not waited
@@ -3890,7 +3961,10 @@ async function keeperOf(options, taking){
         reserve(name, length, flags, place, owner = 0, writer = 0){
             checkName(name);
             checkReserve(length, flags);
-            checkOwner(owner);
+            if (owner !== 0)
+            {
+                checkOwner(owner);
+            }
             // Refused before anything is moved for it.
             if (!fits(length))
             {
@@ -3909,7 +3983,7 @@ async function keeperOf(options, taking){
             const state = stateOf(word);
             // The asker's own claim: its record stays claimed, no one's to enter
             // and the repair's alone to take, until it is the reservation.
-            const ownClaim = state === CLAIMED && owner !== 0 && get(id, R_OWNER) === owner;
+            const ownClaim = state === CLAIMED && isOwnClaim(id, owner);
             // The body the name has may be written over in place now: a part
             // of it on its way to the disk would be half the old one's.
             giveUpOutgoing(id);
@@ -3979,57 +4053,29 @@ async function keeperOf(options, taking){
             }
             if (ownClaim)
             {
-                // A drop while it was claimed says the body made is old.
-                set(id, R_FLAGS, flags | (get(id, R_FLAGS) & F_DROP));
+                return placeInClaim(id, word, found, length, flags, place, owner, writer);
             }
-            else
-            {
-                forgetDisk(id);
-                set(id, R_FLAGS, flags);
-                store(id, MOVING);
-            }
-            const segment = segmentOf(found);
-            const offset = offsetOf(found);
-            placeBody(id, segment, offset);
+            forgetDisk(id);
+            set(id, R_FLAGS, flags);
+            store(id, MOVING);
+            placeBody(id, segmentOf(found), offsetOf(found));
             set(id, R_LENGTH, length);
             // Now, not the last sweep's tick: a reservation's age, which
             // `abandonAfterMs` takes it back by, counts from when it was made.
             set(id, R_TICK, tick());
-            set(id, R_OWNER, owner);
+            if (owner !== 0)
+            {
+                set(id, R_OWNER, owner);
+                set(id, R_FLAGS, flags | F_OWNED);
+            }
             const mark = newMark();
-            if (!ownClaim)
+            Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+            // Asked only for a reservation of an identity: a writer of none pays nothing.
+            if (owner !== 0 && grantedGone(id, stateWord(WRITING, mark), owner))
             {
-                Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+                return refusedGone(place);
             }
-            else if (Atomics.compareExchange(words, recordAt(id) + R_STATE, word,
-                stateWord(WRITING, mark)) !== word)
-            {
-                // Taken back meanwhile by the repair of its claimer's gone, from
-                // another thread: the room placed goes back here, as no let-go
-                // bit names it any more.
-                giveBack(id);
-                counts.refusedRoom++;
-                return refusal(place, REFUSED_RECORD);
-            }
-            if (grantedGone(id, stateWord(WRITING, mark), owner))
-            {
-                counts.refusedRoom++;
-                return refusal(place, REFUSED_GONE);
-            }
-            if (writer > 0)
-            {
-                writers.set(id, writer);
-            }
-            else if (writers.size > 0)
-            {
-                writers.delete(id);
-            }
-            counts.reserved++;
-            place[P_ID] = id;
-            place[P_SEGMENT] = segment;
-            place[P_OFFSET] = placeWord(segmentAt(segment).base + offset);
-            place[P_MARK] = mark;
-            return true;
+            return granted(id, found, mark, place, writer);
         },
 
         /**
@@ -4080,7 +4126,7 @@ async function keeperOf(options, taking){
             }
             // Its owner lies in the word of a copy's place on the disk, which it has none of.
             forgetDisk(id);
-            set(id, R_FLAGS, 0);
+            set(id, R_FLAGS, F_OWNED);
             set(id, R_LENGTH, 0);
             set(id, R_OWNER, owner);
             // Its age (`oldestClaimMs`, `abandonAfterMs`) from now.
