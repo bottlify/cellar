@@ -166,3 +166,31 @@ test('idle: a bell whose count reads negative - past 2^31 rings - is waited on a
         other.close();
     }
 });
+
+test('a serve looks for the next call after one it handled as long as its waits learnt to: calls'
+    + ' spaced past its spin teach it to look less, so a side idle most of the time burns no core'
+    + ' for nothing', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 12 });
+    const server = openLink(b, { t: { echo: (/** @type {number} */ n)=>n } });
+    const side = openLink(a, {});
+    const served = server.serve();
+    const most = server.bell.spin.most;
+    for (let n = 0; n < 40; n++)
+    {
+        const got = { answer: -1 };
+        side.call('t', 'echo', [n]).then(answer=>{
+            got.answer = answer;
+        });
+        // The call spaced from the next by a turn of a millisecond's timer at least.
+        while (got.answer !== n)
+        {
+            await new Promise(resolve=>setTimeout(resolve, 1));
+            side.pump();
+        }
+    }
+    const looks = server.bell.spin.looks;
+    server.close();
+    await served;
+    side.close();
+    assert.ok(looks < most / 4, `${looks} looks of ${most}`);
+});

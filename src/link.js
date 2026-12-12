@@ -2869,9 +2869,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 break;
             }
-            // A side that asked one thing asks the next straight after;
-            // the page's own thread does not look for it.
-            if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, SPIN_MS) !== 'timed-out')
+            // A side that asked one thing asks the next straight after; the page's own
+            // thread does not look for it. As long as this side's waits learnt to (or its
+            // `spinMs`): calls spaced past the look teach it to look less, and a side idle
+            // most of the time spends no core on looks that find nothing.
+            if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, look()) !== 'timed-out')
             {
                 continue;
             }

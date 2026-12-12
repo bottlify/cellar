@@ -204,3 +204,13 @@ Calls of a few numbers, and calls in place in bursts, between two sides of a lin
 | `askBytes` of 12 bytes, a words handler (unchanged path) | 0.48 µs (0.47-0.75) | 0.47 µs (0.43-0.73) |
 
 An ask in place of a method costs 1.4 times the bare `askBytes` round trip: the extra is the name and argument checks, the method's handler called with a list of its arguments, and the count of records sent before it, which keeps it in order with value calls. As a record, only the encoding and decoding of the values is saved. The ring's and the link's own machinery is kept, so that path is 9% cheaper, not twice.
+
+A serving side's look for the next call after one it handled, learnt (as a blocking wait's is) where it was a fixed 50 µs: a worker asked from another one call at a time, a gap of busy waiting between calls, 3000 calls after 500 to warm up, four runs alternated with the reference, medians of the four, the serving worker's CPU from `worker.cpuUsage()` (each run's own spread wide under the other builds' load).
+
+| Gap between calls | Serving CPU a call, this tree | a72be3d | Median answer, this tree | a72be3d |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 µs | 9.7 µs | 13.2 | 2.8 µs | 4.7 |
+| 20 µs | 26.8 µs | 28.9 | 3.5 µs | 3.9 |
+| 50 µs | 27.9 µs | 53.7 | 25.7 µs | 28.4 |
+| 200 µs | 38.1 µs | 68.2 | 25.8 µs | 31.7 |
+| 1000 µs | 85.9 µs | 107.8 | 67.8 µs | 62.8 |
