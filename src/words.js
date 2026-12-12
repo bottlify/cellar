@@ -52,8 +52,8 @@
  * loads after it changes a word to know whether to call the host to wake.
  */
 
-import { createSpin, deadlineOf, ring, waitFor, waitForAsync, waitUntil, waitUntilAsync,
-    whole } from './bell.js';
+import { createSpin, deadlineOf, ring, sleepOnce, waitFor, waitForAsync, waitUntil,
+    waitUntilAsync, whole } from './bell.js';
 import { alignUp, bytesOf } from './bytes.js';
 import { isShared } from './memory64.js';
 import { CLOSED_WORD, LAYOUT_WORD, READ_WORD, RingClosed, WRAP, WRITERS_LAYOUT,
@@ -212,17 +212,20 @@ export function openWords(place){
 function openLock(view, index, sleeps, at){
     /**
      * `xchg 2` until it finds the lock free, asleep on 2 between. It sleeps at
-     * once, with no spin first: two threads taking and giving the lock as fast
-     * as they could took 3 to 4 times as long a take while the waiter spun
-     * (the speed gate's `words lock contended`), the lock's line going back and
-     * forth at each give, where a waiter asleep lets the holder go on.
+     * once, with no spin first, and counts itself nowhere (`sleepOnce`): the
+     * state 2 says a thread sleeps. Two threads taking and giving the lock as
+     * fast as they could took 3 to 4 times as long a take while the waiter
+     * spun, the lock's line going back and forth at each give where a waiter
+     * asleep lets the holder go on; and about twice as long while the waiter
+     * counted itself on the block's count of waits, two more atomic accesses
+     * a sleep (the speed gate's `words lock contended, 2 threads`).
      *
      * @param {number} deadline
      */
     const contended = deadline=>{
         while (Atomics.exchange(view, index, LOCK_SLEEPERS) !== LOCK_FREE)
         {
-            if (waitFor(view, index, LOCK_SLEEPERS, sleeps, deadline, 0) === 'timed-out'
+            if (sleepOnce(view, index, LOCK_SLEEPERS, deadline) === 'timed-out'
                 && Atomics.exchange(view, index, LOCK_SLEEPERS) !== LOCK_FREE)
             {
                 // Left in state 2 with no sleeper of this thread's: its next

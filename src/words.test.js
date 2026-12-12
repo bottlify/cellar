@@ -170,6 +170,31 @@ test('the lock: its three states, by a host\'s compare-exchange and a guest\'s x
     lock.release();
 });
 
+test('a taker asleep on the lock serves the thread\'s hook, and takes it once the hook frees it',
+    ()=>{
+        const words = openWords({ memory: wasmMemory(), at: 0, count: 1 });
+        const lock = words.lock(0);
+        lock.take();
+        let served = 0;
+        whileWaiting(()=>{
+            if (++served === 3)
+            {
+                lock.release();
+            }
+        });
+        try
+        {
+            assert.equal(lock.take(5000), true);
+        }
+        finally
+        {
+            whileWaiting(null);
+        }
+        assert.equal(served, 3);
+        assert.equal(lock.state(), LOCK_SLEEPERS, 'taken by a taker that slept: a release wakes');
+        lock.release();
+    });
+
 test('an uncontended guest takes and gives back the lock with no host call', ()=>{
     const memory = wasmMemory();
     const words = openWords({ memory, at: 0, count: 2 });

@@ -120,10 +120,13 @@ test('a host asleep on the lock is woken by a guest\'s release through its trap'
         } });
         guest.take(lock.byte);
         const taker = run({ role: 'lock', words: place, rounds: 1, guest: false });
-        while (lock.state() !== LOCK_SLEEPERS || words.view[2] === 0)
+        // Its mark set, it sleeps or is about to: a release before its sleep makes
+        // the sleep find the word moved, after it wakes it.
+        while (lock.state() !== LOCK_SLEEPERS)
         {
             await new Promise(resolve=>setTimeout(resolve, 1));
         }
+        await new Promise(resolve=>setTimeout(resolve, 20));
         guest.release(lock.byte);
         await taker;
         assert.equal(woken, 1, 'the guest found a sleeper and called the host once');

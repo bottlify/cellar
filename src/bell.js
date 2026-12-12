@@ -564,6 +564,53 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell){
 }
 
 /**
+ * One sleep on `words[index]` while it is `seen`, up to `deadline`, counted
+ * nowhere: for a word whose own value says that a thread sleeps on it (a
+ * lock's state of sleepers, `words.js`), whose waker notifies by that value
+ * rather than by a count of waits - a count would be two more atomic accesses
+ * on the word's line at each sleep, where threads hand a lock back and forth.
+ * Serves the thread's hook first, as every wait does, and sleeps no longer
+ * than its slice then; throws `CannotWait` where the thread may not block or
+ * the word's memory is not shared. `'timed-out'` where the deadline had
+ * passed, else `'moved'` or `'woke'`: its caller looks at the word again.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} seen
+ * @param {number} deadline
+ * @returns {WaitEnd}
+ */
+export function sleepOnce(words, index, seen, deadline){
+    let left = deadline === Infinity ? Infinity : deadline - clock.now();
+    if (left <= 0)
+    {
+        return 'timed-out';
+    }
+    if (!isShared(words.buffer))
+    {
+        throw new CannotWait('bell: a blocking wait on a word', 'shared memory', NOT_SHARED);
+    }
+    if (!mayBlock())
+    {
+        throw new CannotWait();
+    }
+    const hook = serving.running ? null : serving.hook;
+    if (hook !== null)
+    {
+        serving.running = true;
+        try
+        {
+            hook();
+        }
+        finally
+        {
+            serving.running = false;
+        }
+        left = Math.min(left, serving.sliceMs);
+    }
+    return Atomics.wait(words, index, seen, left === Infinity ? undefined : left) === 'not-equal'
+        ? 'moved' : 'woke';
+}
+
+/**
  * `waitFor` without blocking the thread: what a thread with an event loop to
  * keep, a page's own above all, waits with. It does not look before it
  * sleeps: its thread has other work.
