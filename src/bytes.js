@@ -185,6 +185,28 @@ export function placeIn(what, { memory, at = 0 }, bytes){
 }
 
 /**
+ * The one refusal of every primitive opened from memory by its layout word (a
+ * ring, a table, a journal, a channel, a link, a seqlock, an account, a run's
+ * memory, a lending): the memory holds none of it there - zeros,
+ * another primitive, a layout of another version - or one of another shape
+ * than the open names. A caller tells it from every other failure by its
+ * class, and the primitive by `kind`; nothing of the memory is changed.
+ */
+export class WrongLayout extends RangeError {
+    /**
+     * @param {string} kind  the primitive, as its messages name it
+     * @param {{ at?: number, detail?: string }} [where]  its place, and what was found
+     */
+    constructor(kind, { at, detail } = {}){
+        super(`${kind}: the memory${at === undefined ? '' : ` at ${at}`} is not`
+            + ` a${/^[aeiou]/.test(kind) ? 'n' : ''} ${kind} of this layout`
+            + `${detail === undefined ? '' : ` (${detail})`}`);
+        this.name = 'WrongLayout';
+        this.kind = kind;
+    }
+}
+
+/**
  * Each buffer's views for `zero`, made at its first zeroing and again only
  * when it has grown: a zeroing makes nothing on a hit. Keyed by the buffer,
  * so a memory grown into a new one gets new views and the old go with it.

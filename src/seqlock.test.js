@@ -80,10 +80,10 @@ test('a seqlock placed: its words in its range, memory of another refused', ()=>
     const bytes = new Uint8Array(buffer);
     assert.ok(bytes.subarray(0, 128).every(byte=>byte === 0xa5)
         && bytes.subarray(256).every(byte=>byte === 0xa5), 'nothing written outside its range');
-    assert.throws(()=>openSeqlock({ buffer, at: 0 }), /no seqlock lies at 0/);
+    assert.throws(()=>openSeqlock({ buffer, at: 0 }), /^WrongLayout: seqlock: the memory at 0 is not a seqlock of this layout$/);
     assert.throws(()=>openSeqlock({ buffer, at: 64 + 1 }), /a place of 65/);
     const table = createTableMemory({ rows: 1, columns: ['a'], memory: buffer, at: 512 });
-    assert.throws(()=>openSeqlock({ buffer: table.buffer, at: 512 }), /no seqlock/);
+    assert.throws(()=>openSeqlock({ buffer: table.buffer, at: 512 }), /not a seqlock/);
     assert.throws(()=>createSeqlockMemory({ words: 0 }), /a count of words 0/);
     assert.throws(()=>lock.write([1, 2], 12), /2 words from 12/);
     assert.throws(()=>lock.store(13, 0), /no write begun/);

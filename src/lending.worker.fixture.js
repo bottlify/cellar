@@ -162,5 +162,174 @@ function borrower({ lending, ring, seed, ids }){
     return { read, wrong, figures: borrow.figures() };
 }
 
-const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower });
+/**
+ * The words of the race between a claim and `expect` (`lending.itest.js` names them the
+ * same): the lend, the round it was lent in, the round the borrower spins on, the round claimed.
+ */
+const LENT_LEND = 0;
+const LENT_ROUND = 1;
+const SPUN = 2;
+const CLAIMED = 3;
+
+/**
+ * The borrower of that race: each round it is told a lend and asks `expect` of it again
+ * and again while the lender claims it, then reads it - every answer true, the bytes as
+ * lent.
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ids: any, control: SharedArrayBuffer,
+ *     rounds: number, from: number, length: number }} data
+ */
+function expecter({ lending, ids, control, rounds, from, length }){
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const words = new Int32Array(control);
+    const read = new Uint8Array(length);
+    let refused = 0;
+    let wrong = 0;
+    let asked = 0;
+    for (let round = 1; round <= rounds; round++)
+    {
+        Atomics.wait(words, LENT_ROUND, round - 1);
+        const lend = Atomics.load(words, LENT_LEND);
+        Atomics.store(words, SPUN, round);
+        Atomics.notify(words, SPUN);
+        // Once more after the claim, as well as while it is made.
+        for (let last = false; !last; asked++)
+        {
+            last = Atomics.load(words, CLAIMED) === round;
+            refused += borrow.expect(lend) ? 0 : 1;
+        }
+        borrow.readInto(from, length, read);
+        borrow.finish();
+        wrong += read.every(byte=>byte === (round & 255)) ? 0 : 1;
+    }
+    return { refused, wrong, asked, figures: borrow.figures() };
+}
+
+/**
+ * A borrower told each lend as it comes (`expect`), which at random times reads one
+ * (`borrow`, checking its bytes as lent), releases one unread (`release`), or asks
+ * which lends cross a range (`over`), checking the answer - each lend's range, newest
+ * first - against its own list of the lends told and not done.
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
+ *     ids: any }} data
+ */
+function teller({ lending, ring, seed, ids }){
+    const next = random(seed ^ 0x2545f491);
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const into = openRing(ring);
+    /** Lends told and not done, oldest first: lend, address, length, checksum. @type {number[][]} */
+    const told = [];
+    /** @type {number[]} */
+    const over = [];
+    const counts = { read: 0, released: 0, refused: 0, wrong: 0, overs: 0, overWrong: 0,
+        crossed: 0 };
+    let sum = 0;
+    /** @param {Uint8Array} bytes @param {number} offset @param {number} length */
+    const use = (bytes, offset, length)=>{
+        sum = checksum(bytes, offset, length, sum);
+    };
+    const act = ()=>{
+        const pick = next();
+        if (pick < 0.3)
+        {
+            const lo = told.length === 0 ? 0 : told[Math.floor(next() * told.length)][1] - 2000;
+            const length = 1 + Math.floor(next() * 6000);
+            const count = borrow.over(lo, length, over);
+            /** @type {number[]} */
+            const want = [];
+            for (let k = told.length - 1; k >= 0; k--)
+            {
+                const [lend, address, bytes] = told[k];
+                if (address < lo + length && address + bytes > lo)
+                {
+                    want.push(lend, address, bytes);
+                }
+            }
+            counts.overs++;
+            counts.crossed += count;
+            counts.overWrong += count * 3 === want.length && over.length === want.length
+                && want.every((value, k)=>over[k] === value) ? 0 : 1;
+            return;
+        }
+        if (told.length === 0)
+        {
+            return;
+        }
+        const [lend, , , expected] = told.splice(Math.floor(next() * told.length), 1)[0];
+        if (pick < 0.6)
+        {
+            counts.refused += borrow.release(lend) ? 0 : 1;
+            counts.released++;
+            return;
+        }
+        sum = 0x811c9dc5;
+        counts.refused += borrow.borrow(lend, use) ? 0 : 1;
+        counts.read++;
+        counts.wrong += sum === expected ? 0 : 1;
+    };
+    let closed = false;
+    while (!closed || told.length > 0)
+    {
+        const wasClosed = into.closed();
+        const got = into.drain((/** @type {Uint8Array} */ record)=>{
+            const view = new DataView(record.buffer, record.byteOffset, 16);
+            const lend = view.getUint32(0, true);
+            counts.refused += borrow.expect(lend) ? 0 : 1;
+            told.push([lend, view.getUint32(4, true), view.getUint32(8, true),
+                view.getUint32(12, true)]);
+        }, 64);
+        closed = got === 0 && wasClosed;
+        for (let more = told.length > 0; more; more = told.length > 0
+            && (closed || told.length > 8 || next() < 0.3))
+        {
+            act();
+        }
+    }
+    return { ...counts, figures: borrow.figures() };
+}
+
+/**
+ * A borrower that ends a lend a claim of the lender sleeps on, from its own thread: told
+ * the lend, it begins it (but for `release-lent`, a lend whose claim found no room), waits
+ * until the claim counted its wait and a while more, so the claim sleeps, then ends it -
+ * `done` or `release` (a side said gone ends its lends by the same move, `moveFrom`).
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ids: any, control: SharedArrayBuffer,
+ *     how: 'done' | 'release-read' | 'release-lent' }} data
+ */
+function ender({ lending, ids, control, how }){
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const words = new Int32Array(control);
+    Atomics.wait(words, 1, 0);
+    const lend = Atomics.load(words, 0);
+    if (how === 'release-lent')
+    {
+        borrow.expect(lend);
+    }
+    else if (borrow.begin(lend) === -1)
+    {
+        throw new Error('not lent');
+    }
+    const waited = borrow.figures().waited;
+    Atomics.store(words, 2, 1);
+    Atomics.notify(words, 2);
+    while (borrow.figures().waited === waited)
+    {
+        Atomics.wait(words, 3, 0, 1);
+    }
+    Atomics.wait(words, 3, 0, 50);
+    if (how === 'done')
+    {
+        borrow.done(lend);
+    }
+    else if (!borrow.release(lend))
+    {
+        throw new Error('not released');
+    }
+    return { how };
+}
+
+const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower,
+    expecter, teller, ender });
 parentPort?.postMessage(roles[workerData.role](workerData));

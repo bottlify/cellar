@@ -21,6 +21,7 @@ import { bodyOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
+import { WrongLayout } from './bytes.js';
 
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
@@ -131,7 +132,8 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         // An older layout's head: refused, naming both.
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
-        assert.throws(()=>openMemory(run.memory), /layout 0, 32-bit, and this Cellar reads layout 3/);
+        assert.throws(()=>openMemory(run.memory), e=>e instanceof WrongLayout
+            && /layout 0, 32-bit, and this Cellar reads layout 3/.test(e.message));
         head[1] = 1;
         other.close();
         run.close();

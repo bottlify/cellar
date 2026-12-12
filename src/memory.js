@@ -40,7 +40,7 @@
  * holds a page of the account for each of its pages only once `reach` says it reached.
  */
 
-import { alignUp, viewReaching, zero } from './bytes.js';
+import { WrongLayout, alignUp, viewReaching, zero } from './bytes.js';
 import { Fenced, breakOwned, identitiesBytes, lockOwned, openIdentities, unlockOwned }
     from './identity.js';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
@@ -307,14 +307,14 @@ export function openMemory(memory, { id } = {}){
     const magic = Atomics.load(head, H_MAGIC);
     if (magic !== MAGIC)
     {
-        throw new Error(`memory: its head's magic is ${magic >>> 0}, not Cellar's (${MAGIC}):`
-            + ' not a memory createMemory made');
+        throw new WrongLayout('memory', { detail: `its head's magic is ${magic >>> 0}, not`
+            + ` Cellar's (${MAGIC}): not a memory createMemory made` });
     }
     if (head[H_LAYOUT] !== LAYOUT || (head[H_ADDRESS] !== 32 && head[H_ADDRESS] !== 64))
     {
-        throw new Error(`memory: its head is of layout ${head[H_LAYOUT]}, ${head[H_ADDRESS]}-bit,`
-            + ` and this Cellar reads layout ${LAYOUT}, 32- or 64-bit: every thread of a run`
-            + ' uses one version');
+        throw new WrongLayout('memory', { detail: `its head is of layout ${head[H_LAYOUT]},`
+            + ` ${head[H_ADDRESS]}-bit, and this Cellar reads layout ${LAYOUT}, 32- or 64-bit:`
+            + ' every thread of a run uses one version' });
     }
     // Its kind as its maker wrote it, so it grows here as it does there.
     adoptMemory(memory, head[H_ADDRESS] === 64 ? 'i64' : 'i32');

@@ -40,7 +40,7 @@ const ROOT = [
     'IN_PIECES', 'IN_PLACE', 'LEND', 'MOST_PIECES', 'LendTimedOut', 'createLendingMemory',
     'lendingBytes', 'openBorrower', 'openLender', 'Fenced', 'LockHeld', 'GONE_BOUND_MS',
     'identitiesBytes', 'openIdentities', 'lockOwned', 'unlockOwned', 'breakOwned',
-    'reaches', 'viewReaching', 'bufferReaching',
+    'reaches', 'viewReaching', 'bufferReaching', 'WrongLayout',
     'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
     'WriteUnderWay', 'createSeqlockMemory', 'openSeqlock', 'seqlockBytes',
     'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',

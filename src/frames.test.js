@@ -1363,6 +1363,53 @@ test('a space\'s end with pins outstanding refuses before it changes anything; t
         [0, 0, s.pages.count], 'ended, every page back');
 });
 
+test('releaseAll lets go of every pin on the space, whichever opening took it and however often,'
+    + ' a gone one\'s too; the frames stay as they were, and the space then ends', async()=>{
+    const s = await spaceOf(64, 24);
+    const other = openSpace(s.memory, 64, 24, keeperFile(s.keeper));
+    assert.equal(s.space.map(0, 20 * F), 'ok');
+    assert.equal(s.space.map(40 * F, 4 * F), 'ok');
+    s.write(41 * F + 3, 7);
+    // Pins over many frames, some pinned again, some by an opening said gone after.
+    assert.equal(s.space.pin(0, 20 * F), 'ok');
+    assert.equal(s.space.pin(3 * F, 5 * F), 'ok');
+    assert.equal(other.space.pin(40 * F, 4 * F), 'ok');
+    assert.equal(other.space.pin(41 * F, 1), 'ok');
+    s.identities.gone(other.identity.id);
+    assert.equal(s.space.figures().pinsAtGone, 30);
+    const before = { taken: s.taken(), committed: s.pages.figures().committed,
+        releases: s.space.figures().releases, resident: s.space.figures().resident };
+    assert.equal(s.space.releaseAll(), 30, 'every pin, counted once');
+    const after = s.space.figures();
+    assert.deepEqual([after.pinsNow, after.pinned, after.releases - before.releases],
+        [0, 0, 30], 'none left, each counted as a release');
+    assert.deepEqual([s.taken(), s.pages.figures().committed, after.resident],
+        [before.taken, before.committed, before.resident], 'the frames, pages and charge kept');
+    whole(s, 'every pin let go of');
+    assert.equal(s.read(41 * F + 3), 7);
+    assert.equal(s.space.evictNow(0, 64 * F), 24, 'evictable again');
+    assert.equal(s.space.releaseAll(), 0, 'none: nothing');
+    assert.equal(s.space.release(0, F), false, 'nothing left to release');
+    assert.equal(s.space.close({ end: true }), true);
+    assert.deepEqual([s.pages.figures().committed, s.pages.free()], [0, s.pages.count],
+        'ended, every page back');
+    s.keeper.close();
+});
+
+test('releaseAll revokes every debug view still handed out', async()=>{
+    const s = await spaceOf(4, 4, { debug: true });
+    s.space.map(0, 2 * F);
+    const one = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    const two = /** @type {Uint8Array[]} */ (s.space.view(F, 16));
+    const again = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    assert.equal(s.space.releaseAll(), 3);
+    for (const pieces of [one, two, again])
+    {
+        assert.throws(()=>pieces[0][3], TypeError);
+    }
+    s.keeper.close();
+});
+
 for (const [call, back] of /** @type {const} */ ([
     ['map', (/** @type {any} */ s)=>s.space.map(4 * F, 2 * F)],
     ['source', (/** @type {any} */ s)=>s.space.source(4 * F, 2 * F, fileSource().source)],

@@ -50,7 +50,7 @@
 
 import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere } from './bell.js';
-import { bufferReaching, bytesOf, placeIn } from './bytes.js';
+import { WrongLayout, bufferReaching, bytesOf, placeIn } from './bytes.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { decodeValue, encodeInto, encodeValue, setOwn, unlend } from './codec.js';
 import { isShared, newBuffer } from './memory64.js';
@@ -456,9 +456,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 {
     checkBound('link', 'unsentLimit', unsentLimit);
     checkBound('link', 'waitingLimit', waitingLimit);
-    const outbound = openRing(end.out);
-    const inbound = openRing(end.in);
-    const bell = inbound.bell;
+    // The link's own words first: memory of no link is refused as no link, not as
+    // the first of its rings.
     const words = end.words;
     const size = words[WORDS];
     const slots = words[SLOTS];
@@ -466,8 +465,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         || (slots & (slots - 1)) !== 0 || words.length < HEAD_WORDS + 2 * sideWords(size, slots)
         || (end.side !== 0 && end.side !== 1))
     {
-        throw new Error('link: the memory is not a link of this layout');
+        throw new WrongLayout('link');
     }
+    const outbound = openRing(end.out);
+    const inbound = openRing(end.in);
+    const bell = inbound.bell;
     if (inbound.closed())
     {
         throw new LinkClosed('opening a side');

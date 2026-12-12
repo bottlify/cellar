@@ -13,6 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES } from './frame-table.js';
 import { DETACHED_MOST } from './frames.js';
@@ -154,25 +155,34 @@ const stoppedAt = (buffer, stop, work)=>{
     }
 };
 
-for (const step of /** @type {const} */ (['detach', 'release']))
+for (const [step, hops] of /** @type {const} */ ([['detach', 1], ['release', 1], ['releaseAll', 1],
+    ['detach', 2], ['release', 2], ['releaseAll', 2], ['release', 3]]))
 {
-    test(`an opening stopped after every change of a ${step} of frames moved, then said gone:`
-        + ' the space is whole, the old bytes read or given back', async()=>{
+    // More hops: the frames moved to are detached in turn, a chain of entries.
+    const chain = hops > 1 ? `, its frames moved to moved on (${hops} hops)` : '';
+    const frames = 4 + 2 * hops;
+    test(`an opening stopped after every change of a ${step} of frames moved${chain}, then said`
+        + ' gone: the space is whole, the old bytes read or given back', async()=>{
         for (let stop = 1; ; stop++)
         {
-            const s = await spaceOf(8, 6);
-            const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper)).space;
+            const s = await spaceOf(frames, 6);
+            const dead = openSpace(s.memory, frames, 6, keeperFile(s.keeper)).space;
             assert.equal(s.space.map(0, 2 * F), 'ok');
             s.write(10, 7);
             assert.equal(s.space.pin(0, 2 * F), 'ok');
             const epoch = s.space.epoch();
-            if (step === 'release')
+            // The detaches made before the one stopped, then the step: the last hop.
+            const moves = [[0, 4 * F], [4 * F, 6 * F], [6 * F, 8 * F]].slice(0, hops);
+            const live = step === 'detach' ? moves.slice(0, -1) : moves;
+            for (const [from, to] of live)
             {
-                assert.equal(s.space.detach(0, 2 * F, 4 * F), 'ok');
+                assert.equal(s.space.detach(from, 2 * F, to), 'ok');
             }
+            const [last, lastTo] = moves[hops - 1];
             const stopped = stoppedAt(s.memory.buffer, stop, ()=>(step === 'detach'
-                ? dead.detach(0, 2 * F, 4 * F) : dead.release(0, 2 * F, epoch)));
-            const said = `${step}, stopped at change ${stop}`;
+                ? dead.detach(last, 2 * F, lastTo)
+                : step === 'release' ? dead.release(0, 2 * F, epoch) : dead.releaseAll()));
+            const said = `${step} over ${hops} hops, stopped at change ${stop}`;
             if (stopped)
             {
                 s.space.gone(dead.id);
@@ -183,6 +193,11 @@ for (const step of /** @type {const} */ (['detach', 'release']))
                 // Moved or not, the pin's holder reads its bytes and lets them go.
                 assert.equal(byteAt(s, s.space.where(10, epoch)), 7, `${said}: read as pinned`);
                 assert.equal(s.space.release(0, 2 * F, epoch), true, `${said}: let go of`);
+            }
+            else if (step === 'releaseAll')
+            {
+                // What it had not let go of yet, let go of by the host the same way.
+                s.space.releaseAll();
             }
             else
             {
@@ -199,7 +214,7 @@ for (const step of /** @type {const} */ (['detach', 'release']))
             const looks = s.space.figures().movedLooks;
             s.space.where(10, epoch - 1);
             assert.equal(s.space.figures().movedLooks, looks, `${said}: no frame left marked`);
-            assert.equal(s.space.unmap(0, 8 * F), true, `${said}: every frame unmapped`);
+            assert.equal(s.space.unmap(0, frames * F), true, `${said}: every frame unmapped`);
             whole(s, `${said}, all given back`);
             assert.equal(s.taken(), 0, `${said}: no page left taken`);
             s.keeper.close();
@@ -297,4 +312,132 @@ async()=>{
         whole(s, `raced in ${asked}`);
         s.keeper.close();
     }
+});
+
+test('releaseAll after detaches: the pins where they went let go of, each frame moved to freed and'
+    + ' its old page given back, the table emptied, the charge balanced', async()=>{
+    const s = await spaceOf(16, 12);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(5, 1);
+    const before = { taken: s.taken(), committed: s.space.figures().pages.committed };
+    assert.equal(s.space.pin(0, 3 * F), 'ok');
+    const first = s.space.epoch();
+    assert.equal(s.space.detach(0, 2 * F, 4 * F), 'ok');
+    // Pinned again after: the guest's fresh frame, detached again elsewhere.
+    s.write(5, 2);
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.pin(0, F), 'ok');
+    assert.equal(s.space.detach(0, F, 8 * F), 'ok');
+    // A frame moved to, itself moved on: its entry's frame holds no page of its own.
+    assert.equal(s.space.pin(4 * F, F), 'ok');
+    assert.equal(s.space.detach(4 * F, F, 10 * F), 'ok');
+    assert.equal(byteAt(s, s.space.where(5, first)), 1);
+    whole(s, 'three detaches under pins');
+    assert.equal(s.space.figures().pinsNow, 6);
+    assert.equal(s.space.releaseAll(), 6);
+    // Frames 0 and 1 detached hold no page now; frame 4, moved on by its own detach, is
+    // left mapped with its contents gone, as a detach leaves its range. Given back at
+    // once, as nothing holds a delta.
+    assert.deepEqual([s.taken(), s.space.figures().pages.committed],
+        [before.taken - 2, before.committed + 1], 'the pages moved given back, their charge too');
+    whole(s, 'every pin let go of');
+    assert.deepEqual([s.space.figures().pinsNow, s.space.figures().pinned], [0, 0]);
+    const looks = s.space.figures().movedLooks;
+    s.space.where(5, first);
+    assert.equal(s.space.figures().movedLooks, looks, 'no entry left: no frame marked');
+    for (const to of [5, 8, 10])
+    {
+        assert.equal(s.space.map(to * F, F), 'ok', `frame ${to} moved to is free again`);
+    }
+    assert.deepEqual([s.read(5), s.read(4 * F + 5)], [0, 0], 'the frames detached read zeros');
+    s.keeper.close();
+});
+
+test('a frame moved to, detached again and again: the pin taken before the first detach reads its'
+    + ' page and lets it go by its epoch, however many hops later', async()=>{
+    const s = await spaceOf(16, 12);
+    assert.equal(s.space.map(0, F), 'ok');
+    s.write(5, 1);
+    const before = s.space.figures().pages.committed;
+    assert.equal(s.space.pin(0, 10), 'ok');
+    const e0 = s.space.epoch();
+    const page = s.space.where(5);
+    // The chain: frame 0 to 4, 4 to 8, 8 to 12 - each detach after the one before.
+    for (const [from, to] of [[0, 4], [4, 8], [8, 12]])
+    {
+        assert.equal(s.space.detach(from * F, F, to * F), 'ok', `${from} to ${to}`);
+    }
+    assert.equal(s.space.epoch(), e0 + 3);
+    whole(s, 'three hops');
+    assert.equal(s.space.where(5, e0), page, 'the pin reads the page it pinned');
+    assert.equal(byteAt(s, s.space.where(5, e0)), 1);
+    assert.equal(s.space.runEnd(5, 10, e0), 10);
+    assert.equal(s.space.where(5, e0), s.space.where(12 * F + 5), 'which lies in frame 12 now');
+    assert.equal(s.space.release(0, 10, e0), true, 'let go of where it went');
+    whole(s, 'released three hops on');
+    assert.equal(s.space.figures().pinsNow, 0);
+    // Frames 0, 4 and 8 each left mapped with no page by its detach; 12 unmapped.
+    assert.deepEqual([s.taken(), s.space.figures().pages.committed], [0, before + 2]);
+    const looks = s.space.figures().movedLooks;
+    s.space.where(5, e0);
+    assert.equal(s.space.figures().movedLooks, looks, 'every entry of the chain freed');
+    assert.equal(s.space.map(12 * F, F), 'ok', 'the last frame moved to is free again');
+    assert.equal(s.space.release(0, 10, e0), false, 'nothing left to let go of');
+    s.keeper.close();
+});
+
+/** How long the look over a circle may take before it is called one that never ends. */
+const CIRCLE_MS = 5000;
+
+test('hops whose epochs a corrupt table makes a circle end within the entries in use', async()=>{
+    // On a thread of its own: a look that never ended would block this one's loop,
+    // and no timeout could end the test.
+    const here = (/** @type {string} */ file)=>JSON.stringify(new URL(file, import.meta.url).href);
+    const looking = new Worker(`
+        import { parentPort } from 'node:worker_threads';
+        import { FRAME_BYTES as F } from ${here('./frame-table.js')};
+        import { spaceOf } from ${here('./frames.fixture.js')};
+        const s = await spaceOf(16, 12);
+        s.space.map(0, F);
+        s.space.pin(0, 10);
+        const detached = [[0, 4], [4, 8], [8, 12]].map(([from, to])=>s.space.detach(from * F, F,
+            to * F));
+        // The three entries found by their words (frame + 1, epoch, frame moved to),
+        // then written as a circle 0 to 4 to 8 to 0 whose epochs each follow the one
+        // before, as they do across the wrap at 2^32.
+        const words = new Int32Array(s.memory.buffer, 0, F / 4);
+        const entryOf = (frame, epoch, to)=>words.findIndex((word, i)=>word === frame + 1
+            && words[i + 1] === epoch && words[i + 2] === to);
+        const entries = [entryOf(0, 1, 4), entryOf(4, 2, 8), entryOf(8, 3, 12)];
+        words[entries[0] + 1] = 0;
+        words[entries[1] + 1] = 1400000000;
+        words[entries[2] + 1] = 2800000000 | 0;
+        words[entries[2] + 2] = 0;
+        const looks = s.space.figures().movedLooks;
+        const where = s.space.where(5, -1);
+        const released = s.space.release(0, 10, -1);
+        parentPort.postMessage({ detached, entries, where,
+            looked: s.space.figures().movedLooks - looks, released });
+        s.keeper.close();
+    `, { eval: true });
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const answer = await Promise.race([
+        new Promise((resolve, reject)=>{
+            looking.once('message', resolve);
+            looking.once('error', reject);
+        }),
+        new Promise(resolve=>{
+            timer = setTimeout(resolve, CIRCLE_MS, null);
+        }),
+    ]);
+    clearTimeout(timer);
+    await looking.terminate();
+    assert.notEqual(answer, null, `the look over the circle had not ended in ${CIRCLE_MS} ms`);
+    const { detached, entries, where, looked, released } = /** @type {any} */ (answer);
+    assert.deepEqual(detached, ['ok', 'ok', 'ok']);
+    assert.ok(entries.every((/** @type {number} */ entry)=>entry > 0), 'each entry found');
+    assert.ok(where >= 0, 'a look that ends');
+    assert.equal(looked, 1);
+    assert.equal(typeof released, 'boolean', 'and a release');
 });

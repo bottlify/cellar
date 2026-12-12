@@ -823,7 +823,7 @@ test('memory that is not a ring of this layout is refused at open, not read as c
     const placed = new SharedArrayBuffer(ringBytes({ capacity: 64 }));
     createRingMemory({ capacity: 64, memory: placed, at: 0 });
     new Int32Array(placed)[5] = 0x524e4702;
-    assert.throws(()=>ringMemoryAt(placed, 0), /no ring/, 'nor opened from its place');
+    assert.throws(()=>ringMemoryAt(placed, 0), /not a ring/, 'nor opened from its place');
 });
 
 test('a writer waiting on the event loop for room is woken when the reader'
@@ -912,6 +912,7 @@ test('a ring placed in a memory is opened elsewhere from its place alone; no rin
         read.push([...bytes]);
     });
     assert.deepEqual(read, [[4, 5]]);
-    assert.throws(()=>ringMemoryAt(memory, at + ringBytes({ capacity: 256 })), /no ring lies at/);
+    assert.throws(()=>ringMemoryAt(memory, at + ringBytes({ capacity: 256 })),
+        /^WrongLayout: ring: the memory at 1344 is not a ring of this layout$/);
     assert.throws(()=>ringMemoryAt(memory, 30), /a place of 30/);
 });

@@ -149,7 +149,7 @@
  */
 
 import { deadlineOf, ownWord, ring, waitUntil, waitUntilAsync, whole } from './bell.js';
-import { alignUp, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, placeIn } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /** Control words. */
@@ -753,7 +753,7 @@ class OneWriter extends Sides {
         const buffer = memory.buffer;
         if (words.length < CONTROL_WORDS || words[VERSION] !== LAYOUT)
         {
-            throw new Error('journal: the memory is not a journal of this layout');
+            throw new WrongLayout('journal');
         }
         // The longest record: one that fits wherever the journal is.
         super(buffer, words[BYTES] - HEADER, identity);
@@ -771,7 +771,7 @@ class OneWriter extends Sides {
         if (!(this.records >= 1) || !(this.capacity >= 64) || (this.capacity & this.#mask) !== 0
             || words.length < this.#base + this.capacity / 4)
         {
-            throw new Error('journal: the memory is not a journal of this layout');
+            throw new WrongLayout('journal');
         }
         this.#head = Atomics.load(words, HEAD) >>> 0;
         this.#epoch = Atomics.load(words, EPOCH) >>> 0;
@@ -1022,7 +1022,7 @@ class SlotJournal extends Sides {
         const buffer = memory.buffer;
         if (words.length < CONTROL_WORDS || words[VERSION] !== SLOTS_LAYOUT)
         {
-            throw new Error('journal: the memory is not a journal of this layout');
+            throw new WrongLayout('journal');
         }
         super(buffer, words[BYTES], identity);
         this.#words = words;
@@ -1037,10 +1037,10 @@ class SlotJournal extends Sides {
         /** How many writers' words: identities of places 1 to this may write. */
         this.writers = words[WRITERS];
         this.#base = CONTROL_WORDS + this.writers * WRITER_WORDS;
-        if ((this.records & this.#mask) !== 0 || (this.capacity & 7) !== 0
+        if (!(this.records >= 1) || (this.records & this.#mask) !== 0 || (this.capacity & 7) !== 0
             || !(this.writers >= 1) || words.length < this.#base + this.records * this.#stride)
         {
-            throw new Error('journal: the memory is not a journal of this layout');
+            throw new WrongLayout('journal');
         }
         if (identity !== undefined)
         {

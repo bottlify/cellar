@@ -105,6 +105,20 @@ const borrowed = (borrower, slot)=>{
     return ok ? Uint8Array.from(got) : null;
 };
 
+/**
+ * The lends a borrower's `over` answers, newest first, its count checked against the
+ * triples it filled.
+ *
+ * @param {ReturnType<typeof openBorrower>} borrower @param {number} address @param {number} length
+ */
+const lendsOver = (borrower, address, length)=>{
+    /** @type {number[]} */
+    const into = [-1, -1, -1, -1];
+    const count = borrower.over(address, length, into);
+    assert.equal(into.length, 3 * count, 'three numbers a lend, nothing past them');
+    return into.filter((_, k)=>k % 3 === 0);
+};
+
 /** @param {number} length @param {number} seed */
 const expected = (length, seed)=>Uint8Array.from({ length }, (_, k)=>(seed + k * 7) & 255);
 
@@ -374,7 +388,8 @@ test('positions and slots are integers in their domain', ()=>{
     assert.equal(LEND.DONE, 3);
 });
 
-test('lend, claim, begin and done make nothing; nor a claim past 64 lends out', async()=>{
+test('lend, claim, begin and done make nothing; nor a claim past 64 lends out, nor the lends over'
+    + ' a range with their ranges', async()=>{
     const { from, lender, borrower } = lendingOf(128, 1 << 20, 1 << 20);
     let around = 0;
     const empty = ()=>{
@@ -407,6 +422,21 @@ test('lend, claim, begin and done make nothing; nor a claim past 64 lends out', 
         return undefined;
     }, { calls: 4000, empty });
     assert.ok(claims < 16, `${claims.toFixed(1)} bytes a claim past 64: ${allocatedWhere()}`);
+    // The lends over a range with their ranges, into the caller's array.
+    for (const slot of held)
+    {
+        assert.equal(borrower.expect(slot), true);
+    }
+    /** @type {number[]} */
+    const into = [];
+    const over = await bytesPerCall(()=>{
+        if (borrower.over(from + 65536, 64 * 64, into) !== 64)
+        {
+            throw new Error('not every lend over the range');
+        }
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(over < 16, `${over.toFixed(1)} bytes an over of 64 lends: ${allocatedWhere()}`);
     for (const slot of held)
     {
         borrower.borrow(slot, use);
@@ -1503,10 +1533,16 @@ test('which lends cross a range, newest first, found on its pages: a lend at a p
     {
         assert.equal(borrower.expect(lend), true);
     }
-    assert.deepEqual(borrower.over(from + PAGE - 1, 1), [wide, edge]);
-    assert.deepEqual(borrower.over(from + PAGE + 2, 1), [wide], 'past the edge lend');
-    assert.deepEqual(borrower.over(from + 2 * PAGE, 3 * PAGE), [inside, wide]);
-    assert.deepEqual(borrower.over(from + 3 * PAGE + 10, 100), [], 'past every lend');
+    assert.deepEqual(lendsOver(borrower, from + PAGE - 1, 1), [wide, edge]);
+    /** @type {number[]} */
+    const into = [];
+    assert.equal(borrower.over(from + 2 * PAGE + 7, 1, into), 2);
+    assert.deepEqual(into, [inside, from + 2 * PAGE + 5, 10, wide, from + 10, 3 * PAGE],
+        'each lend with its range, newest first');
+    assert.throws(()=>borrower.over(from, 1, /** @type {any} */ (new Float64Array(6))), TypeError);
+    assert.deepEqual(lendsOver(borrower, from + PAGE + 2, 1), [wide], 'past the edge lend');
+    assert.deepEqual(lendsOver(borrower, from + 2 * PAGE, 3 * PAGE), [inside, wide]);
+    assert.deepEqual(lendsOver(borrower, from + 3 * PAGE + 10, 100), [], 'past every lend');
     // Withdrawn and its slot lent again: the old lend is no longer the slot's.
     lender.withdraw(inside);
     const again = lender.lend(from + 3 * PAGE + 20, 8);
@@ -1515,15 +1551,163 @@ test('which lends cross a range, newest first, found on its pages: a lend at a p
     const before = l.bytes().slice(from + 2 * PAGE, from + 2 * PAGE + 32);
     const read = new Uint8Array(32);
     borrower.readInto(from + 2 * PAGE, 32, read);
-    assert.deepEqual(borrower.over(from + 2 * PAGE + 5, 1), [wide],
+    assert.deepEqual(lendsOver(borrower, from + 2 * PAGE + 5, 1), [wide],
         'the withdrawn lend dropped as the read found it gone');
     assert.deepEqual(read, before, 'read from the wide lend in place: the memory as it was');
-    assert.deepEqual(borrower.over(from + 3 * PAGE + 20, 8), [],
+    assert.deepEqual(lendsOver(borrower, from + 3 * PAGE + 20, 8), [],
         'the slot\'s new lend, not told, is not the old one');
     borrower.finish();
-    assert.deepEqual(borrower.over(from, 4 * PAGE), [edge], 'the lends read done, unread kept');
+    assert.deepEqual(lendsOver(borrower, from, 4 * PAGE), [edge],
+        'the lends read done, unread kept');
     assert.equal(borrower.begin(again), -2, 'the new lend untouched, in place');
     borrower.done(again);
+});
+
+/**
+ * Runs `meanwhile` once, as the lender's thread would, right after the first load
+ * of a lend's state word that finds it lent - inside `call` - and before the next.
+ *
+ * @param {ReturnType<typeof lendingOf>} l @param {() => void} meanwhile @param {() => T} call
+ * @returns {T}
+ * @template T
+ */
+const afterLentLoad = (l, meanwhile, call)=>{
+    const load = Atomics.load;
+    let ran = false;
+    /** @param {Int32Array} array @param {number} at */
+    const once = (array, at)=>{
+        const word = load(array, at);
+        if (array.buffer === l.arena.memory.buffer && array.byteOffset === l.lending.at
+            && (word & 7) === LEND.LENT)
+        {
+            Atomics.load = load;
+            ran = true;
+            meanwhile();
+        }
+        return word;
+    };
+    Atomics.load = /** @type {any} */ (once);
+    try
+    {
+        return call();
+    }
+    finally
+    {
+        Atomics.load = load;
+        assert.ok(ran, 'the lender acted between the loads');
+    }
+};
+
+test('a lend told while the lender acts on it: claimed between expect\'s loads of its state word'
+    + ' it is still its lend, told, and read as lent; withdrawn, or its slot lent again, it is'
+    + ' not; one this borrower began is told no more', ()=>{
+    const l = lendingOf(8, 1 << 16, PAGE);
+    const { from, lender, borrower } = l;
+    fill(l.bytes(), from, 300, 1);
+    const claimed = lender.lend(from, 300);
+    assert.equal(afterLentLoad(l, ()=>{
+        lender.claim(from, 300);
+        l.bytes().fill(0xee, from, from + 300);
+    }, ()=>borrower.expect(claimed)), true, 'stashed meanwhile: the same lend, told');
+    assert.deepEqual(lendsOver(borrower, from, 1), [claimed]);
+    const read = new Uint8Array(300);
+    borrower.readInto(from, 300, read);
+    assert.deepEqual(read, expected(300, 1), 'read from the stash as lent');
+    borrower.finish();
+    // Claimed before it is told: told all the same.
+    const before = lender.lend(from, 10);
+    lender.claim(from, 10);
+    assert.equal(borrower.expect(before), true, 'stashed before: told');
+    borrower.readInto(from, 10, new Uint8Array(10));
+    borrower.finish();
+    // Begun as a claim stashes it: begun from the stash.
+    fill(l.bytes(), from, 300, 2);
+    const begun = lender.lend(from, 300);
+    const where = afterLentLoad(l, ()=>{
+        lender.claim(from, 300);
+        l.bytes().fill(0xee, from, from + 300);
+    }, ()=>borrower.begin(begun));
+    assert.ok(where >= 0, `begun from the stash, not lost: ${where}`);
+    assert.deepEqual(l.bytes().slice(where, where + 300), expected(300, 2));
+    borrower.done(begun);
+    const withdrawn = lender.lend(from, 10);
+    assert.equal(afterLentLoad(l, ()=>lender.withdraw(withdrawn),
+        ()=>borrower.expect(withdrawn)), false, 'withdrawn meanwhile: not lent now');
+    const relent = lender.lend(from, 10);
+    /** @type {number} */
+    let again = -1;
+    assert.equal(afterLentLoad(l, ()=>{
+        lender.withdraw(relent);
+        again = lender.lend(from + 100, 10);
+    }, ()=>borrower.expect(relent)), false, 'its slot another lend\'s meanwhile');
+    assert.equal(again & 7, relent & 7, 'the same slot');
+    assert.deepEqual(lendsOver(borrower, from, PAGE), [], 'nothing told');
+    // Begun by this borrower: a lend is told before it is read, never after.
+    assert.equal(borrower.begin(again), IN_PLACE);
+    assert.equal(borrower.expect(again), false, 'being read by this borrower: not told');
+    borrower.done(again);
+    assert.equal(lender.figures().outstanding, 0);
+});
+
+test('a lend told and not to be read is released: done unread from lent, stashed, or begun by a'
+    + ' read, off the index, its slot and room given back; a claim stashing it as it is released,'
+    + ' or waiting on it for room, goes on; one withdrawn, done or released is not out', ()=>{
+    const l = lendingOf(8, 4096, PAGE);
+    const { from, lender, borrower } = l;
+    const lent = lender.lend(from, 100);
+    assert.equal(borrower.expect(lent), true);
+    assert.equal(borrower.release(lent), true, 'lent: released');
+    assert.deepEqual(lendsOver(borrower, from, PAGE), [], 'off the index');
+    assert.equal(lender.settled(lent), true, 'the lender finds it done');
+    assert.equal(borrower.release(lent), false, 'released: not out');
+    assert.equal(borrower.begin(lent), -1, 'released: not to be begun');
+    // Stashed: its copy no longer read, the room the stash's again.
+    const stashed = lender.lend(from, 3000);
+    borrower.expect(stashed);
+    lender.claim(from, 1);
+    assert.equal(lender.figures().stashFree, 4096 - 3072);
+    assert.equal(borrower.release(stashed), true, 'stashed: released');
+    assert.equal(lender.figures().stashFree, 4096, 'its room no copy\'s');
+    // Claimed as it is released: the claim finds it done and copies nothing.
+    const racing = lender.lend(from, 3000);
+    borrower.expect(racing);
+    assert.equal(afterLentLoad(l, ()=>lender.claim(from, 3000), ()=>borrower.release(racing)),
+        true, 'stashed meanwhile: released all the same');
+    assert.equal(lender.settled(racing), true);
+    assert.equal(lender.claim(from, 3000), 0);
+    assert.deepEqual([lender.figures().outstanding, lender.figures().stashFree], [0, 4096]);
+    // Begun by a read and not finished.
+    const begun = lender.lend(from, 10);
+    borrower.expect(begun);
+    borrower.readInto(from, 1, new Uint8Array(1));
+    assert.equal(borrower.release(begun), true, 'begun: released');
+    borrower.finish();
+    assert.equal(lender.settled(begun), true);
+    // Withdrawn: not out.
+    const withdrawn = lender.lend(from, 10);
+    borrower.expect(withdrawn);
+    lender.withdraw(withdrawn);
+    assert.equal(borrower.release(withdrawn), false, 'withdrawn: not out');
+    assert.deepEqual(lendsOver(borrower, from, PAGE), [], 'off the index all the same');
+    // A claim waiting for room on a lend longer than the stash: released meanwhile,
+    // the claim goes on.
+    const long = lender.lend(from, 6000);
+    borrower.expect(long);
+    let released = false;
+    whileWaiting(()=>{
+        released ||= borrower.release(long);
+    });
+    try
+    {
+        assert.equal(lender.claim(from, 6000), 0);
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
+    assert.ok(released, 'released while the claim waited');
+    assert.deepEqual([lender.figures().roomless, lender.figures().waited], [1, 1]);
+    assert.deepEqual([lender.figures().outstanding, lender.figures().stashFree], [0, 4096]);
 });
 
 test('a view where one source holds the whole range: the memory with no lend over it, the newest'
