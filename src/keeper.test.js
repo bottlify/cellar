@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { createBuddy, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
 import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
-import { createReader } from './reader.js';
+import { NoRoom, createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { bodyOf, cacheOf, openTestKeeper, placeOf } from './cache.fixture.js';
 import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
@@ -89,6 +89,79 @@ test('past the budget the oldest body goes cold to the disk and comes back as it
     const figures = keeper.figures();
     assert.ok(figures.cooled >= 4, JSON.stringify(figures));
     assert.ok(figures.segmentBytes <= 256 * KIB);
+});
+
+test('a budget of two segments brings a cold body back beside memory held, reserved or kept:'
+    + ' each counts its own pages, not a segment', async()=>{
+    const SEGMENT = 64 * KIB;
+    for (const how of ['hold', 'reserve', 'keep'])
+    {
+        for (const held of [4 * KIB, 20 * KIB, 40 * KIB])
+        {
+            for (const length of [8 * KIB, 40 * KIB, 56 * KIB])
+            {
+                const what = `${how} ${held / KIB} KiB, bodies of ${length / KIB} KiB`;
+                const { reader, keeper } = await cacheOf({ disk: memoryDisk(),
+                    budget: 2 * SEGMENT, segmentBytes: SEGMENT });
+                if (how === 'hold')
+                {
+                    assert.ok(reader.hold('held', held), what);
+                }
+                else if (how === 'reserve')
+                {
+                    assert.ok(reader.reserve('held', held), what);
+                }
+                else
+                {
+                    assert.equal(reader.put('held', bodyOf(held, 7)), true, what);
+                    assert.equal(reader.keep('held'), true, what);
+                }
+                // Counted to its page, as any body is: never the segment it lies in.
+                assert.equal(keeper.figures().segmentBytes, held, what);
+                let n = 0;
+                for (; n < 2 || reader.look('n0') !== 'cold'; n++)
+                {
+                    assert.equal(reader.put(`n${n}`, bodyOf(length, n)), true, `${what}: n${n}`);
+                }
+                assert.ok(n >= 2, what);
+                assert.deepEqual(reader.with('n0', body=>Array.from(body), { wait: true }),
+                    Array.from(bodyOf(length, 0)), `${what}: raised past the memory held`);
+                assert.equal(reader.look('n0'), 'hot', what);
+                assert.ok(keeper.figures().segmentBytes <= 2 * SEGMENT, what);
+            }
+        }
+    }
+});
+
+test('a cold body the budget cannot hold beside memory held is refused with why: a read that'
+    + ' waits and a keep throw NoRoom, never a miss that looks like no body', async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk(), budget: 128 * KIB,
+        segmentBytes: 64 * KIB });
+    for (const name of ['a', 'b', 'c'])
+    {
+        assert.equal(reader.put(name, bodyOf(56 * KIB, name.charCodeAt(0))), true, name);
+    }
+    assert.equal(reader.look('a'), 'cold');
+    // Held past what leaves room for a body of 56 KiB: the others go cold for it.
+    assert.ok(reader.hold('held', 100 * KIB));
+    assert.equal(reader.look('b'), 'cold');
+    const failed = keeper.figures().raiseFailed;
+    assert.throws(()=>reader.with('a', body=>body.length, { wait: true }),
+        e=>e instanceof NoRoom && e.reason === 'nothing'
+            && e.message.includes(`${56 * KIB} bytes`));
+    assert.throws(()=>reader.keep('a'), e=>e instanceof NoRoom && e.reason === 'nothing');
+    await assert.rejects(reader.keepLater('a'), e=>e instanceof NoRoom && e.reason === 'nothing');
+    assert.equal(keeper.figures().raiseFailed, failed + 3, 'each counted by the keeper');
+    const figures = reader.figures();
+    assert.equal(figures.misses, 1);
+    assert.equal(figures.keepFailed, 2);
+    assert.equal(reader.look('a'), 'cold', 'as it was, still on the disk');
+    // Without the wait it misses and asks for it later, as before; a name with no body misses.
+    assert.equal(reader.with('a', body=>body.length), undefined);
+    assert.equal(reader.with('none', body=>body.length, { wait: true }), undefined);
+    // Let go of, the body comes back.
+    reader.abandon('held');
+    assert.equal(reader.with('a', body=>body.length, { wait: true }), 56 * KIB);
 });
 
 test('without a disk a body that can be made again goes away, the only copy stays', async()=>{
@@ -453,7 +526,7 @@ async()=>{
         6)]);
 });
 
-test('a body saved by a run of a larger budget is not raised, and moves nothing', async()=>{
+test('a body saved by a run of a larger budget is not raised, says so and moves nothing', async()=>{
     const disk = memoryDisk();
     const first = await cacheOf({ disk, budget: 512 * KIB, segmentBytes: 128 * KIB });
     first.reader.put('big', bodyOf(300 * KIB, 1));
@@ -463,7 +536,8 @@ test('a body saved by a run of a larger budget is not raised, and moves nothing'
     {
         second.reader.put(`n${i}`, bodyOf(32 * KIB, i));
     }
-    assert.equal(second.reader.with('big', ()=>1, { wait: true }), undefined);
+    assert.throws(()=>second.reader.with('big', ()=>1, { wait: true }),
+        e=>e instanceof NoRoom && e.reason === 'large');
     assert.equal(second.keeper.figures().cooled, 0);
 });
 

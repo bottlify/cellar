@@ -280,7 +280,8 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             }
             if (op === RAISE)
             {
-                return say(keeper.raise(name) ? OK : NONE);
+                // Refused for room, why said as a reserve's refusal says it.
+                return keeper.raise(name, place) ? say(OK) : say(NONE, place[P_ID]);
             }
             if (op === DROP)
             {
@@ -485,6 +486,17 @@ const placeLater = answer=>{
 };
 /** @param {Uint8Array} answer */
 const readYes = answer=>answered(answer)[0] === OK;
+/**
+ * A raise's answer read into `place`: true where the body is hot, else why it
+ * was refused for room in `P_ID` (negated), 0 where it says nothing.
+ *
+ * @param {Int32Array | undefined} place
+ */
+const raiseInto = place=>place === undefined ? readYes : (/** @type {Uint8Array} */ answer)=>{
+    const words = answered(answer);
+    place[P_ID] = words[0] === OK ? 0 : words[1];
+    return words[0] === OK;
+};
 /** @param {Uint8Array} answer */
 const readPrefix = answer=>{
     const words = answered(answer);
@@ -621,7 +633,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             reserve: (name, length, flags, place, owner = 0)=>askPlace(reserveOf(name, length,
                 flags, owner), place),
             claim: (name, owner, place)=>askPlace(write(CLAIM, name, owner, 0, 0), place),
-            raise: name=>carrier.ask(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            raise: (name, place)=>carrier.ask(write(RAISE, name, 0, 0, 0),
+                { read: raiseInto(place) }),
             raiseLater: name=>{
                 if (raising.has(name))
                 {
@@ -635,7 +648,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             drop: name=>{
                 carrier.ask(write(DROP, name, 0, 0, 0), { read: answered });
             },
-            raiseAsync: name=>carrier.call(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            raiseAsync: (name, place)=>carrier.call(write(RAISE, name, 0, 0, 0),
+                { read: raiseInto(place) }),
             coolNow: name=>carrier.ask(write(COOL, name, 0, 0, 0), { read: readYes }),
             release: prefix=>/** @type {Released} */ (carrier.ask(write(DROP_UNDER, prefix, 0, 0,
                 0), { read: readLeft })),

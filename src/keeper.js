@@ -3125,18 +3125,22 @@ async function keeperOf(options, taking){
 
     /**
      * Brings cold record `id` back into a segment: true where it is hot
-     * there now.
+     * there now. Refused for room, why is said into `place` as a reserve's
+     * is (`P_ID`, negated), the body cold as it was.
      *
-     * @param {number} id
+     * @param {number} id @param {Int32Array} [place]
      */
-    const raiseRecord = id=>{
+    const raiseRecord = (id, place)=>{
         const length = get(id, R_LENGTH);
         // Saved by a run of a larger budget: no segment of this one holds it.
         if (!fits(length))
         {
             counts.raiseFailed++;
-            return false;
+            return place !== undefined && refusal(place, REFUSED_LARGE);
         }
+        const diskWas = counts.diskFull + counts.diskFailures;
+        const notOpenWas = counts.packNotOpen;
+        const heldWas = counts.segmentFailures;
         store(id, MOVING);
         const found = room(length);
         const segment = segmentOf(found);
@@ -3158,7 +3162,8 @@ async function keeperOf(options, taking){
         {
             store(id, COLD);
             counts.raiseFailed++;
-            return false;
+            return place !== undefined
+                && refusal(place, whyRefused(diskWas, notOpenWas, heldWas, id));
         }
         const one = segmentAt(segment);
         /** Bytes read, -1 where the disk threw. */
@@ -3856,9 +3861,18 @@ async function keeperOf(options, taking){
             store(id, HOT);
         }
         counts.refusedRoom++;
-        return refusal(place, heldWas !== counts.segmentFailures ? REFUSED_HELD
-            : whyNoRoom(diskWas, notOpenWas, id));
+        return refusal(place, whyRefused(diskWas, notOpenWas, heldWas, id));
     };
+    /**
+     * Why room for record `id` was refused, by what the counts were before it was
+     * looked for: the memory refused a range though the budget had it (`REFUSED_HELD`),
+     * else `whyNoRoom`. A reserve's refusal and a raise's say it alike.
+     *
+     * @param {number} diskWas @param {number} notOpenWas @param {number} heldWas
+     * @param {number} id
+     */
+    const whyRefused = (diskWas, notOpenWas, heldWas, id)=>(heldWas !== counts.segmentFailures
+        ? REFUSED_HELD : whyNoRoom(diskWas, notOpenWas, id));
     /**
      * The room found at `found` for record `id` (its state `word` when the reserve
      * looked; `held`, a hot body held while room was looked for) made the
@@ -3985,11 +3999,11 @@ async function keeperOf(options, taking){
         reserve: (name, length, flags, place, owner)=>keeper.reserve(name, length, flags, place,
             owner),
         claim: (name, owner, place)=>keeper.claim(name, owner, place),
-        raise: name=>keeper.raise(name),
+        raise: (name, place)=>keeper.raise(name, place),
         raiseLater: name=>{
             keeper.raise(name);
         },
-        raiseAsync: async name=>keeper.raise(name),
+        raiseAsync: async(name, place)=>keeper.raise(name, place),
         drop: name=>{
             keeper.drop(name);
         },
@@ -4225,12 +4239,18 @@ async function keeperOf(options, taking){
 
         /**
          * Brings `name`'s cold body back into a segment: true where it is hot
-         * there now.
+         * there now. False where the name has no body, the disk could not give
+         * it back, or there was no room: for room, why is said into `place`
+         * (`P_ID`, negated: `REFUSED_*`, as a reserve's), which is 0 otherwise.
          *
-         * @param {string} name
+         * @param {string} name @param {Int32Array} [place]
          */
-        raise(name){
+        raise(name, place){
             checkName(name);
+            if (place !== undefined)
+            {
+                place[P_ID] = 0;
+            }
             const id = index.find(name);
             if (id < 0)
             {
@@ -4243,7 +4263,7 @@ async function keeperOf(options, taking){
             }
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
-            return raiseRecord(id);
+            return raiseRecord(id, place);
         },
 
         /**

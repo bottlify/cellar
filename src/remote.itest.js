@@ -189,6 +189,37 @@ for (const carrier of /** @type {const} */ (['channel', 'link']))
     });
 }
 
+for (const carrier of /** @type {const} */ (['channel', 'link']))
+{
+    test(`a cold body the budget cannot hold, read with a wait from a worker over a ${carrier}:`
+        + ' NoRoom there, why carried from the keeper', { timeout: 20_000 }, async()=>{
+        const other = await across(carrier, { cache: { budget: 128 * KIB,
+            segmentBytes: 64 * KIB } });
+        try
+        {
+            const { reader } = other.cache;
+            for (const name of ['a', 'b', 'c'])
+            {
+                assert.equal(reader.put(name, bodyOf(56 * KIB, 1)), true, name);
+            }
+            assert.ok(reader.hold('held', 100 * KIB));
+            const read = await other.run('read', { name: 'a' });
+            assert.equal(read.look, 'cold');
+            assert.equal(read.reason, 'nothing');
+            assert.equal(read.figures.misses, 1);
+            reader.abandon('held');
+            const again = await other.run('read', { name: 'a' });
+            assert.equal(again.reason, undefined);
+            assert.equal(typeof again.sum, 'number', 'raised once room is there');
+            assert.equal(reader.look('a'), 'hot');
+        }
+        finally
+        {
+            await other.end();
+        }
+    });
+}
+
 test('every request out at once, past the channel\'s slots: each answered with room of its own',
     { timeout: 40_000 },
     async()=>{
@@ -260,16 +291,23 @@ test('a body of a segment of its own placed from the worker, read here in place'
         }
     });
 
-test('over a link, a keeper call the worker makes while the keeper\'s thread'
-    + ' waits on it is'
-    + ' answered inside that wait', { timeout: 40_000 }, async()=>{
+test('the keeper\'s thread asks a worker over a link, and the worker\'s keeper calls over that link'
+    + ' - a reserve, and a read that raises a cold body - are answered inside that wait',
+{ timeout: 20_000 }, async()=>{
     const other = await across('link');
     try
     {
         const link = /** @type {import('./link.js').Link} */ (other.link);
-        const place = link.ask('worker', 'reserveNow', ['nested'], 10_000);
-        assert.equal(place.segment, 0);
+        const place = link.ask('worker', 'reserveNow', ['nested'], 5_000);
+        assert.ok(place !== null && place.segment >= 0, 'room granted');
         assert.equal(other.cache.keeper.under('nested').bodies, 1);
+        assert.equal(other.cache.reader.put('cold/1', bodyOf(3000, 5)), true);
+        other.cache.step(150);
+        assert.equal(other.cache.reader.look('cold/1'), 'cold');
+        const read = link.ask('worker', 'readNow', ['cold/1'], 5_000);
+        assert.equal(read, 3000, 'raised there');
+        assert.equal(other.cache.reader.with('cold/1', body=>body.length), 3000, 'hot here');
+        assert.equal(other.cache.keeper.figures().raised, 1);
     }
     finally
     {
