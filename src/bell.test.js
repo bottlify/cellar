@@ -532,45 +532,60 @@ test('a wait on the event loop ended by its owner answers closed, off the count 
  * A thread handed only a doorbell's memory - the plain `{ buffer, index }` a
  * placed doorbell answers, posted - opens it and rings it with nothing of its
  * layout: a translator's worker rings its engine's doorbell so. The rings made
- * while nobody sleeps notify nobody; the one made while the owner sleeps
- * wakes it.
+ * while nobody sleeps notify nobody; one made while the owner is counted asleep
+ * notifies it, and that wait ends `woke`. Neither side is owed more: a wait
+ * ends `woke` with no ring notifying it where the count moved after it counted
+ * itself and before its sleep (`WaitEnd`), and a ring notifies a wait whose
+ * count read already held that ring, which sleeps on. So the owner waits until
+ * the ringer says it notified, and the ringer rings once after saying it.
  */
 test('a worker handed only a doorbell\'s memory rings it, notifying only a wait asleep',
     async()=>{
         const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
         const placed = createDoorbell({ memory, at: 128 });
         const bell = openDoorbell(placed);
-        const go = new Int32Array(new SharedArrayBuffer(4));
+        // Word 0: go; word 1: the ringer notified.
+        const words = new Int32Array(new SharedArrayBuffer(8));
         const ringer = new Worker(`
             const { workerData, parentPort } = require('node:worker_threads');
             import(workerData.url).then(({ openDoorbell })=>{
                 const bell = openDoorbell(workerData.bell);
-                const go = new Int32Array(workerData.go);
+                const words = new Int32Array(workerData.words);
                 let notified = 0;
                 for (let i = 0; i < 100; i++) notified += bell.ring() ? 1 : 0;
                 parentPort.postMessage(notified);
-                Atomics.wait(go, 0, 0);
-                // The owner is asleep: rung until a ring notifies it.
+                Atomics.wait(words, 0, 0);
+                // The owner waits: rung until a ring notifies it, then said and rung
+                // once more, so a wait begun before the word said it ends.
                 let rings = 0;
                 while (!bell.ring()) rings++;
+                Atomics.store(words, 1, 1);
+                bell.ring();
                 parentPort.postMessage(rings);
             });`, { eval: true, workerData: { url: new URL('./bell.js', import.meta.url).href,
-            bell: placed, go: go.buffer } });
+            bell: placed, words: words.buffer } });
         const [quiet] = await once(ringer, 'message');
         assert.equal(quiet, 0, 'nobody slept: no notify');
         assert.equal(bell.seen(), 100, 'every ring counted');
-        const woken = once(ringer, 'message');
-        Atomics.store(go, 0, 1);
-        Atomics.notify(go, 0);
-        // Asleep at once (no spin), on this thread; a ring before the sleep ends the wait
-        // as moved, and it waits again. The worker stops at its first ring that notifies,
-        // which only a wait counted asleep gets.
-        let end = 'moved';
-        while (end === 'moved')
+        const rang = once(ringer, 'message');
+        Atomics.store(words, 0, 1);
+        Atomics.notify(words, 0);
+        // Asleep at once (no spin), on this thread, until the ringer says it notified:
+        // the count read before the word, so a count that holds the last ring finds
+        // the word said.
+        const ends = new Set();
+        for (;;)
         {
-            end = bell.wait(bell.seen(), 10_000, 0);
+            const seen = bell.seen();
+            if (Atomics.load(words, 1) !== 0)
+            {
+                break;
+            }
+            ends.add(bell.wait(seen, 10_000, 0));
         }
-        assert.equal(end, 'woke');
-        await woken;
+        assert.ok(ends.has('woke'), 'the wait a ring notified ends woke');
+        assert.deepEqual([...ends].filter(end=>end !== 'woke' && end !== 'moved'), [],
+            'no wait ran out');
+        await rang;
         await ringer.terminate();
     });
