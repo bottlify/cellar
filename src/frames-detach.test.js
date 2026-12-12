@@ -13,6 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES } from './frame-table.js';
 import { DETACHED_MOST } from './frames.js';
@@ -385,30 +386,58 @@ test('a frame moved to, detached again and again: the pin taken before the first
     s.keeper.close();
 });
 
+/** How long the look over a circle may take before it is called one that never ends. */
+const CIRCLE_MS = 5000;
+
 test('hops whose epochs a corrupt table makes a circle end within the entries in use', async()=>{
-    const s = await spaceOf(16, 12);
-    assert.equal(s.space.map(0, F), 'ok');
-    assert.equal(s.space.pin(0, 10), 'ok');
-    for (const [from, to] of [[0, 4], [4, 8], [8, 12]])
-    {
-        assert.equal(s.space.detach(from * F, F, to * F), 'ok');
-    }
-    // The three entries found by their words (frame + 1, epoch, frame moved to), then
-    // written as a circle 0 to 4 to 8 to 0 whose epochs each follow the one before,
-    // as they do across the wrap at 2^32.
-    const words = new Int32Array(s.memory.buffer, 0, F / 4);
-    /** @param {number} frame @param {number} epoch @param {number} to */
-    const entryOf = (frame, epoch, to)=>words.findIndex((word, i)=>word === frame + 1
-        && words[i + 1] === epoch && words[i + 2] === to);
-    const entries = [entryOf(0, 1, 4), entryOf(4, 2, 8), entryOf(8, 3, 12)];
-    assert.ok(entries.every(entry=>entry > 0), 'each entry found');
-    words[entries[0] + 1] = 0;
-    words[entries[1] + 1] = 1_400_000_000;
-    words[entries[2] + 1] = 2_800_000_000 | 0;
-    words[entries[2] + 2] = 0;
-    const looks = s.space.figures().movedLooks;
-    assert.ok(s.space.where(5, -1) >= 0, 'a look that ends');
-    assert.equal(s.space.figures().movedLooks, looks + 1);
-    assert.equal(typeof s.space.release(0, 10, -1), 'boolean', 'and a release');
-    s.keeper.close();
+    // On a thread of its own: a look that never ended would block this one's loop,
+    // and no timeout could end the test.
+    const here = (/** @type {string} */ file)=>JSON.stringify(new URL(file, import.meta.url).href);
+    const looking = new Worker(`
+        import { parentPort } from 'node:worker_threads';
+        import { FRAME_BYTES as F } from ${here('./frame-table.js')};
+        import { spaceOf } from ${here('./frames.fixture.js')};
+        const s = await spaceOf(16, 12);
+        s.space.map(0, F);
+        s.space.pin(0, 10);
+        const detached = [[0, 4], [4, 8], [8, 12]].map(([from, to])=>s.space.detach(from * F, F,
+            to * F));
+        // The three entries found by their words (frame + 1, epoch, frame moved to),
+        // then written as a circle 0 to 4 to 8 to 0 whose epochs each follow the one
+        // before, as they do across the wrap at 2^32.
+        const words = new Int32Array(s.memory.buffer, 0, F / 4);
+        const entryOf = (frame, epoch, to)=>words.findIndex((word, i)=>word === frame + 1
+            && words[i + 1] === epoch && words[i + 2] === to);
+        const entries = [entryOf(0, 1, 4), entryOf(4, 2, 8), entryOf(8, 3, 12)];
+        words[entries[0] + 1] = 0;
+        words[entries[1] + 1] = 1400000000;
+        words[entries[2] + 1] = 2800000000 | 0;
+        words[entries[2] + 2] = 0;
+        const looks = s.space.figures().movedLooks;
+        const where = s.space.where(5, -1);
+        const released = s.space.release(0, 10, -1);
+        parentPort.postMessage({ detached, entries, where,
+            looked: s.space.figures().movedLooks - looks, released });
+        s.keeper.close();
+    `, { eval: true });
+    /** @type {ReturnType<typeof setTimeout> | undefined} */
+    let timer;
+    const answer = await Promise.race([
+        new Promise((resolve, reject)=>{
+            looking.once('message', resolve);
+            looking.once('error', reject);
+        }),
+        new Promise(resolve=>{
+            timer = setTimeout(resolve, CIRCLE_MS, null);
+        }),
+    ]);
+    clearTimeout(timer);
+    await looking.terminate();
+    assert.notEqual(answer, null, `the look over the circle had not ended in ${CIRCLE_MS} ms`);
+    const { detached, entries, where, looked, released } = /** @type {any} */ (answer);
+    assert.deepEqual(detached, ['ok', 'ok', 'ok']);
+    assert.ok(entries.every((/** @type {number} */ entry)=>entry > 0), 'each entry found');
+    assert.ok(where >= 0, 'a look that ends');
+    assert.equal(looked, 1);
+    assert.equal(typeof released, 'boolean', 'and a release');
 });
