@@ -906,10 +906,15 @@ export function viewIndex(place){
             const from = cover(id)[at(id) + R_NAME];
             return from < 0 ? -1 : wordAt(Atomics.load(header, H_NAMES_AT)) * 2 + from;
         },
-        /** @param {number} id */
+        /**
+         * Record `id`'s use stamped with the keeper's clock, read plain: a stamp is an
+         * age, which a tick stored a moment ago or now leaves the same.
+         *
+         * @param {number} id
+         */
         stamp(id){
             const view = cover(id);
-            view[at(id) + R_TICK] = Atomics.load(header, H_TICK);
+            view[at(id) + R_TICK] = header[H_TICK];
         },
     };
 }
