@@ -93,18 +93,31 @@ test('a ring of many writers, guest and host, loses, tears and reorders no recor
 
 test('the lock: guest and host takers exclude each other under contention', ending(async()=>{
     const ROUNDS = 50_000;
-    const memory = sharedMemory();
-    const place = { memory, at: 64, count: 2 };
-    const meet = meeting(4);
-    const calls = await Promise.all([0, 1, 2, 3].map(n=>run({ role: 'lock', words: place,
-        rounds: ROUNDS, guest: n % 2 === 0, meet })));
-    const words = openWords(place);
-    assert.equal(words.load(1), 4 * ROUNDS, 'no increment inside the lock lost');
-    assert.equal(words.load(0), 0, 'free at the end');
-    assert.ok(calls[0].contended + calls[2].contended > 0,
-        'the guests met the lock held and called the host');
-    assert.ok(calls[0].wakeOne + calls[2].wakeOne > 0,
-        'the guests gave the lock back to sleepers and called the host to wake one');
+    // Raced again until the guests met the lock held and gave it back to a
+    // sleeper: on a machine whose other work takes its cores, four threads of a
+    // few milliseconds each can run apart, and a race that never met proves
+    // nothing. Every race must lose no increment.
+    let contended = 0;
+    let woken = 0;
+    let races = 0;
+    for (; races < 20 && (contended === 0 || woken === 0); races++)
+    {
+        const memory = sharedMemory();
+        const place = { memory, at: 64, count: 2 };
+        const meet = meeting(4);
+        const calls = await Promise.all([0, 1, 2, 3].map(n=>run({ role: 'lock', words: place,
+            rounds: ROUNDS, guest: n % 2 === 0, meet })));
+        const words = openWords(place);
+        assert.equal(words.load(1), 4 * ROUNDS,
+            `race ${races}: no increment inside the lock lost`);
+        assert.equal(words.load(0), 0, `race ${races}: free at the end`);
+        contended += calls[0].contended + calls[2].contended;
+        woken += calls[0].wakeOne + calls[2].wakeOne;
+        await Promise.all(started.splice(0).map(worker=>worker.terminate()));
+    }
+    assert.ok(contended > 0, `the guests met the lock held and called the host (${races} races)`);
+    assert.ok(woken > 0, `the guests gave the lock back to sleepers and called the host to wake`
+        + ` one (${races} races)`);
 }));
 
 test('a host asleep on the lock is woken by a guest\'s release through its trap',
