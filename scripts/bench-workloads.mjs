@@ -812,6 +812,36 @@ const workloads = {
         await Promise.resolve();
         return sum < 0 ? NaN : ns;
     },
+    // A producer filling buffers of 4 KiB to 256 KiB (bytes it made, copied in) and telling
+    // each to a reader in its worker, which reads two of its bytes where they lie: filled in
+    // a room of the stash taken first (`buffer`) where the tree has one, so it crosses with
+    // no copy; where it has not (the reference), in its own bytes, copied into the stash.
+    'link filled 4 to 256 KiB': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 16, stash: 4 << 20 });
+        const reader = workerOf(`
+            let sum = 0;
+            const link = lib.openLink(workerData.end, { r: {
+                read: bytes=>{
+                    sum += bytes[0] + bytes[bytes.length - 1];
+                },
+                sum: ()=>sum,
+            } });
+            parentPort.postMessage('ready');
+            link.serve();`, { end: a });
+        await new Promise(resolve=>reader.once('message', resolve));
+        const side = lib.openLink(b, {});
+        const own = new Uint8Array(256 << 10);
+        const made = Uint8Array.from({ length: 256 << 10 }, (_, k)=>k * 7);
+        const ns = timed(20_000, i=>{
+            const length = 4096 << (i % 7);
+            const bytes = side.buffer?.(length) ?? own.subarray(0, length);
+            bytes.set(made.subarray(0, length));
+            side.tell('r', 'read', [bytes]);
+        });
+        const sum = side.ask('r', 'sum');
+        await reader.terminate();
+        return sum < 0 ? NaN : ns;
+    },
     // A copy of a 16-word block one thread writes, no write under way: a seqlock's read
     // where the tree has one; where it has not (the reference), what a host did instead -
     // a lock taken and given around the same atomic loads.
