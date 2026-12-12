@@ -10,6 +10,8 @@
  * methods (records of their bytes, asks in place where the slot holds them) and
  * once as value calls. Every answer and failure, the order the worker ran its
  * handlers in and the order this side answered its calls back must be the same.
+ * And asks in place stay in order with the calls around them across openings anew
+ * of either side.
  */
 
 import { afterEach } from 'node:test';
@@ -18,6 +20,7 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { methodsOf, outcomeOf, programOf } from './link-methods.fixture.js';
 import { createLinkMemory, openLink } from './link.js';
+import { identitiesBytes, openIdentities } from './identity.js';
 
 const WORKER = new URL('./link-methods.worker.fixture.js', import.meta.url);
 const SEEDS = 16;
@@ -108,4 +111,80 @@ async()=>{
     }
     // The path in place ran, not the records alone.
     assert.ok(inPlace > SEEDS * STEPS / 10, `${inPlace} asks in place`);
+});
+
+const REOPEN = new URL('./link-methods-reopen.worker.fixture.js', import.meta.url);
+
+/**
+ * A side of the reopening gate in a worker, ended after the test: its messages, one at a
+ * time, and the word that says go to its phases.
+ *
+ * @param {Record<string, unknown>} workerData
+ */
+const sideOf = workerData=>{
+    const go = new SharedArrayBuffer(4);
+    const worker = new Worker(REOPEN, { workerData: { ...workerData, go } });
+    left.add(worker);
+    /** @type {any[]} */
+    const came = [];
+    /** @type {((message: any) => void)[]} */
+    const waiting = [];
+    worker.on('message', message=>(waiting.length > 0 ? /** @type {any} */ (waiting.shift())(
+        message) : came.push(message)));
+    /** @type {Promise<never>} */
+    const failed = new Promise((_, reject)=>worker.once('error', reject));
+    failed.catch(()=>{});
+    /** @returns {Promise<any>} */
+    const next = ()=>Promise.race([failed, came.length > 0 ? Promise.resolve(came.shift())
+        : new Promise(resolve=>waiting.push(resolve))]);
+    const words = new Int32Array(go);
+    return { worker, next, go: ()=>{
+        Atomics.add(words, 0, 1);
+        Atomics.notify(words, 0);
+    } };
+};
+
+/** What a phase from `first` logs on the serving side, in order. @param {number} first */
+const phaseLog = first=>Array.from({ length: 150 }, (_, k)=>[['note', first + k],
+    ['add', first + k], ['val', first + k]]).flat();
+
+test('asks in place stay in order with the calls told and value calls around them, and answer as'
+    + ' they do, across a new opening of the asking side and then of the serving side',
+async()=>{
+    const count = 8;
+    const table = new SharedArrayBuffer(identitiesBytes(count));
+    const identities = openIdentities({ memory: table, at: 0, count });
+    const { a, b } = createLinkMemory({ capacity: 1 << 14, words: 6, slots: 2 });
+    const shared = { table, count };
+    /** @param {any} done @param {number} first */
+    const check = (done, first)=>{
+        const steps = Array.from({ length: 150 }, (_, k)=>first + k);
+        assert.deepEqual(done.asked, steps.map(n=>n + 1), `the asks from ${first}`);
+        assert.deepEqual(done.values, steps.map(n=>-n), `the value calls from ${first}`);
+        assert.ok(done.inPlace >= 150, `${done.inPlace} asks in place`);
+    };
+    const server = sideOf({ ...shared, role: 'serve', end: b });
+    const serverId = (await server.next()).id;
+    // The asking side's first opening, one phase.
+    const first = sideOf({ ...shared, role: 'call', end: a, from: 0, phases: 1 });
+    const firstId = (await first.next()).id;
+    first.go();
+    check(await first.next(), 0);
+    await first.worker.terminate();
+    identities.gone(firstId);
+    // Opened anew, its marks counted from its reset: a phase, then the server opened anew.
+    const second = sideOf({ ...shared, role: 'call', end: a, from: 150, phases: 2 });
+    await second.next();
+    second.go();
+    check(await second.next(), 150);
+    server.worker.postMessage('log');
+    assert.deepEqual(await server.next(), [...phaseLog(0), ...phaseLog(150)]);
+    await server.worker.terminate();
+    identities.gone(serverId);
+    const again = sideOf({ ...shared, role: 'serve', end: b });
+    await again.next();
+    second.go();
+    check(await second.next(), 300);
+    again.worker.postMessage('log');
+    assert.deepEqual(await again.next(), phaseLog(300));
 });
