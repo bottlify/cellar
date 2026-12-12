@@ -59,9 +59,16 @@ const SHAPE = 5;
  */
 const NEXT = 6;
 const LAPPED = 7;
-/** A whole number of cells: they are 64-bit. */
-const HEADER_BYTES = 32;
-const TABLE_LAYOUT = 0x54424c02;
+/**
+ * The columns' names and which of them count, as one word (`namesWord`): an
+ * opening that names them otherwise - another order, another name, a slot
+ * table's `type` and `owner` given again - would read every cell under the
+ * wrong name, so it is refused.
+ */
+const NAMES = 8;
+/** A line, a whole number of cells: they are 64-bit. */
+const HEADER_BYTES = 64;
+const TABLE_LAYOUT = 0x54424c03;
 /** The most a cell holds either way of zero: every integer up to it is exact. */
 const MOST = 2 ** 53;
 const MOST_BIG = BigInt(MOST);
@@ -112,6 +119,37 @@ const MAX_SLOTS = 1 << 24;
  * @property {(owner: number) => number} releaseOwner   Releases every row of an owner: how many.
  */
 
+/**
+ * The columns a table's rows hold: a table of slots `type` and `owner` before
+ * `columns`, the one place they are added - `createTableMemory`, `tableBytes`
+ * and `openTable` take the columns as given.
+ *
+ * @param {string[]} columns @param {boolean} slots
+ */
+const namedOf = (columns, slots)=>(slots ? ['type', 'owner', ...columns] : columns.slice());
+/**
+ * The names of a table's columns and which count, as a word: FNV-1a over each
+ * name's UTF-16 units, a column's end, and a mark where it counts.
+ *
+ * @param {string[]} named @param {string[]} counting
+ */
+const namesWord = (named, counting)=>{
+    let hash = 0x811c9dc5;
+    /** @param {number} unit */
+    const mix = unit=>{
+        hash = Math.imul(hash ^ unit, 0x01000193);
+    };
+    for (const name of named)
+    {
+        for (let k = 0; k < name.length; k++)
+        {
+            mix(name.charCodeAt(k));
+        }
+        mix(counting.includes(name) ? 0x10001 : 0x10000);
+    }
+    return hash | 0;
+};
+
 /** @param {{ rows: number, columns: string[], slots?: boolean }} shape */
 const shapeBytes = ({ rows, columns, slots = false })=>{
     const width = columns.length + (slots ? 2 : 0);
@@ -138,7 +176,7 @@ export const tableBytes = shape=>alignUp(shapeBytes(shape), 64);
  * @returns {TableMemory}
  */
 export function createTableMemory({ rows, columns, slots = false, counting = [], memory, at }){
-    const named = slots ? ['type', 'owner', ...columns] : columns.slice();
+    const named = namedOf(columns, slots);
     if (!Number.isInteger(rows) || rows < 1 || named.length < 1 || (slots && rows > MAX_SLOTS))
     {
         throw new RangeError(`table: ${rows} rows of ${columns.length} columns`);
@@ -151,10 +189,10 @@ export function createTableMemory({ rows, columns, slots = false, counting = [],
     const shape = { rows, columns, slots };
     const place = placeIn('table', { memory, at },
         memory === undefined ? shapeBytes(shape) : tableBytes(shape));
-    new Int32Array(place.buffer, place.at, 6).set([0, 0, TABLE_LAYOUT, rows, named.length,
-        slots ? 1 : 0]);
+    new Int32Array(place.buffer, place.at, NAMES + 1).set([0, 0, TABLE_LAYOUT, rows,
+        named.length, slots ? 1 : 0, 0, 0, namesWord(named, counting)]);
     return { buffer: place.buffer, ...(place.at !== 0 ? { at: place.at } : {}), rows,
-        columns: named, ...(slots ? { slots } : {}),
+        columns: columns.slice(), ...(slots ? { slots } : {}),
         ...(counting.length > 0 ? { counting: counting.slice() } : {}) };
 }
 
@@ -163,14 +201,16 @@ export function createTableMemory({ rows, columns, slots = false, counting = [],
  * @returns {Table}
  */
 export function openTable(memory){
-    const { buffer, at: base = 0, rows, columns, slots = false, counting = [] } = memory;
+    const { buffer, at: base = 0, rows, slots = false, counting = [] } = memory;
+    const columns = namedOf(memory.columns, slots);
     const width = columns.length;
     const head = new Int32Array(buffer, base, HEADER_BYTES / 4);
     if (head[LAYOUT] !== TABLE_LAYOUT || head[ROWS] !== rows || head[WIDTH] !== width
-        || head[SHAPE] !== (slots ? 1 : 0))
+        || head[SHAPE] !== (slots ? 1 : 0) || head[NAMES] !== namesWord(columns, counting))
     {
         throw new WrongLayout('table', { at: base, detail: `${rows} rows of ${width} columns`
-            + `${slots ? ' of slots' : ''} asked` });
+            + ` (${columns.join(', ')}${counting.length > 0 ? `; counting ${counting.join(', ')}`
+                : ''})${slots ? ' of slots' : ''} asked` });
     }
     const counts = new Int32Array(buffer, base, HEADER_BYTES / 4);
     const cells = new BigInt64Array(buffer, base + HEADER_BYTES, rows * width);

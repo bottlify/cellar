@@ -466,6 +466,35 @@ test('memory not a table\'s, or a table of another shape, is refused at open', (
     assert.equal(openTable(memory).rows, 4, 'its own shape opens');
 });
 
+test('a table opened by the columns it was made with: other names, another order, other counting'
+    + ' columns, refused as WrongLayout', ()=>{
+    const memory = createTableMemory({ rows: 2, columns: ['a', 'b'], counting: ['b'] });
+    /** @type {[string, { columns?: string[], counting?: string[] }][]} */
+    const askings = [['another name', { columns: ['a', 'c'] }],
+        ['another order', { columns: ['b', 'a'] }], ['no counting', { counting: [] }],
+        ['another counting', { counting: ['a'] }]];
+    for (const [what, asked] of askings)
+    {
+        assert.throws(()=>openTable({ ...memory, ...asked }), (/** @type {any} */ e)=>e.name
+            === 'WrongLayout', what);
+    }
+    assert.equal(openTable(memory).get(0, 1), 0, 'its own names open');
+});
+
+test('a table of slots is described by the columns it was made with; its type and owner added'
+    + ' in one place, given again refused', ()=>{
+    const memory = createTableMemory({ rows: 4, columns: ['object'], slots: true });
+    assert.deepEqual(memory.columns, ['object'], 'the columns as given');
+    const table = openTable({ buffer: memory.buffer, rows: 4, columns: ['object'], slots: true });
+    assert.deepEqual(table.columns, ['type', 'owner', 'object']);
+    const handle = table.claim(3, 9);
+    assert.deepEqual(openTable(memory).row(table.slot(handle)), { type: 3, owner: 9, object: 0 });
+    assert.throws(()=>openTable({ ...memory, columns: ['type', 'owner', 'object'] }),
+        (/** @type {any} */ e)=>e.name === 'WrongLayout', 'type and owner given again');
+    assert.throws(()=>openTable({ ...memory, columns: ['thing'] }),
+        (/** @type {any} */ e)=>e.name === 'WrongLayout', 'a column of another name, as wide');
+});
+
 test('a ring table keeps its place and its rows across the wrap of its written count', ()=>{
     for (const rows of [1, 3, 4, 5])
     {
