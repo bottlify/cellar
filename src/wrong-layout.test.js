@@ -24,6 +24,8 @@ import { identity } from './identity.fixture.js';
 import { openMemory } from './memory.js';
 import { createRingMemory, openByteRing, openRing, ringBytes, ringMemoryAt } from './ring.js';
 import { createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
+import { createReader } from './reader.js';
+import { openKeeper } from './keeper.js';
 import { createTableMemory, openTable, tableBytes } from './table.js';
 
 const AT = 128;
@@ -154,4 +156,16 @@ test('a journal whose layout word is right and whose shape is not, of either lay
     refused('journal', ()=>new SlotJournal(one), one.buffer, 'one writer\'s, opened as many');
     const many = createJournalMemory(SLOTS);
     refused('journal', ()=>new OneWriter(many), many.buffer, 'many writers\', opened as one');
+});
+
+test('a reader of a cache over memory that holds no cache index - zeros, another primitive\'s'
+    + ' words, a root past the memory - is WrongLayout', async()=>{
+    const memory = new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true });
+    const calls = (await openKeeper({ budget: 1 << 20, disk: null })).calls;
+    const open = (/** @type {number} */ root)=>()=>createReader({ shared: { memory, root },
+        keeper: calls });
+    refused('cache', open(AT), memory.buffer, 'a reader over zeros');
+    createSeqlockMemory({ words: 4, memory, at: AT });
+    refused('cache', open(AT), memory.buffer, 'a reader over a seqlock\'s words');
+    refused('cache', open(2 * 65536), memory.buffer, 'a root past the memory');
 });

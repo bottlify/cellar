@@ -42,7 +42,7 @@
  */
 
 import { GRAIN } from './buddy.js';
-import { reaches } from './bytes.js';
+import { WrongLayout, reaches } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /** Records a run holds at most: an id fits in 20 bits. */
@@ -549,7 +549,7 @@ export function viewIndex(place){
     if (!(memory instanceof WebAssembly.Memory) || !Number.isInteger(root) || root < 0
         || root % 4 !== 0 || !reaches(memory, root + ROOT_BYTES))
     {
-        throw new Error('cache: the memory is not a cache of this layout');
+        throw new WrongLayout('cache');
     }
     /** The words of the whole memory, as long as it was when last made. */
     let words = new Int32Array(memory.buffer);
@@ -563,7 +563,7 @@ export function viewIndex(place){
     let header = new Int32Array(memory.buffer, root, ROOT_WORDS);
     if (header[H_LAYOUT] !== CACHE_LAYOUT)
     {
-        throw new Error('cache: the memory is not a cache of this layout');
+        throw new WrongLayout('cache');
     }
     /** The table as this thread last read where it lies, and its generation. */
     let table = new Int32Array(0);
