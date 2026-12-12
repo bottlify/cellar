@@ -108,6 +108,7 @@ export default [
             'style/non-ascii': 'error',
             'style/spaces-around-assignment': 'error',
             'style/no-bit-align': 'error',
+            'style/word-wrap': 'error',
 
             // --- backlog: warnings, not errors ---
             // These four arrived with an existing codebase and have no autofix, so

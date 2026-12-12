@@ -34,8 +34,9 @@
  * something that holds the plain accesses around them too - a locked
  * instruction or mfence on x86; on arm64 a store-release then a load-acquire,
  * which arm64 never reorders and which order what is before the one and after
- * the other, or a dmb. So the writer moves the count and loads it again
- * before it writes a byte, and a reader, its copy made, stores a word of its
+ * the other, or a dmb. So the writer moves the count and then loads a word
+ * before it writes a byte - the count of waits for a record (`SLEEPS`), which
+ * it needs anyway - and a reader, its copy made, stores a word of its
  * own and then loads the count. This rests on how engines compile `Atomics`,
  * not on the JavaScript memory model, which orders racing plain accesses by
  * nothing; it costs two atomic accesses a record on each side, where an
@@ -72,7 +73,7 @@
  *   the stamp it will mark under in its word (a plain store), marks its slot
  *   at work by a
  *   compareExchange from the stamp of a record a lap or more before it, done
- *   or said lost, loads the stamp again, writes the length and the bytes by
+ *   or said lost, loads the count of waits for a record, writes the length and the bytes by
  *   plain stores, stamps the slot done with its index by an atomic store, and
  *   clears its word by a plain store: four atomics and two plain stores a
  *   record (more only where the compareExchange finds an older record than
@@ -98,7 +99,7 @@
  *    acquire and a store-release (ldaxr and stlxr, or casal): the acquire
  *    orders what follows after its read, not after its write, and the
  *    release orders only what came before - so a plain store of a byte may
- *    be seen before the mark is. The load of the stamp again is a load-
+ *    be seen before the mark is. The load of the count of waits is a load-
  *    acquire after a store-release, which arm64 never reorders: the mark is
  *    seen before any byte after it. On the reader's side a load-acquire
  *    orders only what follows it, so the copy's plain loads may be met after
@@ -147,7 +148,7 @@
  * changes.
  */
 
-import { deadlineOf, ownWord, ringWaited, waitUntil, waitUntilAsync, whole } from './bell.js';
+import { deadlineOf, ownWord, ring, waitUntil, waitUntilAsync, whole } from './bell.js';
 import { alignUp, placeIn } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
@@ -182,13 +183,23 @@ const EPOCH = 7;
 const PRIOR = 8;
 /**
  * A doorbell a reader waits for records on (`waitFor`), and the count of the
- * waits on it: a writer rings it once a record is committed, only where a wait
- * is counted (`ringWaited`) - one load where none is. In the writer's line of
- * words, which it has just stored to.
+ * waits on it. A writer loads the count as the load of its bracket, after it
+ * moved the count of bytes (or marked its slot) and before its first byte - a
+ * load it makes anyway, so a commit with no wait costs nothing more - and,
+ * its record committed, rings the doorbell where it found a wait counted. A
+ * wait counted after that load finds the record begun when it looks (the
+ * count of bytes moved, or the slot at work: `inFlight`), and does not sleep
+ * past it for long; one counted before is rung.
  */
 const RUNG = 11;
 const SLEEPS = 12;
 const CONTROL_WORDS = 16;
+/**
+ * How long a wait that found its record begun sleeps before it looks again,
+ * in ms: the writer finishes in a fraction of a microsecond, unless its thread
+ * was stopped there, and rings nothing for a wait it did not count.
+ */
+const BEGUN_MS = 1;
 const CONTROL_BYTES = CONTROL_WORDS * 4;
 /** The word of bytes ever written, for a test that starts a journal near a wrap of it. */
 export const HEAD_WORD = HEAD;
@@ -196,6 +207,8 @@ export const HEAD_WORD = HEAD;
 export const EPOCH_WORDS = [EPOCH, PRIOR];
 /** The word of records ever committed, for a test that starts a journal near a wrap of it. */
 export const WRITTEN_WORD = WRITTEN;
+/** The count of waits for a record: the load of a writer's bracket, for a test of its order. */
+export const SLEEPS_WORD = SLEEPS;
 
 const LAYOUT = 4;
 /** The layout of a journal of many writers, a record a slot. */
@@ -611,9 +624,34 @@ class Sides {
      */
     waitFor(sequence, timeoutMs){
         whole('journal', 'a sequence', sequence, 0, 0xffffffff);
-        return this.arrived(sequence) || waitUntil(this.control, RUNG, SLEEPS,
-            ()=>this.arrived(sequence), deadlineOf(timeoutMs), 'journal: a wait for a record',
-            '`waitForAsync`');
+        if (this.arrived(sequence))
+        {
+            return true;
+        }
+        const deadline = deadlineOf(timeoutMs);
+        for (;;)
+        {
+            // Looked at once counted: committed, or begun by a writer that may
+            // have loaded the count before this wait was in it.
+            let begun = false;
+            const ready = ()=>this.arrived(sequence) || (begun = this.inFlight(sequence));
+            if (!waitUntil(this.control, RUNG, SLEEPS, ready, deadline,
+                'journal: a wait for a record', '`waitForAsync`'))
+            {
+                return false;
+            }
+            if (!begun || this.arrived(sequence)
+                || waitUntil(this.control, RUNG, SLEEPS, ()=>this.arrived(sequence),
+                    Math.min(deadline, performance.now() + BEGUN_MS),
+                    'journal: a wait for a record', '`waitForAsync`'))
+            {
+                return true;
+            }
+            if (performance.now() >= deadline)
+            {
+                return this.arrived(sequence);
+            }
+        }
     }
 
     /**
@@ -623,8 +661,41 @@ class Sides {
      */
     async waitForAsync(sequence, timeoutMs){
         whole('journal', 'a sequence', sequence, 0, 0xffffffff);
-        return this.arrived(sequence) || waitUntilAsync(this.control, RUNG, SLEEPS,
-            ()=>this.arrived(sequence), deadlineOf(timeoutMs));
+        if (this.arrived(sequence))
+        {
+            return true;
+        }
+        const deadline = deadlineOf(timeoutMs);
+        for (;;)
+        {
+            let begun = false;
+            const ready = ()=>this.arrived(sequence) || (begun = this.inFlight(sequence));
+            if (!await waitUntilAsync(this.control, RUNG, SLEEPS, ready, deadline))
+            {
+                return false;
+            }
+            if (!begun || this.arrived(sequence)
+                || await waitUntilAsync(this.control, RUNG, SLEEPS, ()=>this.arrived(sequence),
+                    Math.min(deadline, performance.now() + BEGUN_MS)))
+            {
+                return true;
+            }
+            if (performance.now() >= deadline)
+            {
+                return this.arrived(sequence);
+            }
+        }
+    }
+
+    /**
+     * Whether a writer began record `sequence` and has not committed it: one
+     * that loaded the count of waits before a wait counted itself rings
+     * nothing, so the wait looks again in `BEGUN_MS`. Each layout's own.
+     *
+     * @protected @param {number} sequence @returns {boolean}
+     */
+    inFlight(sequence){
+        return misuse(`no record ${sequence}`);
     }
 
     /**
@@ -742,12 +813,14 @@ class OneWriter extends Sides {
         this.#head = head;
         // Moved before a word is written over: a reader checks its copy
         // against it after, and the check is honest only if it covers them.
-        // Loaded again before the first of them: the pair holds the plain
-        // stores after it (see above).
+        // A load after it, before the first of them: the pair holds the plain
+        // stores after it (see above). The count of waits, which the commit
+        // rings by (`SLEEPS`).
         Atomics.store(words, HEAD, this.#head | 0);
+        let waited = false;
         if (this.ownWord !== null)
         {
-            Atomics.load(words, HEAD);
+            waited = Atomics.load(words, SLEEPS) !== 0;
         }
         const place = this.#base + (start & this.#mask) / 4;
         words[place] = length;
@@ -769,15 +842,42 @@ class OneWriter extends Sides {
             this.#full = true;
             Atomics.store(words, FULL, 1);
         }
-        // After the count, both sequentially consistent: a wait counted after
-        // this load finds the record when it looks.
-        ringWaited(words, RUNG, SLEEPS);
+        if (waited)
+        {
+            ring(words, RUNG, SLEEPS);
+        }
         return sequence;
     }
 
     /** @protected @param {number} sequence */
     arrived(sequence){
         return ((this.written() - sequence) | 0) > 0;
+    }
+
+    /**
+     * The count of bytes past the end of the records committed: a record
+     * begun. The end read from the index and the last record's header, as a
+     * reader reads them; a word written over meanwhile reads as one begun,
+     * which costs a look again, never a wake lost.
+     *
+     * @protected @param {number} sequence
+     */
+    inFlight(sequence){
+        const words = this.#words;
+        const head = Atomics.load(words, HEAD) >>> 0;
+        const count = Atomics.load(words, WRITTEN) >>> 0;
+        if (((this.#firstSequence + count - sequence) | 0) > 0)
+        {
+            return false;
+        }
+        if (count === 0)
+        {
+            return head !== 0;
+        }
+        const start = words[CONTROL_WORDS + ((this.#firstSequence + count - 1)
+            & this.#indexMask)] >>> 0;
+        const length = words[this.#base + (start & this.#mask) / 4] >>> 0;
+        return ((start + HEADER + alignUp(length, 8)) >>> 0) !== head;
     }
 
     /** The sequence the next record gets: every record before it was committed. */
@@ -1062,12 +1162,14 @@ class SlotJournal extends Sides {
             expected = was;
             was = Atomics.compareExchange(words, stamp, expected, mine);
         }
-        // Loaded again before the first byte is written: the pair holds the
-        // plain stores after it (see above), so a reader whose copy took one
-        // of them finds the stamp at work when it checks.
+        // A load after the mark, before the first byte is written: the pair
+        // holds the plain stores after it (see above), so a reader whose copy
+        // took one of them finds the stamp at work when it checks. The count
+        // of waits, which the commit rings by (`SLEEPS`).
+        let waits = false;
         if (this.ownWord !== null)
         {
-            Atomics.load(words, stamp);
+            waits = Atomics.load(words, SLEEPS) !== 0;
         }
         words[stamp + 1] = length;
         const draft = this.draftWords;
@@ -1081,9 +1183,10 @@ class SlotJournal extends Sides {
         // A plain store: seen late, `gone` finds the slot stamped under another
         // stamp than the one it would undo, and undoes nothing.
         words[writerAt(writer)] = IDLE;
-        // After the stamp, both sequentially consistent: a wait counted after
-        // this load finds the record done when it looks.
-        ringWaited(words, RUNG, SLEEPS);
+        if (waits)
+        {
+            ring(words, RUNG, SLEEPS);
+        }
         return (this.#firstSequence + index) >>> 0;
     }
 
@@ -1098,6 +1201,17 @@ class SlotJournal extends Sides {
         const index = (sequence - this.#firstSequence) >>> 0;
         return (((this.written() - sequence) | 0) > 0 && Atomics.load(this.#words, this.#base
             + (index & this.#mask) * this.#stride) === doneStamp(index)) || this.lost(sequence);
+    }
+
+    /**
+     * Its slot marked at work by its writer: a record begun.
+     *
+     * @protected @param {number} sequence
+     */
+    inFlight(sequence){
+        const index = (sequence - this.#firstSequence) >>> 0;
+        return Atomics.load(this.#words, this.#base + (index & this.#mask) * this.#stride)
+            === (doneStamp(index) | AT_WORK);
     }
 
     /**

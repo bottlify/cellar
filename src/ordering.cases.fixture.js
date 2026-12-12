@@ -155,9 +155,11 @@ export const mutantCases = {
 /** @type {Record<string, { file: string, line: string }>} */
 const SIDES = {
     reader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 0);\n' },
-    writer: { file: 'journal.js', line: '            Atomics.load(words, HEAD);\n' },
+    writer: { file: 'journal.js',
+        line: '            waited = Atomics.load(words, SLEEPS) !== 0;\n' },
     slotsReader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 1);\n' },
-    slotsWriter: { file: 'journal.js', line: '            Atomics.load(words, stamp);\n' },
+    slotsWriter: { file: 'journal.js',
+        line: '            waits = Atomics.load(words, SLEEPS) !== 0;\n' },
     wideCheck: { file: 'frame-table.js',
         line: '            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);\n' },
 };
