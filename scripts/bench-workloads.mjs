@@ -174,47 +174,26 @@ const acrossThreads = async(writer, timer, data)=>{
     return rest[rest.length >>> 1];
 };
 
-/**
- * The writer's body of a stream: `total` records of `size` bytes written without a pause,
- * the batch API (`batch`, `flush`) `batch` records at a time where the tree has it.
- *
- * @param {boolean} batched
- */
-const streamOf = batched=>`
+/** The writer's body of a stream: `total` records of `size` bytes written without a pause. */
+const streamOf = `
     const record = new Uint8Array(workerData.size);
-    const batch = ${batched} && typeof ring.batch === "function" ? workerData.batch : 0;
-    for (let i = 0; i < workerData.total;)
+    for (let i = 0; i < workerData.total; i++)
     {
-        if (batch > 0)
-        {
-            ring.batch();
-            for (const end = Math.min(i + batch, workerData.total); i < end; i++)
-            {
-                while (!ring.write(record))
-                {
-                    // Full: looked at again at once, as the reader does.
-                }
-            }
-            ring.flush();
-            continue;
-        }
         while (!ring.write(record))
         {
             // Full: looked at again at once, as the reader does.
         }
-        i++;
     }`;
 
 /**
  * The writer's body of round trips: `bursts` bursts of `burst` records of `size` bytes, the
  * last one asking for an answer, timed from the burst's first write to its answer; a pause
  * of `pauseMs` before each, slept, so that the reader has gone to sleep by then where it
- * is long. Batched as the stream is.
+ * is long.
  */
 const burstsOf = `
     const record = new Uint8Array(workerData.size);
     const own = new Int32Array(new SharedArrayBuffer(4));
-    const batch = typeof ring.batch === "function" && workerData.batched;
     let roundStart = performance.now();
     const rounds = [];
     for (let b = 0; b < workerData.bursts; b++)
@@ -224,18 +203,10 @@ const burstsOf = `
             Atomics.wait(own, 0, 0, workerData.pauseMs);
         }
         const started = performance.now();
-        if (batch)
-        {
-            ring.batch();
-        }
         for (let k = 0; k < workerData.burst; k++)
         {
             record[0] = k === workerData.burst - 1 ? 1 : 0;
             ring.writeWaiting(record);
-        }
-        if (batch)
-        {
-            ring.flush();
         }
         answered();
         rounds.push((performance.now() - started) * 1e6);
@@ -484,23 +455,18 @@ const workloads = {
     // Small records streamed from a writer worker to a reader worker, both busy - each
     // looks again at once where the ring is full or empty, neither sleeps: ns a record,
     // the reader's count (six rounds of 400,000; the first a warm-up).
-    'ring stream 16 B across threads': ()=>acrossThreads(streamOf(false), 'reader',
+    'ring stream 16 B across threads': ()=>acrossThreads(streamOf, 'reader',
         { size: 16, total: 2_400_000, round: 400_000, busy: 1 }),
-    'ring stream 64 B across threads': ()=>acrossThreads(streamOf(false), 'reader',
+    'ring stream 64 B across threads': ()=>acrossThreads(streamOf, 'reader',
         { size: 64, total: 2_400_000, round: 400_000, busy: 1 }),
-    // The same, the writer publishing 32 records at a time where the tree can.
-    'ring stream 16 B batched across threads': ()=>acrossThreads(streamOf(true), 'reader',
-        { size: 16, total: 2_400_000, round: 400_000, batch: 32, busy: 1 }),
     // A burst of 32 records of 32 bytes and the reader's answer to its last: ns a round
     // trip, the reader awake (it looks for the next burst as it comes).
     'ring burst 32 x 32 B round trip': ()=>acrossThreads(burstsOf, 'writer',
-        { size: 32, burst: 32, bursts: 24_000, round: 4000, pauseMs: 0, batched: 0 }),
-    'ring burst 32 x 32 B batched round trip': ()=>acrossThreads(burstsOf, 'writer',
-        { size: 32, burst: 32, bursts: 24_000, round: 4000, pauseMs: 0, batched: 1 }),
+        { size: 32, burst: 32, bursts: 24_000, round: 4000, pauseMs: 0 }),
     // One record to a reader asleep on its doorbell (2 ms after the last), and its answer:
     // the wake's ns.
     'ring wake asleep round trip': ()=>acrossThreads(burstsOf, 'writer',
-        { size: 16, burst: 1, bursts: 600, round: 100, pauseMs: 2, batched: 0 }),
+        { size: 16, burst: 1, bursts: 600, round: 100, pauseMs: 2 }),
     'table add counting': ()=>{
         const table = lib.openTable(lib.createTableMemory({ rows: 8, columns: ['bytes', 'writes'],
             counting: ['bytes', 'writes'] }));
