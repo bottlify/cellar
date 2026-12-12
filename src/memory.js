@@ -1053,38 +1053,33 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
                 throw e;
             }
-            // Its close, the host's or the object's, ends it once: the disk closed,
-            // every page of its arena given back while its root still keeps any other
-            // keeper from opening (so no other page carries the mark), then the root
-            // cleared. A fenced thread changes neither: its gone does both.
+            // Its close, the host's or the object's, in two steps: the keeper's own (its
+            // disk and its side here), then its place in the memory given back - every
+            // page of its arena while its root still keeps any other keeper from opening
+            // (so no other page carries the mark), then the root cleared. A step that
+            // throws (the places' lock held) is resumed by the next close; the keeper
+            // leaves what this thread opened only once both are done. A fenced thread
+            // changes neither page nor root: its gone does both.
             const opening = keeper;
             const closeKeeper = opening.close;
             const root = rootWord(opening.shared.root);
-            let shut = false;
             /** @type {ReturnType<typeof closeKeeper>} */
             let said;
-            opening.close = ()=>{
-                if (shut)
-                {
-                    return said;
-                }
-                shut = true;
-                said = closeKeeper();
-                opened.delete(opening);
-                if (!identity.fenced() && Atomics.load(head, H_KEEPER_ROOT) === root)
-                {
-                    try
+            const ending = resumable([
+                ['closing it', ()=>{
+                    said = closeKeeper();
+                }],
+                ['giving back its place', ()=>{
+                    if (!identity.fenced())
                     {
                         endKeeper(root, mark);
                     }
-                    catch (e){
-                        // Fenced inside its end: its root is still set, so its gone
-                        // ends it again and gives back what this did not.
-                        if (!(e instanceof Fenced))
-                        {
-                            throw e;
-                        }
-                    }
+                }],
+            ], ownFence);
+            opening.close = ()=>{
+                if (ending.run('a keeper\'s close', 'its next close (the memory\'s too)'))
+                {
+                    opened.delete(opening);
                 }
                 return said;
             };

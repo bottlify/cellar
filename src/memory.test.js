@@ -1271,3 +1271,66 @@ test('a worker\'s end stopped at giving back its link\'s range resumes there: it
     holder.close();
     run.close();
 });
+
+test('a keeper whose close stopped at giving back its place resumes there: a close again ends it,'
+    + ' and a keeper opens after', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const shape = { budget: 4 * MIB, segmentBytes: 256 * 1024 };
+    const before = run.pages.free();
+    const keeper = await run.openKeeper(shape);
+    assert.equal(run.reader(callsOf(keeper)).put('a', bodyOf(100_000, 1)), true);
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    try
+    {
+        assert.throws(()=>keeper.close(), (/** @type {any} */ e)=>e.cause instanceof LockHeld
+            && /a keeper's close stopped at giving back its place/.test(e.message));
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    assert.ok(run.pages.free() < before, 'its pages still held');
+    await assert.rejects(holder.openKeeper(shape), /open already/, 'its root still set');
+    keeper.close();
+    assert.equal(run.pages.free(), before, 'every page back');
+    const next = await holder.openKeeper(shape);
+    next.close();
+    assert.equal(run.pages.free(), before);
+    holder.close();
+    run.close();
+});
+
+test('a keeper whose close stopped is resumed by the memory\'s close: its place given back, a'
+    + ' keeper opens after', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const here = openMemory(run.memory);
+    const shape = { budget: 4 * MIB, segmentBytes: 256 * 1024 };
+    const before = run.pages.free();
+    const keeper = await here.openKeeper(shape);
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    try
+    {
+        assert.throws(()=>keeper.close(), /a keeper's close stopped/);
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    const close = keeper.close;
+    let closes = 0;
+    keeper.close = ()=>{
+        closes++;
+        return close();
+    };
+    assert.equal(here.close(), 0);
+    assert.equal(closes, 1, 'the keeper\'s close resumed by the memory\'s');
+    assert.equal(run.pages.free(), before, 'every page back');
+    const next = await holder.openKeeper(shape);
+    next.close();
+    holder.close();
+    run.close();
+});
