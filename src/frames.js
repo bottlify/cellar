@@ -142,7 +142,7 @@ const COUNTERS = /** @type {const} */ ([
     'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
     'sourced', 'filled', 'fillFailed', 'fillLater', 'owned', 'gaveForDemand', 'wantedOfOthers',
     'ceilingRefused', 'pinsRefused',
-    'overCommit',
+    'overCommit', 'detached', 'detachRefused', 'movedLooks',
 ]);
 const C_AT = K_AT + 7;
 /** The directory: for each chunk the page its frames' words lie in, 0 for none. */
@@ -158,6 +158,13 @@ const F_GEN = 1;
  */
 const NOT_READ = 2 ** 32;
 const F_PAGE = 2;
+/**
+ * In a frame's page word, above its page: the frame was detached and an entry of
+ * it is in the table (`detach`) - what a read with an epoch looks at, in the word it
+ * reads anyway, before it looks at the table. Kept by every write of the page.
+ */
+const MOVED = 1 << 30;
+const PAGE_MASK = MOVED - 1;
 /**
  * The quiet ticket an eviction waits on (`EVICTING`); the id of the opening that
  * writes or reads the frame (`WRITING`, `RESTORING`), for `gone` - a frame's own
@@ -207,7 +214,28 @@ const BUSY_WAIT_MS = 30_000;
  * @param {number} count @param {number} pageCount
  */
 export const framesBytes = (count, pageCount)=>(D_AT + chunksOf(count)
-    + pageCount * PAGE_WORDS + waitingWords(pageCount)) * 4;
+    + pageCount * PAGE_WORDS + waitingWords(pageCount) + DETACHED_WORDS) * 4;
+
+/**
+ * The most frames `detach` has moved whose pins are not all let go of yet: the
+ * entries of the space's table of them.
+ */
+export const DETACHED_MOST = 256;
+/**
+ * The table of frames detached, after the pages' words: the detaches made (the
+ * epoch, a count that wraps), the entries in use, then its slots, twice as many as
+ * entries, each - the frame it was detached from plus one (0: never used since the
+ * table was last empty, -1: freed), the epoch it was, the frame its page and pins
+ * went to. A frame's entries lie from the slot its number hashes to on, one after
+ * another (`slotOfFrame`): a look ends at a slot never used, and a freed one keeps
+ * the run whole until no entry is in use.
+ */
+const DETACHED_SLOTS = 2 * DETACHED_MOST;
+const DETACHED_WORDS = 2 + 3 * DETACHED_SLOTS;
+/** The slot frame `frame`'s entries begin their look at. @param {number} frame */
+const slotOfFrame = frame=>Math.imul(frame, 0x9e3779b1) >>> (32 - Math.log2(DETACHED_SLOTS));
+/** A slot freed: a look goes on past it. */
+const FREED = -1;
 
 /**
  * The words of the set of the pages that wait for quiet - given back, or their
@@ -408,6 +436,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     const WAITING_AT = D_AT + chunks + ram * PAGE_WORDS;
     const WAITING_WORDS_AT = WAITING_AT + Math.ceil(ram / 32);
     const WAITING_ABOVE = Math.ceil(ram / 1024);
+    const EPOCH_AT = WAITING_AT + waitingWords(ram);
+    const DETACHED_IN_USE = EPOCH_AT + 1;
+    const DETACHED_AT = EPOCH_AT + 2;
     /**
      * Page `page` waits for quiet: its bit set, then its word's. Set where it
      * starts to (given back, its frame put out), taken off by the walk that finds
@@ -600,6 +631,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         }
         Atomics.store(all, index, value);
     };
+    /** Frame `frame`'s page. @param {number} frame */
+    const pageOf = frame=>get(frame, F_PAGE) & PAGE_MASK;
+    /** Frame `frame` on page `page` from now on, its `MOVED` kept. @param {number} frame @param {number} page */
+    const setPage = (frame, page)=>{
+        put(frame, F_PAGE, page | (get(frame, F_PAGE) & MOVED));
+    };
+    /** Frame `frame` said moved or not (`MOVED`), its page kept. @param {number} frame @param {boolean} moved */
+    const markMoved = (frame, moved)=>{
+        put(frame, F_PAGE, pageOf(frame) | (moved ? MOVED : 0));
+    };
     /** Whether state `state` is of a frame made from its source, not written: clean. @param {number} state */
     const clean = state=>(state & (SOURCE | DIRTY)) === SOURCE;
     /**
@@ -737,7 +778,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      * @param {number} frame @param {number} trimmed  0 or FRAME_TRIMMED
      */
     const remap = (frame, trimmed)=>{
-        mapTo(frame, get(frame, F_PAGE), (frameBits(table, frame) & FRAME_CLOSED) | trimmed);
+        mapTo(frame, pageOf(frame), (frameBits(table, frame) & FRAME_CLOSED) | trimmed);
     };
     /**
      * A page given back once no thread holds a delta that led to it: its ticket kept
@@ -789,7 +830,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             return [];
         }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
-            ? get(first - 1, F_PAGE) : -1;
+            ? pageOf(first - 1) : -1;
         const run = (before >= 0 ? pages.takeAt(before + 1, length) : null)
             ?? (length > 1 ? pages.takeRun(length) : null);
         if (run !== null)
@@ -854,14 +895,14 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         if (!write)
         {
             put(frame, F_GEN, get(frame, F_GEN) + 1);
-            giveWhenQuiet(get(frame, F_PAGE));
+            giveWhenQuiet(pageOf(frame));
             setZero(frame);
             return true;
         }
         // The ticket after the entry is stored: who enters later sees it unmapped.
         put(frame, F_TICKET, quiet.ticket());
         kindTo(frame, EVICTING);
-        waiting(get(frame, F_PAGE));
+        waiting(pageOf(frame));
         count1('evictions');
         return true;
     };
@@ -899,7 +940,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 put(frame, F_GEN, generation + 1);
                 if (kind === EVICTING)
                 {
-                    giveWhenQuiet(get(frame, F_PAGE));
+                    giveWhenQuiet(pageOf(frame));
                 }
                 else if (kind === ON_DISK || (kind === RESTORING && !clean(state)))
                 {
@@ -929,7 +970,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         let page = 0;
         const started = locked(()=>{
             generation = get(frame, F_GEN);
-            page = get(frame, F_PAGE);
+            page = pageOf(frame);
             if (flagless(frame) !== EVICTING)
             {
                 return false;
@@ -1195,7 +1236,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
      */
     const clockLook = (page, frame, its)=>{
         if ((Atomics.load(all, its + F_STATE) & ~FLAGS) !== RESIDENT
-            || Atomics.load(all, its + F_PAGE) !== page)
+            || (Atomics.load(all, its + F_PAGE) & PAGE_MASK) !== page)
         {
             return 0;
         }
@@ -1457,7 +1498,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             {
                 if (generations[k] !== NOT_READ && get(first + k, F_GEN) === generations[k])
                 {
-                    put(first + k, F_PAGE, got[next].page);
+                    setPage(first + k, got[next].page);
                     put(first + k, F_TICKET, id);
                     own(got[next].page, first + k);
                     pages.placed(got[next].page);
@@ -1601,6 +1642,204 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             setState(frame, stateOf(frame) - PIN);
         }
         return true;
+    };
+    /**
+     * Where the pins frame `frame` held at epoch `epoch` are now (`detach`): the frame
+     * its first detach since moved them to, else its own. Read with no lock: the
+     * entry asked for is held by those pins, so it does not go meanwhile; an entry
+     * written again meanwhile is found so by its frame word read again.
+     *
+     * @param {number} frame @param {number} epoch
+     */
+    const movedTo = (frame, epoch)=>{
+        if (Atomics.load(words, EPOCH_AT) === epoch || Atomics.load(words, DETACHED_IN_USE) === 0)
+        {
+            return frame;
+        }
+        let to = frame;
+        let nearest = 0;
+        const start = slotOfFrame(frame);
+        for (let k = 0; k < DETACHED_SLOTS; k++)
+        {
+            const entry = DETACHED_AT + 3 * ((start + k) & (DETACHED_SLOTS - 1));
+            const was = Atomics.load(words, entry);
+            if (was === 0)
+            {
+                break;
+            }
+            if (was !== frame + 1)
+            {
+                continue;
+            }
+            const since = (Atomics.load(words, entry + 1) - epoch) | 0;
+            const there = Atomics.load(words, entry + 2);
+            if (since > 0 && (nearest === 0 || since < nearest)
+                && Atomics.load(words, entry) === frame + 1)
+            {
+                nearest = since;
+                to = there;
+            }
+        }
+        return to;
+    };
+    /**
+     * One pin of each frame of `[first, end)` taken at epoch `epoch` let go of, under
+     * the lock: of the frame a detach moved it to where one did (`movedTo`), all or
+     * none. A frame moved to whose last pin goes is unmapped, its page given back once
+     * quiet and its charge with it, its entry freed. Whether they were; how many such
+     * frames went is left in `movedFreed`.
+     *
+     * @param {number} first @param {number} end @param {number} epoch
+     */
+    const unpinSince = (first, end, epoch)=>{
+        for (let frame = first; frame < end; frame++)
+        {
+            if (stateOf(movedTo(frame, epoch)) < PIN)
+            {
+                return false;
+            }
+        }
+        for (let frame = first; frame < end; frame++)
+        {
+            const to = movedTo(frame, epoch);
+            const state = stateOf(to) - PIN;
+            setState(to, state);
+            if (to !== frame && state < PIN)
+            {
+                // The frame unmapped first, its entry freed last: a thread that ends
+                // between leaves an entry whose frame is free, which `repair` frees.
+                put(to, F_GEN, get(to, F_GEN) + 1);
+                mapFrame(table, nullFrame, to, -1);
+                giveWhenQuiet(pageOf(to));
+                setState(to, FREE);
+                freeEntryOf(frame, to);
+                movedFreed++;
+            }
+        }
+        return true;
+    };
+    let movedFreed = 0;
+    /** The table's slots all never used again: no entry is in use. */
+    const emptyTable = ()=>{
+        for (let slot = 0; slot < DETACHED_SLOTS; slot++)
+        {
+            Atomics.store(words, DETACHED_AT + 3 * slot, 0);
+        }
+    };
+    /**
+     * The entry of frame `frame` moved to frame `to`, freed; the table emptied where it
+     * was the last in use.
+     *
+     * @param {number} frame @param {number} to
+     */
+    const freeEntryOf = (frame, to)=>{
+        const start = slotOfFrame(frame);
+        for (let k = 0; k < DETACHED_SLOTS; k++)
+        {
+            const entry = DETACHED_AT + 3 * ((start + k) & (DETACHED_SLOTS - 1));
+            const was = Atomics.load(words, entry);
+            if (was === 0)
+            {
+                return;
+            }
+            if (was === frame + 1 && Atomics.load(words, entry + 2) === to)
+            {
+                Atomics.store(words, entry, FREED);
+                markMoved(frame, entriesOf(frame) > 0);
+                if (Atomics.sub(words, DETACHED_IN_USE, 1) === 1)
+                {
+                    emptyTable();
+                }
+                return;
+            }
+        }
+    };
+    /** How many entries of frame `frame` are in the table. @param {number} frame */
+    const entriesOf = frame=>{
+        let found = 0;
+        const start = slotOfFrame(frame);
+        for (let k = 0; k < DETACHED_SLOTS; k++)
+        {
+            const was = Atomics.load(words, DETACHED_AT + 3 * ((start + k) & (DETACHED_SLOTS - 1)));
+            if (was === 0)
+            {
+                break;
+            }
+            found += was === frame + 1 ? 1 : 0;
+        }
+        return found;
+    };
+    /**
+     * `detach`'s work under the lock: the pinned frames of `[first, first + frames)`
+     * moved to `[to, to + frames)`, each one's page and pins to its own frame there,
+     * itself left mapped and zero; all or none.
+     *
+     * @param {number} first @param {number} frames @param {number} to
+     * @returns {FrameAnswer}
+     */
+    const detachRange = (first, frames, to)=>{
+        let pinned = 0;
+        for (let k = 0; k < frames; k++)
+        {
+            if (stateOf(first + k) < PIN)
+            {
+                continue;
+            }
+            if ((stateOf(to + k) & KIND) !== FREE)
+            {
+                return 'failed';
+            }
+            pinned++;
+        }
+        if (pinned === 0)
+        {
+            return 'ok';
+        }
+        if (Atomics.load(words, DETACHED_IN_USE) + pinned > DETACHED_MOST
+            || !pages.commit(space, pinned))
+        {
+            return 'failed';
+        }
+        // The epoch first: a reader of an earlier one that finds it unchanged after
+        // reading a frame's page read it before anything here moved.
+        const epoch = (Atomics.load(words, EPOCH_AT) + 1) | 0;
+        Atomics.store(words, EPOCH_AT, epoch);
+        for (let k = 0; k < frames; k++)
+        {
+            const frame = first + k;
+            const state = stateOf(frame);
+            if (state < PIN)
+            {
+                continue;
+            }
+            const there = to + k;
+            const page = pageOf(frame);
+            // The frame moved to made whole first, then its entry, then the frame left;
+            // the page's record last but one: a thread that ends between any two
+            // leaves what `repair` reads right (`repairDetached`).
+            setPage(there, page);
+            put(there, F_GEN, get(there, F_GEN) + 1);
+            setState(there, RESIDENT | (state & -PIN));
+            mapTo(there, page, 0);
+            let entry = DETACHED_AT + 3 * slotOfFrame(frame);
+            while (Atomics.load(words, entry) > 0)
+            {
+                entry = entry + 3 < DETACHED_AT + 3 * DETACHED_SLOTS ? entry + 3 : DETACHED_AT;
+            }
+            Atomics.store(words, entry + 1, epoch);
+            Atomics.store(words, entry + 2, there);
+            Atomics.store(words, entry, frame + 1);
+            Atomics.add(words, DETACHED_IN_USE, 1);
+            // Marked before it is given another page, which keeps the mark.
+            markMoved(frame, true);
+            mapFrame(table, nullFrame, frame, -1, FRAME_OUT | (frameBits(table, frame)
+                & FRAME_CLOSED));
+            put(frame, F_GEN, get(frame, F_GEN) + 1);
+            own(page, there);
+            setState(frame, zeroOf(state & (PIN - 1)));
+        }
+        count1('detached', pinned);
+        return 'ok';
     };
     // What `pinLook` is told and tells beside its answer: no closure a pin.
     let pinLater = false;
@@ -1782,14 +2021,24 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         : Math.floor(address / FRAME_BYTES));
     /**
      * Where the run of pages from virtual `address` ends, `end` at most: the frames
-     * after its own whose pages follow one another.
+     * after its own whose pages follow one another. With `held`, for a holder of
+     * pins that may have moved (`detach`): each page word read once, and the run
+     * ends at a frame marked `MOVED` - one alone where the first is.
      *
-     * @param {number} address @param {number} end
+     * @param {number} address @param {number} end @param {boolean} [held]
      */
-    const runEnd = (address, end)=>{
+    const runEnd = (address, end, held = false)=>{
         let reach = (frameOf(address) + 1) * FRAME_BYTES;
-        while (reach < end && get(frameOf(reach), F_PAGE) === get(frameOf(reach) - 1, F_PAGE) + 1)
+        let before = get(frameOf(address), F_PAGE);
+        const stop = held ? MOVED : 0;
+        while (reach < end && (before & stop) === 0)
         {
+            const word = get(frameOf(reach), F_PAGE);
+            if ((word & stop) !== 0 || (word & PAGE_MASK) !== (before & PAGE_MASK) + 1)
+            {
+                break;
+            }
+            before = word;
             reach += FRAME_BYTES;
         }
         return Math.min(reach, end);
@@ -1909,7 +2158,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         everyFrame(frame=>{
             const state = stateOf(frame);
             const kind = state & KIND;
-            const page = get(frame, F_PAGE);
+            const page = pageOf(frame);
             const entry = frameBits(table, frame);
             // Its page still its own: recorded, taken as it was, and not on its way back.
             const itsOwn = owns(page, frame) && stillOurs(page, dead)
@@ -1978,12 +2227,45 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             wake(all, fw(frame, F_STATE), HEAD + H_SLEEPS);
         });
+        // A detach, or a release of what one moved, cut short: an entry whose frame
+        // moved to holds no pins on its own page is none, and a frame left zero with
+        // pins (its pins moved, its state not yet) holds none; the entries counted.
+        let detached = 0;
+        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_SLOTS; entry += 3)
+        {
+            const there = Atomics.load(words, entry + 2);
+            const state = stateOf(there);
+            if (Atomics.load(words, entry) > 0 && ((state & KIND) !== RESIDENT
+                || state < PIN || !owns(pageOf(there), there)))
+            {
+                Atomics.store(words, entry, FREED);
+            }
+            detached += Atomics.load(words, entry) > 0 ? 1 : 0;
+        }
+        Atomics.store(words, DETACHED_IN_USE, detached);
+        if (detached === 0)
+        {
+            emptyTable();
+        }
+        everyFrame(frame=>{
+            const state = stateOf(frame);
+            if ((state & KIND) === ZERO && state >= PIN)
+            {
+                setState(frame, state & (PIN - 1));
+            }
+            // Its mark made again from the table: marked where an entry of it is.
+            const moved = (get(frame, F_PAGE) & MOVED) !== 0;
+            if (moved !== (detached > 0 && entriesOf(frame) > 0))
+            {
+                markMoved(frame, !moved);
+            }
+        });
         // A page recorded as a frame's that is not that frame's page, or by no frame;
         // a state page the directory does not name (its chunk's making cut short).
         for (let page = pages.first; page < pages.first + ram; page++)
         {
             const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-            if (frame >= 0 && get(frame, F_PAGE) !== page
+            if (frame >= 0 && pageOf(frame) !== page
                 || frame < -1 && Atomics.load(words, DIR - frame - 2) !== page)
             {
                 letGo(frame, page);
@@ -2205,7 +2487,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                             zero(bytesTo((page + 1) * FRAME_BYTES), page * FRAME_BYTES,
                                 FRAME_BYTES);
                         }
-                        put(placed, F_PAGE, page);
+                        setPage(placed, page);
                         own(page, placed);
                         pages.placed(page);
                         put(placed, F_GEN, get(placed, F_GEN) + 1);
@@ -2391,7 +2673,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                     mapFrame(table, nullFrame, frame, -1);
                     if (kind === RESIDENT || kind === EVICTING)
                     {
-                        giveWhenQuiet(get(frame, F_PAGE));
+                        giveWhenQuiet(pageOf(frame));
                     }
                     else if (kind === ON_DISK || (kind === RESTORING && !clean(state)))
                     {
@@ -2487,12 +2769,25 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * thread: false, nothing changed and counted (`badReleases`), where a frame
          * of it holds none. Makes nothing, the debug views' revoking aside.
          *
-         * @param {number} from @param {number} length
+         * `epoch`: the pins were taken at that epoch (`epoch()` read as they were),
+         * so where a detach moved them since, they are let go of where they went, and
+         * a frame moved to whose last pin goes is unmapped. Without it, pins taken
+         * since the last detach.
+         *
+         * @param {number} from @param {number} length @param {number} [epoch]
          */
-        release(from, length){
+        release(from, length, epoch){
             rangeOf(from, length);
             const end = rangeFirst + rangeCount;
-            if (!locked(unpin, rangeFirst, end))
+            movedFreed = 0;
+            const released = epoch === undefined || epoch === Atomics.load(words, EPOCH_AT)
+                ? locked(unpin, rangeFirst, end) : locked(unpinSince, rangeFirst, end, epoch);
+            if (movedFreed > 0)
+            {
+                count1('freed', movedFreed);
+                settle();
+            }
+            if (!released)
             {
                 count1('badReleases');
                 return false;
@@ -2530,7 +2825,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             for (let address = from; address < from + length;)
             {
                 const end = runEnd(address, from + length);
-                const where = get(frameOf(address), F_PAGE) * FRAME_BYTES + (address & 0xffff);
+                const where = pageOf(frameOf(address)) * FRAME_BYTES + (address & 0xffff);
                 const piece = bytesTo(where + end - address).subarray(where, where + end - address);
                 // A range in one run, the common case, answered as an array of one made
                 // whole: no array grown for it.
@@ -2554,14 +2849,86 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * until it is released; of a frame not pinned the answer means nothing.
          * With `runEnd`, a pinned range read piece by piece in place, nothing made.
          *
-         * @param {number} address
+         * `epoch`: pinned at that epoch (`epoch()`), so where a detach moved the pins
+         * since, where they went - the bytes as they were pinned.
+         *
+         * @param {number} address @param {number} [epoch]
          */
-        where: address=>get(frameOf(address), F_PAGE) * FRAME_BYTES + (address & 0xffff),
+        where(address, epoch){
+            const frame = frameOf(address);
+            const word = get(frame, F_PAGE);
+            // `MOVED` read with the page, in one load: a frame a detach since the pin
+            // gave another page by then is marked (the pin's entry keeps it so), so
+            // only a frame moved looks further - at the epoch, read after the page,
+            // then the table.
+            if ((word & MOVED) === 0 || epoch === undefined
+                || Atomics.load(words, EPOCH_AT) === epoch)
+            {
+                return (word & PAGE_MASK) * FRAME_BYTES + (address & 0xffff);
+            }
+            count1('movedLooks');
+            return pageOf(movedTo(frame, epoch)) * FRAME_BYTES + (address & 0xffff);
+        },
         /**
          * Where the run of pages from `address` ends, `end` at most: the frames
-         * after its own whose pages follow one another. For a pinned range.
+         * after its own whose pages follow one another. For a pinned range; with
+         * `epoch`, as `where` reads it: a frame at a time from a frame moved (`MOVED`).
+         *
+         * @param {number} address @param {number} end @param {number} [epoch]
          */
-        runEnd,
+        runEnd: (address, end, epoch)=>runEnd(address, end, epoch !== undefined),
+        /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
+        epoch: ()=>Atomics.load(words, EPOCH_AT),
+        /**
+         * The guest's range `[from, from + length)` given fresh frames where a pin holds
+         * one - a buffer renamed while its old bytes are read in place: each pinned
+         * frame's page and pins go to the frame at the same place of `[to, to +
+         * length)`, a range of frames not mapped, rounded to whole frames; the frame
+         * itself stays mapped with its contents gone (as `discard` leaves it: the next
+         * access backs it with a zeroed page). A frame not pinned is left as it is.
+         * The holders of the pins read on where they went (`where` with the epoch they
+         * pinned at) and let them go there (`release` with it); a frame moved to whose
+         * last pin goes is unmapped, its page given back once quiet. The page moved is
+         * charged to the space while it is held, as the frame it went to.
+         *
+         * `ok`, or `failed` with nothing changed and counted (`detachRefused`): a
+         * frame of `to` mapped, `DETACHED_MOST` frames detached already and not let go
+         * of, or no charge for them. Another thread holding a delta from before (a
+         * region running on) may still write the old page until it is quiet, as after
+         * a discard. Threads that pin the range and detach it say among themselves
+         * which comes first: a pin's epoch is read after its pin.
+         *
+         * @param {number} from @param {number} length @param {number} to
+         * @returns {FrameAnswer}
+         */
+        detach(from, length, to){
+            rangeOf(from, length);
+            const first = rangeFirst;
+            const spanned = rangeCount;
+            whole('frames', 'an address', to);
+            if (to % FRAME_BYTES !== 0 || to / FRAME_BYTES + spanned > count)
+            {
+                throw new RangeError(`frames: frames detached to ${to}, not a frame's start of`
+                    + ` ${spanned} frames in the space`);
+            }
+            const there = to / FRAME_BYTES;
+            if (there < first + spanned && first < there + spanned)
+            {
+                throw new RangeError(`frames: ${spanned} frames at ${from} detached onto`
+                    + ' their own');
+            }
+            const made = stateFor(there, there + spanned);
+            if (made !== 'ok')
+            {
+                return made;
+            }
+            const answer = locked(detachRange, first, spanned, there);
+            if (answer !== 'ok')
+            {
+                count1('detachRefused');
+            }
+            return answer;
+        },
 
         /**
          * The owner's word that `[from, from + length)` will be needed: its frames

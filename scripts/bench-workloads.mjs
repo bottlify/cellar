@@ -527,6 +527,56 @@ const workloads = {
             lent = [];
         });
     },
+    // Where a pinned byte lies (`Frames.where`), read with the epoch its pin was taken
+    // at and nothing detached: what a lend of a frame space pays for each run it reads.
+    // Where the tree takes no epoch (the reference), the same read.
+    'frames where, 0 moved': ()=>{
+        const F = lib.FRAME_BYTES;
+        const space = spaceOf(600, 300);
+        space.map(0, 256 * F);
+        space.pin(0, 256 * F);
+        const epoch = typeof space.epoch === 'function' ? space.epoch() : 0;
+        let sum = 0;
+        const ns = timed(1_000_000, i=>{
+            sum += space.where((i & 255) * F + 64, epoch);
+        });
+        return sum < 0 ? NaN : ns;
+    },
+    // A frame of 256 lends of 8 KiB, 2 MiB out at once past a stash of 1 MiB, one in 16
+    // claimed before it is read (most never are), then every lend read: the tree lends
+    // each, a claim taking a room for its copy; where a lend is refused (the reference,
+    // whose lends took their room at the lend), what a host did instead - a copy of its
+    // bytes at once, as a lend's refusal says. ns a frame.
+    'lend past the stash': ()=>{
+        const span = 1 << 21;
+        const { from, memory, lender, borrower } = lendingOf(1 << 20, span);
+        const count = 256;
+        const length = 8192;
+        const copy = new Uint8Array(length);
+        const lends = new Float64Array(count);
+        const none = ()=>{};
+        return timed(200, ()=>{
+            for (let k = 0; k < count; k++)
+            {
+                lends[k] = lender.lend(from + k * length, length);
+                if (lends[k] < 0)
+                {
+                    copy.set(new Uint8Array(memory.buffer, from + k * length, length));
+                }
+            }
+            for (let k = 0; k < count; k += 16)
+            {
+                lender.claim(from + k * length, length);
+            }
+            for (let k = 0; k < count; k++)
+            {
+                if (lends[k] >= 0)
+                {
+                    borrower.borrow(lends[k], none);
+                }
+            }
+        });
+    },
     // 256 lends of two pages of 4 KiB each over 2 MiB, all but 11 read and done in turn,
     // then a write to each of the 512 pages, the 11 lends never read stashed by the claims
     // of their pages: each write asks the lender which lends read its page in place where

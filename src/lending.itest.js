@@ -9,16 +9,19 @@
  * own, seeded. The lender writes a range, lends it, and writes ranges over at
  * random times, always after a claim; the borrower reads the lends at random
  * times and in random order. Every byte the borrower is handed is the range
- * as it was at its lend: a checksum per lend.
+ * as it was at its lend: a checksum per lend. Half the claims do not wait, and
+ * where one answers a lend still read in place the lender writes nothing there,
+ * as a host that renames writes elsewhere. Lends out past the stash are never
+ * refused for room, and at the end the stash is whole: no room leaks.
  */
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
-import { createLendingMemory, lendingBytes } from './lending.js';
+import { createLendingMemory, lendingBytes, openLender } from './lending.js';
 import { createRingMemory } from './ring.js';
-import { identitiesBytes } from './identity.js';
+import { identitiesBytes, openIdentities } from './identity.js';
 
 const WORKER = new URL('./lending.worker.fixture.js', import.meta.url);
 
@@ -30,27 +33,44 @@ const run = data=>new Promise((resolve, reject)=>{
 });
 
 test('every byte a borrower reads is the range as it was lent, the lender writing over ranges'
-    + ' after its claims at random times', { timeout: 40_000 }, async()=>{
-    for (const [seed, slots, stash] of [[1, 64, 1 << 16], [2, 8, 8192], [3, 256, 1 << 20]])
+    + ' after its claims at random times, lends out past the stash, the stash whole at the end',
+{ timeout: 40_000 }, async()=>{
+    let renamed = 0;
+    for (const [seed, slots, stash] of [[1, 64, 1 << 16], [2, 8, 8192], [3, 256, 1 << 20],
+        [4, 1024, 8192], [5, 1024, 4096]])
     {
         const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
         const lending = createLendingMemory({ memory: arena.memory,
             at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
         const span = 1 << 16;
-        const from = arena.take(span, 64);
+        const from = arena.take(Math.max(span, stash), 64);
         const ring = createRingMemory({ capacity: 1 << 12 });
-        const ids = { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 };
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes(3)), at: 0, count: 3 };
         const reading = run({ role: 'borrower', lending, ring, seed, ids });
         const lent = await run({ role: 'lender', lending, ring, seed, count: 5000, from, span,
-            ids });
+            ids, most: stash < 8192 ? 6000 : 3000 });
         const read = await reading;
         const said = `seed ${seed}, ${slots} slots, ${stash} bytes of stash`;
         assert.equal(read.wrong, 0, `${said}: lends read not as lent`);
         assert.equal(read.read, lent.lent, `${said}: every lend read`);
-        assert.ok(lent.figures.stashed > 0 && lent.figures.waited >= 0, `${said}: some stashed`);
+        assert.ok(lent.figures.stashed > 0, `${said}: some stashed`);
+        if (slots === 1024)
+        {
+            // Slots enough for every lend out: none refused, whatever the stash.
+            assert.equal(lent.refused, 0, `${said}: none refused`);
+        }
+        renamed += lent.renamed;
         assert.equal(read.figures.outstanding, 0, `${said}: every lend given back`);
-        assert.equal(read.figures.stashFree, stash, `${said}: the whole stash free`);
+        assert.equal(read.figures.stashFree, stash, `${said}: no copy holds a room`);
+        // The next lender: a lend of the whole stash finds it one room at its claim.
+        const next = openLender(lending, {}, { identity: openIdentities(ids).join() });
+        const whole = next.lend(from, stash);
+        assert.equal(next.claim(from, 1, { wait: false }), 0, `${said}: the stash whole`);
+        next.withdraw(whole);
+        next.close();
         console.log(`${said}: ${lent.lent} lent (${lent.refused} refused), `
-            + `${lent.figures.stashed} stashed, ${lent.figures.waited} claims waited`);
+            + `${lent.figures.stashed} stashed, ${lent.figures.waited} claims waited, `
+            + `${lent.figures.roomless} copies with no room, ${lent.renamed} written elsewhere`);
     }
+    assert.ok(renamed > 0, 'claims that did not wait met reads');
 });

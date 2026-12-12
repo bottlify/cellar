@@ -105,9 +105,11 @@ function onAll(){
             journal.commit();
         },
         ()=>{
+            // Nobody reads: a claim whose copy finds no room answers, as a wait would
+            // last its limit.
             if (lender.lend(from, 64) >= 0)
             {
-                lender.claim(from, 64);
+                lender.claim(from, 64, { wait: false });
             }
         },
     ];
