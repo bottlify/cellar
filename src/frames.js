@@ -152,6 +152,11 @@ const C = name=>C_AT + COUNTERS.indexOf(name);
 
 const F_STATE = 0;
 const F_GEN = 1;
+/**
+ * No generation: a word holds any int32, -1 too once a frame passed 2^32 - 1 of
+ * them, so a frame a read back leaves is named by a number no word holds.
+ */
+const NOT_READ = 2 ** 32;
 const F_PAGE = 2;
 /**
  * The quiet ticket an eviction waits on (`EVICTING`); the id of the opening that
@@ -1161,7 +1166,9 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         const enough = wanted === 0 ? Infinity : wanted;
         for (; looked < looks && begun < enough; looked++)
         {
-            const page = pages.first + Atomics.add(words, H_HAND, 1) % ram;
+            // The hand counts every look, so a long run passes 2^31, where its word reads
+            // negative: taken as unsigned, its page stays the RAM's (at 2^32 it skips on).
+            const page = pages.first + (Atomics.add(words, H_HAND, 1) >>> 0) % ram;
             const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
             // Its words found once for the look and the look again under the lock.
             const its = frame < 0 ? -1 : fw(frame, 0);
@@ -1397,17 +1404,17 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
     const restore = (first, length)=>{
         /** A frame on the disk met here with no page file to read it. */
         let refused = false;
-        /** The generation of each frame taken to read back, -1 for one not read. */
+        /** The generation of each frame taken to read back, `NOT_READ` for one not read. */
         const generations = locked(()=>Array.from({ length }, (_, k)=>{
             const state = stateOf(first + k);
             if (!elsewhere(state))
             {
-                return -1;
+                return NOT_READ;
             }
             if (!clean(state) && pageFile === null)
             {
                 refused = true;
-                return -1;
+                return NOT_READ;
             }
             // Its reader named before it is busy: an opening gone is found by it.
             put(first + k, F_TICKET, id);
@@ -1421,7 +1428,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             count1('restoreFailed');
             answer = 'failed';
         }
-        const wanted = generations.filter(one=>one !== -1).length;
+        const wanted = generations.filter(one=>one !== NOT_READ).length;
         if (wanted === 0)
         {
             return answer;
@@ -1435,7 +1442,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             }
             // Back where they were, and room made for them.
             locked(()=>generations.forEach((generation, k)=>{
-                if (generation !== -1 && get(first + k, F_GEN) === generation)
+                if (generation !== NOT_READ && get(first + k, F_GEN) === generation)
                 {
                     unread(first + k);
                 }
@@ -1448,19 +1455,19 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         locked(()=>{
             for (let k = 0, next = 0; k < length; k++)
             {
-                if (generations[k] !== -1 && get(first + k, F_GEN) === generations[k])
+                if (generations[k] !== NOT_READ && get(first + k, F_GEN) === generations[k])
                 {
                     put(first + k, F_PAGE, got[next].page);
                     put(first + k, F_TICKET, id);
                     own(got[next].page, first + k);
                     pages.placed(got[next].page);
                 }
-                next += generations[k] === -1 ? 0 : 1;
+                next += generations[k] === NOT_READ ? 0 : 1;
             }
         });
         for (let k = 0, next = 0; k < length; k++)
         {
-            if (generations[k] === -1)
+            if (generations[k] === NOT_READ)
             {
                 continue;
             }
@@ -2738,6 +2745,8 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          * @param {number} limit
          */
         evictCold(limit){
+            // Passes compared by their difference as an int32: the pass word of a long
+            // run passes 2^31 and reads negative.
             const pass = Atomics.load(words, H_PASS);
             // The `limit` oldest kept in order: a short list, not one a frame.
             /** @type {number[]} */
@@ -2749,13 +2758,13 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
                 if (frame < 0 || flagless(frame) !== RESIDENT
                     || (frameBits(table, frame) & FRAME_TRIMMED) === 0
-                    || Atomics.load(words, pw(page, P_STAMP)) - pass >= 0)
+                    || ((Atomics.load(words, pw(page, P_STAMP)) - pass) | 0) >= 0)
                 {
                     continue;
                 }
                 const stamp = Atomics.load(words, pw(page, P_STAMP));
                 let k = stamps.length;
-                while (k > 0 && stamps[k - 1] - stamp > 0)
+                while (k > 0 && ((stamps[k - 1] - stamp) | 0) > 0)
                 {
                     k--;
                 }
@@ -2914,7 +2923,7 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 statePages += Atomics.load(words, DIR + chunk) !== 0 ? 1 : 0;
             }
             const figures = /** @type {Record<(typeof COUNTERS)[number], number>} */ (
-                Object.fromEntries(COUNTERS.map(name=>[name, Atomics.load(words, C(name))])));
+                Object.fromEntries(COUNTERS.map(name=>[name, Atomics.load(words, C(name)) >>> 0])));
             return { ...figures, resident: inState(RESIDENT), evicting: inState(EVICTING),
                 writing: inState(WRITING), onDisk: inState(ON_DISK),
                 restoring: inState(RESTORING), zero: inState(ZERO),

@@ -324,6 +324,61 @@ const noBitAlign = context=>{
     };
 };
 
+/**
+ * A word of shared memory is an int32: a count kept in one - a clock's hand, a
+ * pass, a sequence, a generation - reads negative once it passes 2^31, however
+ * long the run takes to get there. Refused, for a value read straight from a word
+ * (`Atomics.load`, `add`, `sub`, `exchange`, `compareExchange`, alone or in a sum):
+ * `%` on it - a remainder of a negative number is negative, an index before what
+ * it indexes - where `(word >>> 0) % n` is meant; and its bare difference compared
+ * with 0 (`word - pass >= 0`), where `((word - pass) | 0) >= 0` orders two counts
+ * across the wrap. A word that cannot reach 2^31 says why in a comment that says
+ * `bounded word` on its line or the line before. Not caught, so said here: such a
+ * value kept in a variable first, then used.
+ */
+const wordWrap = context=>{
+    const src = context.sourceCode;
+    const ATOMICS = new Set(['load', 'add', 'sub', 'exchange', 'compareExchange']);
+    /** @param {any} node */
+    const fromWord = node=>{
+        if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression'
+            && node.callee.object.type === 'Identifier' && node.callee.object.name === 'Atomics'
+            && ATOMICS.has(node.callee.property.name))
+        {
+            return true;
+        }
+        return node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-')
+            && (fromWord(node.left) || fromWord(node.right));
+    };
+    /** @param {any} node */
+    const bounded = node=>src.getAllComments().some(comment=>/bounded word/.test(comment.value)
+        && comment.loc.end.line >= node.loc.start.line - 1
+        && comment.loc.start.line <= node.loc.end.line);
+    /** @param {any} node */
+    const zero = node=>node.type === 'Literal' && node.value === 0;
+    return {
+        BinaryExpression: node=>{
+            if (node.operator === '%' && fromWord(node.left) && !bounded(node))
+            {
+                context.report({ node, message: 'A word read as an int32 is negative past'
+                    + ' 2^31, and so is its remainder: `(word >>> 0) % n`, or say `bounded word`'
+                    + ' and why' });
+            }
+            if (['<', '<=', '>', '>='].includes(node.operator)
+                && [[node.left, node.right], [node.right, node.left]].some(([difference, other])=>
+                    zero(other) && difference.type === 'BinaryExpression'
+                    && difference.operator === '-'
+                    && (fromWord(difference.left) || fromWord(difference.right)))
+                && !bounded(node))
+            {
+                context.report({ node, message: 'Two counts of a word compared by a bare'
+                    + ' difference misorder across 2^31: `((a - b) | 0)`, or say `bounded word`'
+                    + ' and why' });
+            }
+        },
+    };
+};
+
 export const houseStyle = {
     meta: { name: 'bottlify-style', version: '1.0.0' },
     rules: {
@@ -334,5 +389,6 @@ export const houseStyle = {
         'non-ascii': { create: nonAscii },
         'spaces-around-assignment': { create: spacesAroundAssignment },
         'no-bit-align': { create: noBitAlign },
+        'word-wrap': { create: wordWrap },
     },
 };
