@@ -15,6 +15,8 @@ import { afterEach } from 'node:test';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { LinkClosed, createLinkMemory, openLink } from './link.js';
 
 /** @type {Set<{ terminate?: () => any, close?: () => any }>} */
@@ -254,5 +256,115 @@ test('a burst told each runs every call in order, in order with the side\'s othe
         }
         other.pump();
         assert.equal(got.length, 6);
+    }
+});
+
+test('a burst told each of a method of a fixed schema longer than the ring\'s longest record goes'
+    + ' in parts, as any long record', ()=>{
+    const { a, b } = createLinkMemory({ capacity: 1024 });
+    /** @type {number[]} */
+    const got = [];
+    const other = open(b, { t: { note: (/** @type {number} */ n)=>{
+        got.push(n);
+    } } });
+    const side = open(a, {}, { methods: { t: { note: { args: ['i32'], answer: 'void' } } } });
+    // 128 commands of 4 bytes and the record's head: 521 bytes, past 508.
+    const lists = Array.from({ length: 128 }, (_, n)=>[n]);
+    side.tellEach('t', 'note', lists);
+    for (let turns = 0; got.length < 128; turns++)
+    {
+        assert.ok(turns < 100);
+        other.pump();
+        side.pump();
+    }
+    assert.deepEqual(got, lists.flat());
+});
+
+test('tellAsync of a method named for the first time never blocks: its name waits to go as the'
+    + ' call does', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1024 });
+    const method = 'm'.repeat(3000);
+    // The other side, a worker that reads nothing for its first 300 ms.
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            const got = [];
+            const link = openLink(workerData.end, { t: {
+                [workerData.method]: n=>{ got.push(n); },
+                got: ()=>got,
+            } });
+            parentPort.postMessage('ready');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end: b, method } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+    const side = open(a, {});
+    const started = performance.now();
+    const sent = [side.tellAsync('t', method, [1]), side.tellAsync('t', method, [2])];
+    const took = performance.now() - started;
+    assert.ok(took < 150, `returned at once, not once the name had room (${took.toFixed(0)} ms)`);
+    for (let turns = 0; turns < 2000 && !(await Promise.race([Promise.all(sent).then(()=>true),
+        new Promise(resolve=>setTimeout(()=>resolve(false), 5))])); turns++)
+    {
+        side.pump();
+    }
+    assert.deepEqual(side.ask('t', 'got', [], 5000), [1, 2]);
+});
+
+test('bursts told each of a method of a fixed schema keep nothing by their count: a thousand'
+    + ' lengths leave the heap as they found it', ()=>{
+    setFlagsFromString('--expose-gc');
+    const gc = /** @type {() => void} */ (runInNewContext('gc'));
+    const { a, b } = createLinkMemory({ capacity: 1 << 16 });
+    let got = 0;
+    const other = open(b, { t: { note: ()=>{
+        got++;
+    } } });
+    const side = open(a, {},
+        { methods: { t: { note: { args: ['i32', 'f64'], answer: 'void' } } } });
+    const lists = Array.from({ length: 1000 }, (_, n)=>[n, n / 2]);
+    /** @param {number} from @param {number} to */
+    const bursts = (from, to)=>{
+        for (let count = from; count <= to; count++)
+        {
+            side.tellEach('t', 'note', lists.slice(0, count));
+            other.pump();
+        }
+    };
+    bursts(1, 20);
+    gc();
+    const before = process.memoryUsage().heapUsed;
+    bursts(21, 1000);
+    gc();
+    const grown = process.memoryUsage().heapUsed - before;
+    assert.equal(got, 1000 * 1001 / 2);
+    assert.ok(grown < 2 << 20, `${(grown / 2 ** 20).toFixed(1)} MiB left after the bursts`);
+});
+
+test('a handler inside a burst told each that pumps goes on with the burst before the records'
+    + ' after it, of values or of a method of a fixed schema', ()=>{
+    for (const methods of [undefined, { t: { m: { args: /** @type {const} */ (['i32']),
+        answer: /** @type {const} */ ('void') } } }])
+    {
+        const { a, b } = createLinkMemory({ capacity: 1 << 14 });
+        /** @type {number[]} */
+        const got = [];
+        /** @type {any} */
+        let other;
+        other = open(b, { t: { m: (/** @type {number} */ n)=>{
+            got.push(n);
+            if (n === 1)
+            {
+                other.pump();
+            }
+        } } });
+        const side = open(a, {}, { methods });
+        side.tellEach('t', 'm', [[1], [2]]);
+        side.tell('t', 'm', [3]);
+        side.tellEach('t', 'm', [[4], [5]]);
+        other.pump();
+        assert.deepEqual(got, [1, 2, 3, 4, 5], methods === undefined ? 'values' : 'fixed');
     }
 });

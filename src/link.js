@@ -245,54 +245,89 @@ const isOf = (code, value)=>(code === F64 ? typeof value === 'number'
     : code === I32 ? Object.is(/** @type {number} */ (value) | 0, value)
         : Object.is(/** @type {number} */ (value) >>> 0, value));
 /**
+ * Whether `list` is a list of `part`'s arguments, each of its type: a loop, no closure
+ * made a call.
+ *
+ * @param {FixedPart} part @param {unknown} list
+ */
+const isList = (part, list)=>{
+    const codes = part.codes;
+    if (!Array.isArray(list) || list.length !== codes.length)
+    {
+        return false;
+    }
+    for (let k = 0; k < codes.length; k++)
+    {
+        if (!isOf(codes[k], list[k]))
+        {
+            return false;
+        }
+    }
+    return true;
+};
+/** @param {FixedPart} part */
+const typesOf = part=>part.codes.map(code=>[...TYPE_CODES.keys()][code]).join(', ');
+/**
  * `value` - a part's arguments, or its one answer - written at `at` of `view` as its
- * types say; a value of another type, or a list of another length, is a `TypeError`,
- * nothing of it said written.
+ * types say; with `count`, `value` is a list of `count` argument lists written one after
+ * another, as a burst of calls told carries them. A value of another type, or a list of
+ * another length, is a `TypeError`, nothing of it said written.
  *
  * @param {FixedPart} part @param {any} value @param {DataView} view @param {number} at
+ * @param {number} [count]  argument lists in `value`; 0 for one
  */
-const putFixed = (part, value, view, at)=>{
+const putFixed = (part, value, view, at, count = 0)=>{
     const codes = part.codes;
     if (part.single)
     {
         if (codes.length === 0 ? value !== undefined : !isOf(codes[0], value))
         {
             throw new TypeError(`link: an answer of ${typeof value} where the method's schema`
-                + ` says ${codes.length === 0 ? 'void' : [...TYPE_CODES.keys()][codes[0]]}`);
+                + ` says ${codes.length === 0 ? 'void' : typesOf(part)}`);
         }
     }
-    else if (!Array.isArray(value) || value.length !== codes.length
-        || !codes.every((code, k)=>isOf(code, value[k])))
+    const lists = count === 0 ? 1 : count;
+    for (let n = 0; n < lists && !part.single; n++)
     {
-        throw new TypeError(`link: arguments that are not the method's schema's (${codes
-            .map(code=>[...TYPE_CODES.keys()][code]).join(', ')})`);
-    }
-    for (let k = 0; k < codes.length; k++)
-    {
-        const one = part.single ? value : value[k];
-        const code = codes[k];
-        if (code === F64)
+        if (!isList(part, count === 0 ? value : value[n]))
         {
-            view.setFloat64(at, one, true);
-            at += 8;
+            throw new TypeError(`link: arguments that are not the method's schema's (${
+                typesOf(part)})`);
         }
-        else
+    }
+    for (let n = 0; n < lists; n++)
+    {
+        const list = count === 0 ? value : value[n];
+        for (let k = 0; k < codes.length; k++)
         {
-            view.setInt32(at, one, true);
-            at += 4;
+            const one = part.single ? list : list[k];
+            if (codes[k] === F64)
+            {
+                view.setFloat64(at, one, true);
+                at += 8;
+            }
+            else
+            {
+                view.setInt32(at, one, true);
+                at += 4;
+            }
         }
     }
 };
 /**
  * A part's values read at `at` of `view`, `length` bytes: its arguments, a list, or its
- * one answer; a length the schema does not say is refused.
+ * one answer; with `count`, `count` argument lists one after another, a list of them. A
+ * length the schema does not say is refused.
  *
  * @param {FixedPart} part @param {DataView} view @param {number} at @param {number} length
+ * @param {number} [count]  argument lists to read; 0 for one
  */
-const readFixed = (part, view, at, length)=>{
-    if (length !== part.bytes)
+const readFixed = (part, view, at, length, count = 0)=>{
+    const lists = count === 0 ? 1 : count;
+    if (length !== part.bytes * lists)
     {
-        throw new Error(`link: a call of a fixed schema of ${length} bytes, not its ${part.bytes}`);
+        throw new Error(`link: a call of a fixed schema of ${length} bytes, not its`
+            + ` ${part.bytes * lists}`);
     }
     const codes = part.codes;
     if (part.single)
@@ -300,40 +335,31 @@ const readFixed = (part, view, at, length)=>{
         return codes.length === 0 ? undefined : codes[0] === F64 ? view.getFloat64(at, true)
             : codes[0] === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
     }
-    const values = new Array(codes.length);
-    for (let k = 0; k < codes.length; k++)
+    const all = count === 0 ? null : new Array(count);
+    let values = null;
+    for (let n = 0; n < lists; n++)
     {
-        const code = codes[k];
-        if (code === F64)
+        values = new Array(codes.length);
+        for (let k = 0; k < codes.length; k++)
         {
-            values[k] = view.getFloat64(at, true);
-            at += 8;
+            const code = codes[k];
+            if (code === F64)
+            {
+                values[k] = view.getFloat64(at, true);
+                at += 8;
+            }
+            else
+            {
+                values[k] = code === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
+                at += 4;
+            }
         }
-        else
+        if (all !== null)
         {
-            values[k] = code === I32 ? view.getInt32(at, true) : view.getUint32(at, true);
-            at += 4;
+            all[n] = values;
         }
     }
-    return values;
-};
-/**
- * The part of `count` argument lists of `part` one after another, as a burst of calls
- * told carries them: made once a count.
- *
- * @param {FixedPart} part @param {number} count
- * @returns {FixedPart}
- */
-const manyOf = (part, count)=>{
-    const made = /** @type {any} */ (part).many ??= new Map();
-    let many = made.get(count);
-    if (many === undefined)
-    {
-        many = { codes: Array.from({ length: count }, ()=>part.codes).flat(),
-            bytes: count * part.bytes, single: false };
-        made.set(count, many);
-    }
-    return many;
+    return all ?? values;
 };
 
 /**
@@ -854,7 +880,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         lend: (bytes, at)=>{
             // A buffer (`buffer`) goes as it is; a room lent already throws here, nothing sent.
             const room = lender.holdsRoom(bytes);
-            pendingNow.push(at, inRing || room ? bytes : bytes.slice());
+            // Copied by Uint8Array's own slice: a Buffer's own makes a view of the same
+            // bytes, which its owner may write again before the record goes.
+            pendingNow.push(at, inRing || room ? bytes : Uint8Array.prototype.slice.call(bytes));
             return -1;
         },
         /**
@@ -987,19 +1015,44 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * A record's bytes to lend through the stash are `pending`, each where its lend goes in
      * the record and a copy of the bytes, all lent before any of the record goes (`lendRecord`):
-     * then they are its `lends`, given back with it where it is taken back.
+     * then they are its `lends`, given back with it where it is taken back. `held` is the
+     * bytes of those copies this side keeps of its own (not rooms of the stash), counted
+     * with the record as unsent until they are lent or copied into the record.
      *
      * A record whose sender awaits its going (`tellAsync`) has `settle`, called once it is
      * all in the ring, or with the failure that ended it.
      *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number,
      *     expire: (() => void) | null, fresh: boolean, lends: number[] | null,
-     *     pending: any[] | null, settle: ((error?: unknown) => void) | null }>>}
+     *     pending: any[] | null, held: number, settle: ((error?: unknown) => void) | null }>>}
      */
     const unsent = createQueue();
     let unsentAt = 0;
-    /** Bytes of the records in `unsent`: what this side holds for a reader that does not read. */
+    /**
+     * Bytes of the records in `unsent` and of the copies they keep for the stash (`held`):
+     * what this side holds for a reader that does not read.
+     */
     let unsentBytes = 0;
+    /**
+     * The bytes `pending` keeps of this side's own: its copies, not the rooms of the stash
+     * a sender wrote in place (`buffer`).
+     *
+     * @param {any[] | null} pending
+     */
+    const heldBy = pending=>{
+        let bytes = 0;
+        const count = pending === null ? 0 : pending.length;
+        for (let k = 1; k < count; k += 2)
+        {
+            const copy = /** @type {any[]} */ (pending)[k];
+            bytes += lender.holdsRoom(copy) ? 0 : copy.length;
+        }
+        return bytes;
+    };
+    /** `entry` out of `unsent`: its record and the copies it held no longer counted. @param {{ record: Uint8Array, held: number }} entry */
+    const leftUnsent = entry=>{
+        unsentBytes -= entry.record.length + entry.held;
+    };
     /**
      * The records this opening wrote whole into its ring: a call in place of a method says
      * how many went before it, and the other side handles those first.
@@ -1084,7 +1137,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return false;
         }
-        unsentBytes -= entry.record.length;
+        leftUnsent(entry);
         withdrawLends(entry.lends);
         return true;
     };
@@ -1183,6 +1236,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 sleep(seen, Math.min(ROOM_LOOK_MS, left), look());
                 continue;
             }
+            // Lent or copied into the record: its copies are no longer this side's to hold.
+            unsentBytes -= entry.held;
+            entry.held = 0;
             entry.pending = null;
             return true;
         }
@@ -1215,7 +1271,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     && performance.now() >= entry.until)
                 {
                     unsent.shift();
-                    unsentBytes -= entry.record.length;
+                    leftUnsent(entry);
                     withdrawLends(entry.lends);
                     entry.expire?.();
                     continue;
@@ -1246,7 +1302,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                                 && performance.now() >= entry.until)
                             {
                                 unsent.shift();
-                                unsentBytes -= record.length;
+                                leftUnsent(entry);
                                 withdrawLends(entry.lends);
                                 entry.expire?.();
                                 expired = true;
@@ -1275,7 +1331,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 recordsOut++;
                 counts.sent += outbound.record.parts();
                 unsent.shift();
-                unsentBytes -= record.length;
+                leftUnsent(entry);
                 unsentAt = 0;
                 entry.settle?.();
             }
@@ -1312,9 +1368,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     then it never blocks
      */
     const send = (record, until = Infinity, expire = null, pending = null, settle = null)=>{
+        const copies = heldBy(pending);
         const ticket = unsent.push({ record, until, expire, fresh: unsent.length === 0,
-            lends: null, pending, settle });
-        unsentBytes += record.length;
+            lends: null, pending, held: copies, settle });
+        unsentBytes += record.length + copies;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         try
         {
@@ -1351,16 +1408,21 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} [until] @param {(() => void) | null} [expire]
      * @param {((error?: unknown) => void) | null} [settle]  as `send`'s, for a record that waits
      * @param {FixedPart | null} [fixed]  the types `value` is written as, by a method's
-     *     fixed schema: its bytes as they are, no codec
+     *     fixed schema: its bytes as they are, no codec - a burst told each (a `TELL` whose
+     *     `first` counts its calls) one list of them a call
      * @returns {number}
      */
     const sendRecordIn = (kind, first, second, value, until = Infinity, expire = null,
         settle = null, fixed = null)=>
     {
-        if (unsent.length === 0 && !flushing)
+        const repeat = kind === TELL ? first : 0;
+        const fixedBytes = fixed === null ? 0 : fixed.bytes * (repeat === 0 ? 1 : repeat);
+        // A record of a fixed schema longer than the ring's longest goes as a long value
+        // does, in parts (`send`).
+        const room = fixed === null ? Math.min(guess, outbound.maxRecord)
+            : RECORD_HEAD + fixedBytes;
+        if (unsent.length === 0 && !flushing && room <= outbound.maxRecord)
         {
-            const room = fixed === null ? Math.min(guess, outbound.maxRecord)
-                : RECORD_HEAD + fixed.bytes;
             const at = outbound.reserve(room);
             if (at >= 0)
             {
@@ -1381,8 +1443,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                         }
                         else
                         {
-                            putFixed(fixed, value, writeView(bytes), at + RECORD_HEAD);
-                            written = fixed.bytes;
+                            putFixed(fixed, value, writeView(bytes), at + RECORD_HEAD, repeat);
+                            written = fixedBytes;
                         }
                     }
                     catch (e){
@@ -1436,8 +1498,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             else
             {
-                record = new Uint8Array(RECORD_HEAD + fixed.bytes);
-                putFixed(fixed, value, new DataView(record.buffer), RECORD_HEAD);
+                record = new Uint8Array(RECORD_HEAD + fixedBytes);
+                putFixed(fixed, value, new DataView(record.buffer), RECORD_HEAD, repeat);
             }
         }
         catch (e){
@@ -1463,11 +1525,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let nameEpoch = 0;
     /**
      * The number `target` and `method` go by, sent as a name the first time:
-     * a call carries a word for them, not their text.
+     * a call carries a word for them, not their text. For a call whose sender
+     * awaits its going (`settle`, `tellAsync`), the name waits to go as the call
+     * does, never blocking: in order before it, its failure the call's.
      *
      * @param {string} target @param {string} method
+     * @param {((error?: unknown) => void) | null} [settle]
      */
-    const nameOf = (target, method)=>{
+    const nameOf = (target, method, settle = null)=>{
         let ofTarget = nameNumbers.get(target);
         const known = ofTarget?.get(method);
         if (known !== undefined)
@@ -1482,7 +1547,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         // calls' bytes by it, and answers by it.
         const fixed = fixedOf(target, method);
         sendRecord(NAME, number, 0, fixed === null ? [target, method]
-            : [target, method, fixed.signature]);
+            : [target, method, fixed.signature], Infinity, null, settle === null ? null : noSettle);
         // A reset taken while the name went (a send that waited for room pumps)
         // started the numbers again: this one is not kept, so no two names
         // ever share a number here.
@@ -1742,29 +1807,58 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * A burst of `count` calls told of one method, run in order, each its own: its
-     * arguments a list each, or of a fixed schema all in one list.
-     *
-     * @param {number} count @param {any} named @param {any} value @param {number[] | null} lends
+     * The next call of the burst told each at the head of the records taken (`taken`),
+     * and what the calls run of it so far settle: the burst stays at the head while its
+     * calls run, so a handler that pumps goes on with the burst before any record after
+     * it. The list made only at the first call that settles later. `bursts` counts the
+     * bursts run to their end, so a run of one sees a pump inside it finish it.
      */
-    const tellEach = (count, named, value, lends)=>{
-        const fixed = typeof named === 'number' ? undefined : named[2];
-        /** @type {Promise<unknown>[]} */
-        const settling = [];
-        for (let k = 0; k < count; k++)
+    let burstNext = 0;
+    /** @type {Promise<unknown>[] | null} */
+    let burstSettling = null;
+    let bursts = 0;
+    /**
+     * Runs the burst at `at`, the head of the records taken - `count` calls of one method,
+     * each its own list of arguments - from its next call to its end, here or in a pump a
+     * handler of it makes. Before its last call the burst leaves the head, and its lends
+     * are given back once every call settled.
+     *
+     * @param {number} at
+     */
+    const runBurst = at=>{
+        const count = taken[at + 1];
+        const named = taken[at + 2];
+        const value = taken[at + 3];
+        const lists = !(value instanceof Unread) && value !== undefined;
+        for (const run = bursts; bursts === run;)
         {
-            const args = value instanceof Unread || value === undefined ? value
-                : fixed === undefined ? value[k]
-                    : value.slice(k * fixed.args.codes.length, (k + 1) * fixed.args.codes.length);
-            const one = dispatch(-1, named, args);
-            if (one !== undefined)
+            const k = burstNext++;
+            const args = lists ? value[k] : value;
+            if (burstNext < count)
             {
-                settling.push(one);
+                const one = dispatch(-1, named, args);
+                if (one !== undefined)
+                {
+                    (burstSettling ??= []).push(one);
+                }
+                continue;
             }
-        }
-        if (lends !== null)
-        {
-            releaseAfter(settling.length === 0 ? undefined : Promise.allSettled(settling), lends);
+            const lends = taken[at + 4];
+            const settling = burstSettling;
+            burstNext = 0;
+            burstSettling = null;
+            bursts++;
+            leaveHead(at);
+            const one = dispatch(-1, named, args);
+            if (lends !== null)
+            {
+                const all = settling ?? [];
+                if (one !== undefined)
+                {
+                    all.push(one);
+                }
+                releaseAfter(all.length === 0 ? undefined : Promise.allSettled(all), lends);
+            }
         }
     };
     /** The failures of this side's calls in place, by number, come before their answers. @type {Map<number, any>} */
@@ -1849,10 +1943,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 const named = names[second];
                 fixed = named === undefined ? null : named[2]?.args;
-                if (kind === TELL && first > 0 && fixed !== undefined && fixed !== null)
-                {
-                    fixed = manyOf(fixed, first);
-                }
             }
             else if (kind === ANSWER && second === 2)
             {
@@ -1860,7 +1950,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place)
                 : fixed === null ? undefined
-                    : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD);
+                    : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD,
+                        kind === TELL ? first : 0);
         }
         catch (e){
             release(takenLends);
@@ -1931,11 +2022,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (kind === UNREADABLE)
         {
             throw value;
-        }
-        if (kind === TELL && first > 0)
-        {
-            tellEach(first, second, value, lends);
-            return;
         }
         if (kind === CALL || kind === TELL)
         {
@@ -2430,24 +2516,38 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** The records taken and not handled yet, handled in the order they came. */
     const handleTaken = ()=>{
-        while (takenAt < takenEnd)
+        // Each turn looks again: a handler's own pump moves the head (`leaveHead`).
+        for (let at = takenAt; at < takenEnd; at = takenAt)
         {
-            const at = takenAt;
-            takenAt += 5;
-            const value = taken[at + 3];
-            const lends = taken[at + 4];
-            taken[at + 3] = undefined;
-            taken[at + 4] = null;
             const kind = taken[at];
             const first = taken[at + 1];
-            const second = taken[at + 2];
-            // All handled: the list starts again, for what a handler's own pump takes.
-            if (takenAt === takenEnd)
+            // A burst told each runs at the head, a call at a time (`runBurst`).
+            if (kind === TELL && first > 0)
             {
-                takenAt = 0;
-                takenEnd = 0;
+                runBurst(at);
+                continue;
             }
+            const second = taken[at + 2];
+            const value = taken[at + 3];
+            const lends = taken[at + 4];
+            leaveHead(at);
             handle(kind, first, second, value, lends);
+        }
+    };
+    /**
+     * The record at the head of those taken, `at`, handled: what it held let go of, and
+     * where all is handled the list starts again, for what a handler's own pump takes.
+     *
+     * @param {number} at
+     */
+    const leaveHead = at=>{
+        taken[at + 3] = undefined;
+        taken[at + 4] = null;
+        takenAt = at + 5;
+        if (takenAt === takenEnd)
+        {
+            takenAt = 0;
+            takenEnd = 0;
         }
     };
 
@@ -2744,6 +2844,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         taken.length = 0;
         takenAt = 0;
         takenEnd = 0;
+        burstNext = 0;
+        burstSettling = null;
     };
 
     /**
@@ -2947,10 +3049,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         try
         {
             const fixed = fixedOf(target, method);
-            const part = fixed === null ? null : count === 0 ? fixed.args
-                : manyOf(fixed.args, count);
-            return sendRecord(TELL, count, nameOf(target, method), count === 0 || part === null
-                ? args : args.flat(), Infinity, null, settle, part);
+            const name = nameOf(target, method, settle);
+            return sendRecord(TELL, count, name, args, Infinity, null, settle,
+                fixed === null ? null : fixed.args);
         }
         catch (e){
             throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;

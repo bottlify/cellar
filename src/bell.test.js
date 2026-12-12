@@ -371,6 +371,36 @@ test('a deadline shorter than the spin ends the spin early, the spin learning no
         'a spin cut short by its deadline is no sleep to learn from');
 });
 
+test('a deadline of about the spin\'s length - one taken a few microseconds before the spin began'
+    + ' - is the whole spin: a sleep after it is learnt from', ()=>{
+    const words = new Int32Array(new SharedArrayBuffer(12));
+    /** @type {[number, boolean][]} */
+    const cases = [[0.9, true], [0.4, false]];
+    for (const [cut, learns] of cases)
+    {
+        const spin = createSpin(0.05);
+        // The clock read once by the wait, at its start: the deadline leaves it `cut` of its
+        // spin, as if read before the wait began.
+        const now = performance.now;
+        const start = now.call(performance);
+        let first = true;
+        performance.now = ()=>{
+            const at = first ? start : now.call(performance);
+            first = false;
+            return at;
+        };
+        try
+        {
+            waitFor(words, WORD, 0, SLEEPS, start + 0.05 * cut, spin);
+        }
+        finally
+        {
+            performance.now = now;
+        }
+        assert.equal(spin.looks, learns ? 4375 : 5000, `a deadline of ${cut} of the spin`);
+    }
+});
+
 test('a wait on the event loop that ends without sleeping makes no promise of its own', async()=>{
     // A word already moved, a deadline passed, a channel closed: answered by a
     // promise made once, where an async function made one a wait (393 bytes,
