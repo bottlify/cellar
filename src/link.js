@@ -2246,17 +2246,18 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * the slot free again; its failure thrown.
      *
      * @template T @param {number} slot @param {number} n @param {(answer: Uint8Array) => T} read
-     * @param {string} [what]  the call, as a refusal names it
+     * @param {string} [what]  the call, as a refusal names it, or with `method` its target
+     * @param {string} [method]  a method's, its name made only where a refusal says it
      * @returns {T}
      */
-    const finish = (slot, n, read, what = 'a call in place')=>{
+    const finish = (slot, n, read, what = 'a call in place', method = undefined)=>{
         const one = mySlots[slot];
         if (words[one.at + FAILED] !== 0)
         {
             owners[slot] = FREE;
             if (words[one.at + FAILED] === NOT_RUN_IN_PLACE)
             {
-                throw new LinkNotSent(what, NOT_RUN);
+                throw new LinkNotSent(saidOf(what, method), NOT_RUN);
             }
             // Its failure was sent before its answer: with the answer seen, it is in.
             if (!failures.has(n))
@@ -3176,7 +3177,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         readPart = fixed.answer;
         answerView = mySlots[slot].answerView;
-        const value = finish(slot, n, readInPlace, callName(target, method));
+        const value = finish(slot, n, readInPlace, target, method);
         note(target, method, performance.now() - started);
         return value;
     };
