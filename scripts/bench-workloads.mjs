@@ -1194,6 +1194,32 @@ const workloads = {
         await server.terminate();
         return sum < 0 ? NaN : ns;
     },
+    // The same call with both sides in one thread, the server answering in place as the
+    // asker waits (a server of this thread): the two sides' own work with no handoff
+    // between cores, whose spread hid a 15% slower path across threads.
+    'link askBytes 12 B, one thread': async()=>{
+        const { a, b } = lib.createLinkMemory({ capacity: 1 << 16 });
+        /** @param {Int32Array} request @param {Int32Array} answer */
+        const words = (request, answer)=>{
+            answer[0] = request[0] + request[1] + request[2];
+            return 4;
+        };
+        const server = lib.openLink(a, {}, { words });
+        const link = lib.openLink(b, {});
+        const request = new Int32Array(3);
+        request[1] = 2;
+        request[2] = 3;
+        const bytes = new Uint8Array(request.buffer);
+        let sum = 0;
+        const read = (/** @type {Uint8Array} */ answer)=>answer[0];
+        const ns = timed(200_000, i=>{
+            request[0] = i;
+            sum += link.askBytes(bytes, read);
+        });
+        link.close();
+        server.close();
+        return sum < 0 ? NaN : ns;
+    },
 };
 
 /** @type {Record<string, number>} */
