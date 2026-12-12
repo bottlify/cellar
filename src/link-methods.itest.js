@@ -243,11 +243,13 @@ test('calls made for the serving side\'s opening before - sent before the asking
     // The first opening's reset read before any name goes: one read after would make this
     // side forget the names it sent, and send each again.
     link.pump();
-    // Every name sent to the first opening, which takes it.
+    // Every name sent to the first opening, which takes it. The tell before a call answered:
+    // a tell has no answer, so only a call after it in the ring says it was run before the
+    // log is asked for.
     assert.equal(link.ask('t', 'add', [1, 1]), 2);
     assert.equal(link.ask('t', 'big', [1, 2, 3]), 6);
-    assert.equal(await pumped(link, link.call('t', 'val', [4])), -4);
     link.tell('t', 'note', [5]);
+    assert.equal(await pumped(link, link.call('t', 'val', [4])), -4);
     first.worker.postMessage('log');
     assert.equal((await first.next()).log.length, 4);
     await first.worker.terminate();

@@ -1506,8 +1506,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {unknown} e
      */
     const toNobody = e=>e instanceof RingClosed || e instanceof Fenced;
-    /** Writes what waits, which goes to nobody once the other side closed the link. */
+    /**
+     * Writes what waits, which goes to nobody once the other side closed the link.
+     * With nothing waiting, no room asked for and no answers owed, a flush has
+     * nothing to do: every pump looks that much and no more.
+     */
     const flushUnlessClosed = ()=>{
+        if (unsent.length === 0 && !wantingRoom && !answersOwed)
+        {
+            return;
+        }
         try
         {
             flush(false);
@@ -1571,6 +1579,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {unknown[]}
      */
     const lateFailures = [];
+    /** The failures met late, thrown: apart, so a pump that has none stays small. */
+    const throwLate = ()=>{
+        throw lateFailures.length === 1 ? lateFailures.pop() : new AggregateError(
+            lateFailures.splice(0), 'link: answers that could not be sent');
+    };
     /** @param {unknown} e */
     const failedLate = e=>{
         lateFailures.push(e);
@@ -2188,6 +2201,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * a value call it is, in order with the others. How many.
      */
     const serveSlots = ()=>{
+        if (holding || Atomics.load(words, theirs + ASKED) === callsTaken)
+        {
+            return 0;
+        }
         // A pass inside a pass - a handler that pumps - leaves the publishing to the outer.
         if (passing)
         {
@@ -2379,8 +2396,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const pumpIn = ()=>{
         if (lateFailures.length > 0)
         {
-            throw lateFailures.length === 1 ? lateFailures.pop() : new AggregateError(
-                lateFailures.splice(0), 'link: answers that could not be sent');
+            throwLate();
         }
         flushUnlessClosed();
         // Closed looked at before the drain: a close seen first has every record
@@ -2388,7 +2404,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         // and the close could both land between the two, and go unread.
         const wasClosed = inbound.closed();
         let count = inbound.drainAt(take);
-        handleTaken();
+        if (takenAt < takenEnd)
+        {
+            handleTaken();
+        }
         // A side with no handler of words looks at its calls in place only once the other
         // side said it calls methods there: a plain load, no fence, set before that side's
         // first such call is counted, so the pump its ring wakes sees it.
@@ -2653,7 +2672,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 pump();
                 if (id === 0 ? callIn(n) : !waiting.has(id))
                 {
-                    return;
+                    break;
                 }
                 // Closed while it waited, by a call it answered meanwhile, or by
                 // the other side, which will answer nothing now.
@@ -2685,10 +2704,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 }
             }
         }
-        finally
-        {
+        catch (e){
             leaveInside();
+            throw e;
         }
+        // Left on each way out, with no finally: its copy of the exit was a call in
+        // place's every wait (2% of an askBytes in one thread).
+        leaveInside();
     };
 
     /**
@@ -2788,10 +2810,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const at = mySlots[slot].at;
         words[at + REQUEST_BYTES] = length;
         words[at + METHOD] = method;
-        words[at + MARK] = recordsOut;
-        if (method !== 0 && words[mine + CALLS_METHODS] === 0)
+        // The order a method's call keeps with the records before it; a call of words
+        // keeps none, and its mark is read by nobody.
+        if (method !== 0)
         {
-            words[mine + CALLS_METHODS] = 1;
+            words[at + MARK] = recordsOut;
+            if (words[mine + CALLS_METHODS] === 0)
+            {
+                words[mine + CALLS_METHODS] = 1;
+            }
         }
         owners[slot] = owner;
         numbers[slot] = n;
@@ -3149,6 +3176,32 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             leaveSide();
         }
+    };
+    /**
+     * `askBytes`'s request written into the next slot and sent: inside the side once
+     * where the slot is free. Where it is not, the wait for it handles calls, which may
+     * say this thread gone, so the send enters the side anew and its fence is looked
+     * at again, as `callBytes` does. The call's number; its slot is `slotOf` it.
+     *
+     * @param {ArrayLike<number>} request @param {number} until @param {number} timeoutMs
+     */
+    const sendRequest = (request, until, timeoutMs)=>{
+        const free = owners[slotOf(callsSent)] === FREE;
+        let slot;
+        enterSide();
+        try
+        {
+            slot = writeRequestIn(request, 'a call in place', until, timeoutMs);
+            if (free)
+            {
+                return sendInPlaceIn(slot, requestLength, WAITED);
+            }
+        }
+        finally
+        {
+            leaveSide();
+        }
+        return sendInPlace(slot, requestLength, WAITED);
     };
     /**
      * @param {ArrayLike<number>} request @param {string} what
@@ -3517,8 +3570,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         askBytes(request, read, timeoutMs = Infinity){
             // Its time is the call's in all: the wait for a slot, then for the answer.
             const until = deadlineOf(timeoutMs);
-            const slot = writeRequest(request, 'a call in place', until, timeoutMs);
-            const n = sendInPlace(slot, requestLength, WAITED);
+            const n = sendRequest(request, until, timeoutMs);
+            const slot = slotOf(n);
             if (!callIn(n))
             {
                 try
