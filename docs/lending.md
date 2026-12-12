@@ -62,7 +62,7 @@ What `lend` answers names the lend: its slot and its number there, the slot's ow
 
 A claim whose copy finds no room waits on the lend's state word as for one being read: `withdraw` called in `beforeWait` takes the lend back with nothing waited for; a borrower said gone while the claim waits marks it done and lets the claim go.
 
-A slot's state moves LENT -> READING -> DONE on the borrower's side, or LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or LENT or STASHED -> DONE when it is withdrawn; one compareExchange on each side decides which, on a word that holds the state and the lend's number in its slot.
+A slot's state moves LENT -> READING -> DONE on the borrower's side, or LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or LENT or STASHED -> DONE when the lender withdraws it or the borrower releases it unread (`release`, which also ends a read begun); one compareExchange on each side decides which, on a word that holds the state and the lend's number in its slot.
 
 ## Ranges over the lends
 
@@ -88,6 +88,7 @@ A borrower told of lends ahead of the call that reads them (a recorded call play
 | `readInto(address, length, target, offset)` | The range copied into `target`, each byte from the newest lend told that holds it - in place, stashed, or in pieces - else from the memory where it lies (a frame space's through `where`, as a lend's); each byte copied once. Every lend the range reaches is begun. |
 | `viewOf(address, length)` | The range where it lies, as `readInto` would copy it: a view of the newest lend over it where that holds all of it as one run (in place, whole in the stash, within one of its pieces), or of the memory where no lend reaches it; else null, and the reader copies. Begins what it reaches, as `readInto` does. |
 | `finish()` | Every lend the reads began done: the call that read them is over. `done(lend)` does one, and takes it off the index. |
+| `release(lend)` | A lend told that will not be read given back unread, as a borrower said gone leaves its lends: done from whichever state it is out in - lent, stashed by a claim (before or as it is released), or begun by a read not finished - a claim waiting on it woken, its slot, room and pin the lender's to give back as for a lend read, and off the index. False where it was withdrawn, done, or its slot is another lend's now. |
 
 A lend the borrower meets that answers -1 at its begin is dropped from the index there, its bytes the memory's. `expect` reads a slot's range between two loads of its state word, each asked whether it is the lend's number in a state not begun - the one test of a state word against a lend every call of either side makes, never the whole word - so a slot withdrawn or lent again meanwhile is not entered, and a lend a claim stashed meanwhile, its range the same, is. A read of 2 MiB over 128 lends of 3000 bytes told ahead, each over the edge of a page of 4 KiB (`lend read over 128 lends`, the 128 lends included): 0.57 to 0.95 ms by the index, against 131 to 139 ms by lists of the lends walked for each page of 4 KiB and a page covered in part read byte by byte, as a host read before (runs of medians of 5, rough: Node 24.22.3, a shared 4-core VM).
 

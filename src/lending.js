@@ -40,7 +40,8 @@
  *
  * A slot's state moves LENT -> READING -> DONE on the borrower's side, or
  * LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or
- * LENT or STASHED -> DONE when it is withdrawn; one compareExchange on each
+ * LENT or STASHED -> DONE when it is withdrawn or released unread (and a lend
+ * being read when released); one compareExchange on each
  * side decides which, on a word that holds the state and the lend's number in
  * the slot. Why a borrower that finds a lend stashed reads whole bytes: the
  * lender copies them into the stash first and then moves the state by its
@@ -1875,6 +1876,25 @@ export function openBorrower(lending, source, { identity }){
         return sides.pieceLength < length ? null
             : bytesNow(from + length).subarray(from, from + length);
     };
+    /**
+     * Lend `lend` done from one of `states` (`moveFrom`), and off the index of the
+     * lends told: whether it moved.
+     *
+     * @param {number} lend @param {number} states
+     */
+    const doneFrom = (lend, states)=>{
+        check();
+        // From the word read, not over whatever is there: a zombie past its
+        // fence whose lend the repair ended and the lender lent again in the
+        // slot changes nothing.
+        const was = moveFrom(slotOfLend(lend), numberOf(lend), states, DONE);
+        const entry = toldIn[lend & (sides.slots - 1)];
+        if (entry !== null && entry.lend === lend)
+        {
+            forget(entry);
+        }
+        return was >= 0;
+    };
     const self = {
         /**
          * Lend `lend` begun: where its bytes lie - an offset of the memory, in the
@@ -1906,16 +1926,21 @@ export function openBorrower(lending, source, { identity }){
          * @param {number} lend
          */
         done(lend){
-            check();
-            // From the word read, not over whatever is there: a zombie past its
-            // fence whose lend the repair ended and the lender lent again in the
-            // slot changes nothing.
-            moveFrom(slotOfLend(lend), numberOf(lend), BEING_READ, DONE);
-            const entry = toldIn[lend & (sides.slots - 1)];
-            if (entry !== null && entry.lend === lend)
-            {
-                forget(entry);
-            }
+            doneFrom(lend, BEING_READ);
+        },
+        /**
+         * Lend `lend` given back unread, as a borrower said gone leaves its lends: done
+         * from whichever state it is out in - not begun (lent, or stashed by a claim, as
+         * it may be meanwhile), or begun by a read not finished - a claim waiting on it
+         * woken, and its slot, room and pin the lender's to give back as for a lend
+         * read; off the index of the lends told. What a borrower does with a lend told
+         * (`expect`) it will not read. Whether it was out: false where it was
+         * withdrawn, done, or its slot is another lend's now.
+         *
+         * @param {number} lend
+         */
+        release(lend){
+            return doneFrom(lend, OUT);
         },
         /**
          * Lend `lend`'s bytes handed to `use` where they lie - the memory, the

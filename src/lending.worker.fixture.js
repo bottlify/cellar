@@ -205,6 +205,90 @@ function expecter({ lending, ids, control, rounds, from, length }){
     return { refused, wrong, asked, figures: borrow.figures() };
 }
 
+/**
+ * A borrower told each lend as it comes (`expect`), which at random times reads one
+ * (`borrow`, checking its bytes as lent), releases one unread (`release`), or asks
+ * which lends cross a range (`over`), checking the answer - each lend's range, newest
+ * first - against its own list of the lends told and not done.
+ *
+ * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
+ *     ids: any }} data
+ */
+function teller({ lending, ring, seed, ids }){
+    const next = random(seed ^ 0x2545f491);
+    const borrow = openBorrower(lending, {}, { identity: openIdentities(ids).join() });
+    const into = openRing(ring);
+    /** Lends told and not done, oldest first: lend, address, length, checksum. @type {number[][]} */
+    const told = [];
+    /** @type {number[]} */
+    const over = [];
+    const counts = { read: 0, released: 0, refused: 0, wrong: 0, overs: 0, overWrong: 0,
+        crossed: 0 };
+    let sum = 0;
+    /** @param {Uint8Array} bytes @param {number} offset @param {number} length */
+    const use = (bytes, offset, length)=>{
+        sum = checksum(bytes, offset, length, sum);
+    };
+    const act = ()=>{
+        const pick = next();
+        if (pick < 0.3)
+        {
+            const lo = told.length === 0 ? 0 : told[Math.floor(next() * told.length)][1] - 2000;
+            const length = 1 + Math.floor(next() * 6000);
+            const count = borrow.over(lo, length, over);
+            /** @type {number[]} */
+            const want = [];
+            for (let k = told.length - 1; k >= 0; k--)
+            {
+                const [lend, address, bytes] = told[k];
+                if (address < lo + length && address + bytes > lo)
+                {
+                    want.push(lend, address, bytes);
+                }
+            }
+            counts.overs++;
+            counts.crossed += count;
+            counts.overWrong += count * 3 === want.length && over.length === want.length
+                && want.every((value, k)=>over[k] === value) ? 0 : 1;
+            return;
+        }
+        if (told.length === 0)
+        {
+            return;
+        }
+        const [lend, , , expected] = told.splice(Math.floor(next() * told.length), 1)[0];
+        if (pick < 0.6)
+        {
+            counts.refused += borrow.release(lend) ? 0 : 1;
+            counts.released++;
+            return;
+        }
+        sum = 0x811c9dc5;
+        counts.refused += borrow.borrow(lend, use) ? 0 : 1;
+        counts.read++;
+        counts.wrong += sum === expected ? 0 : 1;
+    };
+    let closed = false;
+    while (!closed || told.length > 0)
+    {
+        const wasClosed = into.closed();
+        const got = into.drain((/** @type {Uint8Array} */ record)=>{
+            const view = new DataView(record.buffer, record.byteOffset, 16);
+            const lend = view.getUint32(0, true);
+            counts.refused += borrow.expect(lend) ? 0 : 1;
+            told.push([lend, view.getUint32(4, true), view.getUint32(8, true),
+                view.getUint32(12, true)]);
+        }, 64);
+        closed = got === 0 && wasClosed;
+        for (let more = told.length > 0; more; more = told.length > 0
+            && (closed || told.length > 8 || next() < 0.3))
+        {
+            act();
+        }
+    }
+    return { ...counts, figures: borrow.figures() };
+}
+
 const roles = /** @type {Record<string, (data: any) => object>} */ ({ lender, borrower,
-    expecter });
+    expecter, teller });
 parentPort?.postMessage(roles[workerData.role](workerData));

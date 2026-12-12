@@ -25,12 +25,34 @@ import { identitiesBytes, openIdentities } from './identity.js';
 
 const WORKER = new URL('./lending.worker.fixture.js', import.meta.url);
 
+/** The workers running: those a test that failed leaves are terminated (`ending`). */
+const running = new Set();
+
 /** @param {object} data @returns {Promise<any>} */
 const run = data=>new Promise((resolve, reject)=>{
     const worker = new Worker(WORKER, { workerData: data });
+    running.add(worker);
+    worker.once('exit', ()=>running.delete(worker));
     worker.once('message', resolve);
     worker.once('error', reject);
 });
+
+/**
+ * `body`, then every worker it left running terminated: one that waits on another
+ * that failed - a ring never closed, a round never lent - would keep the run alive.
+ *
+ * @param {() => Promise<void>} body
+ */
+const ending = body=>async()=>{
+    try
+    {
+        await body();
+    }
+    finally
+    {
+        await Promise.all([...running].map(worker=>worker.terminate()));
+    }
+};
 
 test('every byte a borrower reads is the range as it was lent, the lender writing over ranges'
     + ' after its claims at random times, lends out past the stash, the stash whole at the end',
@@ -76,7 +98,7 @@ test('every byte a borrower reads is the range as it was lent, the lender writin
 });
 
 test('a borrower asks expect of a lend again and again while the lender claims it on its own'
-    + ' thread: every answer true, the bytes read as lent', { timeout: 20_000 }, async()=>{
+    + ' thread: every answer true, the bytes read as lent', { timeout: 20_000 }, ending(async()=>{
     const slots = 8;
     const stash = 1 << 16;
     const length = 4096;
@@ -115,4 +137,36 @@ test('a borrower asks expect of a lend again and again while the lender claims i
     assert.equal(read.refused, 0, `expect answered false ${read.refused} times of ${read.asked}`);
     assert.equal(lender.figures().stashed, rounds, 'each claimed before its read');
     lender.close();
-});
+}));
+
+test('a borrower on its own thread told each lend, at random times reading one, releasing one'
+    + ' unread or asking which cross a range, while the lender claims and writes over: every lend'
+    + ' read as lent, every release and expect answered true, every over each lend\'s range newest'
+    + ' first, and every lend given back', { timeout: 40_000 }, ending(async()=>{
+    for (const [seed, slots, stash] of [[6, 64, 8192], [7, 8, 4096], [8, 256, 1 << 16]])
+    {
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
+        const lending = createLendingMemory({ memory: arena.memory,
+            at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
+        const span = 1 << 16;
+        const from = arena.take(span, 64);
+        const ring = createRingMemory({ capacity: 1 << 12 });
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes(3)), at: 0, count: 3 };
+        const telling = run({ role: 'teller', lending, ring, seed, ids });
+        const lent = await run({ role: 'lender', lending, ring, seed, count: 3000, from, span,
+            ids, most: 6000 });
+        const told = await telling;
+        const said = `seed ${seed}, ${slots} slots, ${stash} bytes of stash`;
+        assert.equal(told.wrong, 0, `${said}: lends read not as lent`);
+        assert.equal(told.refused, 0, `${said}: an expect, a borrow or a release answered false`);
+        assert.equal(told.overWrong, 0, `${said}: an over not the lends told over the range`);
+        assert.equal(told.read + told.released, lent.lent, `${said}: every lend read or released`);
+        assert.ok(told.released > 0 && told.crossed > 0, `${said}: releases and lends crossed`);
+        assert.ok(lent.figures.waited > 0, `${said}: claims waited on lends read or released`);
+        assert.equal(told.figures.outstanding, 0, `${said}: every lend given back`);
+        assert.equal(told.figures.stashFree, stash, `${said}: no copy holds a room`);
+        console.log(`${said}: ${lent.lent} lent, ${told.read} read, ${told.released} released,`
+            + ` ${told.overs} overs crossing ${told.crossed}, ${lent.figures.waited} claims waited,`
+            + ` ${lent.figures.roomless} with no room`);
+    }
+}));

@@ -1649,6 +1649,67 @@ test('a lend told while the lender acts on it: claimed between expect\'s loads o
     assert.equal(lender.figures().outstanding, 0);
 });
 
+test('a lend told and not to be read is released: done unread from lent, stashed, or begun by a'
+    + ' read, off the index, its slot and room given back; a claim stashing it as it is released,'
+    + ' or waiting on it for room, goes on; one withdrawn, done or released is not out', ()=>{
+    const l = lendingOf(8, 4096, PAGE);
+    const { from, lender, borrower } = l;
+    const lent = lender.lend(from, 100);
+    assert.equal(borrower.expect(lent), true);
+    assert.equal(borrower.release(lent), true, 'lent: released');
+    assert.deepEqual(lendsOver(borrower, from, PAGE), [], 'off the index');
+    assert.equal(lender.settled(lent), true, 'the lender finds it done');
+    assert.equal(borrower.release(lent), false, 'released: not out');
+    assert.equal(borrower.begin(lent), -1, 'released: not to be begun');
+    // Stashed: its copy no longer read, the room the stash's again.
+    const stashed = lender.lend(from, 3000);
+    borrower.expect(stashed);
+    lender.claim(from, 1);
+    assert.equal(lender.figures().stashFree, 4096 - 3072);
+    assert.equal(borrower.release(stashed), true, 'stashed: released');
+    assert.equal(lender.figures().stashFree, 4096, 'its room no copy\'s');
+    // Claimed as it is released: the claim finds it done and copies nothing.
+    const racing = lender.lend(from, 3000);
+    borrower.expect(racing);
+    assert.equal(afterLentLoad(l, ()=>lender.claim(from, 3000), ()=>borrower.release(racing)),
+        true, 'stashed meanwhile: released all the same');
+    assert.equal(lender.settled(racing), true);
+    assert.equal(lender.claim(from, 3000), 0);
+    assert.deepEqual([lender.figures().outstanding, lender.figures().stashFree], [0, 4096]);
+    // Begun by a read and not finished.
+    const begun = lender.lend(from, 10);
+    borrower.expect(begun);
+    borrower.readInto(from, 1, new Uint8Array(1));
+    assert.equal(borrower.release(begun), true, 'begun: released');
+    borrower.finish();
+    assert.equal(lender.settled(begun), true);
+    // Withdrawn: not out.
+    const withdrawn = lender.lend(from, 10);
+    borrower.expect(withdrawn);
+    lender.withdraw(withdrawn);
+    assert.equal(borrower.release(withdrawn), false, 'withdrawn: not out');
+    assert.deepEqual(lendsOver(borrower, from, PAGE), [], 'off the index all the same');
+    // A claim waiting for room on a lend longer than the stash: released meanwhile,
+    // the claim goes on.
+    const long = lender.lend(from, 6000);
+    borrower.expect(long);
+    let released = false;
+    whileWaiting(()=>{
+        released ||= borrower.release(long);
+    });
+    try
+    {
+        assert.equal(lender.claim(from, 6000), 0);
+    }
+    finally
+    {
+        whileWaiting(null);
+    }
+    assert.ok(released, 'released while the claim waited');
+    assert.deepEqual([lender.figures().roomless, lender.figures().waited], [1, 1]);
+    assert.deepEqual([lender.figures().outstanding, lender.figures().stashFree], [0, 4096]);
+});
+
 test('a view where one source holds the whole range: the memory with no lend over it, the newest'
     + ' lend in place, whole in the stash or within a piece; none across two sources or two pieces',
 ()=>{
