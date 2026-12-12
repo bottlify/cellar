@@ -48,6 +48,37 @@ test('one writer at a time: a write begun inside another, from any opening, is r
     assert.deepEqual([...into], [2, 3]);
 });
 
+test('a begin from a generation read before: lost where any write began since, nothing changed',
+    ()=>{
+        const memory = createSeqlockMemory({ words: 2 });
+        const one = openSeqlock(memory);
+        const other = openSeqlock(memory);
+        const into = new Int32Array(2);
+        const read = one.tryRead(into);
+        assert.equal(read, 0);
+        other.write([5, 6]);
+        assert.equal(one.begin(read), false, 'a write done between');
+        assert.equal(one.generation(), 2, 'nothing changed');
+        assert.throws(()=>one.store(0, 1), /no write begun/, 'and no write begun');
+        assert.equal(one.begin(one.tryRead(into)), true, 'from the generation read again');
+        assert.equal(other.begin(2), false, 'a write under way: refused, not thrown');
+        assert.equal(other.begin(3), false, 'an odd generation names a write under way');
+        one.store(0, 7);
+        assert.equal(one.end(), 4);
+        assert.equal(other.begin(), true, 'plain begin: the generation now');
+        assert.throws(()=>one.begin(), /one writer at a time/, 'plain begin still throws');
+        assert.equal(other.end(), 6);
+        assert.throws(()=>one.begin(-1), RangeError);
+        assert.throws(()=>one.begin(2 ** 32), RangeError);
+        assert.throws(()=>one.begin(1.5), RangeError);
+        // Past 2^31 writes the generation reads as an unsigned number and begins from it.
+        const head = new Int32Array(memory.buffer, memory.at, 4);
+        Atomics.store(head, 2, -2);
+        assert.equal(one.generation(), 2 ** 32 - 2);
+        assert.equal(one.begin(one.generation()), true);
+        assert.equal(one.end(), 0, 'wraps to 0');
+    });
+
 test('a write left under way: a read ends bounded, a take-over makes the block whole again',
     ()=>{
         const memory = createSeqlockMemory({ words: 3 });

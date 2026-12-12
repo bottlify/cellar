@@ -30,7 +30,11 @@
  * a compare-exchange from an even generation, so a second write begun while one
  * is under way - from another thread or the same opening - throws rather than
  * interleave its stores. Writes from several threads one after another are
- * whole, each its own; ordering them is their callers'.
+ * whole, each its own; ordering them is their callers'. The same compare-exchange
+ * from a generation read before (`begin(expected)`) begins a write only where no
+ * write began since, and answers false otherwise: a read, a change made of what
+ * it read, and a write of it that fails rather than overwrite a write between -
+ * how writers in several threads race, each read again until its begin wins.
  *
  * A writer stopped inside a write leaves the generation odd: no read is whole
  * again until a writer that knows it stopped (its host said its thread gone)
@@ -188,17 +192,33 @@ export function openSeqlock({ buffer, at = 0 }){
         }
         return -1;
     };
-    const begin = ()=>{
+    /**
+     * Begins a write where the generation is still `expected`, an even one read before
+     * (by `generation` or a read): one compare-exchange of the generation from it to the
+     * odd number after it, so no write began since it was read - a write done since, or
+     * one under way, or another writer's begin racing this one leaves it false, nothing
+     * changed. With no `expected`, the generation now: false there is a write under way
+     * where one writer is the contract, thrown.
+     *
+     * @param {number} [expected]
+     */
+    const begin = expected=>{
         if (mine >= 0)
         {
             refuse('a write begun inside this opening\'s own');
         }
-        const even = Atomics.load(words, GENERATION);
+        const even = expected === undefined ? Atomics.load(words, GENERATION)
+            : whole('seqlock', 'an expected generation', expected, 0, 0xffffffff) | 0;
         if ((even & 1) !== 0 || Atomics.compareExchange(words, GENERATION, even, even + 1) !== even)
         {
-            refuse('a write begun while another is under way: one writer at a time');
+            if (expected === undefined)
+            {
+                refuse('a write begun while another is under way: one writer at a time');
+            }
+            return false;
         }
         mine = (even + 1) >>> 0;
+        return true;
     };
     /** Ends this opening's write: the generation even again, a read asleep on it woken. */
     const end = ()=>{
@@ -261,7 +281,13 @@ export function openSeqlock({ buffer, at = 0 }){
                 }
             }
         },
-        /** Begins a write: refused where one is under way. */
+        /**
+         * Begins a write: true. With `expected`, a generation read before, only where no
+         * write began since - false otherwise, nothing changed, and the caller reads
+         * again; two writers that each begin from the generation they read race safely,
+         * one of them true. With none, a write under way is refused (thrown): one writer
+         * at a time.
+         */
         begin,
         /**
          * Stores `value` in word `index` of the block, inside a write.
