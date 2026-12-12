@@ -526,6 +526,56 @@ test('a range of a frame space: pinned while lent, never evicted, read in place 
     s.keeper.close();
 });
 
+test('a lend done that a walk lets go of from the index lets go of its pins with it: an outOver'
+    + ' or a claim that meets it, crossing its range or not; once, whatever comes after', async()=>{
+    const F = 65536;
+    const s = await spaceOf(8, 4);
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    const lending = createLendingMemory({ memory: s.memory, at: 0x8000, slots: 8, stash: 4096 });
+    // A side said gone is waited for no longer than 5 ms: a walk left inside is seen.
+    const table = tableOf(3, 5);
+    const lenderId = table.join();
+    const lender = openLender(lending, { space: s.space }, { identity: lenderId });
+    const borrower = openBorrower(lending, { space: s.space }, { identity: table.join() });
+    const pins = ()=>s.space.figures().pinsNow;
+    // Over the edge of frames 1 and 2, and inside frame 3, read and done after both were
+    // lent: no lend since gave their slots back. Their buckets on chains of their own of
+    // the 8: a walk meets a lend done on its chain, and lets it go too.
+    // And one out, in frame 1: the class's lends more than a page's buckets, so a page's
+    // question walks its buckets, not the class.
+    const out = lender.lend(F + 8, 100);
+    const done = [lender.lend(2 * F - 40, 100), lender.lend(3 * F + 8200, 100)];
+    done.forEach(lend=>borrower.borrow(lend, ()=>{}));
+    assert.equal(pins(), 4, 'done, not yet given back: pinned');
+    // A claim that meets the one in frame 3 in its bucket without crossing it lets it go
+    // from the index and its pin with it.
+    assert.equal(lender.claim(3 * F + 8400, 8), 0);
+    assert.equal(pins(), 3);
+    // A question over the first: the same, its two pins.
+    assert.deepEqual(outOverOf(lender, 2 * F - 40, 1), []);
+    assert.equal(pins(), 1, 'the lend out its own pin, no other');
+    assert.equal(lender.withdraw(out), true);
+    assert.equal(pins(), 0, 'every pin let go of');
+    // The frames evictable at once; the slots lent again let go of nothing twice.
+    s.space.evictNow(0, 4 * F);
+    for (let k = 0; k < 5 && s.space.settle() > 0; k++)
+    {
+        // written out once quiet
+    }
+    assert.equal(s.space.figures().pinned, 0);
+    const lends = Array.from({ length: 8 }, (_, k)=>lender.lend(k * 1000, 100));
+    assert.equal(pins(), 8);
+    lends.forEach(lend=>borrower.borrow(lend, ()=>{}));
+    // Every walk that let a pin go left its call: the lender said gone is not waited for.
+    const reached = table.figures().boundsReached;
+    table.gone(lenderId.id);
+    assert.equal(table.figures().boundsReached, reached, 'no call left inside');
+    // The lender that takes the side gives back what is done, each pin once.
+    openLender(lending, { space: s.space }, { identity: table.join() }).close();
+    assert.equal(pins(), 0, 'closed: none left, none let go of twice');
+    s.keeper.close();
+});
+
 /**
  * Runs `work` with the changes to `buffer` counted, stopped - thrown out of,
  * as a thread terminated - at the `stop`-th: whether it was stopped.

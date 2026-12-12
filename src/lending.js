@@ -1219,16 +1219,41 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         return false;
     };
-    // Whether the claim under way is inside (`enter`): from its first store on,
-    // so a claim that changes nothing says nothing.
-    let claiming = false;
-    /** The claim under way inside, where it is not yet: before each of its stores. */
+    // Whether the walk under way (a claim, an outOver) is inside (`enter`): from its
+    // first store on, so a walk that changes nothing says nothing.
+    let walking = false;
+    /** The walk under way inside, where it is not yet: before each of its stores. */
     const write = ()=>{
-        if (!claiming)
+        if (!walking)
         {
             enter();
-            claiming = true;
+            walking = true;
         }
+    };
+    /** The walk under way out of its `enter`, where it went inside (`write`). */
+    const walkEnds = ()=>{
+        if (walking)
+        {
+            walking = false;
+            leave();
+        }
+    };
+    /**
+     * Slot `s`'s lend, in `state`, which reads its range in place no more, let go of with
+     * its entry in the index: a lend done its pin let go of as a claim lets go of one it
+     * meets, so a walk that drops it leaves nothing pinned until its slot is given back.
+     * A lend stashed keeps what it holds (its pin went as it was stashed, its room is
+     * read); one withdrawn or given back let go of everything then. True, for `each`.
+     *
+     * @param {number} s @param {number} state
+     */
+    const letGoOut = (s, state)=>{
+        if (state === DONE && (words[s + FLAGS] & PINNED) !== 0)
+        {
+            write();
+            letGo(s);
+        }
+        return true;
     };
     /** `claim`'s walk: each lend the index finds over the range made safe to write over. @param {number} address @param {number} length */
     const claimIn = (address, length)=>each(address, length, claimSlot);
@@ -1248,7 +1273,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         const word = Atomics.load(words, s + STATE);
         if (!readsInPlace(word & STATE_BITS))
         {
-            return true;
+            return letGoOut(s, word & STATE_BITS);
         }
         const from = addressOf(words, s);
         const lent = words[s + LENGTH];
@@ -1282,7 +1307,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         const lent = words[s + LENGTH];
         if (state === FREE || from >= address + length || from + lent <= address)
         {
-            return !readsInPlace(state);
+            return !readsInPlace(state) && letGoOut(s, state);
         }
         let roomless = false;
         if (state === LENT)
@@ -1347,12 +1372,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 }
             }
         }
-        if (state === DONE && (words[s + FLAGS] & PINNED) !== 0)
-        {
-            write();
-            letGo(s);
-        }
-        return true;
+        return letGoOut(s, state);
     };
     /**
      * Copies the lend from `from` into a piece of its room - `offset` of the stash,
@@ -1522,9 +1542,16 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             found = into;
             foundCount = 0;
-            each(address, length, outSlot);
+            try
+            {
+                each(address, length, outSlot);
+            }
+            finally
+            {
+                found = NO_FOUND;
+                walkEnds();
+            }
             into.length = 3 * foundCount;
-            found = NO_FOUND;
             return foundCount;
         },
         /**
@@ -1567,11 +1594,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             finally
             {
                 waiting = true;
-                if (claiming)
-                {
-                    claiming = false;
-                    leave();
-                }
+                walkEnds();
             }
         },
         /**
