@@ -277,3 +277,36 @@ test('a burst told each of a method of a fixed schema longer than the ring\'s lo
     }
     assert.deepEqual(got, lists.flat());
 });
+
+test('tellAsync of a method named for the first time never blocks: its name waits to go as the'
+    + ' call does', { timeout: 30000 }, async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1024 });
+    const method = 'm'.repeat(3000);
+    // The other side, a worker that reads nothing for its first 300 ms.
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.module).then(({ openLink })=>{
+            const got = [];
+            const link = openLink(workerData.end, { t: {
+                [workerData.method]: n=>{ got.push(n); },
+                got: ()=>got,
+            } });
+            parentPort.postMessage('ready');
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+            link.serve();
+        });`, { eval: true, workerData: { module: new URL('./link.js', import.meta.url).href,
+        end: b, method } });
+    left.add(worker);
+    await new Promise(resolve=>worker.once('message', resolve));
+    const side = open(a, {});
+    const started = performance.now();
+    const sent = [side.tellAsync('t', method, [1]), side.tellAsync('t', method, [2])];
+    const took = performance.now() - started;
+    assert.ok(took < 150, `returned at once, not once the name had room (${took.toFixed(0)} ms)`);
+    for (let turns = 0; turns < 2000 && !(await Promise.race([Promise.all(sent).then(()=>true),
+        new Promise(resolve=>setTimeout(()=>resolve(false), 5))])); turns++)
+    {
+        side.pump();
+    }
+    assert.deepEqual(side.ask('t', 'got', [], 5000), [1, 2]);
+});

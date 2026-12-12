@@ -1467,11 +1467,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let nameEpoch = 0;
     /**
      * The number `target` and `method` go by, sent as a name the first time:
-     * a call carries a word for them, not their text.
+     * a call carries a word for them, not their text. For a call whose sender
+     * awaits its going (`settle`, `tellAsync`), the name waits to go as the call
+     * does, never blocking: in order before it, its failure the call's.
      *
      * @param {string} target @param {string} method
+     * @param {((error?: unknown) => void) | null} [settle]
      */
-    const nameOf = (target, method)=>{
+    const nameOf = (target, method, settle = null)=>{
         let ofTarget = nameNumbers.get(target);
         const known = ofTarget?.get(method);
         if (known !== undefined)
@@ -1486,7 +1489,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         // calls' bytes by it, and answers by it.
         const fixed = fixedOf(target, method);
         sendRecord(NAME, number, 0, fixed === null ? [target, method]
-            : [target, method, fixed.signature]);
+            : [target, method, fixed.signature], Infinity, null, settle === null ? null : noSettle);
         // A reset taken while the name went (a send that waited for room pumps)
         // started the numbers again: this one is not kept, so no two names
         // ever share a number here.
@@ -2953,8 +2956,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const fixed = fixedOf(target, method);
             const part = fixed === null ? null : count === 0 ? fixed.args
                 : manyOf(fixed.args, count);
-            return sendRecord(TELL, count, nameOf(target, method), count === 0 || part === null
-                ? args : args.flat(), Infinity, null, settle, part);
+            const name = nameOf(target, method, settle);
+            return sendRecord(TELL, count, name, count === 0 || part === null ? args : args.flat(),
+                Infinity, null, settle, part);
         }
         catch (e){
             throw e instanceof RingClosed ? new LinkClosed(callName(target, method)) : e;
