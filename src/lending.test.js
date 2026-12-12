@@ -23,7 +23,7 @@ import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { buddyBytes } from './buddy.js';
 import { CannotWait, whileWaiting } from './bell.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
-import { spaceOf } from './frames.fixture.js';
+import { spaceOf, whole as spaceWhole } from './frames.fixture.js';
 import { tableOf } from './identity.fixture.js';
 
 /**
@@ -1901,4 +1901,69 @@ test('a room goes idle and the next claim with no room walks for it: a copy with
         assert.equal(l.lender.figures().idleWalks, walks + 1);
         next.borrow(probe, ()=>{});
     }
+});
+
+test('a frame space renamed under a lend being read: a claim that does not wait answers it, the'
+    + ' host detaches the range, the guest writes fresh frames, the borrower reads the bytes as'
+    + ' lent, and its done gives the old pages back', async()=>{
+    const F = 65536;
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    const lending = createLendingMemory({ memory: s.memory, at: 0x8000, slots: 8, stash: 4096 });
+    const table = tableOf(3);
+    const lender = openLender(lending, { space: s.space }, { identity: table.join() });
+    let borrowerIdentity = table.join();
+    let borrower = openBorrower(lending, { space: s.space }, { identity: borrowerIdentity });
+    const from = F - 3000;
+    /** The bytes of round `round`. @param {number} round */
+    const keptOf = round=>Uint8Array.from({ length: 6000 }, (_, k)=>(k * 5 + round) & 255);
+    keptOf(0).forEach((byte, k)=>s.write(from + k, byte));
+    // A pin of the host's own held across both rounds: an older page of the same frames
+    // stays detached, so each lend must read where its own epoch says.
+    assert.equal(s.space.pin(from, 6000), 'ok');
+    const held = s.space.epoch();
+    const taken = s.taken();
+    const committed = s.space.figures().pages.committed;
+    for (const [round, gone] of /** @type {const} */ ([[0, false], [1, true], [2, false]]))
+    {
+        const kept = keptOf(round);
+        const lend = lender.lend(from, 6000);
+        // Told, and its read begun: a byte of it read, the rest to come.
+        assert.equal(borrower.expect(lend), true);
+        borrower.readInto(from, 1, new Uint8Array(1));
+        // The guest would write the range: the claim answers the read, waiting for none.
+        assert.equal(lender.claim(from, 6000, { wait: false }), 1);
+        assert.equal(s.space.detach(0, 2 * F, (2 + 2 * round) * F), 'ok', 'renamed: fresh frames');
+        for (let k = 0; k < 6000; k++)
+        {
+            s.write(from + k, 0xee);
+        }
+        spaceWhole(s, 'detached, the guest writing');
+        if (!gone)
+        {
+            // The read goes on where the lend lay: through the borrower's begun lend.
+            const read = new Uint8Array(6000);
+            borrower.readInto(from, 6000, read);
+            assert.deepEqual(read, kept, 'the bytes as lent, not the guest\'s new ones');
+            borrower.finish();
+        }
+        else
+        {
+            table.gone(borrowerIdentity.id);
+            borrowerIdentity = table.join();
+            borrower = openBorrower(lending, { space: s.space }, { identity: borrowerIdentity });
+        }
+        // Done: the lender's next look lets the pins go where they went.
+        assert.equal(lender.claim(from, 6000), 0);
+        spaceWhole(s, gone ? 'the borrower said gone' : 'read and done');
+        assert.deepEqual([s.space.figures().pinsNow, s.space.figures().pages.committed],
+            [2, committed + 2], 'the lend\'s old pages given back, the'
+            + ' host\'s held, the charge balanced');
+        assert.equal(s.taken(), taken + 2, 'no page more than the host\'s held');
+        keptOf(round + 1).forEach((byte, k)=>s.write(from + k, byte));
+    }
+    assert.equal(s.space.release(from, 6000, held), true);
+    spaceWhole(s, 'the host\'s pin let go of');
+    assert.equal(s.space.figures().pinsNow, 0);
+    s.keeper.close();
 });

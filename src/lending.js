@@ -172,7 +172,12 @@ const ADDRESS_HIGH = 6;
  * it holds, in the lend's order - and `ROOM_BYTES` that grain.
  */
 const PIECES = 7;
-const SLOT_WORDS = 8;
+/**
+ * A range of a frame space: the frames' epoch as it was pinned (`Frames.epoch`), so
+ * its bytes are read where a detach moved them since and its pins let go of there.
+ */
+const EPOCH = 8;
+const SLOT_WORDS = 9;
 /** A slot's flags: its range pinned (a frame space's), and its copy may be made of pieces. */
 const PINNED = 1;
 const MAY_PIECE = 2;
@@ -566,18 +571,19 @@ function openSides(lending, source, identity, side){
     /**
      * Where the bytes from `address` lie in the memory, as one piece, `end` at
      * most: its length left in `pieceLength`. A frame space's run of pages
-     * that follow one another; plain memory is one piece, read without this.
+     * that follow one another - of a lend pinned at `epoch`, where they lay then
+     * (`Frames.where`); plain memory is one piece, read without this.
      *
-     * @param {number} address @param {number} end
+     * @param {number} address @param {number} end @param {number} [epoch]
      */
-    const pieceOf = (address, end)=>{
+    const pieceOf = (address, end, epoch)=>{
         if (space === null)
         {
             pieceLength = end - address;
             return address - base;
         }
-        pieceLength = space.runEnd(address, end) - address;
-        return space.where(address);
+        pieceLength = space.runEnd(address, end, epoch) - address;
+        return space.where(address, epoch);
     };
     /**
      * The slot lend `lend` (what `lend` answered) is in, its words' first:
@@ -854,7 +860,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         if ((words[s + FLAGS] & PINNED) !== 0)
         {
             words[s + FLAGS] &= ~PINNED;
-            space?.release(addressOf(words, s), words[s + LENGTH]);
+            space?.release(addressOf(words, s), words[s + LENGTH], words[s + EPOCH]);
         }
     };
     /**
@@ -1210,7 +1216,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             const room = roomOrIdle(slot, lent, (words[s + FLAGS] & MAY_PIECE) !== 0);
             if (room >= 0)
             {
-                eachPiece(s, stashPiece.at(from));
+                eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
                 const was = Atomics.compareExchange(words, s + STATE, lendNumber | LENT,
                     lendNumber | STASHED);
                 if (was === (lendNumber | LENT))
@@ -1276,9 +1282,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      */
     const stashPiece = {
         from: 0,
-        /** @param {number} from */
-        at(from){
+        epoch: 0,
+        /** @param {number} from @param {number} epoch */
+        at(from, epoch){
             stashPiece.from = from;
+            stashPiece.epoch = epoch;
             return stashPiece.copy;
         },
         /** @param {number} offset @param {number} length @param {number} at */
@@ -1287,7 +1295,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             const from = stashPiece.from + at;
             for (let done = 0; done < length; done += sides.pieceLength)
             {
-                const where = pieceOf(from + done, from + length);
+                const where = pieceOf(from + done, from + length, stashPiece.epoch);
                 bytesNow(where + sides.pieceLength).copyWithin(into + done, where,
                     where + sides.pieceLength);
             }
@@ -1375,6 +1383,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     return refuse();
                 }
+                // The epoch read after the pin: its pins are the frames' until a detach.
+                words[s + EPOCH] = space === null ? 0 : space.epoch();
                 // Indexed where it starts now: a slot kept from a lend done was where that
                 // started. Bytes of a thread's own are in no range a claim reaches.
                 unindex(slot);
@@ -1712,14 +1722,15 @@ export function openBorrower(lending, source, { identity }){
     };
     /**
      * `length` bytes of the memory from `address` copied into `target` from `to`,
-     * however they lie (`pieceOf`).
+     * however they lie (`pieceOf`): of a lend pinned at `epoch`, where they lay then.
      *
      * @param {number} address @param {number} length @param {Uint8Array} target @param {number} to
+     * @param {number} [epoch]
      */
-    const memoryInto = (address, length, target, to)=>{
+    const memoryInto = (address, length, target, to, epoch)=>{
         for (let at = 0; at < length; at += sides.pieceLength)
         {
-            const from = pieceOf(address + at, address + length);
+            const from = pieceOf(address + at, address + length, epoch);
             target.set(bytesNow(from + sides.pieceLength).subarray(from, from
                 + sides.pieceLength), to + at);
         }
@@ -1761,7 +1772,8 @@ export function openBorrower(lending, source, { identity }){
         }
         else if (entry.where === IN_PLACE)
         {
-            memoryInto(entry.address + from, length, target, to);
+            memoryInto(entry.address + from, length, target, to,
+                words[slotOfLend(entry.lend) + EPOCH]);
         }
         else
         {
@@ -1793,7 +1805,8 @@ export function openBorrower(lending, source, { identity }){
             eachPiece(slotOfLend(entry.lend), pieceRun);
             return part.view;
         }
-        const from = pieceOf(address, address + length);
+        const from = pieceOf(address, address + length, entry === null ? undefined
+            : words[slotOfLend(entry.lend) + EPOCH]);
         return sides.pieceLength < length ? null
             : bytesNow(from + length).subarray(from, from + length);
     };
@@ -1890,7 +1903,7 @@ export function openBorrower(lending, source, { identity }){
                     const from = addressOf(words, s);
                     for (let at = 0; at < length; at += sides.pieceLength)
                     {
-                        const piece = pieceOf(from + at, from + length);
+                        const piece = pieceOf(from + at, from + length, words[s + EPOCH]);
                         use(bytesNow(piece + sides.pieceLength), piece, sides.pieceLength, at);
                     }
                 }

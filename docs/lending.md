@@ -106,7 +106,7 @@ A writer that would wait for a read in place (a buffer written again while the p
 | 0 | write the range: nothing reads it in place |
 | more | not write the range where it lies until those reads end; the host that goes on writes elsewhere. `outOver(address, length)` names the lends, `settled(lend)` says when each is done, and a claim that waits waits them out |
 
-What is guaranteed: a borrower reads every lend's bytes as they were at its lend, so long as the lender writes no range a claim answered more than 0 for, until it is answered 0 or `outOver` is empty; the lends left keep their slot (and, in a frame space, their pin) until done, as every lend does.
+What is guaranteed: a borrower reads every lend's bytes as they were at its lend, so long as the lender writes no range a claim answered more than 0 for, until it is answered 0 or `outOver` is empty; the lends left keep their slot (and, in a frame space, their pin) until done, as every lend does. In a frame space the host writes elsewhere by renaming the range: [`frames.detach(from, length, to)`](frames.md#detach) gives the program fresh frames there while the pages the lends pin go, with their pins, to frames of `to`; a lend of a frame space reads where its pin went (the frames' epoch as it pinned, kept in its slot), and lets the pins go there as it is done, which gives the old pages back. A claim that answers more than 0 and a detach of the range are the whole no-wait path.
 
 ## Order of accesses
 
@@ -118,7 +118,7 @@ The ordering gate ([`src/ordering.cases.fixture.js`](../src/ordering.cases.fixtu
 
 ## A frame space
 
-With `{ space }` (an [`openFrames`](frames.md) opening) the addresses are the space's: a range is pinned at the lend - its frames are never evicted while lent - and let go of once stashed, or once done (by the lender, as it lends or claims next). Read in place, it is handed on one piece a run of pages that follow one another (`frames.where`, `frames.runEnd`). Plain memory (`{ base }`) pins nothing. One lender, the source its modifier. A range ends at 2^53 at most - a space reaches 64 GiB - kept in a slot's two words (low and high: one store more at the lend); a length is at most the stash, under 4 GiB.
+With `{ space }` (an [`openFrames`](frames.md) opening) the addresses are the space's: a range is pinned at the lend - its frames are never evicted while lent, and its slot keeps the frames' epoch read after the pin, so a [detach](frames.md#detach) since is read through - and let go of once stashed, or once done (by the lender, as it lends or claims next). Read in place, it is handed on one piece a run of pages that follow one another (`frames.where`, `frames.runEnd`). Plain memory (`{ base }`) pins nothing. One lender, the source its modifier. A range ends at 2^53 at most - a space reaches 64 GiB - kept in a slot's two words (low and high: one store more at the lend); a length is at most the stash, under 4 GiB.
 
 ## A thread that ends
 
