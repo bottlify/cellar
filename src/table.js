@@ -42,7 +42,7 @@
  * held and the claims ever made, where the next claim starts looking.
  */
 
-import { alignUp, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, placeIn } from './bytes.js';
 import { setOwn } from './codec.js';
 
 const USED = 0;
@@ -169,8 +169,8 @@ export function openTable(memory){
     if (head[LAYOUT] !== TABLE_LAYOUT || head[ROWS] !== rows || head[WIDTH] !== width
         || head[SHAPE] !== (slots ? 1 : 0))
     {
-        throw new RangeError(`table: memory not of a table of ${rows} rows of ${width} columns`
-            + `${slots ? ' of slots' : ''}`);
+        throw new WrongLayout('table', { at: base, detail: `${rows} rows of ${width} columns`
+            + `${slots ? ' of slots' : ''} asked` });
     }
     const counts = new Int32Array(buffer, base, HEADER_BYTES / 4);
     const cells = new BigInt64Array(buffer, base + HEADER_BYTES, rows * width);

@@ -39,7 +39,7 @@
 import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
     publish as publishWord, serveHere, servedHere, timerAt, waitFor as waitWord,
     waitForAsync as waitWordAsync } from './bell.js';
-import { bytesOf, placeIn } from './bytes.js';
+import { WrongLayout, bytesOf, placeIn } from './bytes.js';
 import { openEnd } from './identity.js';
 import { createQueue } from './queue.js';
 import { readText, writeText } from './text.js';
@@ -239,7 +239,7 @@ function endOver(memory, { spinMs, identity }, owner){
         || (slots & (slots - 1)) !== 0 || !(slotBytes >= 0)
         || memory.byteLength < HEADER_WORDS * 4 + 2 * slots * stride)
     {
-        throw new Error('channel: the memory is not a channel of this layout');
+        throw new WrongLayout('channel');
     }
     /** This opening's end, once it took it (`take`): its last step at open. */
     /** @type {ReturnType<typeof openEnd> | null} */

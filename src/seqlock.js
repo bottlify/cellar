@@ -44,7 +44,7 @@
  * reads it whole, and a compare-exchange settles two sides' changes of it.
  */
 
-import { placeIn } from './bytes.js';
+import { WrongLayout, placeIn } from './bytes.js';
 import { deadlineOf, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { GONE_BOUND_MS } from './identity.js';
 
@@ -133,7 +133,7 @@ export function openSeqlock({ buffer, at = 0 }){
     if (Atomics.load(head, LAYOUT) !== SEQLOCK_LAYOUT
         || at + seqlockBytes({ words: count }) > buffer.byteLength)
     {
-        throw new RangeError(`seqlock: no seqlock lies at ${at}`);
+        throw new WrongLayout('seqlock', { at });
     }
     /** The head and the block as one view: the generation and the words a read loads. */
     const words = new Int32Array(buffer, at, HEAD_WORDS + count);

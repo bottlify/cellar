@@ -39,7 +39,7 @@
 
 import { createSpin, deadlineOf, openDoorbell, waitFor, waitForAsync, whole,
     wake } from './bell.js';
-import { alignUp, bytesOf, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, bytesOf, placeIn } from './bytes.js';
 
 /**
  * Words of the control block: bytes ever written and the writer's waits
@@ -167,7 +167,7 @@ export function ringMemoryAt(memory, at){
     if (layout !== RING_LAYOUT && layout !== RING_LAYOUT_8 && layout !== BYTES_LAYOUT
         || at + HEAD_BYTES + size > buffer.byteLength)
     {
-        throw new RangeError(`ring: no ring lies at ${at}`);
+        throw new WrongLayout('ring', { at });
     }
     return { control, data: new Uint8Array(buffer, at + HEAD_BYTES, size),
         bell: { buffer, index: at / 4 + CONTROL_WORDS }, roomBell: null };
@@ -234,7 +234,7 @@ function openSides(memory, layout, other = layout){
     if (control.length < CONTROL_WORDS || control[LAYOUT] !== layout && control[LAYOUT] !== other
         || control[CAPACITY] !== capacity || capacity < 64 || (capacity & (capacity - 1)) !== 0)
     {
-        throw new Error('ring: the memory is not a ring of this layout');
+        throw new WrongLayout('ring');
     }
     const bell = openDoorbell(memory.bell);
     /**
