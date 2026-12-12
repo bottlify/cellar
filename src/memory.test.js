@@ -1382,3 +1382,35 @@ test('a reader or a link closed on its own leaves the memory: the memory\'s clos
     assert.equal(closes, 111, 'each closed once');
     session.disconnect();
 });
+
+test('a keeper whose open fails and whose claim\'s give back meets a lock held says both, and the'
+    + ' memory\'s close finishes giving it back', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const here = openMemory(run.memory);
+    const free = run.pages.free();
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    // The places' lock taken by a live thread while the keeper opens, after its claim.
+    const disk = { ...memoryDisk(), open: async()=>{
+        Atomics.store(lock, 7, holder.identity.id);
+        throw new Error('the disk does not open');
+    } };
+    try
+    {
+        await assert.rejects(here.openKeeper({ disk }), (/** @type {any} */ e)=>
+            e instanceof AggregateError && /the disk does not open/.test(e.message)
+            && /a keeper's close stopped at giving back its place/.test(e.message)
+            && e.errors[1].cause instanceof LockHeld);
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    await assert.rejects(holder.openKeeper(), /open already/, 'its claim still held');
+    assert.equal(here.close(), 0, 'the memory\'s close resumes its end');
+    assert.equal(run.pages.free(), free);
+    const keeper = await holder.openKeeper();
+    keeper.close();
+    holder.close();
+    run.close();
+});

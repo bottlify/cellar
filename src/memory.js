@@ -341,6 +341,9 @@ export function openMemory(memory, { id } = {}){
     }
 }
 
+/** What a failure says, for a message that names it. @param {unknown} e */
+const messageOf = e=>(e instanceof Error ? e.message : String(e));
+
 /** What a step of `resumable` answers where it finishes later, on its own. */
 const LATER = Symbol('later');
 
@@ -379,8 +382,7 @@ function resumable(steps, done){
                     if (!done(e))
                     {
                         throw new Error(`memory: ${what} stopped at ${name}, resumed by`
-                            + ` ${resumedBy}: ${e instanceof Error ? e.message : e}`,
-                        { cause: e });
+                            + ` ${resumedBy}: ${messageOf(e)}`, { cause: e });
                     }
                 }
                 next++;
@@ -741,7 +743,7 @@ function handleOf(memory, directory, identities, identity, pages){
             if (workers.size > 0 && !identity.fenced())
             {
                 throw new AggregateError(failed, `${workers.size} worker's end not done`
-                    + `${failed.map(e=>`: ${e instanceof Error ? e.message : e}`).join('')}`);
+                    + failed.map(e=>`: ${messageOf(e)}`).join(''));
             }
         }],
         // The keeper this thread opened, closed, and its root cleared in the same
@@ -771,8 +773,7 @@ function handleOf(memory, directory, identities, identity, pages){
             if (failed.length > 0)
             {
                 throw new AggregateError(failed, `${failed.length} of what it opened did not`
-                    + ` close${failed.map(e=>`: ${e instanceof Error ? e.message : e}`)
-                        .join('')}`);
+                    + ` close${failed.map(e=>`: ${messageOf(e)}`).join('')}`);
             }
             // A link closed from inside its own pump (this close made in one of its
             // handlers) reads its range until that pump leaves.
@@ -1020,8 +1021,34 @@ function handleOf(memory, directory, identities, identity, pages){
             // reads them whole, and a thread that stops between them is waited out
             // before its lock is broken, never writing over a later keeper's.
             const mark = claimKeeper();
-            /** @type {Awaited<ReturnType<typeof openKeeper>> | null} */
-            let keeper = null;
+            /** @type {Awaited<ReturnType<typeof openKeeper>>} */
+            let keeper;
+            /** The keeper's own close, once it opened. @type {(() => boolean) | null} */
+            let closeKeeper = null;
+            /** The head's word its place is held by: its claim, then its root. */
+            let word = -identity.id;
+            let said = false;
+            // Its end - its close, the host's or the object's, and an open that failed
+            // - in two steps: the keeper's own close (its disk, its side here), then its
+            // place in the memory given back - every page of its arena while its root
+            // still keeps any other keeper from opening (so no other page carries the
+            // mark), then the root cleared; a claim its gone took back is not this
+            // keeper's any more and is left. A step that throws (the places' lock held)
+            // is resumed by the next close; the keeper leaves what this thread opened
+            // only once both are done. A fenced thread changes neither page nor root:
+            // its gone does both.
+            const ending = resumable([
+                ['closing it', ()=>{
+                    said = closeKeeper?.() ?? said;
+                }],
+                ['giving back its place', ()=>{
+                    if (!identity.fenced())
+                    {
+                        endKeeper(word, mark);
+                    }
+                }],
+            ], ownFence);
+            const end = ()=>ending.run('a keeper\'s close', 'its next close (the memory\'s too)');
             // Its own arena: what it took is given back whole at its close, as the
             // root that led to it is cleared and nothing reaches it any more.
             try
@@ -1030,6 +1057,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 keeper = await openKeeper({ budget: self.hot, diskBytes: self.limit - self.hot,
                     ...options, memory: own, readers: { places: directory.identities.count,
                         slots: directory.readers.slots } });
+                closeKeeper = keeper.close;
                 if (closed)
                 {
                     throw new Error('memory: closed while its keeper was being opened');
@@ -1037,48 +1065,30 @@ function handleOf(memory, directory, identities, identity, pages){
                 // Published only while the claim is still this thread's: said gone
                 // meanwhile, its claim was freed and it publishes nothing.
                 identity.check();
-                if (Atomics.compareExchange(head, H_KEEPER_ROOT, -identity.id,
-                    rootWord(keeper.shared.root)) !== -identity.id)
+                const root = rootWord(keeper.shared.root);
+                if (Atomics.compareExchange(head, H_KEEPER_ROOT, word, root) !== word)
                 {
                     throw new Error('memory: its keeper\'s opening was taken back: this'
                         + ' thread was said gone while it opened');
                 }
+                word = root;
             }
             catch (e){
-                keeper?.close();
-                // Given back only while the claim is this thread's: one taken back by
-                // its gone was given back there.
-                if (!identity.fenced() && Atomics.load(head, H_KEEPER_ROOT) === -identity.id)
+                try
                 {
-                    endKeeper(-identity.id, mark);
+                    end();
+                }
+                catch (_e){
+                    // Its claim still this thread's: its close's give back of its ranges
+                    // ends it (`reclaim`), and its gone.
+                    throw new AggregateError([e, _e], `memory: its keeper did not open`
+                        + ` (${messageOf(e)}), and ${messageOf(_e)}`, { cause: _e });
                 }
                 throw e;
             }
-            // Its close, the host's or the object's, in two steps: the keeper's own (its
-            // disk and its side here), then its place in the memory given back - every
-            // page of its arena while its root still keeps any other keeper from opening
-            // (so no other page carries the mark), then the root cleared. A step that
-            // throws (the places' lock held) is resumed by the next close; the keeper
-            // leaves what this thread opened only once both are done. A fenced thread
-            // changes neither page nor root: its gone does both.
             const opening = keeper;
-            const closeKeeper = opening.close;
-            const root = rootWord(opening.shared.root);
-            /** @type {ReturnType<typeof closeKeeper>} */
-            let said;
-            const ending = resumable([
-                ['closing it', ()=>{
-                    said = closeKeeper();
-                }],
-                ['giving back its place', ()=>{
-                    if (!identity.fenced())
-                    {
-                        endKeeper(root, mark);
-                    }
-                }],
-            ], ownFence);
             opening.close = ()=>{
-                if (ending.run('a keeper\'s close', 'its next close (the memory\'s too)'))
+                if (end())
                 {
                     opened.delete(opening);
                 }
@@ -1447,8 +1457,17 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
                 resolve(Object.assign(here, { extra: envelope.extra, parent }));
             }
             catch (e){
-                // What it opened is given back: its place, its pages, its link.
-                here?.close();
+                // What it opened is given back: its place, its pages, its link. A close
+                // that stops (a lock held) is said with the failure: thrown here, it
+                // would reach no caller, and the join would never settle.
+                try
+                {
+                    here?.close();
+                }
+                catch (_e){
+                    reject(new AggregateError([e, _e], `memory: joined() failed (${messageOf(e)}),`
+                        + ` and ${messageOf(_e)}`, { cause: _e }));
+                }
                 reject(e);
             }
         };
