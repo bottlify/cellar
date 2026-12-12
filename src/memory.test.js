@@ -816,36 +816,44 @@ test('a fenced thread\'s close clears the root of the keeper it closed: another 
         run.close();
     });
 
-test('a close runs every step whatever one throws, and throws what failed after the last, in one'
-    + ' AggregateError', async()=>{
+test('a close stopped at what it opened that did not close closes the rest of it, gives back'
+    + ' nothing and parts not; the next close retries that one, then finishes and answers the'
+    + ' repairs it dropped', async()=>{
     const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });
     const here = openMemory(run.memory);
     const free = run.figures().pages.free;
     await here.openKeeper();
     here.place(600_000);
-    // A step that throws LockHeld: the link opened through the object fails its close.
+    // A primitive opened by hand and left open: its repair dropped as the thread parts.
+    const shape = { records: 16, writers: 4, slotBytes: 64 };
+    openJournal(createJournalMemory({ ...shape, memory: run.memory,
+        at: here.place(journalBytes(shape)) }), { identity: here.identity });
+    // A step that throws LockHeld once: the link opened through the object fails its close.
     const { a } = createLinkMemory();
     const link = here.link(a);
+    const close = link.close;
+    let fails = 1;
     link.close = ()=>{
-        throw new LockHeld('a link', 7, 1000);
+        if (fails-- > 0)
+        {
+            throw new LockHeld('a link', 7, 1000);
+        }
+        close();
     };
-    /** @type {unknown} */
-    let thrown;
-    try
-    {
-        here.close();
-    }
-    catch (e){
-        thrown = e;
-    }
-    assert.ok(thrown instanceof AggregateError, `${thrown}`);
-    assert.ok(thrown.errors.length === 1 && thrown.errors[0] instanceof LockHeld);
-    assert.match(thrown.message, /1 of its steps failed: LockHeld: a link: the lock is held/);
-    assert.equal(here.identities.figures().repairs, 0, 'every repair taken off: it parted');
+    assert.throws(()=>here.close(), (/** @type {any} */ e)=>e.cause instanceof AggregateError
+        && e.cause.errors.length === 1 && e.cause.errors[0] instanceof LockHeld
+        && /a close stopped at closing what it opened, resumed by the next close: 1 of what it/
+            .test(e.message));
+    assert.ok(run.figures().pages.free < free, 'its run kept');
+    assert.ok(here.identities.figures().repairs > 0, 'not parted');
+    assert.equal(Atomics.load(new Int32Array(run.memory.buffer, 0, 16), 6), 0,
+        'the keeper closed all the same, its root cleared');
+    assert.equal(here.close(), 1, 'resumed: the journal\'s repair dropped as it parted');
+    assert.equal(link.closed(), true);
     assert.equal(here.close(), 0, 'a close again answers 0 and tries no step again');
-    assert.equal(run.figures().pages.free, free, 'its run and its keeper\'s pages given back');
-    const keeper = await run.openKeeper();
-    assert.equal(typeof keeper.figures().reserved, 'number', 'the keeper\'s root cleared');
+    assert.equal(run.figures().pages.free, free, 'its runs and its keeper\'s pages given back');
+    const next = await run.openKeeper();
+    assert.equal(typeof next.figures().reserved, 'number', 'the keeper\'s root cleared');
     run.close();
 });
 
@@ -1049,28 +1057,6 @@ test('a limit or a disk\'s room of no number is refused by name', async()=>{
     }
 });
 
-test('a close that throws keeps on its error the count of repairs it dropped', async()=>{
-    const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });
-    const here = openMemory(run.memory);
-    const { a } = createLinkMemory();
-    here.link(a).close = ()=>{
-        throw new Error('a step that fails');
-    };
-    /** @type {any} */
-    let thrown;
-    try
-    {
-        here.close();
-    }
-    catch (e){
-        thrown = e;
-    }
-    assert.ok(thrown instanceof AggregateError);
-    // The link never closed holds the repairs of its two stashes' sides.
-    assert.equal(/** @type {any} */ (thrown).dropped, 2);
-    run.close();
-});
-
 test('a keeper whose open fails on the memory gives back every page it took, and the next opens',
     async()=>{
         const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
@@ -1140,9 +1126,9 @@ test('a close whose worker\'s end meets a lock held stops before it gives back a
     // The places' lock, word 7 of the head, held by a live thread.
     const lock = new Int32Array(run.memory.buffer, 0, 8);
     Atomics.store(lock, 7, holder.identity.id);
-    assert.throws(()=>run.close(), (/** @type {any} */ e)=>e instanceof AggregateError
-        && /a close stopped at 1 worker's end not done/.test(e.message)
-        && /stopped at its repair/.test(e.message));
+    assert.throws(()=>run.close(), (/** @type {any} */ e)=>e.cause instanceof AggregateError
+        && /a close stopped at ending its workers, resumed by the next close: 1 worker's end not/
+            .test(e.message) && /stopped at its repair/.test(e.message));
     Atomics.store(lock, 7, 0);
     const stopped = holder.figures();
     assert.equal(stopped.places.runs, before.places.runs + 1, 'the link\'s range kept');
@@ -1184,7 +1170,8 @@ test('a close made inside a handler of a link this thread opened stops before it
     other.call('t', 'm', []).catch(()=>{});
     side.pump();
     assert.match(String(/** @type {any} */ (thrown)?.message),
-        /a close stopped at 1 link closed inside its own pump/);
+        new RegExp('a close stopped at closing what it opened, resumed by the next close: 1'
+            + ' link closed inside its own pump'));
     assert.equal(holder.figures().places.runs, before.places.runs + 1, 'its range held');
     assert.equal(side.whenReleased(), null, 'released as its pump left');
     assert.equal(run.close(), 0, 'finished');
@@ -1210,4 +1197,77 @@ test('a thread fenced inside the places\' lock, broken free of it and the lock t
     };
     assert.throws(()=>run.give(at), Fenced);
     assert.equal(Atomics.load(lock, 7), other.id, 'the other\'s lock still its own');
+});
+
+test('a close stopped at a step resumes there: nothing after it given back and the thread not'
+    + ' parted until the next close gives back every range it holds', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const here = openMemory(run.memory);
+    const before = holder.figures();
+    here.place(128 * 1024);
+    const placed = holder.figures();
+    // The places' lock, word 7 of the head, held by a live thread: the ranges' give
+    // back is LockHeld past the bound.
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    Atomics.store(lock, 7, holder.identity.id);
+    try
+    {
+        assert.throws(()=>here.close(), (/** @type {any} */ e)=>e.cause instanceof LockHeld
+            && /a close stopped at giving back its ranges, resumed by the next close/
+                .test(e.message));
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    const stopped = holder.figures();
+    assert.deepEqual(stopped.places, placed.places, 'its range kept');
+    assert.equal(stopped.identities.live, placed.identities.live, 'the thread not parted');
+    assert.throws(()=>here.place(4096), /this thread closed it/, 'closed meanwhile');
+    assert.equal(here.close(), 0, 'resumed and finished');
+    const after = holder.figures();
+    assert.deepEqual(after.places, before.places, 'every range back');
+    assert.equal(after.identities.live, before.identities.live - 1, 'the thread parted');
+    assert.equal(here.close(), 0, 'a close done is done');
+    holder.close();
+    run.close();
+});
+
+test('a worker\'s end stopped at giving back its link\'s range resumes there: its repair and its'
+    + ' link\'s close not made again', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const holder = openMemory(run.memory);
+    const before = holder.figures();
+    const worker = { postMessage: ()=>undefined, terminate: ()=>undefined, on: ()=>undefined,
+        off: ()=>undefined };
+    const attaching = run.attach(worker, { timeoutMs: 5000 }).catch(e=>e);
+    const lock = new Int32Array(run.memory.buffer, 0, 8);
+    const gone = run.identities.gone;
+    let repairs = 0;
+    // The places' lock taken by a live thread once the repair is done: the give is LockHeld.
+    run.identities.gone = id=>{
+        const said = gone(id);
+        if (repairs++ === 0)
+        {
+            Atomics.store(lock, 7, holder.identity.id);
+        }
+        return said;
+    };
+    try
+    {
+        await assert.rejects(run.end(worker), /stopped at giving back its link's range/);
+    }
+    finally
+    {
+        Atomics.store(lock, 7, 0);
+    }
+    assert.equal(holder.figures().places.runs, before.places.runs + 1, 'its link\'s range kept');
+    await run.end(worker);
+    run.identities.gone = gone;
+    assert.equal(repairs, 1, 'repaired once');
+    assert.equal(holder.figures().places.runs, before.places.runs, 'its link\'s range back');
+    assert.match(String(await attaching), /ended before it joined/);
+    holder.close();
+    run.close();
 });

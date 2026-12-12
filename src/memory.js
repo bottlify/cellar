@@ -341,6 +341,55 @@ export function openMemory(memory, { id } = {}){
     }
 }
 
+/** What a step of `resumable` answers where it finishes later, on its own. */
+const LATER = Symbol('later');
+
+/**
+ * Steps of an end that run in their order, each once: one that throws stops the
+ * end there, and the next run resumes at it - so no step runs before the one it
+ * needs done (a range given back before the repair of the thread that held it,
+ * an identity parted while it holds a range). A step answers `LATER` where it
+ * is not done yet and finishes on its own later (a link released as its pump
+ * leaves): the run stops there and throws nothing. A failure `done` says of
+ * counts as the step done (the thread's own `Fenced`: its gone does the rest).
+ *
+ * @param {[string, () => unknown][]} steps @param {(e: unknown) => boolean} done
+ */
+function resumable(steps, done){
+    let next = 0;
+    return {
+        /**
+         * Runs the steps not done yet: whether all are. Throws what stopped a step,
+         * named `what` and how it is resumed (`resumedBy`).
+         *
+         * @param {string} what @param {string} resumedBy
+         */
+        run(what, resumedBy){
+            while (next < steps.length)
+            {
+                const [name, step] = steps[next];
+                try
+                {
+                    if (step() === LATER)
+                    {
+                        return false;
+                    }
+                }
+                catch (e){
+                    if (!done(e))
+                    {
+                        throw new Error(`memory: ${what} stopped at ${name}, resumed by`
+                            + ` ${resumedBy}: ${e instanceof Error ? e.message : e}`,
+                        { cause: e });
+                    }
+                }
+                next++;
+            }
+            return true;
+        },
+    };
+}
+
 /**
  * The object every thread holds of the memory.
  *
@@ -370,9 +419,6 @@ function handleOf(memory, directory, identities, identity, pages){
      */
     const opened = new Set();
     let closed = false;
-    /** Links a close found still in their own pump: it stopped for them (`close`). */
-    /** @type {Set<{ whenReleased: () => Promise<void> | null }>} */
-    const releasing = new Set();
     /** The memory's bytes as far as a place last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(memory.buffer);
     /**
@@ -664,6 +710,92 @@ function handleOf(memory, directory, identities, identity, pages){
     const unrepair = identities.onGone(identity.id, reclaim, true);
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
+
+    /** A failure that is the thread's own fence: its step done, its gone does the rest. */
+    const ownFence = (/** @type {unknown} */ e)=>e instanceof Fenced && identity.fenced();
+    /** What `close` answers: the repairs the close that parted dropped. */
+    let dropped = 0;
+    /**
+     * `close`'s steps. Each over many - workers, what it opened - runs for every one
+     * whatever another throws, and is done once none is left.
+     */
+    const closing = resumable([
+        // Its workers ended first, each by its own end: said gone, its link closed,
+        // its range given back while this thread still may - an attach still waiting
+        // then fails as ended, and gives nothing back twice.
+        ['ending its workers', ()=>{
+            /** @type {unknown[]} */
+            const failed = [];
+            for (const end of [...workers.values()])
+            {
+                try
+                {
+                    end('the memory was closed');
+                }
+                catch (e){
+                    failed.push(e);
+                }
+            }
+            // A worker's end not done holds its link's range.
+            if (workers.size > 0 && !identity.fenced())
+            {
+                throw new AggregateError(failed, `${workers.size} worker's end not done`
+                    + `${failed.map(e=>`: ${e instanceof Error ? e.message : e}`).join('')}`);
+            }
+        }],
+        // The keeper this thread opened, closed, and its root cleared in the same
+        // step: letting go, which a fenced thread may do - a root left would lead
+        // every opening after to a keeper closed.
+        ['closing what it opened', ()=>{
+            /** @type {unknown[]} */
+            const failed = [];
+            for (const one of [...opened])
+            {
+                try
+                {
+                    one.close();
+                    // Closed inside its own pump, a link stays until that pump leaves.
+                    if (/** @type {any} */ (one).whenReleased?.() == null)
+                    {
+                        opened.delete(one);
+                    }
+                }
+                catch (e){
+                    if (!ownFence(e))
+                    {
+                        failed.push(e);
+                    }
+                }
+            }
+            if (failed.length > 0)
+            {
+                throw new AggregateError(failed, `${failed.length} of what it opened did not`
+                    + ` close${failed.map(e=>`: ${e instanceof Error ? e.message : e}`)
+                        .join('')}`);
+            }
+            // A link closed from inside its own pump (this close made in one of its
+            // handlers) reads its range until that pump leaves.
+            if (opened.size > 0 && !identity.fenced())
+            {
+                throw new Error(`${opened.size} link closed inside its own pump, finished`
+                    + ' once that pump has left');
+            }
+            opened.clear();
+        }],
+        ['taking off its repair', ()=>{
+            unrepair();
+        }],
+        ['giving back its ranges', ()=>{
+            identity.check();
+            reclaim(identity.id);
+        }],
+        ['ending its pages\' opening', ()=>{
+            pages.close();
+        }],
+        ['parting', ()=>{
+            dropped = identity.part();
+        }],
+    ], ownFence);
 
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
@@ -1031,13 +1163,6 @@ function handleOf(memory, directory, identities, identity, pages){
             let listening = false;
             /** @type {string | null} */
             let ended = null;
-            /**
-             * The end's steps done, in their order: its thread repaired, then its link
-             * closed, then the link's range given back - never the range before the repair
-             * of the thread that held it. A step that throws stops the end there; the next
-             * end (the worker's `end`, the memory's close) resumes at it.
-             */
-            const done = { repaired: false, closed: false, given: false };
             const node = typeof worker.on === 'function';
             /** @param {any} why */
             const onEnd = why=>{
@@ -1057,6 +1182,42 @@ function handleOf(memory, directory, identities, identity, pages){
                     console.error(e);
                 }
             };
+            /**
+             * The end's steps: its thread repaired, then its link closed, then the link's
+             * range given back - never the range before the repair of the thread that
+             * held it.
+             */
+            const ending = resumable([
+                ['its repair', ()=>{
+                    if (theirs !== null)
+                    {
+                        identities.gone(theirs.id);
+                    }
+                }],
+                ['closing its link', ()=>{
+                    if (link !== null)
+                    {
+                        opened.delete(link);
+                        link.close();
+                    }
+                }],
+                ['giving back its link\'s range', ()=>{
+                    if (at < 0)
+                    {
+                        return;
+                    }
+                    // Closed from inside its own pump (this end made in one of its
+                    // handlers): its range given once that pump has left it.
+                    const pending = link?.whenReleased() ?? null;
+                    if (pending !== null)
+                    {
+                        pending.then(()=>end(/** @type {string} */ (ended)))
+                            .catch(e=>console.error(e));
+                        return LATER;
+                    }
+                    giveAt(at);
+                }],
+            ], ()=>false);
             /** @param {string} why */
             const end = why=>{
                 ended ??= why;
@@ -1067,41 +1228,9 @@ function handleOf(memory, directory, identities, identity, pages){
                     worker.off?.('error', onEnd);
                     worker.removeEventListener?.('error', onEnd);
                 }
-                try
-                {
-                    if (theirs !== null && !done.repaired)
-                    {
-                        identities.gone(theirs.id);
-                    }
-                    done.repaired = true;
-                    if (link !== null && !done.closed)
-                    {
-                        opened.delete(link);
-                        link.close();
-                    }
-                    done.closed = true;
-                    if (at >= 0 && !done.given)
-                    {
-                        // Closed from inside its own pump (this end made in one of its
-                        // handlers): its range given once that pump has left it.
-                        const pending = link?.whenReleased() ?? null;
-                        if (pending !== null)
-                        {
-                            pending.then(()=>end(why)).catch(e=>console.error(e));
-                            return;
-                        }
-                        giveAt(at);
-                    }
-                    done.given = true;
-                }
-                catch (e){
-                    throw new Error(`memory: a worker's end (${ended}) stopped at`
-                        + ` ${done.repaired ? done.closed ? 'giving back its link\'s range'
-                            : 'closing its link' : 'its repair'}, resumed by its next end`
-                        + ` (end(worker), the memory's close): ${e}`, { cause: e });
-                }
                 // Done: no end is left to resume.
-                if (workers.get(worker) === end)
+                if (ending.run(`a worker's end (${ended})`, 'its next end (end(worker), the'
+                    + ' memory\'s close)') && workers.get(worker) === end)
                 {
                     workers.delete(worker);
                 }
@@ -1231,104 +1360,23 @@ function handleOf(memory, directory, identities, identity, pages){
         /**
          * Closes what this thread opened through the object, gives back every range it
          * placed (those primitives opened by hand live in too), ends its pages' opening
-         * and parts its identity: every step, whatever another throws. A step's failure
-         * other than the thread's own `Fenced` is thrown after the last, all of them in
-         * one AggregateError. A primitive opened by hand with this thread's identity is
-         * its opener's to close first: one left open loses its repair as the identity
-         * parts, and the close answers how many such repairs it dropped (0 where none).
+         * and parts its identity, in that order: its workers ended, what it opened
+         * closed, its ranges given back, its pages' opening ended, its identity parted.
+         * A step that throws stops the close there and throws, naming it: the object is
+         * closed to every other call, and the next `close()` resumes at that step - so
+         * the thread parts only once every range it holds is given back. The thread's
+         * own `Fenced` ends its step alone: a fenced thread changes nothing more, its
+         * gone gives its ranges and pages back. A primitive opened by hand with this
+         * thread's identity is its opener's to close first: one left open loses its
+         * repair as the identity parts, and the close that parts answers how many such
+         * repairs it dropped (0 where none, and 0 for a close done before).
          *
          * @returns {number}
          */
         close(){
-            // Closed, unless it stopped at a worker's end not done (its repair met a lock
-            // held): the next close resumes there, and only once every worker's end is
-            // done gives back this thread's ranges and parts.
-            if (closed && workers.size === 0 && releasing.size === 0)
-            {
-                return 0;
-            }
             closed = true;
-            // Every step runs whatever another throws, so a close is never half done:
-            // the thread's own Fenced ends its step alone (a fenced thread changes
-            // nothing more; its gone gave its ranges and pages back), and every other
-            // failure is kept and thrown, all of them, once the identity has parted.
-            /** @type {unknown[]} */
-            const failed = [];
-            /** @param {() => unknown} step */
-            const run = step=>{
-                try
-                {
-                    step();
-                }
-                catch (e){
-                    if (!(e instanceof Fenced && identity.fenced()))
-                    {
-                        failed.push(e);
-                    }
-                }
-            };
-            // Its workers ended first, each by its own end: said gone, its link
-            // closed, its range given back while this thread still may - an attach
-            // still waiting then fails as ended, and gives nothing back twice.
-            for (const end of [...workers.values()])
-            {
-                run(()=>end('the memory was closed'));
-            }
-            // A worker's end not done holds its link's range: nothing given back yet, the
-            // close under way, and the next resumes it.
-            if (workers.size > 0 && !identity.fenced())
-            {
-                throw new AggregateError(failed, `memory: a close stopped at ${workers.size}`
-                    + ` worker's end not done, resumed by the next close: ${failed.map(e=>(
-                        e instanceof Error ? e.message : String(e))).join('; ')}`);
-            }
-            const all = [...opened];
-            opened.clear();
-            for (const one of all)
-            {
-                // The keeper this thread opened, closed, and its root cleared in the
-                // same step: letting go, which a fenced thread may do - a root left
-                // would lead every opening after to a keeper closed.
-                run(()=>{
-                    one.close();
-                    // Closed inside its own pump: released as that pump leaves.
-                    if (/** @type {any} */ (one).whenReleased?.() != null)
-                    {
-                        releasing.add(/** @type {any} */ (one));
-                    }
-                });
-            }
-            // A link closed from inside its own pump (this close made in one of its
-            // handlers) reads its range until that pump leaves: nothing given back yet.
-            for (const one of releasing)
-            {
-                if (one.whenReleased() === null)
-                {
-                    releasing.delete(one);
-                }
-            }
-            if (releasing.size > 0 && !identity.fenced())
-            {
-                throw new AggregateError(failed, `memory: a close stopped at ${releasing.size}`
-                    + ' link closed inside its own pump, finished by the next close');
-            }
-            run(unrepair);
-            run(()=>{
-                identity.check();
-                reclaim(identity.id);
-            });
-            run(()=>pages.close());
-            let dropped = 0;
-            run(()=>{
-                dropped = identity.part();
-            });
-            if (failed.length > 0)
-            {
-                // The count a close answers kept on what it throws.
-                throw Object.assign(new AggregateError(failed, `memory: closed,`
-                    + ` ${failed.length} of its steps failed: ${failed.map(e=>(e instanceof Error
-                        ? `${e.name}: ${e.message}` : String(e))).join('; ')}`), { dropped });
-            }
+            dropped = 0;
+            closing.run('a close', 'the next close');
             return dropped;
         },
     };
