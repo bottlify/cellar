@@ -76,10 +76,15 @@ test('pins taken after a detach are the fresh frame\'s; a second detach moves th
     s.write(5, 3);
     s.space.pin(0, 10);
     const third = s.space.epoch();
+    // A third detach: the frame's three entries one after another in the table.
+    assert.equal(s.space.detach(0, F, 4 * F), 'ok');
+    s.write(5, 4);
     assert.deepEqual([first, second, third].map(epoch=>byteAt(s, s.space.where(5, epoch))),
         [1, 2, 3], 'each pin reads the bytes it pinned');
     assert.equal(s.space.release(0, 10, second), true);
-    assert.deepEqual([first, third].map(epoch=>byteAt(s, s.space.where(5, epoch))), [1, 3]);
+    assert.deepEqual([first, third].map(epoch=>byteAt(s, s.space.where(5, epoch))), [1, 3],
+        'an entry found past one freed');
+    assert.equal(s.read(5), 4);
     assert.equal(s.space.release(0, 10, first), true);
     assert.equal(s.space.release(0, 10, third), true);
     assert.equal(s.space.figures().pinsNow, 0);
@@ -216,4 +221,73 @@ test('no more than DETACHED_MOST frames detached and not let go of: one more is 
     assert.equal(s.space.release(DETACHED_MOST * F, F, epoch), true);
     whole(s, 'every pin let go of');
     s.keeper.close();
+});
+
+/**
+ * Runs `read` with `between` run once, as another thread would, just before the first
+ * load `read` makes of the space's frame words (a frame's page): Atomics as they were
+ * for it and after. What `read` answered.
+ *
+ * @template T @param {() => void} between @param {() => T} read @returns {T}
+ */
+const racing = (between, read)=>{
+    const load = Atomics.load;
+    /** @type {any} */ (Atomics).load = (/** @type {any} */ array, /** @type {number} */ index)=>{
+        // The memory's whole view, where the frames' words lie: the head is a view past 0.
+        if (array.byteOffset === 0 && array.length === array.buffer.byteLength / 4)
+        {
+            Atomics.load = load;
+            between();
+        }
+        return load(array, index);
+    };
+    try
+    {
+        return read();
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+};
+
+test('a detach and the guest\'s writes landing between a reader\'s look at the epoch and its read'
+    + ' of a frame\'s page: the old epoch still reads the old bytes and runs, the new one the new',
+async()=>{
+    for (const asked of /** @type {const} */ (['where', 'runEnd']))
+    {
+        const s = await spaceOf(8, 8);
+        // Frames 0 and 1 on pages apart, so a run over both is the fresh pages' alone.
+        assert.equal(s.space.map(0, F), 'ok');
+        assert.equal(s.space.map(6 * F, F), 'ok');
+        assert.equal(s.space.map(F, F), 'ok');
+        s.write(10, 7);
+        s.write(F + 10, 8);
+        assert.equal(s.space.pin(0, 2 * F), 'ok');
+        const epoch = s.space.epoch();
+        assert.equal(s.space.runEnd(0, 2 * F, epoch), F, 'the old pages apart');
+        const renamed = ()=>{
+            assert.equal(s.space.detach(0, 2 * F, 2 * F), 'ok');
+            s.write(10, 99);
+            s.write(F + 10, 98);
+        };
+        if (asked === 'where')
+        {
+            const where = racing(renamed, ()=>s.space.where(10, epoch));
+            assert.equal(byteAt(s, where), 7, 'the old epoch reads the bytes it pinned');
+        }
+        else
+        {
+            const run = racing(renamed, ()=>s.space.runEnd(0, 2 * F, epoch));
+            assert.equal(run, F, 'a run of the old epoch never over the fresh pages');
+        }
+        assert.equal(s.space.runEnd(0, 2 * F), 2 * F, 'the fresh pages follow one another');
+        assert.equal(byteAt(s, s.space.where(10, epoch)), 7);
+        assert.equal(byteAt(s, s.space.where(F + 10, epoch)), 8);
+        assert.equal(byteAt(s, s.space.where(10, s.space.epoch())), 99, 'the new one the new');
+        assert.equal(byteAt(s, s.space.where(10)), 99);
+        assert.equal(s.space.release(0, 2 * F, epoch), true);
+        whole(s, `raced in ${asked}`);
+        s.keeper.close();
+    }
 });

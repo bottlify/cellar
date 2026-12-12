@@ -216,11 +216,19 @@ export const framesBytes = (count, pageCount)=>(D_AT + chunksOf(count)
 export const DETACHED_MOST = 256;
 /**
  * The table of frames detached, after the pages' words: the detaches made (the
- * epoch, a count that wraps), the entries in use, then each entry - the frame it
- * was detached from plus one (0: free), the epoch it was, the frame its page and
- * pins went to.
+ * epoch, a count that wraps), the entries in use, then its slots, twice as many as
+ * entries, each - the frame it was detached from plus one (0: never used since the
+ * table was last empty, -1: freed), the epoch it was, the frame its page and pins
+ * went to. A frame's entries lie from the slot its number hashes to on, one after
+ * another (`slotOfFrame`): a look ends at a slot never used, and a freed one keeps
+ * the run whole until no entry is in use.
  */
-const DETACHED_WORDS = 2 + 3 * DETACHED_MOST;
+const DETACHED_SLOTS = 2 * DETACHED_MOST;
+const DETACHED_WORDS = 2 + 3 * DETACHED_SLOTS;
+/** The slot frame `frame`'s entries begin their look at. @param {number} frame */
+const slotOfFrame = frame=>Math.imul(frame, 0x9e3779b1) >>> (32 - Math.log2(DETACHED_SLOTS));
+/** A slot freed: a look goes on past it. */
+const FREED = -1;
 
 /**
  * The words of the set of the pages that wait for quiet - given back, or their
@@ -1619,6 +1627,15 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         return true;
     };
     /**
+     * Whether a pin taken at epoch `epoch` may have moved: frames moved and not let go
+     * of, and a detach since. Asked after the frame's page is read: one load where
+     * nothing is moved out.
+     *
+     * @param {number} epoch
+     */
+    const moved = epoch=>Atomics.load(words, DETACHED_IN_USE) !== 0
+        && Atomics.load(words, EPOCH_AT) !== epoch;
+    /**
      * Where the pins frame `frame` held at epoch `epoch` are now (`detach`): the frame
      * its first detach since moved them to, else its own. Read with no lock: the
      * entry asked for is held by those pins, so it does not go meanwhile; an entry
@@ -1633,9 +1650,16 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         }
         let to = frame;
         let nearest = 0;
-        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_MOST; entry += 3)
+        const start = slotOfFrame(frame);
+        for (let k = 0; k < DETACHED_SLOTS; k++)
         {
-            if (Atomics.load(words, entry) !== frame + 1)
+            const entry = DETACHED_AT + 3 * ((start + k) & (DETACHED_SLOTS - 1));
+            const was = Atomics.load(words, entry);
+            if (was === 0)
+            {
+                break;
+            }
+            if (was !== frame + 1)
             {
                 continue;
             }
@@ -1680,21 +1704,43 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
                 mapFrame(table, nullFrame, to, -1);
                 giveWhenQuiet(get(to, F_PAGE));
                 setState(to, FREE);
-                freeEntryOf(to);
+                freeEntryOf(frame, to);
                 movedFreed++;
             }
         }
         return true;
     };
     let movedFreed = 0;
-    /** The entry of the frame `to` a detach moved to, freed. @param {number} to */
-    const freeEntryOf = to=>{
-        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_MOST; entry += 3)
+    /** The table's slots all never used again: no entry is in use. */
+    const emptyTable = ()=>{
+        for (let slot = 0; slot < DETACHED_SLOTS; slot++)
         {
-            if (Atomics.load(words, entry) !== 0 && Atomics.load(words, entry + 2) === to)
+            Atomics.store(words, DETACHED_AT + 3 * slot, 0);
+        }
+    };
+    /**
+     * The entry of frame `frame` moved to frame `to`, freed; the table emptied where it
+     * was the last in use.
+     *
+     * @param {number} frame @param {number} to
+     */
+    const freeEntryOf = (frame, to)=>{
+        const start = slotOfFrame(frame);
+        for (let k = 0; k < DETACHED_SLOTS; k++)
+        {
+            const entry = DETACHED_AT + 3 * ((start + k) & (DETACHED_SLOTS - 1));
+            const was = Atomics.load(words, entry);
+            if (was === 0)
             {
-                Atomics.store(words, entry, 0);
-                Atomics.sub(words, DETACHED_IN_USE, 1);
+                return;
+            }
+            if (was === frame + 1 && Atomics.load(words, entry + 2) === to)
+            {
+                Atomics.store(words, entry, FREED);
+                if (Atomics.sub(words, DETACHED_IN_USE, 1) === 1)
+                {
+                    emptyTable();
+                }
                 return;
             }
         }
@@ -1734,7 +1780,6 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         // reading a frame's page read it before anything here moved.
         const epoch = (Atomics.load(words, EPOCH_AT) + 1) | 0;
         Atomics.store(words, EPOCH_AT, epoch);
-        let entry = DETACHED_AT;
         for (let k = 0; k < frames; k++)
         {
             const frame = first + k;
@@ -1752,9 +1797,10 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
             put(there, F_GEN, get(there, F_GEN) + 1);
             setState(there, RESIDENT | (state & -PIN));
             mapTo(there, page, 0);
-            while (Atomics.load(words, entry) !== 0)
+            let entry = DETACHED_AT + 3 * slotOfFrame(frame);
+            while (Atomics.load(words, entry) > 0)
             {
-                entry += 3;
+                entry = entry + 3 < DETACHED_AT + 3 * DETACHED_SLOTS ? entry + 3 : DETACHED_AT;
             }
             Atomics.store(words, entry + 1, epoch);
             Atomics.store(words, entry + 2, there);
@@ -2149,18 +2195,22 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
         // moved to holds no pins on its own page is none, and a frame left zero with
         // pins (its pins moved, its state not yet) holds none; the entries counted.
         let detached = 0;
-        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_MOST; entry += 3)
+        for (let entry = DETACHED_AT; entry < DETACHED_AT + 3 * DETACHED_SLOTS; entry += 3)
         {
             const there = Atomics.load(words, entry + 2);
             const state = stateOf(there);
-            if (Atomics.load(words, entry) !== 0 && ((state & KIND) !== RESIDENT
+            if (Atomics.load(words, entry) > 0 && ((state & KIND) !== RESIDENT
                 || state < PIN || !owns(get(there, F_PAGE), there)))
             {
-                Atomics.store(words, entry, 0);
+                Atomics.store(words, entry, FREED);
             }
-            detached += Atomics.load(words, entry) !== 0 ? 1 : 0;
+            detached += Atomics.load(words, entry) > 0 ? 1 : 0;
         }
         Atomics.store(words, DETACHED_IN_USE, detached);
+        if (detached === 0)
+        {
+            emptyTable();
+        }
         everyFrame(frame=>{
             const state = stateOf(frame);
             if ((state & KIND) === ZERO && state >= PIN)
@@ -2764,17 +2814,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          */
         where(address, epoch){
             const frame = frameOf(address);
-            for (;;)
-            {
-                const now = Atomics.load(words, EPOCH_AT);
-                const page = get(epoch === undefined ? frame : movedTo(frame, epoch), F_PAGE);
-                // A detach between the two loads may have given the frame another page
-                // since: looked at again, through the detached table.
-                if (epoch === undefined || now !== epoch || Atomics.load(words, EPOCH_AT) === now)
-                {
-                    return page * FRAME_BYTES + (address & 0xffff);
-                }
-            }
+            const page = get(frame, F_PAGE);
+            // The page read first, the table looked at after: a frame a detach since
+            // the pin gave another page by then holds the pin's entry (its pins keep
+            // it), so the look finds it. With nothing moved out, one load more.
+            return (epoch === undefined || !moved(epoch) ? page
+                : get(movedTo(frame, epoch), F_PAGE)) * FRAME_BYTES + (address & 0xffff);
         },
         /**
          * Where the run of pages from `address` ends, `end` at most: the frames
@@ -2783,9 +2828,12 @@ export function openFrames({ memory, table, at, nullFrame, base = 0, pages, quie
          *
          * @param {number} address @param {number} end @param {number} [epoch]
          */
-        runEnd: (address, end, epoch)=>(epoch === undefined
-            || epoch === Atomics.load(words, EPOCH_AT) || Atomics.load(words, DETACHED_IN_USE) === 0
-            ? runEnd(address, end) : Math.min((frameOf(address) + 1) * FRAME_BYTES, end)),
+        runEnd: (address, end, epoch)=>{
+            const reach = runEnd(address, end);
+            // As `where`: the pages read first, then whether anything moved since.
+            return epoch === undefined || !moved(epoch) ? reach
+                : Math.min((frameOf(address) + 1) * FRAME_BYTES, end);
+        },
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),
         /**
