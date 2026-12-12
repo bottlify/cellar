@@ -356,8 +356,52 @@ const wordWrap = context=>{
         && comment.loc.start.line <= node.loc.end.line);
     /** @param {any} node */
     const zero = node=>node.type === 'Literal' && node.value === 0;
+    /** @param {any} node */
+    const minusOne = node=>node.type === 'UnaryExpression' && node.operator === '-'
+        && node.argument.type === 'Literal' && node.argument.value === 1;
+    /**
+     * A count read: a doorbell's count (`seen()`), or a constant of one - any word,
+     * negative past 2^31, so no value of it can stand for something else. A word read
+     * by `Atomics` is not taken for one: many words hold a sign on purpose (an owner, -1
+     * for none), and only their declaration says which.
+     *
+     * @param {any} node
+     */
+    const countRead = node=>{
+        if (node.type === 'CallExpression' && node.arguments.length === 0
+            && node.callee.type === 'MemberExpression' && node.callee.property.name === 'seen')
+        {
+            return true;
+        }
+        if (node.type !== 'Identifier')
+        {
+            return false;
+        }
+        const variable = src.getScope(node).references.find(/** @param {any} r */ r=>
+            r.identifier === node)?.resolved;
+        const def = variable?.defs.length === 1 ? variable.defs[0] : null;
+        return def?.type === 'Variable' && def.parent.kind === 'const' && def.node.init !== null
+            && def.node.init.type !== 'Identifier' && countRead(def.node.init);
+    };
+    const SENTINEL = 'A count read is any word - negative past 2^31 - so -1 or a sign cannot'
+        + ' also say something of it: a flag of its own, or say `bounded word` and why';
     return {
+        ConditionalExpression: node=>{
+            if ([[node.consequent, node.alternate], [node.alternate, node.consequent]].some(
+                ([one, other])=>minusOne(one) && countRead(other)) && !bounded(node))
+            {
+                context.report({ node, message: SENTINEL });
+            }
+        },
         BinaryExpression: node=>{
+            if ([[node.left, node.right], [node.right, node.left]].some(([count, other])=>
+                ((['===', '!=='].includes(node.operator) && minusOne(other))
+                || (['<', '>='].includes(node.operator) && zero(other) && count === node.left)
+                || (['>', '<='].includes(node.operator) && zero(other) && count === node.right))
+                && countRead(count)) && !bounded(node))
+            {
+                context.report({ node, message: SENTINEL });
+            }
             if (node.operator === '%' && fromWord(node.left) && !bounded(node))
             {
                 context.report({ node, message: 'A word read as an int32 is negative past'

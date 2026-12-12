@@ -13,7 +13,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { LinkClosed, createLinkMemory, openLink } from './link.js';
-import { whileWaiting } from './bell.js';
+import { createDoorbell, whileWaiting } from './bell.js';
 
 /** Two sides in this thread, the first's handler noting what it was told. */
 const pair = ()=>{
@@ -142,5 +142,27 @@ async()=>{
         assert.equal(side.whenReleased(), null, `${blocking}: released as the wait left`);
         await released;
         assert.ok(words.length > 0);
+    }
+});
+
+test('idle: a bell whose count reads negative - past 2^31 rings - is waited on as any other: with'
+    + ' nothing there it times out, never answers handled', async()=>{
+    for (const async of [false, true])
+    {
+        const bellA = createDoorbell();
+        new Int32Array(bellA.buffer)[bellA.index] = -(2 ** 31);
+        const { a, b } = createLinkMemory({ capacity: 1 << 12, bellA });
+        const side = openLink(a, { t: { note: ()=>{} } });
+        const other = openLink(b, {});
+        /** @param {number} ms */
+        const idle = ms=>(async ? side.idleAsync(ms) : side.idle(ms));
+        // The other side's opening record read first.
+        side.pump();
+        assert.equal(await idle(0), 'timed-out');
+        assert.equal(await idle(5), 'timed-out');
+        other.tell('t', 'note', []);
+        assert.equal(await idle(0), 'handled');
+        side.close();
+        other.close();
     }
 });

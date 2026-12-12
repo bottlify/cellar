@@ -2551,16 +2551,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * `idle`'s look before its wait: the bell's count taken before the pump and
-     * `ready`, so what comes after either rings past it; -1 where the pump handled
-     * something or `ready` holds, and no wait is to be made.
+     * `idle`'s look before its wait, made after the bell's count is taken, so what comes
+     * after it rings past that count: whether the pump handled something or `ready`
+     * holds, and no wait is to be made. Apart from the count, which is any word - it reads
+     * negative past 2^31 rings.
      *
      * @param {(() => boolean) | undefined} ready
      */
-    const idleSeen = ready=>{
-        const seen = bell.seen();
-        return pump() > 0 || ready?.() === true ? -1 : seen;
-    };
+    const handledNow = ready=>pump() > 0 || ready?.() === true;
     const self = {
         bell,
         pump,
@@ -2581,10 +2579,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 return 'closed';
             }
-            const seen = idleSeen(ready);
-            if (seen < 0 || closed())
+            const seen = bell.seen();
+            if (handledNow(ready))
             {
-                return seen < 0 ? 'handled' : 'closed';
+                return 'handled';
+            }
+            if (closed())
+            {
+                return 'closed';
             }
             const how = sleep(seen, timeoutMs, look());
             return state.closed ? 'closed' : how;
@@ -2603,8 +2605,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     return ENDED_CLOSED;
                 }
-                const seen = idleSeen(ready);
-                return seen < 0 ? HANDLED : closed() ? ENDED_CLOSED : sleepAsync(seen, timeoutMs);
+                const seen = bell.seen();
+                return handledNow(ready) ? HANDLED : closed() ? ENDED_CLOSED
+                    : sleepAsync(seen, timeoutMs);
             }
             catch (e){
                 return Promise.reject(e);

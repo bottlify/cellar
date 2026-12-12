@@ -7,8 +7,9 @@
 /**
  * The lint rule `style/word-wrap` (eslint-rules.mjs) refuses the shapes that read
  * a count of a shared word wrong past 2^31 - a remainder of it, its bare
- * difference compared with 0 - and passes their wrapping forms and a word said
- * bounded: the clock's hand that pointed before the RAM was the first.
+ * difference compared with 0, a doorbell's count beside a sentinel - and
+ * passes their wrapping forms and a word said bounded: the clock's hand that
+ * pointed before the RAM was the first.
  */
 
 import assert from 'node:assert/strict';
@@ -41,6 +42,31 @@ test('a remainder of a word and a bare difference of one compared with 0 are ref
         'const at = Atomics.load(words, 0) & mask;',
         'const more = Atomics.load(words, 0) - 1 > count;',
         '// A bounded word: below rows.\nconst at = (Atomics.load(words, 0) + 1) % rows;',
+    ])
+    {
+        assert.deepEqual(await reports(code), [], code);
+    }
+});
+
+test('a doorbell\'s count, or a constant of one, beside -1 or tested by its sign is refused; its'
+    + ' equality, a flag apart and a word said bounded pass', async()=>{
+    for (const code of [
+        'const seen = bell.seen();\nconst at = handled ? -1 : seen;',
+        'const at = handled ? bell.seen() : -1;',
+        'const seen = bell.seen();\nif (seen < 0) {}',
+        'if (0 > bell.seen()) {}',
+        'const seen = bell.seen();\nif (seen === -1) {}',
+    ])
+    {
+        assert.equal((await reports(code)).length, 1, code);
+    }
+    for (const code of [
+        'const seen = bell.seen();\nif (bell.seen() !== seen) {}',
+        'const seen = bell.seen();\nconst handled = pump() > 0;\nif (handled) {}',
+        'const at = found ? index : -1;\nif (at < 0) {}',
+        'const owner = Atomics.load(words, 3);\nif (owner < 0) {}',
+        'const seen = bell.seen();\n// A bounded word: rung twice at most.\n'
+            + 'const at = done ? -1 : seen;',
     ])
     {
         assert.deepEqual(await reports(code), [], code);
