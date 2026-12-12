@@ -9,7 +9,10 @@
  * writes ranges, lends them, and writes over ranges at random times after a
  * claim, telling the borrower each lend and the checksum of its bytes as lent - a
  * claim that does not wait, where it answers a lend still read in place, writing
- * nothing there, as a host that renames writes elsewhere;
+ * nothing there, as a host that renames writes elsewhere; with `room`, each lend
+ * taking the room for its copy at the lend, half of them of pieces; each lend asked
+ * whether it reads in place before it is told (it does) and the one before once
+ * settled (it does not);
  * and a borrower that reads them at random times and in random order, and
  * checks every byte it is handed.
  */
@@ -41,15 +44,18 @@ const checksum = (bytes, at, length, sum)=>{
 
 /**
  * @param {{ lending: import('./lending.js').LendingMemory, ring: any, seed: number,
- *     count: number, from: number, span: number, ids: any, most?: number }} data
+ *     count: number, from: number, span: number, ids: any, most?: number, room?: boolean }} data
  */
-function lender({ lending, ring, seed, count, from, span, ids, most = 3000 }){
+function lender({ lending, ring, seed, count, from, span, ids, most = 3000, room = false }){
     const next = random(seed);
     const lend = openLender(lending, {}, { identity: openIdentities(ids).join() });
     const out = openRing(ring);
     let lent = 0;
     let refused = 0;
     let renamed = 0;
+    /** Answers of `readsInPlace` not as the lend stood. */
+    let inPlaceWrong = 0;
+    let before = -1;
     /**
      * `[at, at + length)` claimed and written over: by a claim that waits, or half the
      * time one that does not, which writes nothing where a lend still reads the range.
@@ -79,13 +85,18 @@ function lender({ lending, ring, seed, count, from, span, ids, most = 3000 }){
             }
         });
         const all = bytes();
-        const slot = lend.lend(address, length);
+        const slot = lend.lend(address, length, room ? { room, pieces: next() < 0.5 }
+            : undefined);
         if (slot < 0)
         {
             refused++;
             continue;
         }
         lent++;
+        // Lent and not told: it reads in place; the one before, settled, no more.
+        inPlaceWrong += lend.readsInPlace(slot) ? 0 : 1;
+        inPlaceWrong += before >= 0 && lend.settled(before) && lend.readsInPlace(before) ? 1 : 0;
+        before = slot;
         record[0] = slot;
         record[1] = address;
         record[2] = length;
@@ -103,7 +114,7 @@ function lender({ lending, ring, seed, count, from, span, ids, most = 3000 }){
     const figures = lend.figures();
     // The side given up, its lends left for the borrower: the test opens the next.
     lend.close({ leave: true });
-    return { lent, refused, renamed, figures };
+    return { lent, refused, renamed, inPlaceWrong, figures };
 }
 
 /**

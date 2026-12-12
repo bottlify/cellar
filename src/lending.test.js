@@ -618,6 +618,17 @@ function stoppedAt(buffer, stop, work){
 }
 
 /**
+ * A lend with its room made first, its room held from the lend: what the lender said
+ * gone leaves for the next to take back.
+ *
+ * @param {ReturnType<typeof lendingOf>} l @param {number[]} slots
+ */
+const heldRoom = (l, slots)=>{
+    slots.push(l.lender.lend(l.from + 3500, 512, { room: true }));
+    assert.equal(l.lender.figures().stashFree, 4096 - 512, 'its room held');
+};
+
+/**
  * Each case: what is made first, the work of the side that dies, and the side.
  * @type {Record<string, { side: 'lender' | 'borrower',
  *     before?: (l: ReturnType<typeof lendingOf>, slots: number[]) => void,
@@ -636,6 +647,17 @@ const stopCases = {
     } },
     claim: { side: 'lender', work: l=>{
         l.lender.claim(l.from, 4096);
+    } },
+    // The lender dies holding a lend with its room, inside another.
+    lendRoom: { side: 'lender', before: heldRoom, work: (l, slots)=>{
+        slots.push(l.lender.lend(l.from + 700, 700, { room: true }));
+    } },
+    // Lends with their room claimed: the two lent first, past them, left lent.
+    claimRoom: { side: 'lender', before: heldRoom, work: (l, slots)=>{
+        slots.push(l.lender.lend(l.from + 700, 700, { room: true }));
+        l.lender.claim(l.from + 700, 700);
+        slots.push(l.lender.lend(l.from + 1400, 1800, { room: true, pieces: true }));
+        l.lender.claim(l.from + 700, 2500);
     } },
     lendBytes: { side: 'lender', work: (l, slots)=>{
         slots.push(l.lender.lend(0, 700, { bytes: new Uint8Array(700).fill(9) }));
@@ -2485,4 +2507,249 @@ test('a frame space renamed under a lend being read: a claim that does not wait 
     spaceWhole(s, 'the host\'s pin let go of');
     assert.equal(s.space.figures().pinsNow, 0);
     s.keeper.close();
+});
+
+/**
+ * Whether the room of a lend that ended came back to the stash: with a lend out in
+ * another slot (lent with no room, so its slot keeps whatever idle room it held), a
+ * lend of the whole stash with its room is made, then both withdrawn.
+ *
+ * @param {ReturnType<typeof openLender>} lender @param {number} at @param {number} stash
+ */
+const roomBack = (lender, at, stash)=>{
+    const other = lender.lend(at, 10);
+    const whole = lender.lend(at, stash, { room: true });
+    lender.withdraw(other);
+    lender.withdraw(whole);
+    return whole >= 0 && lender.figures().stashFree === stash;
+};
+
+test('a lend with its room: claimed with the rest of the stash full of copies not read, it'
+    + ' copies into the room it holds - no wait, nothing found roomless - and the bytes are'
+    + ' exact', ()=>{
+    const l = lendingOf(8, 4096);
+    // A short limit: a claim that waited would throw at once, not after 10 s.
+    const lender = l.lenderOf({}, 100);
+    fill(l.bytes(), l.from, 1000, 21);
+    const ahead = lender.lend(l.from, 1000, { room: true });
+    assert.notEqual(ahead, -1);
+    assert.equal(lender.figures().stashFree, 4096 - 1024, 'its room taken at the lend');
+    const fillers = [lender.lend(l.from + 2000, 1024), lender.lend(l.from + 4000, 2048)];
+    assert.equal(lender.claim(l.from + 2000, 4048), 0);
+    assert.equal(lender.figures().stashFree, 0, 'the rest of the stash full of copies');
+    assert.equal(lender.readsInPlace(ahead), true);
+    assert.equal(lender.claim(l.from, 1000), 0);
+    l.bytes().fill(0xee, l.from, l.from + 1000);
+    const figures = lender.figures();
+    assert.deepEqual([figures.waited, figures.roomless, figures.timedOut, figures.stashed],
+        [0, 0, 0, 3]);
+    assert.equal(lender.readsInPlace(ahead), false, 'stashed');
+    assert.deepEqual(borrowed(l.borrower, ahead), expected(1000, 21));
+    for (const each of fillers)
+    {
+        l.borrower.borrow(each, ()=>{});
+    }
+    assert.equal(lender.figures().stashFree, 4096);
+});
+
+test('a lend with its room is refused, counted, where the stash has none for it - one longer'
+    + ' than the stash, or the stash full of copies - and lent once a copy is read', ()=>{
+    const l = lendingOf(8, 4096);
+    assert.equal(l.lender.lend(l.from, 4097, { room: true }), -1, 'longer than the stash');
+    assert.equal(l.lender.lend(l.from, 4097, { room: true, pieces: true }), -1);
+    const full = l.lender.lend(l.from, 4096);
+    l.lender.claim(l.from, 1);
+    assert.equal(l.lender.lend(l.from + 5000, 1, { room: true }), -1, 'the stash full');
+    assert.equal(l.lender.figures().refused, 3);
+    const plain = l.lender.lend(l.from + 5000, 1);
+    assert.notEqual(plain, -1, 'a lend with no room is lent all the same');
+    l.borrower.borrow(full, ()=>{});
+    const ahead = l.lender.lend(l.from + 5000, 4096, { room: true });
+    assert.notEqual(ahead, -1, 'the copy read: its room found');
+    assert.equal(l.lender.figures().stashFree, 0);
+    assert.equal(l.lender.figures().refused, 3);
+});
+
+test('the room of a lend with its room comes back on every way it ends: read in place, claimed'
+    + ' and read, begun then claimed, withdrawn, released, a lender closed or said gone, a'
+    + ' borrower said gone', ()=>{
+    /**
+     * Each way: the lend ended, and the lender to lend on (another where it closed or
+     * was said gone).
+     *
+     * @type {Record<string, (l: ReturnType<typeof lendingOf>, lend: number) =>
+     *     ReturnType<typeof openLender>>}
+     */
+    const ends = {
+        'read in place': (l, lend)=>{
+            assert.deepEqual(borrowed(l.borrower, lend), expected(1500, 8));
+            return l.lender;
+        },
+        'claimed and read': (l, lend)=>{
+            assert.equal(l.lender.claim(l.from, 1500), 0);
+            l.bytes().fill(0, l.from, l.from + 1500);
+            assert.deepEqual(borrowed(l.borrower, lend), expected(1500, 8));
+            return l.lender;
+        },
+        'begun then claimed': (l, lend)=>{
+            assert.equal(l.borrower.begin(lend), IN_PLACE);
+            assert.equal(l.lender.claim(l.from, 1500, { wait: false }), 1);
+            l.borrower.done(lend);
+            assert.equal(l.lender.claim(l.from, 1500), 0);
+            return l.lender;
+        },
+        withdrawn: (l, lend)=>{
+            assert.equal(l.lender.withdraw(lend), true);
+            return l.lender;
+        },
+        released: (l, lend)=>{
+            assert.equal(l.borrower.expect(lend), true);
+            assert.equal(l.borrower.release(lend), true);
+            return l.lender;
+        },
+        'lender closed': l=>{
+            l.lender.close();
+            return l.lenderOf();
+        },
+        'lender said gone': l=>{
+            assert.equal(l.table.gone(idOf(l.lender)), true);
+            return l.lenderOf();
+        },
+        'borrower said gone': l=>{
+            assert.equal(l.table.gone(idOf(l.borrower)), true);
+            return l.lender;
+        },
+    };
+    for (const [how, end] of Object.entries(ends))
+    {
+        for (const pieces of [false, true])
+        {
+            const said = `${how}${pieces ? ', of pieces' : ''}`;
+            const l = lendingOf(8, 4096);
+            /** Copies not read, every other room of 1 KiB, where the lend is of pieces. */
+            const others = [];
+            if (pieces)
+            {
+                // Two rooms of 1 KiB apart: a room of 1500 bytes is two pieces and a list.
+                const lends = Array.from({ length: 4 }, (_, k)=>l.lender.lend(l.from + 8192
+                    + k * 1024, 1024));
+                l.lender.claim(l.from + 8192, 4096);
+                l.borrower.borrow(lends[0], ()=>{});
+                l.borrower.borrow(lends[2], ()=>{});
+                others.push(lends[1], lends[3]);
+                assert.equal(l.lender.lend(l.from, 1500, { room: true }), -1, `${said}: one room`);
+            }
+            fill(l.bytes(), l.from, 1500, 8);
+            const lend = l.lender.lend(l.from, 1500, { room: true, pieces });
+            assert.notEqual(lend, -1, said);
+            assert.equal(l.lender.figures().stashFree, pieces ? 0 : 4096 - 1536,
+                `${said}: its room held`);
+            assert.equal(l.lender.figures().pieced, pieces ? 1 : 0, said);
+            // A lend longer than the stash walks the slots for idle rooms: the room held
+            // is kept, and the next walk comes only once a room went idle since.
+            assert.equal(l.lender.lend(l.from, 4097, { room: true }), -1, said);
+            assert.equal(l.lender.figures().stashFree, pieces ? 0 : 4096 - 1536,
+                `${said}: its room kept by the walk`);
+            const lender = end(l, lend);
+            // The copies not read taken back, where the end left them out.
+            others.forEach(each=>lender.withdraw(each));
+            const figures = lender.figures();
+            assert.deepEqual([figures.outstanding, figures.stashFree, figures.roomless],
+                [0, 4096, 0], `${said}: nothing out, no room held`);
+            assert.equal(roomBack(lender, l.from, 4096), true, `${said}: the room back in use`);
+        }
+    }
+});
+
+test('lends with their room of every short size, in the page\'s class and past it, and of pieces:'
+    + ' each holds its room in grains from the lend, and with the rest of the stash full each'
+    + ' claim copies into it, exact', ()=>{
+    const stash = 16_384;
+    const l = lendingOf(16, stash);
+    const lender = l.lenderOf({}, 100);
+    const sizes = [1, 100, 511, 512, 513, 3000, 4095];
+    let at = l.from;
+    let held = 0;
+    const lends = sizes.map((length, k)=>{
+        fill(l.bytes(), at, length, k);
+        const lend = lender.lend(at, length, { room: true });
+        held += Math.ceil(length / 512) * 512;
+        assert.equal(lender.figures().stashFree, stash - held, `${length} bytes: its grains`);
+        const made = { lend, at, length, seed: k };
+        at += length + 64;
+        return made;
+    });
+    // The rest, 11 grains less a list's, a copy of pieces.
+    const rest = stash - held - 512;
+    const filler = lender.lend(at, rest, { pieces: true });
+    assert.equal(lender.claim(at, rest, { wait: false }), 0);
+    assert.equal(lender.figures().stashFree, 0, 'the stash full');
+    for (const { at: from, length } of lends)
+    {
+        assert.equal(lender.claim(from, length, { wait: false }), 0, `${length} bytes`);
+        l.bytes().fill(0xee, from, from + length);
+    }
+    assert.deepEqual([lender.figures().roomless, lender.figures().waited], [0, 0]);
+    for (const { lend, length, seed } of lends)
+    {
+        assert.deepEqual(borrowed(l.borrower, lend), expected(length, seed), `${length} bytes`);
+    }
+    l.borrower.borrow(filler, ()=>{});
+    assert.equal(lender.figures().stashFree, stash);
+});
+
+test('a lend with its room of pieces where no one room holds it: held from the lend, claimed'
+    + ' with the stash otherwise full, read back whole', ()=>{
+    const l = lendingOf(16, 8192);
+    const out = fragmented(l);
+    fill(l.bytes(), l.from + 9000, 3000, 13);
+    assert.equal(l.lender.lend(l.from + 9000, 3000, { room: true }), -1, 'no one room');
+    const lend = l.lender.lend(l.from + 9000, 3000, { room: true, pieces: true });
+    assert.notEqual(lend, -1);
+    assert.equal(l.lender.figures().pieced, 1);
+    assert.equal(l.lender.figures().stashFree, 8192 - 4096 - 3072 - 512);
+    assert.equal(l.lender.claim(l.from + 9000, 3000, { wait: false }), 0);
+    l.bytes().fill(0, l.from + 9000, l.from + 12_000);
+    assert.equal(l.lender.figures().roomless, 0);
+    const into = new Uint8Array(3000);
+    assert.equal(l.borrower.copyInto(lend, into), true);
+    assert.deepEqual(into, expected(3000, 13));
+    for (const each of out)
+    {
+        l.borrower.borrow(each, ()=>{});
+    }
+    assert.equal(wholeStash(l.lender, l.from), true, 'every piece and the list given back');
+});
+
+test('readsInPlace: true while a lend is lent or read in place, false once stashed, read from'
+    + ' the stash, done, withdrawn, or a room taken - and false for a lend whose slot holds a'
+    + ' later one', ()=>{
+    const { from, bytes, lender, borrower } = lendingOf(1, 4096);
+    fill(bytes(), from, 100, 1);
+    const first = lender.lend(from, 100);
+    assert.equal(lender.readsInPlace(first), true, 'lent');
+    assert.equal(borrower.begin(first), IN_PLACE);
+    assert.equal(lender.readsInPlace(first), true, 'read in place');
+    borrower.done(first);
+    assert.equal(lender.readsInPlace(first), false, 'done');
+    // One slot: the next lend is in the first's, a number later.
+    const second = lender.lend(from, 100);
+    assert.notEqual(second, first);
+    assert.equal(lender.readsInPlace(second), true);
+    assert.equal(lender.readsInPlace(first), false, 'its slot another lend\'s, lent');
+    lender.claim(from, 100);
+    assert.equal(lender.readsInPlace(second), false, 'stashed');
+    assert.ok(borrower.begin(second) >= 0);
+    assert.equal(lender.readsInPlace(second), false, 'read from the stash');
+    borrower.done(second);
+    const third = lender.lend(from, 100, { room: true });
+    assert.equal(lender.readsInPlace(third), true, 'lent with its room');
+    assert.equal(lender.withdraw(third), true);
+    assert.equal(lender.readsInPlace(third), false, 'withdrawn');
+    const room = /** @type {Uint8Array} */ (lender.takeRoom(64));
+    const fourth = lender.lend(0, 64, { bytes: room });
+    assert.equal(lender.readsInPlace(fourth), false, 'a room taken reads the stash');
+    assert.equal(lender.readsInPlace(first), false);
+    assert.throws(()=>lender.readsInPlace(-1), RangeError);
+    assert.throws(()=>lender.readsInPlace(2 ** 29), RangeError, 'past every lend of one slot');
 });

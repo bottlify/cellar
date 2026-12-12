@@ -12,7 +12,9 @@
  * as it was at its lend: a checksum per lend. Half the claims do not wait, and
  * where one answers a lend still read in place the lender writes nothing there,
  * as a host that renames writes elsewhere. Lends out past the stash are never
- * refused for room, and at the end the stash is whole: no room leaks.
+ * refused for room, and at the end the stash is whole: no room leaks. Lends
+ * that take their room at the lend are claimed while the borrower reads on its
+ * thread, and no claim of them finds no room.
  */
 
 import { test } from './test.fixture.js';
@@ -96,6 +98,43 @@ test('every byte a borrower reads is the range as it was lent, the lender writin
     }
     assert.ok(renamed > 0, 'claims that did not wait met reads');
 });
+
+test('lends that take their room at the lend, claimed at random times while a borrower on its'
+    + ' own thread reads: no claim finds no room, every byte read as lent, refusals for room'
+    + ' counted, the stash whole at the end', { timeout: 30_000 }, ending(async()=>{
+    for (const [seed, slots, stash] of [[9, 64, 8192], [10, 256, 1 << 16], [11, 8, 4096]])
+    {
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 24 });
+        const lending = createLendingMemory({ memory: arena.memory,
+            at: arena.take(lendingBytes({ slots, stash }), 64), slots, stash });
+        const span = 1 << 16;
+        const from = arena.take(span, 64);
+        const ring = createRingMemory({ capacity: 1 << 12 });
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes(3)), at: 0, count: 3 };
+        const reading = run({ role: 'borrower', lending, ring, seed, ids });
+        const lent = await run({ role: 'lender', lending, ring, seed, count: 3000, from, span,
+            ids, most: Math.min(3000, stash), room: true });
+        const read = await reading;
+        const said = `seed ${seed}, ${slots} slots, ${stash} bytes of stash`;
+        assert.equal(read.wrong, 0, `${said}: lends read not as lent`);
+        assert.equal(read.read, lent.lent, `${said}: every lend read`);
+        assert.equal(lent.inPlaceWrong, 0, `${said}: readsInPlace not as the lend stood`);
+        assert.deepEqual([lent.figures.roomless, lent.figures.timedOut], [0, 0],
+            `${said}: a claim found no room`);
+        assert.ok(lent.figures.stashed > 0, `${said}: some stashed`);
+        assert.equal(lent.figures.refused, lent.refused, `${said}: refusals counted`);
+        assert.equal(read.figures.outstanding, 0, `${said}: every lend given back`);
+        assert.equal(read.figures.stashFree, stash, `${said}: no room held`);
+        const next = openLender(lending, {}, { identity: openIdentities(ids).join() });
+        const whole = next.lend(from, stash, { room: true });
+        assert.ok(whole >= 0, `${said}: the stash whole`);
+        next.withdraw(whole);
+        next.close();
+        console.log(`${said}: ${lent.lent} lent (${lent.refused} refused for room), `
+            + `${lent.figures.stashed} stashed, ${lent.figures.pieced} of pieces, `
+            + `${lent.figures.waited} claims waited on a read`);
+    }
+}));
 
 test('a borrower asks expect of a lend again and again while the lender claims it on its own'
     + ' thread: every answer true, the bytes read as lent', { timeout: 20_000 }, ending(async()=>{

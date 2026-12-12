@@ -20,7 +20,9 @@
  * the stash bounds the bytes claimed and not yet read, not the bytes lent. A
  * claim whose copy finds no room - the stash full of copies not read, or a lend
  * longer than it - waits for the read as for one being read, the lender's
- * `beforeWait` first sending what it has not sent.
+ * `beforeWait` first sending what it has not sent. A lend made ahead of need,
+ * whose claim must not wait so (`room`), takes the room for its copy at the lend,
+ * or is refused there: the claim copies into the room it holds.
  *
  * Everything lies in one range of the one memory (an arena's, or a keeper's
  * reservation; `lendingBytes` says how long): a head of counts, the lends'
@@ -86,11 +88,12 @@
  * waited out, serving meanwhile - or taken back at once where the borrower's
  * thread is said gone - and every pin let go of; a borrower's reads are done.
  *
- * Nothing fails quietly: a lend refused (no slot, no pin) answers -1 and is
- * counted, and the caller copies; a claim whose copy found no room is counted
- * (`roomless`) and waits for the read; a claim that waited past
- * its limit throws `LendTimedOut` and is counted, its range not to be written;
- * a begin of a lend that is not there answers -1 and is counted.
+ * Nothing fails quietly: a lend refused (no slot, no pin, no room for one that
+ * takes it at the lend) answers -1 and is counted, and the caller copies; a
+ * claim whose copy found no room is counted (`roomless`) and waits for the
+ * read; a claim that waited past its limit throws `LendTimedOut` and is
+ * counted, its range not to be written; a begin of a lend that is not there
+ * answers -1 and is counted.
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
@@ -176,24 +179,25 @@ const PIECED = 7;
 /** Claims of a lend not begun whose copy found no room, so waited for its read instead. */
 const ROOMLESS = 20;
 /**
- * Copies no longer read from the stash: lends moved from STASHED or
- * READING_STASHED to DONE, by any side. The lender walks the slots for idle rooms
- * only where this moved since its last walk (`giveIdleRooms`).
+ * Rooms no longer in use: lends moved to DONE, by any side, from STASHED or
+ * READING_STASHED, or lent with their room (`ROOM_HELD`). The lender walks the slots
+ * for idle rooms only where this moved since its last walk (`giveIdleRooms`).
  */
 const UNSTASHED = 21;
 /** Walks of the slots for idle rooms, for `figures`. */
 const IDLE_WALKS = 22;
 const HEAD_WORDS = 23;
-const LENDING_LAYOUT = 0x4c454e46;
+const LENDING_LAYOUT = 0x4c454e47;
 
 /**
  * A slot's words: its state word, the range (its address in two words, low and
  * high: a frame space reaches 64 GiB; its length in one), its room in the stash
- * plus one (0 for none) and the room's bytes, its flags (`PINNED`, `MAY_PIECE`).
- * The room is read by the borrower only while the lend is stashed: otherwise it
- * is idle, the lender's alone, kept for the next claim in the slot of a length
- * it holds - so a claim in the steady state makes no change to the stash's
- * lists - and back to the lists where a claim finds no room.
+ * plus one (0 for none) and the room's bytes, its flags (`PINNED`, `MAY_PIECE`,
+ * `ROOM_HELD`). The room is read by the borrower only while the lend is stashed,
+ * and held for the copy of a lend lent with its room (`ROOM_HELD`) while it is
+ * lent: otherwise it is idle, the lender's alone, kept for the next claim in the
+ * slot of a length it holds - so a claim in the steady state makes no change to
+ * the stash's lists - and back to the lists where a claim finds no room.
  */
 const STATE = 0;
 const ADDRESS = 1;
@@ -214,9 +218,13 @@ const PIECES = 7;
  */
 const EPOCH = 8;
 const SLOT_WORDS = 9;
-/** A slot's flags: its range pinned (a frame space's), and its copy may be made of pieces. */
+/**
+ * A slot's flags: its range pinned (a frame space's), its copy may be made of pieces, and
+ * its room taken at the lend for its copy (`lend`'s `room`), held while it is lent.
+ */
 const PINNED = 1;
 const MAY_PIECE = 2;
+const ROOM_HELD = 4;
 /** The most pieces a lend's room is made of: as many as a grain of list holds. */
 export const MOST_PIECES = 64;
 /** What `begin` answers for a lend read from pieces of the stash (`borrow`, `copyInto`). */
@@ -662,13 +670,22 @@ function openSides(lending, source, identity, side){
      */
     const numberOf = lend=>((lend - (lend & mask)) * perSlot) << 3;
     /**
-     * A copy in the stash no longer read, where `state` was a lend's stashed: counted
-     * (`UNSTASHED`), as its room is idle from now.
+     * Whether slot `s`'s room, its lend in `state`, is in use: a copy read from it, or
+     * held for the copy of a lend lent with its room (`ROOM_HELD`) while it is lent.
+     * Any other room is idle, the lender's to keep or give back.
      *
-     * @param {number} state
+     * @param {number} s @param {number} state
      */
-    const unstashed = state=>{
-        if (state === STASHED || state === READING_STASHED)
+    const roomInUse = (s, state)=>state === STASHED || state === READING_STASHED
+        || state === LENT && (words[s + FLAGS] & ROOM_HELD) !== 0;
+    /**
+     * A room no longer in use, where slot `s`'s lend moved to DONE from `state` - a
+     * copy's, or one held from the lend: counted (`UNSTASHED`), as it is idle from now.
+     *
+     * @param {number} s @param {number} state
+     */
+    const unstashed = (s, state)=>{
+        if (state === STASHED || state === READING_STASHED || (words[s + FLAGS] & ROOM_HELD) !== 0)
         {
             Atomics.add(words, UNSTASHED, 1);
         }
@@ -692,7 +709,7 @@ function openSides(lending, source, identity, side){
             {
                 if (to === DONE)
                 {
-                    unstashed(state);
+                    unstashed(s, state);
                     wake(words, s + STATE, SLEEPS);
                 }
                 return state;
@@ -772,7 +789,7 @@ function openSides(lending, source, identity, side){
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
         slotOf, slotOfLend, numberOf, moveFrom, finish, bytesNow, pieceOf, check, live, eachPiece,
-        stashWords,
+        stashWords, roomInUse,
         get pieceLength(){
             return pieceLength;
         },
@@ -803,9 +820,10 @@ function openSides(lending, source, identity, side){
         /**
          * The lends out, and what was lent, refused, stashed, waited for, lost,
          * withdrawn and dropped, the claims whose copy found no room; the stash
-         * less the rooms copies are read from. A lend done counts as given back, as
-         * the lender's next lend gives it back. `walked`: the entries of its index this
-         * side's walks met, its own (`createLendIndex`).
+         * less the rooms copies are read from and those held for a lend's copy. A
+         * lend done counts as given back, as the lender's next lend gives it back.
+         * `walked`: the entries of its index this side's walks met, its own
+         * (`createLendIndex`).
          *
          * @param {number} walked
          */
@@ -824,8 +842,8 @@ function openSides(lending, source, identity, side){
                     const s = slotOf(slot);
                     const state = Atomics.load(words, s + STATE) & STATE_BITS;
                     outstanding += state !== FREE && state !== DONE ? 1 : 0;
-                    // Only a copy read from the stash holds its room: any other is idle.
-                    held += state === STASHED || state === READING_STASHED ? roomBytesOf(s) : 0;
+                    // Only a copy read from the stash, or a room held for one, holds it.
+                    held += roomInUse(s, state) ? roomBytesOf(s) : 0;
                 }
             }
             return { outstanding, lent: Atomics.load(words, HEAD) >>> 0,
@@ -874,7 +892,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, moveFrom, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords } = sides;
+        stashWords, roomInUse } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that; then the
     // stash's lists made again from the slots (`remakeStash`, below).
@@ -987,11 +1005,12 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
     };
     /**
-     * Every room no copy is read from given back to the stash's lists: a claim or a
-     * lend of bytes found no room. Only a lend stashed - its copy there, or being
-     * read from there - holds its room; any other slot's is idle, as the borrower
-     * reads a slot's room only once it moved the lend from STASHED, and a state
-     * moved to STASHED is the lender's own store.
+     * Every room not in use (`roomInUse`) given back to the stash's lists: a claim or
+     * a lend that takes a room found none. Only a lend stashed - its copy there, or
+     * being read from there - or one lent with its room still lent holds its room; any
+     * other slot's is idle, as the borrower reads a slot's room only once it moved the
+     * lend from STASHED, and a state moved to STASHED is the lender's own store. A held
+     * room seen lent and begun meanwhile is kept to the next walk: it is read by no one.
      *
      * A walk finds something only where a room went idle since the last: a copy no
      * longer read (`UNSTASHED` moved) or a room this lender took for a copy whose
@@ -1014,8 +1033,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         for (let slot = 0; slot < slots; slot++)
         {
             const s = slotOf(slot);
-            const state = Atomics.load(words, s + STATE) & STATE_BITS;
-            if (state !== STASHED && state !== READING_STASHED)
+            if (!roomInUse(s, Atomics.load(words, s + STATE) & STATE_BITS))
             {
                 giveRoom(s);
             }
@@ -1327,12 +1345,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         let roomless = false;
         if (state === LENT)
         {
-            // A room for the copy now, idle as the borrower may begin meanwhile; the
-            // bytes first, the state after: a borrower that finds it stashed finds
-            // them whole. One that began first reads in place, and the room stays
-            // idle in the slot.
+            // A room for the copy now - or the one held since the lend - idle as the
+            // borrower may begin meanwhile; the bytes first, the state after: a borrower
+            // that finds it stashed finds them whole. One that began first reads in
+            // place, and the room stays idle in the slot.
             write();
-            const room = roomOrIdle(slot, lent, (words[s + FLAGS] & MAY_PIECE) !== 0);
+            const flags = words[s + FLAGS];
+            const room = (flags & ROOM_HELD) !== 0 ? words[s + ROOM] - 1
+                : roomOrIdle(slot, lent, (flags & MAY_PIECE) !== 0);
             if (room >= 0)
             {
                 eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
@@ -1503,8 +1523,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * A room `takeRoom` handed out, as `bytes` (the room or a part of it from its start):
          * lent where it lies, no copy, as a lend of bytes copied there would be - once.
          *
+         * `room`: for a lend made ahead of need, the room for its copy taken at the lend
+         * (of pieces with `pieces`), so a claim of it never finds none and never waits but
+         * for a read begun; -1, counted, where the stash has no room for it, as for
+         * `bytes`. The room is held while the lend is lent, and idle as any copy's once
+         * it is read, begun, done, withdrawn, or ended by a close or a side said gone.
+         *
          * @param {number} address @param {number} length
-         * @param {{ bytes?: Uint8Array, pieces?: boolean }} [options]
+         * @param {{ bytes?: Uint8Array, pieces?: boolean, room?: boolean }} [options]
          */
         lend(address, length, options){
             const own = options?.bytes;
@@ -1548,17 +1574,21 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 words[CURSOR] = cursor;
                 let fresh = slot < 0;
                 slot = fresh ? freeSlot() : slot;
-                // Bytes of a thread's own are copied now: their room taken at the lend.
-                let room = slot < 0 ? -1 : own === undefined ? 0 : roomFor(slot, length, false);
+                // Bytes of a thread's own are copied now, and a lend with its room holds
+                // one for its copy: their room taken at the lend.
+                const held = own === undefined && options?.room === true;
+                const roomy = own !== undefined || held;
+                let room = slot < 0 ? -1 : roomy ? roomFor(slot, length, false) : 0;
                 if (room < 0)
                 {
                     // Short of a slot or a room: every lend done given back, and every
-                    // idle room, then once more.
+                    // idle room, then once more - in pieces for a held room that may.
                     giveBackAll();
                     giveIdleRooms();
                     slot = freeSlot();
                     fresh = true;
-                    room = slot < 0 ? -1 : own === undefined ? 0 : roomFor(slot, length, false);
+                    room = slot < 0 ? -1 : roomy ? roomFor(slot, length, held
+                        && options?.pieces === true) : 0;
                     if (room < 0)
                     {
                         return refuse();
@@ -1567,6 +1597,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 const s = slotOf(slot);
                 if (own === undefined && space !== null && space.pin(address, length) !== 'ok')
                 {
+                    // A room taken for it idle in the slot: the next walk gives it back.
+                    idleSince ||= held;
                     return refuse();
                 }
                 // The epoch read after the pin: its pins are the frames' until a detach.
@@ -1587,7 +1619,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 // No division below 4 GiB: its quotient, not whole, is a number made.
                 words[s + ADDRESS_HIGH] = address > 0xffffffff ? Math.floor(address / 2 ** 32) : 0;
                 words[s + FLAGS] = (space !== null && own === undefined ? PINNED : 0)
-                    | (options?.pieces === true ? MAY_PIECE : 0);
+                    | (options?.pieces === true ? MAY_PIECE : 0) | (held ? ROOM_HELD : 0);
                 // The slot's next number: a free slot and one done keep the last.
                 const number = ((Atomics.load(words, s + STATE) >>> 3) + 1) & NUMBER_MASK;
                 // Its bit, then its state: a lender that dies between leaves a slot in
@@ -1760,6 +1792,19 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         settled(lend){
             check();
             return !isIn(Atomics.load(words, slotOfLend(lend) + STATE), numberOf(lend), OUT);
+        },
+        /**
+         * Whether lend `lend` reads its range where it lies: lent and not begun, or being
+         * read in place - so the range is not to be written there unclaimed. False where
+         * it is stashed, done, withdrawn, or its slot another lend's now. One load, as
+         * `settled`.
+         *
+         * @param {number} lend
+         */
+        readsInPlace(lend){
+            check();
+            const word = Atomics.load(words, slotOfLend(lend) + STATE);
+            return isIn(word, numberOf(lend), OUT) && readsInPlace(word & STATE_BITS);
         },
         /**
          * Lend `lend` taken back where it is not being read: done, counted as
