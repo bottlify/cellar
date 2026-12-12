@@ -1678,8 +1678,15 @@ export function openBorrower(lending, source, { identity }){
     let toldCount = 0;
     let told = 0;
     let reads = 0;
-    /** The entries the read under way met, oldest first. @type {Expected[]} */
+    /**
+     * The entries the read under way met, oldest first: the first `metCount`. The
+     * array is never cut, so a read makes nothing once it held the most a read met;
+     * an entry past the count is the last read's, overwritten by the next.
+     *
+     * @type {Expected[]}
+     */
     const met = [];
+    let metCount = 0;
     /** The entries reads began and `finish` does. @type {Expected[]} */
     const begun = [];
     /** What a read has still to fill, ranges `[from, to)` one after another. @type {number[]} */
@@ -1692,6 +1699,43 @@ export function openBorrower(lending, source, { identity }){
         toldIn[slot] = null;
         toldCount--;
     };
+    /**
+     * `met`'s entry `root` sifted down its heap of the first `end`, the latest told on
+     * top. @param {number} root @param {number} end
+     */
+    const siftDown = (root, end)=>{
+        for (let child = 2 * root + 1; child < end; root = child, child = 2 * root + 1)
+        {
+            if (child + 1 < end && met[child + 1].order > met[child].order)
+            {
+                child++;
+            }
+            if (met[root].order >= met[child].order)
+            {
+                return;
+            }
+            const was = met[root];
+            met[root] = met[child];
+            met[child] = was;
+        }
+    };
+    /**
+     * `met`'s entries put oldest told first, in place (a heap sort): the engine's sort
+     * makes a copy of what it sorts at each call.
+     */
+    const sortMet = ()=>{
+        for (let k = (metCount >>> 1) - 1; k >= 0; k--)
+        {
+            siftDown(k, metCount);
+        }
+        for (let end = metCount - 1; end > 0; end--)
+        {
+            const was = met[0];
+            met[0] = met[end];
+            met[end] = was;
+            siftDown(0, end);
+        }
+    };
     /** The read under way's mark: `meetSlot` takes an entry once. */
     let read = 0;
     /** @param {number} slot @param {number} address @param {number} length */
@@ -1701,7 +1745,7 @@ export function openBorrower(lending, source, { identity }){
             && entry.address + entry.length > address)
         {
             entry.met = read;
-            met.push(entry);
+            met[metCount++] = entry;
         }
     };
     /**
@@ -1711,21 +1755,22 @@ export function openBorrower(lending, source, { identity }){
      * @param {number} address @param {number} length @param {boolean} start
      */
     const meet = (address, length, start)=>{
-        met.length = 0;
+        metCount = 0;
         if (toldCount === 0)
         {
             return;
         }
         read = ++reads;
         toldIndex.each(address, length, meetSlot);
-        met.sort((x, y)=>x.order - y.order);
+        sortMet();
         if (!start)
         {
             return;
         }
         let kept = 0;
-        for (const entry of met)
+        for (let k = 0; k < metCount; k++)
         {
+            const entry = met[k];
             if (entry.where === NOT_BEGUN)
             {
                 entry.where = self.begin(entry.lend);
@@ -1738,7 +1783,7 @@ export function openBorrower(lending, source, { identity }){
             }
             met[kept++] = entry;
         }
-        met.length = kept;
+        metCount = kept;
     };
     /**
      * `length` bytes of the memory from `address` copied into `target` from `to`,
@@ -1987,14 +2032,31 @@ export function openBorrower(lending, source, { identity }){
         },
         /**
          * The lends told (`expect`) and not done that cross `[address, address +
-         * length)`, newest first, begun or not: found on the range's pages.
+         * length)`, newest first, begun or not, found through the index: `into` filled
+         * with three numbers a lend - the lend, its address and its length, as its read
+         * finds them - and their count answered. The caller's array, as `readInto` takes
+         * the caller's target: kept from call to call it grows to the most lends a
+         * range meets and then makes nothing; numbers, as a lend and an address are safe
+         * integers past 32 bits.
          *
-         * @param {number} address @param {number} length
+         * @param {number} address @param {number} length @param {number[]} into
          */
-        over(address, length){
+        over(address, length, into){
             check();
+            if (!Array.isArray(into))
+            {
+                throw new TypeError('lending: over fills an array of numbers, the caller\'s');
+            }
             meet(address, length, false);
-            return met.map(entry=>entry.lend).reverse();
+            into.length = 3 * metCount;
+            for (let k = metCount - 1, at = 0; k >= 0; k--, at += 3)
+            {
+                const entry = met[k];
+                into[at] = entry.lend;
+                into[at + 1] = entry.address;
+                into[at + 2] = entry.length;
+            }
+            return metCount;
         },
         /**
          * `[address, address + length)` as a reader sees it, copied into `target` from
@@ -2011,7 +2073,7 @@ export function openBorrower(lending, source, { identity }){
             gaps.length = 0;
             gaps.push(address, address + length);
             // Newest first, each into what no newer one filled.
-            for (let k = met.length - 1; k >= 0 && gaps.length > 0; k--)
+            for (let k = metCount - 1; k >= 0 && gaps.length > 0; k--)
             {
                 const entry = met[k];
                 const lendEnd = entry.address + entry.length;
@@ -2055,7 +2117,7 @@ export function openBorrower(lending, source, { identity }){
         viewOf(address, length){
             check();
             meet(address, length, true);
-            const newest = met.length === 0 ? null : met[met.length - 1];
+            const newest = metCount === 0 ? null : met[metCount - 1];
             if (newest !== null && (newest.address > address || newest.address + newest.length
                 < address + length))
             {
