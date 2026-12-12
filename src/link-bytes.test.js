@@ -453,3 +453,30 @@ test('a record waiting for room in the stash holds none of it, and one behind it
     assert.equal(side.figures().lent, lent + 3);
     assert.equal(side.figures().copiedBytes, 0, 'lent, not copied: they fit once the room came');
 });
+
+test('a side lends private bytes from its lendFrom up and copies smaller ones; Infinity copies them'
+    + ' all; a threshold that is no whole number from 1 is refused', async()=>{
+    /** @type {[number, number, boolean][]} */
+    const cases = [[1, 16, true], [Infinity, 65536, false], [4096, 4095, false],
+        [4096, 4096, true]];
+    for (const [lendFrom, length, lent] of cases)
+    {
+        const { a, b } = createLinkMemory({ capacity: 1 << 18 });
+        const other = open(b, { t: { sum: (/** @type {Uint8Array} */ bytes)=>bytes
+            .reduce((s, v)=>s + v, 0) } });
+        const side = open(a, {}, { lendFrom });
+        const bytes = bytesOf(length, 3);
+        const answered = side.call('t', 'sum', [bytes]);
+        other.pump();
+        side.pump();
+        assert.equal(await answered, bytes.reduce((s, v)=>s + v, 0));
+        const { lent: lends, copiedBytes } = side.figures();
+        assert.deepEqual([lends, copiedBytes], lent ? [1, 0] : [0, length],
+            `${lendFrom}, ${length}`);
+    }
+    const { a } = createLinkMemory({ capacity: 1 << 12 });
+    for (const lendFrom of [0, -1, 1.5, NaN, '1024'])
+    {
+        assert.throws(()=>openLink(a, {}, { lendFrom: /** @type {any} */ (lendFrom) }), RangeError);
+    }
+});

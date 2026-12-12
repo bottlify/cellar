@@ -214,3 +214,5 @@ A serving side's look for the next call after one it handled, learnt (as a block
 | 50 µs | 27.9 µs | 53.7 | 25.7 µs | 28.4 |
 | 200 µs | 38.1 µs | 68.2 | 25.8 µs | 31.7 |
 | 1000 µs | 85.9 µs | 107.8 | 67.8 µs | 62.8 |
+
+Where a side lends private bytes rather than copy them (`lendFrom`, 1 KiB by default): a call of a thread's own bytes and its answer, one thread, lent (`lendFrom: 1`) against copied (`Infinity`), three runs, medians of 7 passes of 40,000 calls. 128 B: 2.65 to 3.01 µs lent, 2.36 to 3.50 copied; 512 B: 2.50 to 2.68 against 2.55 to 3.00; 1 KiB: 2.79 to 3.11 against 1.97 to 4.15; 2 KiB: 2.55 to 2.84 against 5.45 to 5.84. Copying lost from 2 KiB on; at 1 KiB and below the two arms overlap under the machine's load, so the default stays 1 KiB until a quiet machine says otherwise.

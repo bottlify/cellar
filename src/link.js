@@ -41,7 +41,7 @@
  * Bytes cross by where they lie. A view of the link's own memory, which both
  * sides map, crosses as its range and is read on the other side where it lies;
  * a view of other shared memory is refused, never copied dead. Private bytes
- * from `LEND_FROM` up are written once into a stash each way (`lending.js`),
+ * from `lendFrom` up are written once into a stash each way (`lending.js`),
  * read there in place by the handler, and given back as it settles - or kept
  * by it until it gives them back; an answer's are copied out as it comes, as
  * an answer has no handler whose end says when they were read. A value waits
@@ -420,13 +420,18 @@ const LINK_BYTES = 1 << 20;
 const STASH_BYTES = 1 << 18;
 /**
  * Private bytes from this many up are lent through the stash, smaller ones copied
- * through the ring: a call of 1 KiB of bytes and its answer, in one thread, took 2.9
- * to 3.5 us lent against 4.7 to 5.4 copied, 256 bytes about 3.0 either way (Node 24,
- * medians of 5, three runs each).
+ * through the ring, by default (`openLink`'s `lendFrom`): a call of 1 KiB of bytes and
+ * its answer, in one thread, took 2.9 to 3.5 us lent against 4.7 to 5.4 copied, 256
+ * bytes about 3.0 either way (Node 24, medians of 5, three runs each).
  */
 const LEND_FROM = 1024;
-/** A stash's slots: as many lends as it holds at the least each. @param {number} stash */
-const stashSlots = stash=>Math.max(1, stash / LEND_FROM);
+/**
+ * The bytes of a stash a slot of its lending stands for: as many lends out at once as
+ * the stash holds of these. The link's layout, apart from the threshold a side lends from.
+ */
+const STASH_SLOT_BYTES = 1024;
+/** A stash's slots. @param {number} stash */
+const stashSlots = stash=>Math.max(1, stash / STASH_SLOT_BYTES);
 
 /** Why a call ended without its answer: the link is closed, or closing, and nothing will answer it. */
 export class LinkClosed extends Error {
@@ -526,9 +531,9 @@ const checkCalls = (words, slots)=>{
 
 /** A stash's bytes, checked: a power of two the lending takes, holding a lend at least. @param {number} stash */
 const checkStash = stash=>{
-    if (!(stash >= LEND_FROM))
+    if (!(stash >= STASH_SLOT_BYTES))
     {
-        throw new RangeError(`link: a stash of ${stash} bytes, under ${LEND_FROM}`);
+        throw new RangeError(`link: a stash of ${stash} bytes, under ${STASH_SLOT_BYTES}`);
     }
     return lendingBytes({ slots: stashSlots(stash), stash });
 };
@@ -631,7 +636,7 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  *     onAfterSendFailure?: (error: unknown) => void, unsentLimit?: number,
  *     waitingLimit?: number, identity?: import('./identity.js').Identity,
  *     onTellFailure?: (error: unknown, target: string, method: string) => void,
- *     methods?: Methods }}
+ *     methods?: Methods, lendFrom?: number }}
  *     [options]  identity: the opening thread's; a side is open once at a time, and one held
  *     by an identity said gone is taken over by the next opening (`openEnd`); with none, the
  *     side is held by this opening until the link ends. spinMs: how long a blocking wait
@@ -651,13 +656,20 @@ const sideWords = (size, slots)=>CALLS_HEAD + slots * (SLOT_HEAD + 2 * size);
  *     that could not be sent is.
  *     methods: this side's calls of a fixed schema (`Methods`): their arguments and answers
  *     cross as the bytes their types say, checked against them as the call is made.
+ *     lendFrom: the bytes from which this side lends private bytes through the stash rather
+ *     than copy them through its ring (`LEND_FROM`); a whole number from 1, or Infinity to
+ *     copy them all.
  */
 export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afterSend,
     onAfterSendFailure = e=>{
         throw e;
     }, unsentLimit = UNSENT_RINGS * end.out.data.byteLength,
-    waitingLimit = WAITING_LIMIT, identity, onTellFailure, methods } = {})
+    waitingLimit = WAITING_LIMIT, identity, onTellFailure, methods, lendFrom = LEND_FROM } = {})
 {
+    if (!(lendFrom === Infinity || (Number.isInteger(lendFrom) && lendFrom >= 1)))
+    {
+        throw new RangeError(`link: lendFrom of ${lendFrom}: a whole number from 1, or Infinity`);
+    }
     checkBound('link', 'unsentLimit', unsentLimit);
     const declared = declaredOf(methods);
     checkBound('link', 'waitingLimit', waitingLimit);
@@ -789,7 +801,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     /** What the codec writes and reads this side's values through (`CodecPlace`). */
     const place = {
         memory,
-        lendFrom: LEND_FROM,
+        lendFrom,
         lendTo: end.lendOut.stash,
         copied: 0,
         /** @param {ArrayBufferView} view */
