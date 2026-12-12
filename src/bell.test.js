@@ -589,3 +589,19 @@ test('a worker handed only a doorbell\'s memory rings it, notifying only a wait 
         await rang;
         await ringer.terminate();
     });
+
+test('a wait counted nowhere (sleeps -1) sleeps once, counts nothing, and ends at its deadline',
+    ()=>{
+        const words = new Int32Array(new SharedArrayBuffer(12));
+        assert.equal(waitFor(words, WORD, 1, -1, Infinity, 0), 'moved', 'not the value: no sleep');
+        const deadline = deadlineOf(20);
+        assert.equal(waitFor(words, WORD, 0, -1, deadline, 0), 'woke',
+            'one sleep, answered for its caller to look again');
+        assert.equal(Atomics.load(words, SLEEPS), 0, 'no count moved');
+        for (let end = waitFor(words, WORD, 0, -1, deadline, 0); end !== 'timed-out';
+            end = waitFor(words, WORD, 0, -1, deadline, 0))
+        {
+            assert.equal(end, 'woke');
+        }
+        assert.throws(()=>asOnAPage(()=>waitFor(words, WORD, 0, -1, Infinity, 0)), CannotWait);
+    });
