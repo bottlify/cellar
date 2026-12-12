@@ -34,7 +34,9 @@
  * copy of live memory; a view of shared memory the place cannot name is
  * refused. Private bytes from the place's `lendFrom` up are lent: written
  * once into its stash, read there in place. Smaller ones, or with no place,
- * are copied into the record.
+ * are copied into the record. A view the place handed on itself (of its
+ * stash) is lent whatever its length: a room of the stash taken to be lent
+ * goes with no copy, and any other is copied into one.
  */
 
 import { bufferReaching } from './bytes.js';
@@ -426,8 +428,10 @@ function put(out, value, depth){
             ? new Uint8Array(/** @type {ArrayBuffer} */ (value))
             : new Uint8Array(/** @type {ArrayBufferView} */ (value).buffer,
                 /** @type {ArrayBufferView} */ (value).byteOffset, value.byteLength);
-        if (place !== null && kind !== BUFFER_KIND && raw.length >= place.lendFrom
-            && raw.length <= place.lendTo)
+        // A view of shared memory here is one the place handed on (`ranged`): lent
+        // whatever its length, as a room taken to be lent is lent with no copy.
+        if (place !== null && kind !== BUFFER_KIND && raw.length <= place.lendTo
+            && (raw.length >= place.lendFrom || isShared(raw.buffer)))
         {
             out.u8(LENT);
             out.u8(kind);

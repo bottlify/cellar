@@ -582,7 +582,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         },
         /** @param {Uint8Array} bytes @param {number} at */
         lend: (bytes, at)=>{
-            pendingNow.push(at, inRing ? bytes : bytes.slice());
+            // A buffer (`buffer`) goes as it is; a room lent already throws here, nothing sent.
+            const room = lender.holdsRoom(bytes);
+            pendingNow.push(at, inRing || room ? bytes : bytes.slice());
             return -1;
         },
         /**
@@ -2969,8 +2971,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         },
 
         /**
-         * Gives back the room of `view`, kept (`keep`): true; false where the bytes are
-         * the handler's own. One not kept throws.
+         * Gives back the room of `view`, kept (`keep`), or a room `buffer` handed out and
+         * not sent: true; false where the bytes are the handler's own. One not kept throws.
          *
          * @param {ArrayBufferView} view
          */
@@ -2978,7 +2980,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const lend = lendsOf.get(view);
             if (lend === undefined)
             {
-                return false;
+                return lender.dropRoom(view);
             }
             if (held.get(lend) !== KEPT && !state.let)
             {
@@ -2986,6 +2988,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             giveBackLend(lend);
             return true;
+        },
+
+        /**
+         * `length` bytes of the stash the other side reads, for bytes this side writes
+         * there and sends in place of its own: sent in a call or a tell (once), they cross
+         * with no copy and are the other side's from then, written no more. Not sent, the
+         * room is this side's until `giveBack`, or its close. Null where the stash has no
+         * room now: the caller writes its own bytes, whose send waits for room.
+         *
+         * @param {number} length  the stash's bytes at most
+         * @returns {Uint8Array | null}
+         */
+        buffer(length){
+            return lender.takeRoom(length);
         },
 
         /** Whether either side closed the link. */

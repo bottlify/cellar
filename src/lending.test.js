@@ -1320,6 +1320,173 @@ test('bytes of a thread\'s own lent: copied into the room at the lend, read stas
         'what was done given back by the next lender: the whole stash');
 });
 
+test('a room taken is written where it lies and lent with no copy, once: read there, given back'
+    + ' as its lend is; taken and not lent, dropped, by a close, or by its lender said gone', ()=>{
+    const l = lendingOf(8, 8192);
+    const room = /** @type {Uint8Array} */ (l.lender.takeRoom(3000));
+    assert.equal(room.length, 3000);
+    assert.equal(l.lender.figures().stashFree, 8192 - 3072, 'its room taken at once');
+    assert.equal(l.lender.holdsRoom(room), true);
+    room.set(expected(3000, 9));
+    const lend = l.lender.lend(0, 3000, { bytes: room });
+    assert.throws(()=>l.lender.holdsRoom(room), /a room lent again/, 'lent: the borrower\'s');
+    assert.equal(l.lender.holdsRoom(new Uint8Array(8)), false, 'bytes of its own');
+    assert.throws(()=>l.lender.lend(0, 3000, { bytes: room }), /a room lent again/);
+    assert.equal(l.borrower.begin(lend), room.byteOffset, 'read where it was written');
+    assert.deepEqual(l.bytes().subarray(room.byteOffset, room.byteOffset + 3000),
+        expected(3000, 9));
+    l.borrower.done(lend);
+    assert.equal(l.lender.dropRoom(room), false, 'a room lent is no longer the lender\'s');
+    // Its first bytes alone, as a part of it from its start; a view of any other start
+    // is bytes of its own, copied.
+    const part = /** @type {Uint8Array} */ (l.lender.takeRoom(4096));
+    part.set(expected(4096, 3));
+    assert.throws(()=>l.lender.lend(0, 4097, { bytes: new Uint8Array(part.buffer, part.byteOffset,
+        4097) }), /4097 bytes lent of a room of 4096/, 'no longer than the room');
+    const inside = l.lender.lend(0, 100, { bytes: part.subarray(100, 200) });
+    const first = l.lender.lend(0, 1000, { bytes: part.subarray(0, 1000) });
+    assert.notEqual(l.borrower.begin(inside), part.byteOffset + 100,
+        'copied into a room of its own');
+    l.borrower.done(inside);
+    assert.deepEqual(borrowed(l.borrower, first), expected(1000, 3), 'its first 1000 bytes');
+    assert.equal(l.lender.figures().outstanding, 0);
+    // No room now: null, counted as a lend refused.
+    const whole = /** @type {Uint8Array} */ (l.lender.takeRoom(8192));
+    const refused = l.lender.figures().refused;
+    assert.equal(l.lender.takeRoom(1), null);
+    assert.equal(l.lender.figures().refused, refused + 1);
+    assert.throws(()=>l.lender.takeRoom(8193), RangeError, 'past the stash');
+    assert.equal(l.lender.dropRoom(new Uint8Array(8)), false, 'bytes of its own: no room');
+    assert.equal(l.lender.dropRoom(whole), true, 'taken and not lent: dropped');
+    assert.equal(l.lender.dropRoom(whole), false);
+    assert.equal(l.lender.figures().stashFree, 8192);
+    assert.equal(l.lender.figures().outstanding, 0);
+    // A lend of a room taken back: the room the lender's again, the lend taken back lost.
+    const again = /** @type {Uint8Array} */ (l.lender.takeRoom(2048));
+    again.set(expected(2048, 1));
+    const taken = l.lender.lend(0, 2048, { bytes: again });
+    assert.equal(l.lender.withdraw(taken), true);
+    assert.equal(l.lender.holdsRoom(again), true);
+    assert.equal(l.borrower.begin(taken), -1, 'the lend taken back is lost');
+    const relent = l.lender.lend(0, 2048, { bytes: again });
+    assert.notEqual(relent, taken);
+    assert.deepEqual(borrowed(l.borrower, relent), expected(2048, 1));
+});
+
+test('a room taken and not lent is dropped by a close with leave, which leaves one lent for its'
+    + ' borrower; by a close; and by its lender said gone', ()=>{
+    const l = lendingOf(8, 8192);
+    assert.notEqual(l.lender.takeRoom(1024), null);
+    const sent = /** @type {Uint8Array} */ (l.lender.takeRoom(1024));
+    sent.set(expected(1024, 4));
+    const left = l.lender.lend(0, 1024, { bytes: sent });
+    l.lender.close({ leave: true });
+    assert.deepEqual(borrowed(l.borrower, left), expected(1024, 4), 'left to be read');
+    const next = l.lenderOf();
+    assert.equal(next.figures().outstanding, 0, 'the room not lent dropped, the one read done');
+    const withdrawn = /** @type {Uint8Array} */ (next.takeRoom(8192));
+    next.close();
+    assert.equal(next.dropRoom(withdrawn), false, 'a close holds no room after it');
+    const dying = l.lenderOf();
+    assert.equal(dying.figures().outstanding, 0, 'what a close held withdrawn');
+    dying.takeRoom(8192);
+    assert.equal(l.table.gone(idOf(dying)), true);
+    assert.notEqual(l.lenderOf().takeRoom(8192), null, 'the whole stash again');
+});
+
+test('rooms taken and lent go as bytes of a thread\'s own lent do: over seeded random programs'
+    + ' the borrower reads the same bytes, the figures are the same at every step, and every room'
+    + ' comes back', ()=>{
+    for (let seed = 1; seed <= 40; seed++)
+    {
+        let state = seed * 2654435761 >>> 0;
+        /** @param {number} below */
+        const random = below=>{
+            state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+            return state % below;
+        };
+        const own = lendingOf(64, 1 << 16);
+        const rooms = lendingOf(64, 1 << 16);
+        /** @type {{ own: number, room: number, bytes: Uint8Array, view: Uint8Array | null }[]} */
+        const out = [];
+        let refused = 0;
+        /** What each borrower reads of lend pair `k`, or null where it is lost. @param {number} k */
+        const read = k=>{
+            const [one] = out.splice(k, 1);
+            const a = borrowed(own.borrower, one.own);
+            const b = borrowed(rooms.borrower, one.room);
+            assert.deepEqual(b, a, `seed ${seed}: what is read`);
+            assert.deepEqual(a, one.bytes, `seed ${seed}: the bytes lent`);
+        };
+        for (let step = 0; step < 300; step++)
+        {
+            const act = random(9);
+            if (act < 5)
+            {
+                // One length in four up to the whole stash.
+                const length = 1 + random(random(4) === 0 ? 1 << 16 : 9000);
+                const bytes = Uint8Array.from({ length }, (_, k)=>(seed + step + k * 13) & 255);
+                const view = rooms.lender.takeRoom(length);
+                const a = own.lender.lend(0, length, { bytes });
+                let b;
+                if (view === null)
+                {
+                    // Refused as a lend of the bytes is, then lent as they are.
+                    refused++;
+                    b = rooms.lender.lend(0, length, { bytes });
+                }
+                else
+                {
+                    view.set(bytes);
+                    b = rooms.lender.lend(0, length, { bytes: view.subarray(0, length) });
+                    // Bytes changed in their own memory after the lend: not in the lend.
+                    bytes.fill(0);
+                    bytes.set(view.subarray(0, length));
+                }
+                assert.equal(b < 0, a < 0, `seed ${seed}: refused alike`);
+                if (a >= 0)
+                {
+                    out.push({ own: a, room: b, bytes: bytes.slice(), view });
+                }
+                else if (view !== null)
+                {
+                    rooms.lender.dropRoom(view);
+                }
+            }
+            else if (act < 8 && out.length > 0)
+            {
+                read(random(out.length));
+            }
+            else if (act === 8 && out.length > 0)
+            {
+                // Taken back unread: the room the lender's again, dropped.
+                const [one] = out.splice(random(out.length), 1);
+                assert.equal(own.lender.withdraw(one.own), true);
+                assert.equal(rooms.lender.withdraw(one.room), true);
+                if (one.view !== null)
+                {
+                    assert.equal(rooms.lender.dropRoom(one.view), true);
+                }
+            }
+            // A room refused is a lend refused, and its bytes then refused or lent as they
+            // are: walking for idle rooms again where they are refused.
+            const mine = own.lender.figures();
+            assert.deepEqual({ ...rooms.lender.figures(), idleWalks: 0 }, { ...mine,
+                idleWalks: 0, refused: mine.refused + refused }, `seed ${seed}, step ${step}:`
+                + ' the figures');
+        }
+        while (out.length > 0)
+        {
+            read(0);
+        }
+        for (const l of [own, rooms])
+        {
+            assert.equal(l.lender.figures().outstanding, 0, `seed ${seed}: nothing out`);
+            assert.notEqual(l.lender.takeRoom(1 << 16), null, `seed ${seed}: every room back`);
+        }
+    }
+});
+
 test('a lending placed in a SharedArrayBuffer, its sides of no identity: each held for the'
     + ' lending\'s life, never repaired', ()=>{
     const memory = new SharedArrayBuffer(lendingBytes({ slots: 4, stash: 4096 }));

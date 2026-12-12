@@ -38,6 +38,11 @@
  * (its range lent again, or freed) is withdrawn by the lender (`withdraw`),
  * counted as dropped, not as read.
  *
+ * Bytes made only to be lent are made in the stash: a room taken first
+ * (`takeRoom`) is a lend of bytes stashed from its start with nothing copied,
+ * its number told to no one; the caller writes it and lends it as its bytes,
+ * once, with no copy - the same slot and room, given back as any lend's.
+ *
  * A slot's state moves LENT -> READING -> DONE on the borrower's side, or
  * LENT -> STASHED -> READING_STASHED -> DONE when the lender claims first, or
  * LENT or STASHED -> DONE when it is withdrawn or released unread (and a lend
@@ -105,6 +110,8 @@ const { FREE, LENT, READING, DONE, STASHED, READING_STASHED } = LEND;
  */
 const STATE_BITS = 7;
 const NUMBER_MASK = 0x1fffffff;
+/** What `takeRoom` lends as its bytes: a room taken, nothing copied into it. */
+const NO_COPY = new Uint8Array(0);
 /**
  * Sets of states, a bit a state, for `isIn`: a lend not begun (a claim may move it
  * from LENT to STASHED at any time), one being read, and one out - either.
@@ -1400,6 +1407,70 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
         },
     };
+    /**
+     * The rooms `takeRoom` handed out, by their offset in the stash: the slot of the
+     * lend each one is (stashed from its taking, its number known to no one until it is
+     * lent), and whether it was lent. One lent stays until another room is taken there,
+     * so a second lend of it is refused, and a lend of it taken back finds it.
+     *
+     * @type {Map<number, { slot: number, number: number, length: number, lent: boolean,
+     *     buffer: ArrayBufferLike }>}
+     */
+    const rooms = new Map();
+    /** A room `takeRoom` handed out that `view` starts, or undefined. @param {ArrayBufferView} view */
+    const roomOf = view=>{
+        if (rooms.size === 0 || !isShared(view.buffer))
+        {
+            return undefined;
+        }
+        const room = rooms.get(view.byteOffset - stashAt);
+        // The memory's buffer, or one of it from before it grew.
+        return room !== undefined && (view.buffer === room.buffer
+            || view.buffer === bytesNow(view.byteOffset + view.byteLength).buffer) ? room
+            : undefined;
+    };
+    /** A room lent once more: refused, its bytes its borrower's or given back. */
+    const lentAgain = ()=>new Error('lending: a room lent again: a room taken is lent once and'
+        + ' written no more');
+    /**
+     * Room `room`, taken and not lent, given back: a lend nobody will read, dropped as a
+     * withdrawn one is. Inside the caller's `enter`.
+     *
+     * @param {NonNullable<ReturnType<typeof roomOf>>} room
+     */
+    const dropTaken = room=>{
+        moveFrom(slotOf(room.slot), room.number, NOT_READ, DONE);
+        Atomics.add(words, DROPPED, 1);
+        giveBack(room.slot);
+    };
+    /**
+     * Room `room` lent, its first `length` bytes: the lend it is from its taking, no copy.
+     * A second lend of it is refused - its bytes are its borrower's, or given back.
+     *
+     * @param {NonNullable<ReturnType<typeof roomOf>>} room @param {number} length
+     */
+    const lendRoom = (room, length)=>{
+        if (room.lent)
+        {
+            throw lentAgain();
+        }
+        if (length > room.length)
+        {
+            throw new RangeError(`lending: ${length} bytes lent of a room of ${room.length}`);
+        }
+        enter();
+        try
+        {
+            // Read by the borrower once the lend reaches it, which publishes it.
+            words[slotOf(room.slot) + LENGTH] = length;
+            room.lent = true;
+            return (room.number >>> 3) * slots + room.slot;
+        }
+        finally
+        {
+            leave();
+        }
+    };
     const self = {
         /**
          * A lend of `[address, address + length)`, the bytes as they are now to
@@ -1421,27 +1492,35 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * its room a list of pieces (`piecesIn`), one lend all the same; its borrower
          * reads it stashed in pieces, in order (`borrow`, `copyInto`).
          *
+         * A room `takeRoom` handed out, as `bytes` (the room or a part of it from its start):
+         * lent where it lies, no copy, as a lend of bytes copied there would be - once.
+         *
          * @param {number} address @param {number} length
          * @param {{ bytes?: Uint8Array, pieces?: boolean }} [options]
          */
         lend(address, length, options){
             const own = options?.bytes;
-            if (own !== undefined && (!(own instanceof Uint8Array) || own.length !== length
-                || address !== 0))
+            if (own !== undefined && own !== NO_COPY && (!(own instanceof Uint8Array)
+                || own.length !== length || address !== 0))
             {
                 throw new TypeError(`lending: a lend of bytes of ${String(own?.length)}: a byte`
                     + ' array, their length and the address 0');
+            }
+            const taken = own === undefined || own === NO_COPY ? undefined : roomOf(own);
+            if (taken !== undefined)
+            {
+                return lendRoom(taken, length);
             }
             whole('lending', 'a length', length, 1, own === undefined ? 0x7fffffff : stash);
             endWithin(address, length);
             enter();
             try
             {
-            // The lends done in a few bit words in use given back at each lend, the
-            // look going round them; all where a lend is short.
-            // The first done is this lend's slot, its bit set already.
-            // A word once a lend: come round to where it began, the look ends, or it
-            // would give back the slot it kept, not lent yet.
+                // The lends done in a few bit words in use given back at each lend, the
+                // look going round them; all where a lend is short.
+                // The first done is this lend's slot, its bit set already.
+                // A word once a lend: come round to where it began, the look ends, or it
+                // would give back the slot it kept, not lent yet.
                 const start = words[CURSOR];
                 let cursor = start;
                 let slot = -1;
@@ -1465,8 +1544,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 let room = slot < 0 ? -1 : own === undefined ? 0 : roomFor(slot, length, false);
                 if (room < 0)
                 {
-                // Short of a slot or a room: every lend done given back, and every
-                // idle room, then once more.
+                    // Short of a slot or a room: every lend done given back, and every
+                    // idle room, then once more.
                     giveBackAll();
                     giveIdleRooms();
                     slot = freeSlot();
@@ -1519,6 +1598,72 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 leave();
             }
+        },
+        /**
+         * A room of the stash for `length` bytes (the stash at most), taken now for bytes
+         * the caller writes there in place of its own: `lend(0, n, { bytes })` of the room,
+         * or of its first `n` bytes, lends it with no copy - once; the room is the lend's
+         * from then, given back as any lend's is, and written no more. Taken and not lent,
+         * it is the caller's until `dropRoom`, a close, or this side said gone. Null,
+         * counted as a lend refused, where the stash has no room now: the caller writes its
+         * own bytes and lends them, copied, as before.
+         *
+         * @param {number} length
+         * @returns {Uint8Array | null}
+         */
+        takeRoom(length){
+            whole('lending', 'a length', length, 1, stash);
+            const lend = self.lend(0, length, { bytes: NO_COPY });
+            if (lend < 0)
+            {
+                return null;
+            }
+            const slot = lend & (slots - 1);
+            const at = stashAt + words[slotOf(slot) + ROOM] - 1;
+            const view = bytesNow(at + length).subarray(at, at + length);
+            rooms.set(at - stashAt, { slot, number: numberOf(lend), length, lent: false,
+                buffer: view.buffer });
+            return view;
+        },
+        /**
+         * A room `takeRoom` handed out and not lent given back to the stash: true; false
+         * where `view` is no such room (its own bytes, or a room lent).
+         *
+         * @param {ArrayBufferView} view
+         */
+        dropRoom(view){
+            const room = roomOf(view);
+            if (room === undefined || room.lent)
+            {
+                return false;
+            }
+            rooms.delete(view.byteOffset - stashAt);
+            enter();
+            try
+            {
+                dropTaken(room);
+                return true;
+            }
+            finally
+            {
+                leave();
+            }
+        },
+        /**
+         * Whether `view` is a room `takeRoom` handed out and not lent: bytes a caller that
+         * keeps a lend's bytes for later need not copy, as nothing but their lend writes
+         * them. A room lent throws, as its lend would: asked before the lend, it fails what
+         * would send it before anything goes.
+         *
+         * @param {ArrayBufferView} view
+         */
+        holdsRoom(view){
+            const room = roomOf(view);
+            if (room?.lent === true)
+            {
+                throw lentAgain();
+            }
+            return room !== undefined;
         },
         /**
          * The lends out over `[address, address + length)` that read it where it lies:
@@ -1613,7 +1758,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          * dropped, not as read - its range lent again or let go of, so no one will
          * read it - and its slot and room given back at once. A begin of it after
          * finds it lost. Whether it was withdrawn: false where it is being read,
-         * or done, or another lend's slot now.
+         * or done, or another lend's slot now. A lend of a room `takeRoom` handed out
+         * leaves the room the caller's, not lent, to lend again or drop.
          *
          * @param {number} lend
          */
@@ -1622,6 +1768,22 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             enter();
             try
             {
+                const room = rooms.size === 0 ? undefined : rooms.get(words[s + ROOM] - 1);
+                if (room !== undefined && room.lent && room.slot === (lend & (slots - 1))
+                    && room.number === numberOf(lend))
+                {
+                    // A room lent and taken back is the caller's again, under a number of
+                    // its own, so a begin of the lend taken back finds it lost.
+                    const number = (((room.number >>> 3) + 1) & NUMBER_MASK) << 3;
+                    if (Atomics.compareExchange(words, s + STATE, room.number | STASHED,
+                        number | STASHED) !== (room.number | STASHED))
+                    {
+                        return false;
+                    }
+                    room.number = number;
+                    room.lent = false;
+                    return true;
+                }
                 if (moveFrom(s, numberOf(lend), NOT_READ, DONE) < 0)
                 {
                     return false;
@@ -1655,6 +1817,23 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             check();
             if (options?.leave === true)
             {
+                // A room taken and not lent nobody will read: given back, as by `dropRoom`.
+                enter();
+                try
+                {
+                    for (const room of rooms.values())
+                    {
+                        if (!room.lent)
+                        {
+                            dropTaken(room);
+                        }
+                    }
+                }
+                finally
+                {
+                    leave();
+                }
+                rooms.clear();
                 sides.end();
                 return;
             }
@@ -1665,6 +1844,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 throw new CannotWait('lending: a lender\'s close with lends being read',
                     'its close from a thread that may block');
             }
+            rooms.clear();
             enter();
             try
             {
