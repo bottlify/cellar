@@ -11,7 +11,7 @@
 
 import { openKeeper } from './keeper.js';
 import { createReader } from './reader.js';
-import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, wordPlace } from './shared.js';
+import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, viewIndex, wordPlace } from './shared.js';
 import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
 
 const KIB = 1024;
@@ -57,6 +57,30 @@ export async function controlOf(options = {}, work = ()=>{}){
 export const openTestKeeper = options=>openKeeper(OVER_HOST_MEMORY && options.memory === undefined
     ? { ...options, memory: hostMemory() } : options);
 
+/**
+ * `name`'s body read as another thread's reader reads it: counted into its
+ * record in the shared index, by no reader of this thread, until the function
+ * answered is called.
+ *
+ * @param {{ shared: any }} keeper @param {string} name @returns {() => void}
+ */
+export function readElsewhere(keeper, name){
+    const index = viewIndex(keeper.shared);
+    const id = index.find(name);
+    if (id < 0 || !index.enter(id))
+    {
+        throw new Error(`cache fixture: ${name} is not hot to read`);
+    }
+    let left = false;
+    return ()=>{
+        if (!left)
+        {
+            left = true;
+            index.leave(id);
+        }
+    };
+}
+
 /** @param {Partial<import('./keeper.js').KeeperOptions>} [options] */
 export async function cacheOf(options = {}){
     let clock = 0;
@@ -67,17 +91,7 @@ export async function cacheOf(options = {}){
     });
     const reader = createReader({
         shared: keeper.shared,
-        keeper: {
-            reserve: keeper.reserve,
-            raise: name=>keeper.raise(name),
-            raiseLater: name=>{
-                keeper.raise(name);
-            },
-            drop: name=>{
-                keeper.drop(name);
-            },
-            release: prefix=>keeper.release(prefix),
-        },
+        keeper: keeper.calls,
     });
     // The first pack opens behind a promise, as on OPFS.
     await new Promise(resolve=>setTimeout(resolve, 0));

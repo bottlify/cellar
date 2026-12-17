@@ -23,18 +23,27 @@ function note(level, value){
 ```js
 // page.js - worker already created by the application
 import { openJournal } from '@bottlify/cellar';
-worker.onmessage = ({ data })=>{
+worker.onmessage = async({ data })=>{
     const journal = openJournal(data.journal);
     let next = journal.oldest();
-    setInterval(()=>{
+    for (;;)
+    {
+        // Asleep until the writer commits record `next`: no timer, no poll.
+        await journal.waitForAsync(next, 60_000);
         for (const end = journal.written(); next !== end; next = (next + 1) >>> 0)
         {
             const value = journal.read(next, record=>record.getFloat64(8, true));
             if (value !== undefined) console.log(value);
         }
-    }, 250);
+    }
 };
 ```
+
+`openJournal` over memory that holds no journal - zeros, another primitive, a journal of another version's layout, or words of no shape a journal has (no records, a length that is no power of two) - throws `WrongLayout` before it changes anything ([Placing a primitive](api.md#placing-a-primitive)), so a caller tells "no journal here" from every other failure by its class.
+
+## Waiting for records
+
+`waitFor(sequence, timeoutMs)` waits until record `sequence` is committed - `read` finds it, or it is lost already - and answers true, or false where the time ran out first; `waitForAsync` is the same on the event loop. A reader that read every record before `sequence` waits so for the next. The journal's control words hold a doorbell and a count of the waits on it: a wait counts itself, then takes the doorbell's count, then looks, and sleeps from that count. A writer loads the count of waits as the load of its bracket (after it moves the count of bytes, or marks its slot, and before its first byte: a load it makes anyway, so a commit with no wait counted costs nothing more), and rings the doorbell once its record is committed where it found one counted. Both sides' steps are sequentially consistent: a writer that loaded the count before a wait counted itself had begun its record - the count of bytes past the end of the records committed, or its slot at work - and the wait's look sees that, and looks again within a millisecond rather than sleeping for a ring that does not come; a writer that loaded it after is ringing it. No record is missed. With many writers a record claimed is waited for until its writer stamps it, and one its writer dropped (a lap behind, or its slot at work) until the next lap's claim says it lost. A blocking wait serves the thread's servers (`serveWhileWaiting`) meanwhile, as every blocking wait does; on a thread that may not block, or over memory of one thread's (`shared: false`), it throws `CannotWait` naming `waitForAsync`, which there looks again turn by turn.
 
 ## Record lifetime
 
@@ -85,7 +94,7 @@ What differs from one writer:
 | Lost | A record more than a lap behind the claims (`oldest()` past it): written over, or never done before the record a lap on, in its slot, was claimed. `read` never answers one, so every sequence a reader passes is read or said lost. |
 | Two writers on one slot | Index `i` and `i + slots` in flight at once, when writers outrun the ring: one compareExchange takes the slot from a record done before both; the other writer drops its own record, `commit()` answers -1, and readers find it lost once its slot is claimed again. A writer that finds the slot at work drops its record whoever is at work: a writer's bytes cannot be stopped, so a slot taken under them would be handed on torn. |
 | A writer that ends between claim and stamp | Its owner says it gone (`identities.gone(id)`): fenced, waited for while at work a bounded time, then where it left its slot at work, the slot is said lost at once (`lost`) and the next lap's writer takes it as from a record done. Its word in the table says the stamp it marks under, stored before the mark, so `gone` finds the slot or knows there is nothing to undo. Not said gone, readers still wait only until a lap later, but its slot stays at work and every record that lands there is dropped. |
-| Cost | Four atomics a record for a writer: the add, the compareExchange, the load and the stamp, and two plain stores of its word in the table, set before the mark and cleared after the stamp (each writer's word stands in a 128-byte line of its own); four for a reader: the load of the claims, the load of the stamp, a store of its own and the stamp loaded again. |
+| Cost | Four atomics a record for a writer: the add, the compareExchange, the load (of the count of waits) and the stamp, and two plain stores of its word in the table, set before the mark and cleared after the stamp (each writer's word stands in a 128-byte line of its own); four for a reader: the load of the claims, the load of the stamp, a store of its own and the stamp loaded again. |
 
 The proofs, step by step, are in the header of [`src/journal.js`](../src/journal.js). [`src/journal-slots.itest.js`](../src/journal-slots.itest.js) runs 2, 4 and 8 writers and two readers on threads of their own over 1 to 4 096 slots: every record a reader accepts carries a checksum and is the one its writer was answered at that sequence, and accepted plus lost is every sequence passed; and a writer terminated mid-run, said gone, leaves nothing dropped after.
 

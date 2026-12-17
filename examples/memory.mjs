@@ -143,6 +143,8 @@ else if (process.argv.length >= 4)
 
     /** @type {(n: number) => Promise<number> | number} */
     let call;
+    /** @type {ReturnType<typeof openClient> | null} */
+    let client = null;
     if (arm === 'post')
     {
         /** @type {Map<number, (value: number) => void>} */
@@ -159,7 +161,8 @@ else if (process.argv.length >= 4)
     }
     else
     {
-        const client = openClient(channel);
+        const asking = openClient(channel);
+        client = asking;
         const request = new Int32Array(3);
         const requestBytes = new Uint8Array(request.buffer);
         const answer = new Float64Array(1);
@@ -174,7 +177,7 @@ else if (process.argv.length >= 4)
             request[0] = scenario === 'big' ? 1 : 0;
             request[1] = scenario === 'big' ? 0 : n;
             request[2] = scenario === 'big' ? SAMPLES : 12;
-            return client.ask(requestBytes, options);
+            return asking.ask(requestBytes, options);
         };
     }
     const start = performance.now();
@@ -192,7 +195,7 @@ else if (process.argv.length >= 4)
     }
     else
     {
-        openClient(channel).close();
+        client?.close();
     }
     const inWorker = /** @type {{ gc: { count: number, ms: number }, peakBuffers: number }} */ (
         await workerCollections);

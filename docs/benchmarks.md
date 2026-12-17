@@ -4,13 +4,61 @@
 
 These are measurements of specific workloads on the project's x86 test environment. They are not universal performance guarantees or independent verification. The round-trip, memory, event, batch and remote keeper measurements below were taken again on Cellar 1.1.1 (2026-11-30), with Cellar 1.0.0 run beside them where it says so; every other section names its own version. Keep the environment, library version and metric with each future result.
 
+## Against plain JS
+
+Each contract of Cellar against the same behaviour written in plain JS the way a JS developer would write it with what the platform gives - a promise, `postMessage` over a `MessagePort`, `structuredClone`, an array, a `Map`, a `Set` - not against an older Cellar: the same bytes delivered and the same order kept (a call answered, a burst handled in order, a record read whole on the other side, a copy that stays as it was when handed over). `node scripts/bench-vs-js.mjs [--rounds n] [--only text] [--json]` (`npm run bench:vs-js`): every arm set up once, its workers started and warmed, then timed round by round in one process, the arms of a pair in an order turned each round. Per arm: the median ns an operation over the rounds and its quartiles; the bytes an operation allocates on the calling thread in the steady state (V8's sampling heap profiler, `src/allocation.fixture.js`, a pass after the rounds); and the collections the calling thread made during the timed rounds, a million operations. **A worker's own bytes and collections are not counted**: the profiler and the observer see the thread they run on. "To Cellar" is the arm's median over Cellar's: above 1, plain JS is slower.
+
+2026-12-13, Cellar 2.0.0 not released (`dev` c028b01), Node.js 24.22.3 (V8 13.6), Intel Xeon 2.30 GHz, 4 vCPUs (a KVM VM), 15 GiB, nothing else running: each run alone, load average from 0.13 before the first to 1.35 after the third (the benchmark's own threads). Three runs of 9 rounds; the table gives each row's median over the three runs. GPU, power plan: not recorded (no GPU used).
+
+| Pair (an operation) | Arm | ns/op, median of 3 runs (each run) | to Cellar | bytes/op | GCs / 1M ops |
+| --- | --- | ---: | ---: | ---: | ---: |
+| link ask, one thread (a call of 3 numbers answered) | Cellar `ask` (value call, both sides here) | 1330 (1326 / 1330 / 1367) | 1 | 384 | 6.7 |
+| | a promise and a closure a call, awaited | 108 (99 / 118 / 108) | 0.08 | 559 | 21.1 |
+| link ask across threads (3 numbers, fixed schema, answered by a worker) | Cellar `ask`, in place | 1417 (1420 / 1372 / 1417) | 1 | 104 | 0 |
+| | `postMessage` of the arguments, reply on a `MessagePort`, awaited | 33651 (32697 / 33651 / 35739) | 24.5 | 804 | 55.6 |
+| link tellEach (a burst of 32 calls of 2 numbers, handled in order by a worker) | Cellar `tellEach` | 3834 (4336 / 3109 / 3834) | 1 | 114 | 0 |
+| | 32 `postMessage` calls | 130120 (130120 / 118299 / 138174) | 36.0 | 2114 | 222.2 |
+| ring 64 B across threads (written, read whole by a worker, released) | Cellar `writeWaiting`, `peekAt` and `release` | 566 (566 / 504 / 575) | 1 | 69 | 0 |
+| | `postMessage` of a 64 B `Uint8Array`, copied | 5027 (5104 / 4930 / 5027) | 9.0 | 68 | 0 |
+| | `postMessage` of a fresh 64 B `Uint8Array`, transferred | 8247 (7756 / 8349 / 8247) | 14.4 | 419 | 15.6 |
+| lending 64 KiB (handed over, read by the other side, the range safe to write again; one thread) | Cellar `lend`, `readInto`, `claim` | 2383 (2322 / 2467 / 2383) | 1 | 104 | 44.4 |
+| | `slice()` and `postMessage` with transfer to a port of this thread | 21556 (17873 / 22928 / 21556) | 9.0 | 766 | 755.6 |
+| | `structuredClone` | 21815 (22383 / 17962 / 21815) | 9.2 | 812 | 1111.1 |
+| journal commit 16 B (a record kept, the oldest given up past 4096) | Cellar `draft` and `commit` | 38.4 (38.0 / 38.7 / 38.4) | 1 | 0 | 0.1 |
+| | an object pushed, the array cut at 4096 | 14.0 (13.1 / 14.0 / 14.6) | 0.36 | 62 | 2.0 |
+| | an object into a ring of 4096 slots | 11.0 (10.7 / 11.4 / 11.0) | 0.29 | 40 | 1.6 |
+| dictionary intern (a short string, 1024 held, each looked up again) | Cellar `intern` | 47.7 (47.8 / 43.3 / 47.7) | 1 | 0 | 0 |
+| | `Map<string, number>` | 11.3 (11.3 / 11.1 / 11.7) | 0.25 | 0 | 0 |
+| stamps over 16 MiB (a 4 KiB write marked; every 16th, the pages written since taken) | Cellar `mark` and `take` | 121.6 (122.0 / 121.6 / 120.7) | 1 | 0 | 0 |
+| | a `Set` of dirty page numbers | 39.3 (40.1 / 39.3 / 39.2) | 0.32 | 48 | 0.6 |
+| seqlock 16 words (written, then read whole by its reader; one thread) | Cellar `write` and `tryRead` | 319.0 (318.7 / 319.2 / 319.0) | 1 | 0 | 0 |
+| | a snapshot object posted to a port of this thread | 1856 (1830 / 1856 / 1871) | 5.8 | 561 | 17.8 |
+| cache put and hit 256 B (put over one of 1024 names, another found and read) | Cellar `put` and `with`, keeper on this thread | 812 (827 / 812 / 805) | 1 | 19.5 | 1.1 |
+| | a `Map` LRU of `ArrayBuffer`s under 64 MiB | 875 (866 / 1013 / 875) | 1.09 | 480 | 17.8 |
+| link ask across threads, a string (a name of up to 15 characters and a number) | Cellar `ask`, fixed schema, in place | 1895 (2005 / 1770 / 1895) | 1 | 200 | 5.6 |
+| | `postMessage` of an object with a string, reply on a `MessagePort`, awaited | 34105 (33688 / 34105 / 36816) | 19.3 | 799 | 72.2 |
+
+What it says. Everything that crosses to another thread - a call, a burst, a record, a snapshot - costs 6 to 36 times less through Cellar than through `postMessage`, and allocates less on the calling thread - a fourth to a twentieth of the bytes for calls and bursts, none for a seqlock's snapshot - except a 64 B record, where a copied `postMessage` makes about as much (68 bytes against the ring's 69); the plain arms also collect far more often (222 against 0 collections a million for a burst, 756 to 1111 against 44 for lending). Inside one thread, plain JS wins wherever it has nothing to share: a promise is 12 times cheaper than a link's value `ask` with both sides in one thread (the link's codec, ring and bookkeeping for a call that never leaves the thread), an array of objects 3 times cheaper than a journal's commit, a `Map` 4 times cheaper than an intern, a `Set` 3 times cheaper than stamps. Those plain arms hold their data in one thread's heap, which no other thread can read; Cellar's lie in shared memory any thread reads in place, under one budget, and make no garbage (0 bytes an operation, where the arrays make 40 to 62 and the `Set` 48; the `Map` makes none either). A cache put and hit costs about the same time as a `Map` LRU, with a twenty-fifth of the bytes. The one-thread `ask` row is the value path; a fixed-schema `ask` across threads, a worker's handoff included, costs about the same as it.
+
 ## RPC and memory
 
 ![Round trip](latency.svg)
 
 ![Memory](memory.svg)
 
-`node examples/memory.mjs` - each arm in a separate process, three runs, medians; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30. Cellar 0.5.9 gave the same within a few percent (38 and 2.2 µs a small call; 5.8 and 1.3 ms a sum, 133 and 77 MiB).
+`node examples/memory.mjs` - each arm in a separate process, three runs, medians (min-max); Cellar 2.0.0 not released (`dev` d9e5de5), Node.js 26.15.0, Apple M1 (8 GB), 2026-12-17; the machine was not quiet (load average 2.6, other work running), which moves the times and leaves the resident memory and the collections.
+
+| Work | postMessage | Channel |
+| --- | ---: | ---: |
+| Small call (100,000) | 9.1 µs (8.6-9.4) | 0.7 µs (0.7-0.7) |
+| GC, caller / worker | 27 / 21 | 2 / 0 |
+| Peak RSS | 87 MiB | 79 MiB |
+| Sum 8 MiB of samples (200 calls) | 1.86 ms (1.78-1.98) | 1.17 ms (1.16-1.18) |
+| Worker GC | 50 (40-55) | 0 |
+| Worker buffer bytes, sampled peak | 72.1 MiB | 1.0 MiB |
+| Peak RSS | 170 MiB | 73 MiB |
+
+The same, measured before: `node examples/memory.mjs` - each arm in a separate process, three runs, medians; Cellar 1.1.1 (33add45), Node.js 22.23.5, four-core x86 VM, otherwise idle, 2026-11-30. Cellar 0.5.9 gave the same within a few percent (38 and 2.2 µs a small call; 5.8 and 1.3 ms a sum, 133 and 77 MiB).
 
 | Work | postMessage | Channel |
 | --- | ---: | ---: |
@@ -65,15 +113,42 @@ Flushing only the packs written since their last flush (2026-11-28): a sweep or 
 
 ## Ring and channel
 
-Not taken, 2026-11-25: each side's counts on a cache line of its own (128 bytes) against all of them on one. 20 M records of 8 bytes streamed through a 64 KiB ring, writer worker and reader both busy, Node.js 22.22, a four-core x86 VM, 8 runs an arm alternated: 3.00 M records a second with the lines apart (2.68-3.09), 3.01 M without (2.79-3.84); a round trip and a call (`examples/ring.mjs`, `call-a-worker.mjs`) within noise as well. Cellar keeps one line. Worth measuring again on arm64, where an Apple M's lines are 128 bytes and false sharing may cost more.
+Taken, 2026-12-12: each side's words on a cache line of its own - the words both read and seldom write (closed, layout, capacity, the writer's waits asleep and its want of room), the writer's count and the doorbell it rings, the reader's count and its room count: three lines, `ringBytes` 128 bytes longer. `node scripts/bench-ring.mjs <1.4.3>,<this>` - the same writer and reader workers stream through a ring of each tree in turn, round by round, the order alternated; a round starts once the cores were 90% idle over 300 ms (the machine was shared with other jobs); both sides look again at once where the ring is full or empty. Node.js 24, four-core x86 KVM VM (Xeon 2.3 GHz). Median ns a record of 1.4.3's one line and of the lines apart, and the median of the rounds' ratios with its quartiles: 16-byte records, 40 rounds of 200,000, 449 and 378 (0.85, 0.75-0.95); 64 bytes, 30 rounds, 607 and 499 (0.87, 0.80-0.94); 16 bytes, a reader working 20 steps a record, 30 rounds of 100,000, 502 and 419 (0.91, 0.82-0.95); a writer working 20 steps, 40 rounds, 534 and 557 (1.02, 0.94-1.12). An earlier run of each (30 rounds): 0.81, 0.80, 0.79 and, the writer working, 1.10 (0.99-1.19). A burst of 32 records and its answer 1.06 (0.95-1.14), a reader woken from sleep 1.09 (0.84-1.34): inside their spread. Rounds spread twice and more within an arm; neighbouring rounds' ratios less. One thread, write and drain: 123 against 121 ns. The workloads are also in `bench-workloads.mjs` (`ring ... across threads`).
+
+Stale, 2026-12-12 (taken since, above: measured with rounds of both trees alternated in the same two workers, where this compared runs of their own): each side's counts on a cache line of its own (128 bytes) against all of them on one. 20 M records of 8 bytes streamed through a 64 KiB ring, writer worker and reader both busy, Node.js 22.22, a four-core x86 VM, 8 runs an arm alternated: 3.00 M records a second with the lines apart (2.68-3.09), 3.01 M without (2.79-3.84); a round trip and a call (`examples/ring.mjs`, `call-a-worker.mjs`) within noise as well. Cellar keeps one line. Worth measuring again on arm64, where an Apple M's lines are 128 bytes and false sharing may cost more.
 
 Not taken, 2026-11-26: the writer waiting on `READ` with `ROOM` as its bell, so the reader moves `ROOM` only while the writer sleeps, instead of an `Atomics.add` of `ROOM` at every release. Node.js 22, a four-core x86 VM at load about 2.3, writer and reader on two threads, 10 runs a mode alternated, median ns a record: 8-byte records 381.2 (274-447) against 344.4 (285-404) for the add; 256-byte records 481.8 against 503.8; one thread 187 against 171. Inside the spread both ways. Worth measuring again when the ring's own cost shows in a profile of a run (a record's `Atomics` calls are about 30 ns of it), on arm64 where an atomic add costs more.
+
+Did not pay, 2026-12-12: each side remembering its last look at the other's count, and loading the other's word only where that look leaves too little room or no record. On top of the lines apart, the same method and machine, three runs of 30 to 40 rounds, ratio to the lines apart alone (in one run measured beside each other; in two, each beside 1.4.3, the ratio of their ratios): 16-byte records 1.27 (quartiles 1.13-1.38), 0.96, 1.04; 64 bytes 1.02, 1.12, 1.00; a reader working 20 steps a record 0.97, 0.89, 0.79; a writer working 20 steps 1.02, 0.96; one thread, write and drain, 116 against 122 ns. Not taken: a gain where the reader is the slower side in two runs of three, a loss on the smallest records in one, the rest inside the spread. Worth trying again with a reader that does not look again at once when the ring is empty (it sleeps on the doorbell), where its looks are fewer and each load of the writer's line weighs more.
+
+Did not pay, 2026-12-12: a writer's batch (`batch()`, `flush()`), its records - written, committed, or a record's parts - placed as before and published together: one store of the count and one ring of the doorbell for the batch, a writer finding no room publishing what it held first. On top of the lines apart and the remembered counts, 32 records a batch against each published alone, the same tree, 30 rounds: 16 bytes 418 against 385 ns (1.04, 0.95-1.14), a reader working 20 steps 340 against 359 (0.97, 0.90-0.99), a writer working 20 steps 387 against 381 (1.02, 0.94-1.06); a burst of 32 and its answer, batched, 1.10 (1.07-1.17) of 1.4.3's record by record, as the reader reads nothing of a burst before its flush. One thread, write and drain, 80 against 115 ns. Not taken: the store and the ring a record do not bound a ring between two threads here. Its gate (seeded programs written with batches and without, compared at each read) and its wake tests were written; the code is not kept. Worth trying again where a profile shows the writer's own time a record as the bound - a writer thread busy with other work, on a machine whose atomics cost more.
+
+Not taken, 2026-12-12: ringing the doorbell only where the ring was empty before the record (the writer loads the reader's count after it stores its own, so a reader that found the ring empty is rung). One thread, write and drain, 107 against 115 ns, 81 against 80 with a batch. It breaks a reader that waits with something left: a stream's parser waiting for the rest of a message, a reader holding a record it peeked - each found the ring not empty and is rung no more. Worth trying again only with a reader that says it is about to wait.
+
+Not taken, 2026-12-12: the reader giving room back once for a drain's records, not after each. One thread, write and drain, 93 against 115 ns (57 against 80 with a batch); not measured across threads. A `take` that waits on the writer's thread - a link's handler writing its answer into the other ring while that thread waits for room in this one - would hold every record of the drain unreleased: a deadlock a release after each record does not have.
+
+## Link bytes written where the other side reads them
+
+`scripts/bench-workloads.mjs`'s `link filled 4 to 256 KiB`, both arms in one tree (2.0.0 not released, `optshare` on `dev` a72be3d): a producer fills buffers of 4 KiB to 256 KiB in turn (72.6 KiB on average) and tells each to a reader in its worker, which reads two of its bytes where they lie; a stash of 4 MiB. Own bytes: filled in the producer's own buffer, lent - copied into the stash. Buffer: filled in a room of the stash `link.buffer(length)` took, sent with no copy (where it answers null, about 40 of 120 000 sends, the producer's own bytes). Node.js 24.22.3, a shared four-core x86 VM (load about 2: the two threads of the workload), 2026-12-12. Each cell is the median of the runs' medians (each run 20 000 sends, medians of 5), the runs' range after it, the arms alternated.
+
+| The producer fills by | Runs | Own bytes | Buffer |
+| --- | ---: | ---: | ---: |
+| `set` from bytes it made | 10 | 5.58 (5.11-5.88) us | 4.57 (4.10-4.91) us |
+| `set`, 64 KiB each | 6 | 5.01 (4.41-5.25) us | 4.03 (3.68-4.18) us |
+| a store a 32-bit word | 6 | 14.14 (13.53-15.30) us | 11.27 (10.37-12.69) us |
+| `fill` | 4 | 6.02 (4.53-8.65) us | 13.83 (13.79-15.54) us |
+
+The buffer is faster in every pair of `set` and of word stores, by about the copy it saves (1.0 us for 64 KiB), past the spread of either arm (the own-bytes runs of `set` lie within 7 % of their median). `fill` is the other way: V8 fills a typed array over shared memory byte by byte, 8 to 9 us for 64 KiB against 1.1 us over a buffer of its own (Node.js 24, one thread, 20 000 fills), so a producer that fills a buffer with one value fills its own bytes. A store a word costs the same in shared memory and in its own; a `set` into shared memory about 1.3 times as much.
 
 ## Journal
 
 The Journal copy implementation changed in 0.12.2. Use the matching revision when comparing measurements. In the Bottlify log workload reported in `6f605da`, Node.js 22 on an x86 VM, one million records per run, medians of 11, three processes per arm, writing cost 118-122 ns and reading 182-189 ns per record. The prior per-word atomic copy implementation measured 278-313 ns and 307-325 ns respectively. See the [memory-ordering contract](journal.md#memory-ordering).
 
 Do not mix these measurements with earlier record-size microbenchmarks: the workloads differ.
+
+A commit's copy of its draft, 2026-12-12: the loop's bound a whole number of words (it was `Math.ceil(length / 4)`, a float the loop compared against), and a record from 96 words copied as one run (`TypedArray.set`). One thread, a record drafted, two fields set and committed, 15 rounds alternated, Node 24.22, four cores at load 2.0-2.2, median ns (quartiles): 16 B 38.4 (38.2-38.6) against 38.3 (38.3-38.7); 64 B 45.1 against 47.9; 128 B 54.4 against 70.2; 256 B 78.0 (74.0-78.2) against 101.0 (98.7-101.6); 1 KiB 114.5 against 252.1; 4 KiB 197.5 against 868.0. A writer of many, 11 rounds: 16 B 50.7 against 51.1, 256 B 86.8 against 108.0, 1 KiB 145.1 against 271.4.
+
+Not taken, 2026-12-12: a record drafted in place, in the room its commit will publish, as `ring.record` builds one. The draft is a `DataView` whose record starts at 0, so in place it is a view made a record: 94 ns at 16 B and 64 B against 40 and 50 copied, level at 256 B, 98 against 254 at 1 KiB (11 rounds alternated, one writer, the same machine). Drafted as an offset into one view of the journal it would cost no view, a new way of writing beside `draft`, and a writer of many cannot have it: its slot is taken at the commit, which may drop the record, and a slot held through a draft would hold the writers a lap on. With the copy above the most it would save is about 2 ns at 16 B and 75 ns at 1 KiB. Worth trying again where a journal's records are long and written field by field in a hot path.
 
 ## One memory (1.2) against 1.1.1
 
@@ -191,3 +266,98 @@ The mixed load (hits, writes that make room, a 2 MiB take, a cold body raised, a
 
 It compares the threads' fill, not Cellar: the frame is one shared buffer, each thread writes its stripe in place. The editor test checks every byte, the account, and a seek in the middle of a stripe.
 
+
+## Bell
+
+A hand-off between threads through the bell against bare `Atomics.wait` and `Atomics.notify` doing the same thing over the same words, 2026-12-12: `node scripts/bench-bell.mjs` - pairs of threads passing a token back and forth (`pingpong`, ns a hand-off), all the threads passing one round (`chain`), one waker ringing a word the others sleep on and the last to wake ringing it back (`fan`, ns a round). Node.js 24.22.3, `os.availableParallelism()` 4, an x86 KVM VM shared with another agent's test runs (load average 1.2 at the start, 2.5 at the end; 4 of 132 rounds started before the cores were 90% idle over 300 ms, after 3 s of waiting), 10 rounds of 150 ms an arm, the arms alternated; the median ns and in brackets the median and quartiles of each round's ratio to bare. A bare wake costs 13 to 16 µs here.
+
+| Threads | Bare chain | Learnt spin | Named spin of 50 µs, 1.4 | Named, learnt under it |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 15131 | 364 (0.03) | 317 (0.02) | 304 (0.02) |
+| 4 | 15858 | 406 (0.03) | 394 (0.03) | 563 (0.04) |
+| 8 | 15787 | 16277 (1.01, 0.98-1.01) | 18062 (1.07, 1.02-1.17) | 17164 (1.02, 0.98-1.03) |
+| 16 | 15151 | 15479 (1.02, 0.99-1.06) | 17500 (1.18, 1.13-1.34) | 16339 (1.08, 1.02-1.11) |
+
+The fan, 8 and 16 threads: bare 73005 and 107625 ns a round; a named spin, 1.4, 1.49 (1.39-1.52) and 2.12 (1.85-2.23) of bare, the process's CPU 326 and 659 µs a round against bare's 110 and 215; learnt under it 1.12 (1.07-1.13) and 1.13 (1.05-1.17), 163 and 269 µs. Pairs, 16 threads: a named spin 1.61 of bare (0.32-1.97), learnt under it 0.13 (0.09-0.61). Below the cores every spin catches the hand-off: 300 to 1200 ns against bare's 15 to 45 µs, 0.02 to 0.04 of it. A spin of none (`spinMs` 0) costs what bare does, 0.98 to 1.05 of it at every count (one run of 12 rounds, 10 of another): the bell's count of sleepers and its looks around the sleep cost nothing measurable beside a wake. Past the cores the learnt spin costs 1.01 to 1.14 of bare and 30 to 40% more CPU, its looks before a sleep a few hundred and one wait in sixteen looking the whole way: before, a fixed spin named by a wait (a doorbell's `wait`, a link's or channel's `spinMs`) looked its whole length at every wait. Now such a spin is the most the side's learning spin looks, and a blocking wait that names none learns the thread's spin. The speed gate's `bell hand-off` workloads pass a token between doorbells of two threads and of twice the cores' threads, a spin learnt and named.
+
+The words' lock under contention (`--modes lock`): every thread takes and gives one lock as fast as it can, a word counted inside, against the same three-state futex lock written by hand, both called as an object's methods. Almost every release that finds the lock in state 2 notifies nobody (95 to 98% in both): its sleeper has stored the 2 and not yet slept, and whatever the sleeper runs between its `xchg 2` and its sleep widens that window - 25 ns of arithmetic put there made the hand-written lock 1.32 and 1.33 times as slow at 2 and 4 threads, put before the `xchg` 0.93 and 1.10. The bell's sleep counted nowhere (the lock's) made its checks and its spin's reading there, 15 ns a sleep against a bare `Atomics.wait` that finds the word moved (47 against 32 ns, one thread); with no look first and no hook to run it now goes straight to the sleep and asks why it cannot wait only where the engine refuses, 4 ns (37 against 33). A take free of contention read the lock's states through the module's exports and made two compares at a release where one does: 20.4 to 21.3 ns against 18.1 to 18.6 by hand (the speed gate's `words lock uncontended`, three runs), now 18.3 to 19.4 (four). Under contention, 30 rounds of 100 ms alternated, load 1.3 at the start and 2.3 at the end, 24 of 93 rounds started under load; ns a take of each thread, and the ratio to the hand-written lock (quartiles):
+
+| Threads | Hand-written | `words.lock` before | `words.lock` now |
+| ---: | ---: | ---: | ---: |
+| 2 | 206 | 235 (1.20, 1.06-1.31) | 228 (1.12, 1.01-1.26) |
+| 4 | 249 | 298 (1.20, 1.13-1.23) | 271 (1.07, 0.99-1.11) |
+| 8 | 446 | 525 (1.13, 1.04-1.27) | 483 (1.08, 0.98-1.19) |
+
+A lock that slept with `Atomics.wait` itself, skipping the bell - its thread's hook, its `CannotWait` - measured 1.05, 1.10 and 1.10 in an earlier run (where the lock before was 1.17, 1.20, 1.19): not taken. An earlier measurement of the contended lock (165/43/98 ns against 124/43/40 over three runs) was on a busier machine and 7 rounds of the speed gate.
+
+Did not pay, 2026-12-12: a learnt spin that stops looking at all once its looks fall under a block (256), where it kept a few hundred, and whose waits that look the whole way, where they slept all the same, grow twice as rare, up to one in 256. Past the cores it cost what bare does (fan, 16 threads, 1.03 of bare against 1.12 to 1.20 kept, the process's CPU 250 µs a round against 306); at the cores, under the machine's load, a chain of 4 threads fell into sleeping at every hand-off and stayed there: 14.6 µs a hand-off (2.9-15.9) against 2.0 (0.6-4.7) kept, 24 rounds alternated, load about 2; the rarer whole spins alone (keeping the few hundred), 7.3 µs (2.8-12.2). The whole spin one wait in sixteen is what brings a side out of sleeping once its waits are short again. Not taken. Worth trying again with a signal of a missed core that is not a long wait - a wait that also measures how long its spin took.
+
+## Link
+
+Calls of a few numbers, and calls in place in bursts, between two sides of a link, 2026-12-12, Node.js 24.22.3, four-core x86 VM shared with two other builds (load 3 to 9). Each arm runs in its own process, alternating with the reference (dev a72be3d), five rounds; each round's number is the median of 7 timed passes of 200,000 calls. Both sides are in one thread, so each number is the CPU cost of a call and its answer: two threads would only add the machine's own handoff. The cross-thread workloads (`link ask 3 numbers`, `link ask 3 numbers, record`, `link askBytes 12 B`, `link answers burst 8` in `scripts/bench-workloads.mjs`, a worker serving) moved by 2x between rounds under that load, so they are not reported here: they wait for a quiet machine.
+
+| Three numbers asked, their sum answered | This tree, median (range) | a72be3d, median (range) |
+| --- | ---: | ---: |
+| [Method](link.md#methods-of-a-fixed-schema) asked in place (slots of 8 words) | 0.69 µs (0.68-0.73) | 1.45 µs (1.39-2.26), a value call |
+| Method sent as a record of its bytes (slots of 4 words, too small) | 1.23 µs (1.15-1.76) | 1.35 µs (1.32-1.66), a value call |
+| Eight `callBytes` out at once, answered in one pass (a call, of 8; and of 32 with 32 slots) | 0.25 µs (0.25-0.26); 0.26 (0.25-0.26) | 0.29 µs (0.28-0.30); 0.30 (0.29-0.30), published one by one |
+| `askBytes` of 12 bytes, a words handler (unchanged path) | 0.48 µs (0.47-0.75) | 0.47 µs (0.43-0.73) |
+
+An ask in place of a method costs 1.4 times the bare `askBytes` round trip: the extra is the name and argument checks, the method's handler called with a list of its arguments, and the count of records sent before it, which keeps it in order with value calls. As a record, only the encoding and decoding of the values is saved. The ring's and the link's own machinery is kept, so that path is 9% cheaper, not twice.
+
+A link's words of calls in place on the lines of who writes them, 2026-12-12: the head (written once), each side's counts and slots from a line of their own (a call of 4 words and its answer on the one line), and each side's own line - who holds it and whether it is inside a call (`openEnd`), the records it took - where every word had lain packed, the two sides' busy words in the line of the first side's calls. `askBytes` of 12 bytes from one worker to another serving it, the same two workers through each tree in turn, the order alternated, a round once the cores were 90% idle over 300 ms, 100,000 calls a round after 25,000; four cores, load 0.9-1.6, Node 24.22.3, 60 rounds. Sides opened with an identity: 1.39 µs against 1.77 (1.75 for 1.4.2, 3ceeff2), the ratio to the tree before it by round 0.821 (quartiles 0.785-0.851). Opened with none: 1.21 against 1.22 µs, ratio 1.007 (0.971-1.028), level; one thread 0.45 µs either way.
+
+A blocking `ask` settled with no closure, 2026-12-12: its call's answer is written into the call's own entry by two functions of the module (`askAnswered`, `askFailed`, called as its methods), where each ask made an object for the answer, two closures over it and their context, and the entry beside them. A value ask echoed by a worker, 200 000 asks after 20 000 to warm up, the minor collections of the asking thread (a `PerformanceObserver` of `gc`): 13, 13, 14, 13 against 23, 23, 23, 23 before (dcebbdc) and 23, 22, 23, 23 on dev, four runs alternated. Its time stayed inside the noise of a machine shared with other builds (load 3.3 to 4.4): 1.73 to 2.64 µs an ask against 1.78 to 8.31 before; `link ask round trip` and `link ask 3 numbers, record` of the speed gate, eight runs alternated against dev, 5.04 and 4.69 µs against 3.06 and 5.71 (medians; every run's range 2.5 to 12.8 µs both ways), not readable at that load. Taken for the garbage it no longer makes.
+
+Not attributed, 2026-12-12: `askBytes` across threads, sides opened with no identity, about 3% slower than 1.4.2 (3ceeff2). In the run above dev's ratio to 1.4.2 was 1.028 (quartiles 0.990-1.124, 60 rounds), and 1.052 (1.004-1.128) in 40 rounds at load 2.3 beside another build; with an identity 0.995 (0.957-1.059). What a call passes between the threads that 1.4.2's did not was measured: one more word written by the asker in the slot (the method's number), read by the server on the line it reads anyway; and the slot's words lying across two lines, written by both sides - laying each side's calls on one line (above) moved the ratio by 1.007 (0.971-1.028). Tried before and inside the noise too: the serve's learnt spin, its sleep wrapper, the batch pass. One thread is level (1.005). A round's own spread (0.6 to 1.9 µs, where the two threads landed) is larger than the gap; worth measuring again on a machine with pinned cores.
+
+A serving side's look for the next call after one it handled, learnt (as a blocking wait's is) where it was a fixed 50 µs: a worker asked from another one call at a time, a gap of busy waiting between calls, 3000 calls after 500 to warm up, four runs alternated with the reference, medians of the four, the serving worker's CPU from `worker.cpuUsage()` (each run's own spread wide under the other builds' load).
+
+| Gap between calls | Serving CPU a call, this tree | a72be3d | Median answer, this tree | a72be3d |
+| ---: | ---: | ---: | ---: | ---: |
+| 5 µs | 9.7 µs | 13.2 | 2.8 µs | 4.7 |
+| 20 µs | 26.8 µs | 28.9 | 3.5 µs | 3.9 |
+| 50 µs | 27.9 µs | 53.7 | 25.7 µs | 28.4 |
+| 200 µs | 38.1 µs | 68.2 | 25.8 µs | 31.7 |
+| 1000 µs | 85.9 µs | 107.8 | 67.8 µs | 62.8 |
+
+Where a side lends private bytes rather than copy them (`lendFrom`, 1 KiB by default): a call of a thread's own bytes and its answer, one thread, lent (`lendFrom: 1`) against copied (`Infinity`), three runs, medians of 7 passes of 40,000 calls. 128 B: 2.65 to 3.01 µs lent, 2.36 to 3.50 copied; 512 B: 2.50 to 2.68 against 2.55 to 3.00; 1 KiB: 2.79 to 3.11 against 1.97 to 4.15; 2 KiB: 2.55 to 2.84 against 5.45 to 5.84. Copying lost from 2 KiB on; at 1 KiB and below the two arms overlap under the machine's load, so the default stays 1 KiB until a quiet machine says otherwise.
+
+A burst of calls told (`tellEach`): 32 calls of two numbers told to a worker that sums them, a round trip after every 64 bursts, on a quiet machine (load 0.4-0.6), five runs alternated with the tree before it (74304d1), medians of 5 passes of 2,000 bursts (`link tell burst 32`). Told each in one record: 158 ns a call (131-187); told one by one: 725 ns (480-991). One call told and handled, unchanged: 1.12 µs (1.10-1.15) against 1.15 µs (1.12-1.78) (`link tell 64 B`). Where the time of the one by one went, one thread, 32 a burst: the value's encode and decode about a third, a record's head and the link's send about a fifth, the ring's commit, wake and release about a fifth; told each, 107 ns a call against 400 one thread, a method of a fixed schema 98 against 345.
+
+Not reproduced, 2026-12-12: a method of a fixed schema asked slower in d5a2b73 than in 6def7c9, as an external audit saw on ARM64 (1906-3640 ns against 1415-1527). Node.js 24, a four-core x86 VM shared with another build (load 1 to 3), each arm its own process, rounds alternated after the cores were idle 70-85% over 300 ms, the median of 7 passes of 50,000 asks a round. One thread, the other side served by the asking thread's hook, 10 rounds: in place (slots of 8 words) 643 ns (quartiles 633-675) against 675 (649-693); as a record (slots of 4 words) 1138 (1135-1152) against 1149 (1141-1178). Across threads the values fall in two clusters, about 950 and about 1500 ns, by where the two threads land on the cores, so their quartiles do not separate: in 20 rounds 1631 ns (1418-1673) against 1490 (1262-1557), and in 12 rounds over the merges between the two (f2b6088, 3760f3b, 39d178b, 9d13504, 4e333a2) d5a2b73 1039 (976-1398) against 1374 (1156-1555), every merge inside the same spread. No regression on x86; ARM64 not checked. Worth measuring again on an ARM64 machine with its cores pinned.
+
+Did not pay, 2026-12-12: a burst's calls of a method of a fixed schema read flat into one list a burst, each call's arguments copied into one list its schema keeps as it runs (a handler is handed them spread, so the list is free once it is called), and a call in place read into that list too, where each call made a list of its own. A burst of 32 calls of two numbers told and pumped in one thread, 12 rounds alternated: 62.2 ns a call (60.8-63.0) against 62.8 (61.6-63.6); a fixed ask in place in one thread 641 against 648 ns. Inside the noise; not taken. Worth trying again where a profile shows a burst's argument lists in the garbage collector's time.
+
+## Frames
+
+A map of 16 frames mapped already (`frames map 16 frames mapped` in `scripts/bench-workloads.mjs`: each frame looked at, none given a page), 2026-12-12, Node.js 24.22.3, four-core x86 VM, against 1.4.2 (3ceeff2).
+
+Found, 2026-12-13: the step was the inlining budget, not the check's own cost. Every call that would map, back or move frames checks its opening is live and the space is not ending (`live()` in `rangeOf`, new in 2.0); with it, the optimized `map` no longer had room to inline its walk. The walk asked each frame mapped already for its state twice - `toPlace` read it through `backable`, then, for a frame not backable, again to see it `FREE` - so its inlined bytecode was twice its size, and `mapRange` stayed a call of its own (`--trace-turbo-inlining`: on 1.4.2 it was refused for its size, reason 5; on 2.0 considered and left out once `rangeOf`, `live` and `check` took the budget). `toPlace` reads the state once now (`backableIn` the test on a state read): the whole walk - `mapRange`, `toPlace`, `stateOf`, `get`, `fw` - inlines into the call, and each frame costs one load where it cost two.
+
+| Arm (a process a run, 10 rounds each, alternated: medians) | ns a map |
+| --- | --- |
+| 1.4.2 (3ceeff2) | 254.5 (253-257) |
+| 2.0 before (62ea245) | 284.1 (275-455), +10.3% over 1.4.2 in the speed gate |
+| One read a frame | 156.4 (154-170): -38.6% against 1.4.2, -43.3% against 62ea245 |
+| One read a frame, `live()` taken out (scratch) | -1.8% against the line above: the check now costs about 3 ns |
+
+Before, with `live()` taken out of `rangeOf` in a scratch copy, this tree was +5.4% over 1.4.2 against +10.7% with it (9 runs each), and nothing else in the walk differed from 1.4.2; what was tried then and did not pay: the closure the map's lock took each frame (removed, -11.5%, kept), splitting the placing of a run out of `mapRange` (-1.7% and +0.4%), `mapRange(first, end, true)` passed whole (-0.5%). The step is in the history at b1fb899 (a map rolled back on a throw).
+
+## Spans: small values packed
+
+`scripts/bench-workloads.mjs`'s `spans place and give 20 B`, `200 B` and `1 KiB`, 2026-12-16: one thread holds 256 values in spans of 4 MiB and, 200 000 times, gives one back and places another of the same length (median of 5 passes). Both arms, this tree and `dev` 3cd58ed (each value a span of a grain at least), run as five pairs alternated, Node.js 26.15.0, Apple M1, the machine shared with other jobs (load 3.5 to 3.9). Median ns of the five and the range: 20 bytes, packed 131 (131-138), a grain's span 171 (167-172); 200 bytes 224 (223-233) and 240 (238-252); 1 KiB, a span in both, 262 (258-274) and 283 (280-291).
+
+Measured again after the repair of slabs (a thread that ended mid-change, its lists made again from the slabs' bits) and a packed slot zeroed by words, 2026-12-16, Node.js 26.15.0, Apple M1, the machine shared with other agents' jobs (load 2.4 to 3.0), this tree against 3cd58ed, six pairs alternated, each the median of five passes (ns, the six medians' range): `spans place and give 20 B` 116 (113-118) against 168 (164-172); `200 B` 214 (211-215) against 246 (242-250); `1 KiB` 270 (263-273) against 291 (289-295); `spans place and give 20 B, alone` (one value placed and given with nothing else held, after the others in the same process) 420 (417-430) against 463 (453-559). Run alone in a process of its own (the workload named on the command line, six pairs), the alone case is the slower: 277 (275-279) against 245 (229-245). A span of a grain placed and given alone costs the same in both (235 against 236, a script of four pairs not in the tree), so the difference is the slab's own work. A value with no other of its class held makes its slab and gives it back each time: a grain from the buddy, its head, its list, then all of it undone. Keeping a thread's last empty slab of a class would take that away at the price of a grain a class held while none is used; owner's decision 2026-12-16: no empty slab kept per thread.
+
+## Table
+
+A wide add (`table add wide` in `scripts/bench-workloads.mjs`: one writer adding 3 and -3 by turns to a column that does not count), 2026-12-13, Node.js 24.22.3, a four-core x86 VM shared with other agents' test runs (load 1.4 to 6.5), against 1.4.2 (3ceeff2). The speed gate found it +9.3%. Of 3ceeff2..dev only 47138d6 moves it: the add reads its cell's two words as a number, checks the sum in numbers and stores `BigInt(was + by)` - one BigInt an add (24 bytes, against 1.4.2's three: 64), but made from a double, which the engine converts by a call of its own. 1.4.2's `cells[cell] + BigInt(by)` it adds as 64-bit integers. Which costs less depends on the young generation, not the code: a run of 9 rounds of a million adds, a process a run, 5 runs each (median ns of each run):
+
+| Young generation | 1.4.2 | this tree | the sum as 1.4.2 made it, the check in numbers |
+| --- | --- | --- | --- |
+| as the engine sizes it (as in the gate) | 16.6-20.2 | 22.4-26.5 | 13.4-20.4 |
+| 1 MiB (`--max-semi-space-size=1`) | 18.3-22.9 | 22.6-26.4 | 14.1-20.2 |
+| 16 MiB (`--max-semi-space-size=16`) | 30.6-36.4 | 22.3-27.2 | 31.1-39.7 |
+
+Small, an allocation costs next to nothing and the 64-bit add wins - the gate's short processes measure that; grown, the bytes an add allocates decide, and the one BigInt wins. 47138d6's own A/B (-28.5%) ran both trees in one process, the regime of the last row. Did not pay, 2026-12-13: the sum made as `cells[cell] + BigInt(by)` with the check kept in numbers (40 bytes an add), medians 16.6 and 15.6 against 24.4 and 22.8 with the young generation small (-32%), 39.5 against 22.9 with it grown (+72%); not taken, the tree stays one BigInt an add. A BigInt staged in a scratch `BigInt64Array` from the sum's two words (18 ns, 40 bytes), `Atomics.add` of `BigInt(by)` (64 bytes), and `BigInt.asIntN(64, ...)` around the sum (no change) did not pay either. Worth trying again when the engine makes a BigInt of a safe integer without its call, or stores one with `Atomics.store` without making it: an add then makes nothing.

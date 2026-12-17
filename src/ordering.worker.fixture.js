@@ -10,7 +10,9 @@
  * shapes beside it that say what the machine does - plain words with no
  * atomic at all, and a sequence check with no bracket; and a writer and a
  * reader of the frame table's 8-byte entries, with the writer's shape with no
- * FRAME_CHECK beside it. The same file is a
+ * FRAME_CHECK beside it; and the writers and the reader of a ring of many
+ * writers (`words-guest.fixture.js`); and the stamps' markers and taker
+ * (`stamps-race.fixture.js`). The same file is a
  * node worker (its role in `workerData`) and a browser's module worker (its
  * role in the first message).
  */
@@ -21,6 +23,8 @@ import { openBorrower, openLender } from './lending.js';
 import { openRing } from './ring.js';
 import { FRAME_BYTES, FRAME_SEAM, mapFrame, placeOf } from './frame-table.js';
 import { WIDE_FRAMES, WIDE_NULL, widePlace } from './ordering.cases.fixture.js';
+import { reading, writing } from './words-guest.fixture.js';
+import { marking, taking } from './stamps-race.fixture.js';
 
 /**
  * A wasm reader of the wide table as generated code reads it: `entry(frame)` is
@@ -96,7 +100,13 @@ const WORDS = 16;
 const SEQ = 0;
 const DATA = 128;
 
-/** @type {Record<string, (memory: any, stopped: () => boolean, id?: number) => Record<string, number>>} */
+/**
+ * Each role over its memory until `stopped()`; `stop()` ends the race for every
+ * thread of it.
+ *
+ * @type {Record<string, (memory: any, stopped: () => boolean, id: number | undefined,
+ *     stop: () => void) => Record<string, number>>}
+ */
 const roles = {
     wideWriter(memory, stopped){
         const table = new BigInt64Array(memory.buffer, 0, WIDE_FRAMES);
@@ -443,12 +453,45 @@ const roles = {
         }
         return { read, torn };
     },
+    // The stamps' markers and taker, over stamps or the bare shape; the taker ends the race
+    // at the first mark lost.
+    /** @param {any} memory @param {() => boolean} stopped @param {number} id */
+    stampsWriter: (memory, stopped, id = 0)=>marking(memory, 0x9e3779b9 + id, stopped),
+    /**
+     * @param {any} memory @param {() => boolean} stopped @param {number | undefined} _
+     * @param {() => void} stop
+     */
+    stampsReader: (memory, stopped, _, stop)=>taking(memory, stopped, stop),
+    /** @param {any} memory @param {() => boolean} stopped @param {number} id */
+    stampsBareWriter: (memory, stopped, id = 0)=>marking(memory, 0x9e3779b9 + id, stopped),
+    /**
+     * @param {any} memory @param {() => boolean} stopped @param {number | undefined} _
+     * @param {() => void} stop
+     */
+    stampsBareReader: (memory, stopped, _, stop)=>taking(memory, stopped, stop),
+    // The ring of many writers: writer 0 in JS, the others the guest's sequence in wasm.
+    /** @param {any} memory @param {() => boolean} stopped @param {number} id */
+    manyRingWriter: (memory, stopped, id = 0)=>({ written: writing({ ...memory, id,
+        guest: id !== 0 }, stopped).written }),
+    // At the first record wrong it ends the race: what follows says nothing.
+    /**
+     * @param {any} memory @param {() => boolean} stopped @param {number | undefined} _
+     * @param {() => void} stop
+     */
+    manyRingReader(memory, stopped, _, stop){
+        const { read, torn, disordered, fronts, laps } = reading(memory.ring, { writers: 3,
+            timeoutMs: 0 }, stopped);
+        stop();
+        return { read, torn: torn + disordered, fronts, laps };
+    },
 };
 
 /** @param {{ role: string, memory: unknown, control: SharedArrayBuffer, id?: number }} data */
 const run = ({ role, memory, control, id })=>{
     const stop = new Int32Array(control);
-    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0, id);
+    return roles[role](memory, ()=>Atomics.load(stop, 0) !== 0, id, ()=>{
+        Atomics.store(stop, 0, 1);
+    });
 };
 
 if (typeof process === 'object' && process.versions?.node)

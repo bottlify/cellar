@@ -27,7 +27,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import os from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { cutSources, fileOf, judgeMutant, mutantCases, mutants }
+import { MUTANT_RACES, cutSources, fileOf, judgeMutant, mutantCases, mutants, raceAgain }
     from '../src/ordering.cases.fixture.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -116,10 +116,19 @@ for (const [n, mutant] of mutants.entries())
     const src = join(stage, 'src');
     cpSync(join(root, 'src'), src, { recursive: true });
     writeFileSync(join(src, fileOf(mutant)), cuts[n]);
-    const verdict = gate(src, 'orderingCases', mutant.case, mutantCases[mutant.case].ms);
+    let races = 0;
+    let verdict;
+    for (;;)
+    {
+        verdict = gate(src, 'orderingCases', mutant.case, mutantCases[mutant.case].ms);
+        if (++races >= MUTANT_RACES || !raceAgain(mutant, verdict, control))
+        {
+            break;
+        }
+    }
     rmSync(stage, { recursive: true, force: true });
     const { fails, line } = judgeMutant(mutant, verdict, control);
-    console.log(`ordering mutants: ${line}`);
+    console.log(`ordering mutants: ${line}${races > 1 ? `, race ${races}` : ''}`);
     failed += fails ? 1 : 0;
 }
 // A machine said to move plain accesses that measures no case's mutants is a

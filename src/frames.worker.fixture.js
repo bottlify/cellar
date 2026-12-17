@@ -55,7 +55,13 @@ if (role === 'fault')
     {
         // Both at the line before either faults.
     }
-    const answer = space.fault(workerData.frame);
+    // `later` while the other thread restores it: settle and ask again, as every caller.
+    let answer = space.fault(workerData.frame);
+    while (answer === 'later')
+    {
+        settled();
+        answer = space.fault(workerData.frame);
+    }
     settled();
     parentPort?.postMessage(answer);
 }
@@ -267,9 +273,14 @@ else
                         }
                     });
                 }
-                else if (space.fault(frame) !== 'real')
+                else
                 {
-                    wrong.push(`frame ${frame}, not mapped, faulted as mapped`);
+                    const answer = space.fault(frame);
+                    if (answer !== 'real')
+                    {
+                        wrong.push(`frame ${frame}, not mapped, faulted as mapped: ${answer}`
+                            + ` at op ${op}, entry ${table[frame].toString(16)}`);
+                    }
                 }
             }
             else if (kind < 70)

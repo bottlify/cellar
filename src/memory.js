@@ -29,32 +29,37 @@
  * are the account's; a keeper's arena takes them, frames map them, and `place`
  * gives ranges of them.
  *
- * `place(bytes)` gives a range for a primitive: a small one from a segment of the
- * account's pages its buddy lists (`buddy.js`) divide - the one allocator Cellar
- * has for blocks of a power of two, its lists kept in the head so any thread
- * gives a range back - and a large one as a run of whole pages, recorded with its
- * holder. Each range is its placing thread's: `give(at)` returns it, `close()`
+ * `place(bytes)` gives a range for a primitive: a small one as a span of a segment
+ * of the account's pages (`spans.js`, over the one allocator Cellar has for blocks
+ * of a power of two, its head kept in the memory's head so any thread gives a range
+ * back), and a large one as a run of whole pages, recorded by the page it starts
+ * with its holder - a record a page, so runs have no cap but the pages. `spans(bytes)`
+ * places spans in a run of their own, recorded as spans, which the same repair
+ * visits. Each range is its placing thread's: `give(at)` returns it, `close()`
  * returns every one the thread placed, and a thread said gone has its returned by
  * the repair every opening of the memory gives its identities. `place(bytes, {
  * reaching: true })` gives a run of the address room past the RAM (`reserve`), which
  * holds a page of the account for each of its pages only once `reach` says it reached.
  */
 
-import { alignUp, viewReaching, zero } from './bytes.js';
-import { Fenced, identitiesBytes, lockOwned, openIdentities } from './identity.js';
+import { WrongLayout, alignUp, bufferReaching, viewReaching, zero } from './bytes.js';
+import { Fenced, identitiesBytes, lockForRepair, lockOwned, openIdentities, unlockOwned }
+    from './identity.js';
 import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
-import { buddyBytes, createBuddy, grainsOf } from './buddy.js';
+import { spansBytes, spansHeadBytes, spansOver, writeSpansHead } from './spans.js';
+import { GRAIN } from './buddy.js';
 import { openKeeper } from './keeper.js';
-import { createReader } from './reader.js';
+import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
 import { doorbellBytes, openDoorbell, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
+import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 
 const MAGIC = 0x4d4c4543;
-const LAYOUT = 3;
+const LAYOUT = 4;
 const H_MAGIC = 0;
 const H_LAYOUT = 1;
 const H_ADDRESS = 2;
@@ -84,22 +89,33 @@ const H_KEEPER_SERIAL = 13;
 const DIRECTORY_AT = 64;
 /** The head's first page holds its words and the directory; the parts follow. */
 const PARTS_AT = 4096;
-/** The most `hot` may be (a 64-bit memory past 4 GiB: `newMemory`). */
-const HOT_MOST = 16 * 2 ** 30;
-/** The runs of whole pages placed at once, at most: a word each for page, length, holder. */
-const RUNS = 256;
+/**
+ * The most addresses, `hot` and `reserve` together, Cellar's words name: a place
+ * word's reach (`PLACE_REACH`, 2 TiB), the shortest of them. What an engine makes
+ * is its own bound, said where it refuses the memory (`newMemory`).
+ */
+const ADDRESSES_MOST = PLACE_REACH;
+/**
+ * A run's record, by the page it starts: its length in pages, its holder's id (0
+ * for no run), and its kind - a plain range, or spans (`spans(bytes)`), which the
+ * memory's repair visits. A record a page of the account and of the room, so a
+ * run never lacks one and a give finds its own by its page.
+ */
+const RUN_WORDS = 3;
+const KIND_SPANS = 1;
 
 /**
  * What `createMemory` is asked for.
  *
  * @typedef {Object} MemoryOptions
  * @property {{ hot: number, limit?: number, reserve?: number }} memory  hot: the RAM, the
- *     shared memory's bytes, up to 16 GiB; limit: the commit limit, hot and the page file's
- *     room on the disk, `hot` to `hot + min(2 * hot, the disk's room)`, that most by
- *     default; one out of it is switched to the nearest allowed, said on the console;
+ *     shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
+ *     the page file's room on the disk, `hot` to `hot + min(2 * hot, the disk's room)`, that
+ *     most by default; one out of it is switched to the nearest allowed, said on the console;
  *     reserve: the address room past the RAM that places charged as they are reached lie
  *     in (`place`'s `reaching`), 0 by default, rounded up to whole 64 KiB pages - the
- *     memory's addresses, hot and reserve together, up to 16 GiB, a memory64 past 4 GiB
+ *     memory's addresses, hot and reserve together, up to 2 TiB (Cellar's words) and what
+ *     the engine makes, a memory64 past 4 GiB
  * @property {number} [threads]  the identities, a thread each (64)
  * @property {number} [spaces]  the spaces of frames the pages' account has words for (64)
  * @property {{ slots?: number }} [readers]  each thread's long holds of the keeper's
@@ -158,17 +174,14 @@ export async function createMemory(options){
     {
         throw new RangeError(`memory: hot RAM of ${options.memory?.hot} bytes`);
     }
-    if (hot > HOT_MOST)
-    {
-        throw new RangeError(`memory: hot RAM of ${gib(hot)}, past the most, 16 GiB`);
-    }
     const reserving = options.memory.reserve ?? 0;
-    const reserve = Math.ceil(whole('memory', 'a reserve\'s bytes', reserving, 0, HOT_MOST)
-        / PAGE_BYTES) * PAGE_BYTES;
-    if (hot + reserve > HOT_MOST)
+    const reserve = Math.ceil(whole('memory', 'a reserve\'s bytes', reserving, 0,
+        ADDRESSES_MOST) / PAGE_BYTES) * PAGE_BYTES;
+    if (hot + reserve > ADDRESSES_MOST)
     {
         throw new RangeError(`memory: hot RAM of ${gib(hot)} and a reserve of ${gib(reserve)}:`
-            + ' past the most addresses, 16 GiB');
+            + ` past the ${gib(ADDRESSES_MOST)} of addresses a place word of Cellar's names`
+            + ` (${PLACE_REACH / PLACE_GRAIN} grains of ${PLACE_GRAIN} bytes)`);
     }
     const said = options.memory?.limit;
     // Numbers only: a limit or a disk's room of no number is refused by name, not
@@ -184,12 +197,15 @@ export async function createMemory(options){
             + ' a number of 0 or more');
     }
     // The rule is hot <= limit <= hot + min(2 * hot, the disk's room), and a limit not
-    // given is its most: a page file of twice the RAM where the disk has the room. One
-    // out of the rule is the nearest it allows, said once on the console: the run
-    // starts, and the host sees what it got.
+    // given is its most where the disk's room is known: a page file of twice the RAM
+    // where the disk has the room. Where it is not known (node, no `diskRoom`), no page
+    // file is: the limit not given is the RAM, never a promise of pages a disk nobody
+    // named would hold. One out of the rule is the nearest it allows, said once on the
+    // console: the run starts, and the host sees what it got.
     const room = Math.floor(await diskRoomOf(options.diskRoom) / PAGE_BYTES) * PAGE_BYTES;
     const most = hot + Math.min(2 * hot, Math.max(room, 0));
-    const asked = said === undefined ? most : Math.ceil(said / PAGE_BYTES) * PAGE_BYTES;
+    const asked = said !== undefined ? Math.ceil(said / PAGE_BYTES) * PAGE_BYTES
+        : Number.isFinite(room) ? most : hot;
     const limit = Math.min(Math.max(asked, hot), most);
     if (limit !== asked)
     {
@@ -217,17 +233,19 @@ export async function createMemory(options){
         at = alignUp(at + bytes, 64);
         return here;
     };
-    const identitiesAt = part(identitiesBytes(threads));
+    const identitiesAt = part(identitiesBytes({ count: threads }));
     const roomPages = reserve / PAGE_BYTES;
-    const pagesAt = part(pagesAccountBytes(hotPages, spaces, roomPages));
+    const pagesAt = part(pagesAccountBytes({ count: hotPages, spaces, room: roomPages }));
     /** @type {Record<string, { at: number, kinds: string[] }>} */
     const accounts = {};
     for (const name of Object.keys(options.accounts ?? {}))
     {
         accounts[name] = { at: part(accountBytes()), kinds: [] };
     }
-    const smallAt = part(buddyBytes(small));
-    const runsAt = part(RUNS * 3 * 4);
+    const smallAt = part(spansHeadBytes(small));
+    // A record a page, the head's own pages counted too: they are fewer than the
+    // records' bytes cost, and the count is known before the head's length is.
+    const runsAt = part((hotPages + roomPages) * RUN_WORDS * 4);
     const bellsAt = part(threads * doorbellBytes());
     const headPages = Math.ceil(at / PAGE_BYTES);
     if (headPages + small / PAGE_BYTES >= hotPages)
@@ -246,7 +264,7 @@ export async function createMemory(options){
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
             room: roomPages },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
-        runs: { at: runsAt, count: RUNS }, bells: { at: bellsAt } };
+        runs: { at: runsAt, count: hotPages + roomPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
     // The small ranges' segment: pages of the account, taken by this thread
     // before any other may take one.
@@ -272,7 +290,7 @@ export async function createMemory(options){
     {
         throw new RangeError('memory: its directory does not fit its head');
     }
-    createBuddy(small, { buffer: memory.buffer, at: smallAt, fresh: true });
+    writeSpansHead(memory.buffer, smallAt, small);
     head[H_ADDRESS] = kind === 'i64' ? 64 : 32;
     head[H_ENTRY_BYTES] = entryBytesFor({ address: kind, pagesEnd: hot });
     head[H_DIRECTORY] = written;
@@ -306,14 +324,14 @@ export function openMemory(memory, { id } = {}){
     const magic = Atomics.load(head, H_MAGIC);
     if (magic !== MAGIC)
     {
-        throw new Error(`memory: its head's magic is ${magic >>> 0}, not Cellar's (${MAGIC}):`
-            + ' not a memory createMemory made');
+        throw new WrongLayout('memory', { detail: `its head's magic is ${magic >>> 0}, not`
+            + ` Cellar's (${MAGIC}): not a memory createMemory made` });
     }
     if (head[H_LAYOUT] !== LAYOUT || (head[H_ADDRESS] !== 32 && head[H_ADDRESS] !== 64))
     {
-        throw new Error(`memory: its head is of layout ${head[H_LAYOUT]}, ${head[H_ADDRESS]}-bit,`
-            + ` and this Cellar reads layout ${LAYOUT}, 32- or 64-bit: every thread of a run`
-            + ' uses one version');
+        throw new WrongLayout('memory', { detail: `its head is of layout ${head[H_LAYOUT]},`
+            + ` ${head[H_ADDRESS]}-bit, and this Cellar reads layout ${LAYOUT}, 32- or 64-bit:`
+            + ' every thread of a run uses one version' });
     }
     // Its kind as its maker wrote it, so it grows here as it does there.
     adoptMemory(memory, head[H_ADDRESS] === 64 ? 'i64' : 'i32');
@@ -332,12 +350,79 @@ export function openMemory(memory, { id } = {}){
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
-        // Its place and its pages' opening given back: a thread that failed to
-        // open holds nothing of the run's.
-        pages?.close();
-        identity.part();
+        // Its pages' opening closed, then its place given back: a thread that failed
+        // to open holds nothing of the run's, and parts only once its pages' opening
+        // is closed (or it is fenced: its gone closes it). What stops is said with
+        // the failure, its rest left to its gone.
+        const leaving = resumable([
+            ['closing its pages\' opening', ()=>{
+                pages?.close();
+            }],
+            ['parting', ()=>{
+                identity.part();
+            }],
+        ], f=>f instanceof Fenced && identity.fenced());
+        try
+        {
+            leaving.run('an open that failed', 'its gone');
+        }
+        catch (_e){
+            throw new AggregateError([e, _e], `memory: it did not open (${messageOf(e)}), and`
+                + ` ${messageOf(_e)}`, { cause: _e });
+        }
         throw e;
     }
+}
+
+/** What a failure says, for a message that names it. @param {unknown} e */
+const messageOf = e=>(e instanceof Error ? e.message : String(e));
+
+/** What a step of `resumable` answers where it finishes later, on its own. */
+const LATER = Symbol('later');
+
+/**
+ * Steps of an end that run in their order, each once: one that throws stops the
+ * end there, and the next run resumes at it - so no step runs before the one it
+ * needs done (a range given back before the repair of the thread that held it,
+ * an identity parted while it holds a range). A step answers `LATER` where it
+ * is not done yet and finishes on its own later (a link released as its pump
+ * leaves): the run stops there and throws nothing. A failure `done` says of
+ * counts as the step done (the thread's own `Fenced`: its gone does the rest).
+ *
+ * @param {[string, () => unknown][]} steps @param {(e: unknown) => boolean} done
+ */
+function resumable(steps, done){
+    let next = 0;
+    return {
+        /**
+         * Runs the steps not done yet: whether all are. Throws what stopped a step,
+         * named `what` and how it is resumed (`resumedBy`).
+         *
+         * @param {string} what @param {string} resumedBy
+         */
+        run(what, resumedBy){
+            while (next < steps.length)
+            {
+                const [name, step] = steps[next];
+                try
+                {
+                    if (step() === LATER)
+                    {
+                        return false;
+                    }
+                }
+                catch (e){
+                    if (!done(e))
+                    {
+                        throw new Error(`memory: ${what} stopped at ${name}, resumed by`
+                            + ` ${resumedBy}: ${messageOf(e)}`, { cause: e });
+                    }
+                }
+                next++;
+            }
+            return true;
+        },
+    };
 }
 
 /**
@@ -351,9 +436,35 @@ export function openMemory(memory, { id } = {}){
 function handleOf(memory, directory, identities, identity, pages){
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
     const small = directory.small;
-    const buddy = createBuddy(small.bytes, { buffer: memory.buffer, at: small.at, fresh: false });
     const smallBase = small.page * PAGE_BYTES;
-    const runs = new Int32Array(memory.buffer, directory.runs.at, directory.runs.count * 3);
+    /** The small ranges: spans of the head's segment, their head in the memory's head. */
+    const smalls = spansOver({ memory, head: small.at, base: smallBase, identity });
+    /** The runs' records by the page each starts, from the account's first page (`RUN_WORDS`). */
+    const runs = new Int32Array(memory.buffer, directory.runs.at, directory.runs.count * RUN_WORDS);
+    const firstPage = directory.pages.first;
+    /**
+     * The record of the run that starts at byte `at`: its first word's index, -1
+     * where no run starts there.
+     *
+     * @param {number} at
+     */
+    const recordAt = at=>{
+        const i = at / PAGE_BYTES - firstPage;
+        const n = i * RUN_WORDS;
+        return Number.isInteger(i) && i >= 0 && n < runs.length && runs[n + 1] !== 0 ? n : -1;
+    };
+    /** The first page of the run of record `n`. @param {number} n */
+    const pageOf = n=>firstPage + n / RUN_WORDS;
+    /**
+     * The spans of the run of record `n`, a run of `spans(bytes)`, opened here with
+     * this thread's identity and no repair of their own: the memory's covers them.
+     *
+     * @param {number} n
+     */
+    const spansOf = n=>{
+        bufferReaching(memory, (pageOf(n) + runs[n]) * PAGE_BYTES);
+        return spansOver({ memory, head: pageOf(n) * PAGE_BYTES, identity });
+    };
     /** The first page of the address room (`reserve`): a run from it is a reservation. */
     const roomFirst = directory.pages.first + directory.pages.count;
     const arena = pageArena(memory, pages);
@@ -361,9 +472,10 @@ function handleOf(memory, directory, identities, identity, pages){
     const bellOf = place=>openDoorbell({ buffer: /** @type {any} */ (memory.buffer),
         index: (directory.bells.at + (place - 1) * doorbellBytes()) / 4 });
     /**
-     * What this thread opened through the object, closed at its close in the
-     * order opened; a set, so one closed before (a worker's link at its end)
-     * leaves it at once however many are open.
+     * What this thread opened through the object and is still open, closed at its
+     * close in the order opened: each leaves it once closed for good (a keeper's
+     * close done, a reader's close, a link let go of), so the memory neither closes
+     * it again nor holds it.
      *
      * @type {Set<{ close: () => unknown }>}
      */
@@ -400,9 +512,6 @@ function handleOf(memory, directory, identities, identity, pages){
     const lock = ()=>{
         lockOwned(head, H_LOCK, identity, reclaim, 'memory places');
     };
-    const unlock = ()=>{
-        Atomics.store(head, H_LOCK, 0);
-    };
 
     /**
      * Gives back the range at `at`, whoever placed it; false where none is placed there.
@@ -411,29 +520,27 @@ function handleOf(memory, directory, identities, identity, pages){
      * @param {number} at
      */
     const giveLocked = at=>{
-        if (at >= smallBase && at < smallBase + small.bytes)
+        const n = recordAt(at);
+        if (n < 0)
         {
-            const offset = at - smallBase;
-            if (!buddy.holds(offset))
-            {
-                return false;
-            }
-            buddy.give(offset, buddy.lengthOf(offset));
-            return true;
+            return false;
         }
-        const page = at / PAGE_BYTES;
-        for (let n = 0; n < runs.length; n += 3)
+        if (runs[n + 2] === KIND_SPANS)
         {
-            if (runs[n + 2] !== 0 && runs[n] === page)
+            // Its spans go with it only where they are this thread's: a span another
+            // holds - lent to it, or placed by it - is that thread's to give first.
+            const others = [...spansOf(n).owners()].filter(owner=>owner !== identity.id);
+            if (others.length > 0)
             {
-                if (giveRun(n, identity.id) > 0)
-                {
-                    throw new RunBroken(at);
-                }
-                return true;
+                throw new RangeError(`memory: the spans at ${at} hold spans of identity`
+                    + ` ${others.join(', ')}: given back by them first, or at their gone`);
             }
         }
-        return false;
+        if (giveRun(n, identity.id) > 0)
+        {
+            throw new RunBroken(at);
+        }
+        return true;
     };
     /**
      * Root `root`, a keeper's, as the head's word holds it: the page it starts.
@@ -453,7 +560,7 @@ function handleOf(memory, directory, identities, identity, pages){
      *
      * @param {number} n
      */
-    const markOf = n=>-(2 + n / 3);
+    const markOf = n=>-(2 + n / RUN_WORDS);
     /**
      * The mark of the pages of keeper opening `serial`, past every run's: the marks
      * are allotted here alone, so a run and a keeper never share one, nor two keepers
@@ -462,7 +569,7 @@ function handleOf(memory, directory, identities, identity, pages){
      * @param {number} serial
      */
     const keeperMarkOf = serial=>markOf(runs.length)
-        - (serial >>> 0) % (2 ** 31 - 2 - runs.length / 3);
+        - (serial >>> 0) % (2 ** 31 - 2 - runs.length / RUN_WORDS);
     /**
      * The keeper claimed for this thread, under the places' lock with its opener
      * and its own mark: its mark. Throws where one is open or being opened.
@@ -488,7 +595,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -524,7 +631,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -540,9 +647,12 @@ function handleOf(memory, directory, identities, identity, pages){
      */
     const giveRun = (n, by)=>{
         let foreign = 0;
-        for (let k = runs[n + 1] - 1; k >= 0; k--)
+        // A plain run from its first page given: a give stopped part way leaves no
+        // spans whose head may be given already.
+        runs[n + 2] = 0;
+        for (let k = runs[n] - 1; k >= 0; k--)
         {
-            const page = runs[n] + k;
+            const page = pageOf(n) + k;
             // A page of a range reserved in the room: its charge first, while the
             // page is still the range's, so a give stopped between is finished by
             // the next and no charge outlives its page.
@@ -552,7 +662,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 Atomics.add(head, H_FOREIGN_PAGES, 1);
             }
             const ours = pages.takerOf(page) === by || pages.retake(page, markOf(n));
-            runs[n + 1] = k;
+            runs[n] = k;
             if (ours)
             {
                 pages.give(page);
@@ -563,7 +673,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 Atomics.add(head, H_FOREIGN_PAGES, 1);
             }
         }
-        runs[n + 2] = 0;
+        runs[n + 1] = 0;
         return foreign;
     };
 
@@ -576,14 +686,12 @@ function handleOf(memory, directory, identities, identity, pages){
      */
     const reclaim = id=>{
         // Inside the lock (a place, a give, a keeper's claim): waited out a bounded
-        // time, as a gone waits, then broken.
-        identities.left(()=>Atomics.load(head, H_LOCK) === id);
-        Atomics.compareExchange(head, H_LOCK, id, 0);
+        // time, as a gone waits, then passed straight to this repair.
+        lockForRepair(head, H_LOCK, identity, id, reclaim, 'memory places');
         // A keeper it was opening or had open, and did not close: its pages given
         // back, then its root freed - in that order, so that no keeper opened
         // after takes pages its end would give. Under the lock its claim is made
         // under, so its opener and mark are whole and no keeper opens meanwhile.
-        lock();
         try
         {
             const root = Atomics.load(head, H_KEEPER_ROOT);
@@ -594,45 +702,54 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
+        smalls.gone(id);
         lock();
         try
         {
-            /** @type {number[]} */
-            const bodies = [];
-            buddy.bodies((offset, owner)=>{
-                if (owner === id)
+            for (let n = 0; n < runs.length; n += RUN_WORDS)
+            {
+                const holder = runs[n + 1];
+                if (holder === 0)
                 {
-                    bodies.push(offset);
+                    continue;
                 }
-            });
-            for (const offset of bodies)
-            {
-                buddy.give(offset, buddy.lengthOf(offset));
-            }
-            for (let n = 0; n < runs.length; n += 3)
-            {
-                if (runs[n + 2] === id)
+                // Spans: its own given back or returned to their lenders, then the run
+                // held on by a live thread that holds a span of it - a span lent on by
+                // a thread gone stays its borrower's - or given back with none left.
+                if (runs[n + 2] === KIND_SPANS)
+                {
+                    const spans = spansOf(n);
+                    spans.gone(id);
+                    const heir = holder === id ? [...spans.owners()]
+                        // cold loop: a gone thread's ranges taken back, once a thread
+                        .find(owner=>owner !== id && identities.live(owner)) : undefined;
+                    if (heir !== undefined)
+                    {
+                        runs[n + 1] = heir;
+                        continue;
+                    }
+                }
+                if (holder === id)
                 {
                     giveRun(n, id);
                 }
                 // Another's run it was giving back, its last page taken again by
                 // it and still recorded: the give goes on from there.
-                else if (runs[n + 2] !== 0 && runs[n + 1] > 0
-                    && pages.takerOf(runs[n] + runs[n + 1] - 1) === id)
+                else if (runs[n] > 0 && pages.takerOf(pageOf(n) + runs[n] - 1) === id)
                 {
                     giveRun(n, id);
                 }
-                else if (runs[n + 2] !== 0 && runs[n + 1] === 0)
+                else if (runs[n] === 0)
                 {
-                    runs[n + 2] = 0;
+                    runs[n + 1] = 0;
                 }
             }
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
     };
     /**
@@ -643,6 +760,15 @@ function handleOf(memory, directory, identities, identity, pages){
      * @param {number} at
      */
     const giveAt = at=>{
+        // A small range's fence is checked by the spans' give.
+        if (at >= smallBase && at < smallBase + small.bytes)
+        {
+            if (!smalls.giveIfPlaced(at))
+            {
+                throw new RangeError(`memory: no range placed at ${at}`);
+            }
+            return;
+        }
         identity.check();
         lock();
         let given;
@@ -652,12 +778,153 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         finally
         {
-            unlock();
+            unlockOwned(head, H_LOCK, identity);
         }
         if (!given)
         {
             throw new RangeError(`memory: no range placed at ${at}`);
         }
+    };
+    /**
+     * Who holds the first page held of the `count` from `from`, in words: what a
+     * place that would grow over them is refused by.
+     *
+     * @param {number} from @param {number} count
+     */
+    const heldBy = (from, count)=>{
+        for (let page = from; page < from + count; page++)
+        {
+            if (page >= roomFirst)
+            {
+                return `page ${page} is past the account's pages`;
+            }
+            const mark = pages.markOf(page);
+            const n = (-mark - 2) * RUN_WORDS;
+            if (mark < 0 && n < runs.length && runs[n + 1] !== 0)
+            {
+                return `page ${page} is a run of identity ${runs[n + 1]}'s`;
+            }
+            if (mark < 0)
+            {
+                return `page ${page} is the keeper's`;
+            }
+            const taker = pages.takerOf(page);
+            if (taker > 0)
+            {
+                return `page ${page} is taken by identity ${taker}`;
+            }
+            if (pages.taken(page))
+            {
+                return `page ${page} is placed with no mark: the small ranges', a space of`
+                    + ' frames\' or a host\'s own';
+            }
+        }
+        return 'the memory would not grow to them';
+    };
+    /**
+     * Page `page` of the range at `at`, reached and not charged, charged now (`reach`).
+     * Apart from `reach`'s walk: closures there would make each page's binding a
+     * context of its own, a cost every reach of a page already reached would pay.
+     *
+     * @param {number} at @param {number} page
+     */
+    const chargeReached = (at, page)=>{
+        // Charged at once where a page is free, else asked of the spaces: a call of
+        // `withRoom` on each page would cost a reach of a new page 13%.
+        if (pages.charge(page) === null)
+        {
+            pages.withRoom(1, chargePage, reachRefused, at, page);
+        }
+    };
+    /** `chargeReached`'s take. @param {number} at @param {number} page */
+    const chargePage = (at, page)=>pages.charge(page);
+    /** `chargeReached`'s refusal. @param {number} at @param {number} page */
+    const reachRefused = (at, page)=>`memory: no room to reach byte ${page * PAGE_BYTES - at}`
+        + ` of the range at ${at}: ${pages.free()} pages free`;
+    /** `placeRun`'s take of the account. @param {number} bytes @param {number} length */
+    const takeRun = (bytes, length)=>pages.takeRun(length);
+    /** `placeRun`'s refusal. @param {number} bytes */
+    const runRefused = bytes=>`memory: no room for ${bytes} bytes: ${pages.free()} pages`
+        + ' free, none in a run that long';
+    /**
+     * `record(n, length)` written under the places' lock; where it is not - the lock
+     * refused (`LockHeld`, `Fenced`) - the pages `[page, page + count)` this thread took
+     * for it given back before the throw goes on: a place's run or a grow's pages are
+     * never left taken with no record to give them back by.
+     *
+     * @param {number} page @param {number} count
+     * @param {(n: number, length: number) => void} record @param {number} n @param {number} length
+     */
+    const recordOrGive = (page, count, record, n, length)=>{
+        let recorded = false;
+        try
+        {
+            lock();
+            try
+            {
+                record(n, length);
+                recorded = true;
+            }
+            finally
+            {
+                unlockOwned(head, H_LOCK, identity);
+            }
+        }
+        finally
+        {
+            if (!recorded)
+            {
+                for (let k = 0; k < count; k++)
+                {
+                    pages.give(page + k);
+                }
+            }
+        }
+    };
+    /** A run's record: its length, kind and owner, the owner word last. @param {number} n @param {number} length */
+    const writeRun = (n, length)=>{
+        runs[n] = length;
+        runs[n + 2] = 0;
+        runs[n + 1] = identity.id;
+    };
+    /** A run's length, grown. @param {number} n @param {number} length */
+    const writeLength = (n, length)=>{
+        runs[n] = length;
+    };
+    /**
+     * `place`'s run of whole pages, this thread's, recorded by its first page:
+     * reserved in the address room where `reaching`, else taken of the account.
+     *
+     * @param {number} bytes @param {boolean} reaching
+     */
+    const placeRun = (bytes, reaching)=>{
+        identity.check();
+        const length = Math.ceil(bytes / PAGE_BYTES);
+        const reserved = reaching ? pages.reserveRun(length) : null;
+        if (reaching && reserved === null)
+        {
+            throw new RangeError(`memory: no room for ${bytes} bytes reserved in the`
+                + ` ${gib(directory.pages.room * PAGE_BYTES)} of address room past the RAM,`
+                + ' none free in a run that long');
+        }
+        // The address room is no frame's to give back: only the RAM's pages wait.
+        const run = reserved !== null ? { page: reserved, given: [] }
+            : pages.withRoom(length, takeRun, runRefused, bytes, length);
+        // Recorded with its owner (the owner word last) before its pages are
+        // placed: at every instant either the pages' words (taken by this id:
+        // `pages.gone`) or the record (`reclaim`) say whose the run is. Its record
+        // is its first page's, which no other run holds while this one takes it.
+        const n = (run.page - firstPage) * RUN_WORDS;
+        recordOrGive(run.page, length, writeRun, n, length);
+        pages.placed(run.page, length, markOf(n));
+        // Pages given before keep what they held; those the memory grew to are zeros.
+        const given = run.given;
+        for (let i = 0; i < given.length; i++)
+        {
+            fresh(given[i] * PAGE_BYTES, PAGE_BYTES);
+        }
+        // Its pages' take grew this thread's view of the memory to them (`reaches`).
+        return run.page * PAGE_BYTES;
     };
     // Before the account's repair: the runs this id recorded are given back here,
     // placed or still taken by it, so `pages.gone` finds none of them after.
@@ -665,12 +932,104 @@ function handleOf(memory, directory, identities, identity, pages){
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
 
+    /** A failure that is the thread's own fence: its step done, its gone does the rest. */
+    const ownFence = (/** @type {unknown} */ e)=>e instanceof Fenced && identity.fenced();
+    /** What `close` answers: the repairs the close that parted dropped. */
+    let dropped = 0;
+    /**
+     * `close`'s steps. Each over many - workers, what it opened - runs for every one
+     * whatever another throws, and is done once none is left.
+     */
+    const closing = resumable([
+        // Its workers ended first, each by its own end: said gone, its link closed,
+        // its range given back while this thread still may - an attach still waiting
+        // then fails as ended, and gives nothing back twice.
+        ['ending its workers', ()=>{
+            /** @type {unknown[]} */
+            const failed = [];
+            for (const end of [...workers.values()])
+            {
+                try
+                {
+                    end('the memory was closed');
+                }
+                catch (e){
+                    failed.push(e);
+                }
+            }
+            // A worker's end not done holds its link's range.
+            if (workers.size > 0 && !identity.fenced())
+            {
+                throw new AggregateError(failed, `${workers.size} worker's end not done`
+                    + failed.map(e=>`: ${messageOf(e)}`).join(''));
+            }
+        }],
+        // The keeper this thread opened, closed, and its root cleared in the same
+        // step: letting go, which a fenced thread may do - a root left would lead
+        // every opening after to a keeper closed.
+        ['closing what it opened', ()=>{
+            /** @type {unknown[]} */
+            const failed = [];
+            for (const one of [...opened])
+            {
+                try
+                {
+                    one.close();
+                }
+                catch (e){
+                    if (!ownFence(e))
+                    {
+                        failed.push(e);
+                    }
+                }
+            }
+            if (failed.length > 0)
+            {
+                throw new AggregateError(failed, `${failed.length} of what it opened did not`
+                    + ` close${failed.map(e=>`: ${messageOf(e)}`).join('')}`);
+            }
+            // Check after all closes: the last end closed may have released
+            // the first end's unread arena records on this same thread.
+            for (const one of opened)
+            {
+                if (/** @type {any} */ (one).whenReleased?.() === null)
+                {
+                    opened.delete(one);
+                }
+            }
+            if (opened.size > 0 && !identity.fenced())
+            {
+                throw new Error(`${opened.size} still closing (a link closed inside its own`
+                    + ' pump, a peer still reading placed records, a keeper being opened):'
+                    + ' retry after the pump, peer or open finishes');
+            }
+            opened.clear();
+        }],
+        ['taking off its repair', ()=>{
+            unrepair();
+        }],
+        ['giving back its ranges', ()=>{
+            identity.check();
+            reclaim(identity.id);
+        }],
+        ['ending its pages\' opening', ()=>{
+            pages.close();
+        }],
+        ['parting', ()=>{
+            dropped = identity.part();
+        }],
+    ], ownFence);
+
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
         memory,
         /** This thread's identity: what every primitive opened here is opened with. */
         identity,
-        /** The threads' identities: `identities.gone(id)` says a thread gone. */
+        /**
+         * The threads' identities: `identities.gone(id)` says a thread gone.
+         *
+         * @type {import('./identity.js').Identities}
+         */
         identities,
         /** The pages' account. */
         pages,
@@ -701,7 +1060,9 @@ function handleOf(memory, directory, identities, identity, pages){
          * a quarter of it or less, else a run of whole pages. Its bytes are zeros, and
          * this thread's `memory.buffer` reaches it, so a view made over it here at once
          * holds however another thread grew the memory; a thread it is handed to
-         * makes its view with `bufferReaching`. Throws where there is no room.
+         * makes its view with `bufferReaching`. Where no run is free and spaces of
+         * frames hold pages, asks them for room and waits (`Pages.withRoom`); throws
+         * where there is still none.
          *
          * `reaching`: a run of whole pages reserved in the address room past the RAM
          * (`reserve`), charged nothing until its holder says a part of it reached
@@ -714,7 +1075,7 @@ function handleOf(memory, directory, identities, identity, pages){
          */
         place(bytes, options){
             open();
-            identity.check();
+            // The fence is checked by the place taken: the spans', or `placeRun`'s.
             if (!(Number.isInteger(bytes) && bytes > 0))
             {
                 throw new RangeError(`memory: a place of ${bytes} bytes`);
@@ -726,81 +1087,14 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             if (!reaching && bytes <= small.bytes / 4)
             {
-                lock();
-                try
+                // A primitive's range starts on a grain: a place of a grain is never packed.
+                const at = smalls.placeIfRoom(alignUp(bytes, GRAIN));
+                if (at >= 0)
                 {
-                    const offset = buddy.place(grainsOf(bytes), small.bytes, identity.id);
-                    if (offset >= 0)
-                    {
-                        return fresh(smallBase + offset, buddy.lengthOf(offset));
-                    }
-                }
-                finally
-                {
-                    unlock();
+                    return at;
                 }
             }
-            const length = Math.ceil(bytes / PAGE_BYTES);
-            const reserved = reaching ? pages.reserveRun(length) : null;
-            const run = !reaching ? pages.takeRun(length)
-                : reserved === null ? null : { page: reserved, given: [] };
-            if (run === null)
-            {
-                throw new RangeError(reaching ? `memory: no room for ${bytes} bytes reserved in`
-                    + ` the ${gib(self.reserve)} of address room past the RAM, none free in a run`
-                    + ' that long' : `memory: no room for ${bytes} bytes: ${pages.free()} pages`
-                    + ' free, none in a run that long');
-            }
-            // Recorded with its owner (the owner word last) before its pages are
-            // placed: at every instant either the pages' words (taken by this id:
-            // `pages.gone`) or the record (`reclaim`) say whose the run is.
-            let slot = -1;
-            try
-            {
-                lock();
-                try
-                {
-                    for (let n = 0; n < runs.length && slot < 0; n += 3)
-                    {
-                        if (runs[n + 2] === 0)
-                        {
-                            slot = n;
-                            runs[n] = run.page;
-                            runs[n + 1] = length;
-                            runs[n + 2] = identity.id;
-                        }
-                    }
-                }
-                finally
-                {
-                    unlock();
-                }
-            }
-            finally
-            {
-                // No slot, or the lock refused: the run is given back.
-                if (slot < 0)
-                {
-                    for (let k = 0; k < length; k++)
-                    {
-                        pages.give(run.page + k);
-                    }
-                }
-            }
-            if (slot < 0)
-            {
-                throw new RangeError(`memory: ${directory.runs.count} runs of pages placed`
-                    + ' already, the most');
-            }
-            pages.placed(run.page, length, markOf(slot));
-            // Pages given before keep what they held; those the memory grew to are zeros.
-            const given = run.given;
-            for (let i = 0; i < given.length; i++)
-            {
-                fresh(given[i] * PAGE_BYTES, PAGE_BYTES);
-            }
-            // Its pages' take grew this thread's view of the memory to them (`reaches`).
-            return run.page * PAGE_BYTES;
+            return placeRun(bytes, reaching);
         },
 
         /**
@@ -808,8 +1102,9 @@ function handleOf(memory, directory, identities, identity, pages){
          * to be written: each of its pages not reached before charged a page of the
          * RAM's account, which the range holds until it is given back. Any thread
          * that holds the range reaches it; one page reached by two at once is charged
-         * once. Throws where `at` is no such range, or the account has no free page
-         * (the pages before the one it stopped at charged).
+         * once. A page the account lacks is asked of the spaces of frames as a place's
+         * run is (`Pages.withRoom`). Throws where `at` is no such range, or the account
+         * has still no free page (the pages before the one it stopped at charged).
          *
          * @param {number} at @param {number} from @param {number} to
          */
@@ -817,25 +1112,23 @@ function handleOf(memory, directory, identities, identity, pages){
             open();
             identity.check();
             const first = at / PAGE_BYTES;
-            const mark = Number.isInteger(first) && first >= roomFirst ? pages.markOf(first) : 0;
-            const n = (-mark - 2) * 3;
-            if (!(mark < 0 && n < runs.length && runs[n] === first && runs[n + 2] !== 0))
+            const n = recordAt(at);
+            if (!(n >= 0 && first >= roomFirst && pages.markOf(first) === markOf(n)))
             {
                 throw new RangeError(`memory: no range placed reaching at ${at}`);
             }
             if (!(Number.isInteger(from) && Number.isInteger(to) && from >= 0 && from < to
-                && to <= runs[n + 1] * PAGE_BYTES))
+                && to <= runs[n] * PAGE_BYTES))
             {
                 throw new RangeError(`memory: bytes ${from} to ${to} of a range of`
-                    + ` ${runs[n + 1] * PAGE_BYTES} reached`);
+                    + ` ${runs[n] * PAGE_BYTES} reached`);
             }
             for (let page = first + Math.floor(from / PAGE_BYTES);
                 page < first + Math.ceil(to / PAGE_BYTES); page++)
             {
-                if (!pages.charged(page) && pages.charge(page) === null)
+                if (!pages.charged(page))
                 {
-                    throw new RangeError(`memory: no room to reach byte ${(page - first)
-                        * PAGE_BYTES} of the range at ${at}: ${pages.free()} pages free`);
+                    chargeReached(at, page);
                 }
             }
         },
@@ -849,6 +1142,112 @@ function handleOf(memory, directory, identities, identity, pages){
         give(at){
             open();
             giveAt(at);
+        },
+
+        /**
+         * The range `place` answered `at` made `bytes` long in place, its bytes past
+         * the old end zeros: never moved, so whoever reads it where it lies reads it
+         * there still. A run of whole pages, from the thread that holds it, takes the
+         * pages right after it where they are free; a small range grows inside the
+         * block of the small segment it lies in (`spans.grow`). Where the room after it
+         * is held, `NoRoom` (`'after'`) saying by whom: growing in place depends on it,
+         * so a registry that must grow plans for the refusal (a next chunk placed and
+         * linked from the last, say). A place `reaching` does not grow.
+         *
+         * @param {number} at @param {number} bytes
+         * @returns {number}
+         */
+        grow(at, bytes){
+            open();
+            if (!(Number.isInteger(bytes) && bytes > 0))
+            {
+                throw new RangeError(`memory: a place grown to ${bytes} bytes`);
+            }
+            if (at >= smallBase && at < smallBase + small.bytes)
+            {
+                return smalls.grow(at, bytes);
+            }
+            identity.check();
+            const n = recordAt(at);
+            if (n < 0)
+            {
+                throw new RangeError(`memory: no range placed at ${at}`);
+            }
+            if (runs[n + 1] !== identity.id || pageOf(n) >= roomFirst
+                || runs[n + 2] === KIND_SPANS)
+            {
+                throw new RangeError(`memory: the range at ${at} is ${runs[n + 1] !== identity.id
+                    ? `identity ${runs[n + 1]}'s, grown only by its holder`
+                    : 'a place reaching or spans, which does not grow'}`);
+            }
+            const length = runs[n];
+            const wanted = Math.ceil(bytes / PAGE_BYTES);
+            if (wanted <= length)
+            {
+                return at;
+            }
+            const from = pageOf(n) + length;
+            const run = pages.takeAt(from, wanted - length);
+            if (run === null)
+            {
+                throw new NoRoom('a place', bytes, 'after', { what: 'memory',
+                    detail: `the range at ${at} is ${length * PAGE_BYTES} bytes, and`
+                        + ` ${heldBy(from, wanted - length)}` });
+            }
+            // The record first, then the pages placed: a thread that ends between leaves
+            // the pages taken by it, which its gone gives back with the run.
+            recordOrGive(from, wanted - length, writeLength, n, wanted);
+            pages.placed(from, wanted - length, markOf(n));
+            for (let i = 0; i < run.given.length; i++)
+            {
+                fresh(run.given[i] * PAGE_BYTES, PAGE_BYTES);
+            }
+            return at;
+        },
+
+        /**
+         * Spans of `bytes` in a run of whole pages of their own, this thread's: byte
+         * spans any thread places, gives, lends and takes back (`spans.js`), each its
+         * owner's. The memory's repair visits them as it does the small ranges: a
+         * thread said gone has its spans given back or returned to their lenders, and
+         * the run, its holder gone, is held on by a live thread that holds a span of it,
+         * or given back with none left. `give(at)` gives the run back where every span
+         * left in it is the giver's, and throws where another holds one. Opened on
+         * another thread from its place with `spansAt(at)`.
+         *
+         * @param {number} bytes
+         */
+        spans(bytes){
+            open();
+            identity.check();
+            const at = placeRun(spansBytes({ bytes }), false);
+            writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
+            lock();
+            try
+            {
+                runs[recordAt(at) + 2] = KIND_SPANS;
+            }
+            finally
+            {
+                unlockOwned(head, H_LOCK, identity);
+            }
+            return self.spansAt(at);
+        },
+
+        /**
+         * The spans `spans(bytes)` placed at `at`, opened on this thread with its
+         * identity. Throws where no spans' run starts there.
+         *
+         * @param {number} at
+         */
+        spansAt(at){
+            open();
+            const n = recordAt(at);
+            if (n < 0 || runs[n + 2] !== KIND_SPANS)
+            {
+                throw new RangeError(`memory: no spans placed at ${at}`);
+            }
+            return spansOf(n);
         },
 
         /**
@@ -882,8 +1281,52 @@ function handleOf(memory, directory, identities, identity, pages){
             // reads them whole, and a thread that stops between them is waited out
             // before its lock is broken, never writing over a later keeper's.
             const mark = claimKeeper();
-            /** @type {Awaited<ReturnType<typeof openKeeper>> | null} */
-            let keeper = null;
+            /** @type {Awaited<ReturnType<typeof openKeeper>>} */
+            let keeper;
+            /** The keeper's own close, once it opened. @type {(() => boolean) | null} */
+            let closeKeeper = null;
+            /** The head's word its place is held by: its claim, then its root. */
+            let word = -identity.id;
+            let said = false;
+            // Its end - its close, the host's or the object's, and an open that failed
+            // - in two steps: the keeper's own close (its disk, its side here), then its
+            // place in the memory given back - every page of its arena while its root
+            // still keeps any other keeper from opening (so no other page carries the
+            // mark), then the root cleared; a claim its gone took back is not this
+            // keeper's any more and is left. A step that throws (the places' lock held)
+            // is resumed by the next close; the keeper leaves what this thread opened
+            // only once both are done. A fenced thread changes neither page nor root:
+            // its gone does both.
+            const ending = resumable([
+                ['closing it', ()=>{
+                    said = closeKeeper?.() ?? said;
+                }],
+                ['giving back its place', ()=>{
+                    if (!identity.fenced())
+                    {
+                        endKeeper(word, mark);
+                    }
+                }],
+            ], ownFence);
+            const end = ()=>ending.run('a keeper\'s close', 'its next close (the memory\'s too)');
+            /** Whether its open settled: its end runs only from then on. */
+            let ready = false;
+            /**
+             * A close of `one`, the keeper in what this thread opened: it leaves only
+             * once its end is done. @param {{ close: () => boolean }} one
+             */
+            const closeOf = one=>()=>{
+                if (ready && end())
+                {
+                    opened.delete(one);
+                }
+                return said;
+            };
+            // In what this thread opened from its claim on: the thread's close while it
+            // opens stops for it, and the close after the open settled resumes its end.
+            const held = { close: ()=>false };
+            held.close = closeOf(held);
+            opened.add(held);
             // Its own arena: what it took is given back whole at its close, as the
             // root that led to it is cleared and nothing reaches it any more.
             try
@@ -892,6 +1335,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 keeper = await openKeeper({ budget: self.hot, diskBytes: self.limit - self.hot,
                     ...options, memory: own, readers: { places: directory.identities.count,
                         slots: directory.readers.slots } });
+                closeKeeper = keeper.close;
                 if (closed)
                 {
                     throw new Error('memory: closed while its keeper was being opened');
@@ -899,58 +1343,31 @@ function handleOf(memory, directory, identities, identity, pages){
                 // Published only while the claim is still this thread's: said gone
                 // meanwhile, its claim was freed and it publishes nothing.
                 identity.check();
-                if (Atomics.compareExchange(head, H_KEEPER_ROOT, -identity.id,
-                    rootWord(keeper.shared.root)) !== -identity.id)
+                const root = rootWord(keeper.shared.root);
+                if (Atomics.compareExchange(head, H_KEEPER_ROOT, word, root) !== word)
                 {
                     throw new Error('memory: its keeper\'s opening was taken back: this'
                         + ' thread was said gone while it opened');
                 }
+                word = root;
             }
             catch (e){
-                keeper?.close();
-                // Given back only while the claim is this thread's: one taken back by
-                // its gone was given back there.
-                if (!identity.fenced() && Atomics.load(head, H_KEEPER_ROOT) === -identity.id)
+                ready = true;
+                try
                 {
-                    endKeeper(-identity.id, mark);
+                    held.close();
+                }
+                catch (_e){
+                    // Still in what this thread opened: its close resumes the end.
+                    throw new AggregateError([e, _e], `memory: its keeper did not open`
+                        + ` (${messageOf(e)}), and ${messageOf(_e)}`, { cause: _e });
                 }
                 throw e;
             }
-            // Its close, the host's or the object's, ends it once: the disk closed,
-            // every page of its arena given back while its root still keeps any other
-            // keeper from opening (so no other page carries the mark), then the root
-            // cleared. A fenced thread changes neither: its gone does both.
+            ready = true;
+            opened.delete(held);
             const opening = keeper;
-            const closeKeeper = opening.close;
-            const root = rootWord(opening.shared.root);
-            let shut = false;
-            /** @type {ReturnType<typeof closeKeeper>} */
-            let said;
-            opening.close = ()=>{
-                if (shut)
-                {
-                    return said;
-                }
-                shut = true;
-                said = closeKeeper();
-                opened.delete(opening);
-                if (!identity.fenced() && Atomics.load(head, H_KEEPER_ROOT) === root)
-                {
-                    try
-                    {
-                        endKeeper(root, mark);
-                    }
-                    catch (e){
-                        // Fenced inside its end: its root is still set, so its gone
-                        // ends it again and gives back what this did not.
-                        if (!(e instanceof Fenced))
-                        {
-                            throw e;
-                        }
-                    }
-                }
-                return said;
-            };
+            opening.close = closeOf(opening);
             opened.add(opening);
             return opening;
         },
@@ -959,6 +1376,7 @@ function handleOf(memory, directory, identities, identity, pages){
          * A reader of the memory's keeper on this thread, with this thread's identity.
          *
          * @param {import('./reader.js').KeeperCalls} keeper
+         * @returns {import('./reader.js').Reader}
          */
         reader(keeper){
             const word = Atomics.load(head, H_KEEPER_ROOT);
@@ -968,7 +1386,14 @@ function handleOf(memory, directory, identities, identity, pages){
                     : ': one is being opened'}`);
             }
             const reader = createReader({ shared: { memory, root: word * PAGE_BYTES }, keeper,
-                identity });
+                identity, pages });
+            // Closed by its own close (which never refuses), it leaves what the memory
+            // closes and holds.
+            const close = reader.close;
+            reader.close = ()=>{
+                close();
+                opened.delete(reader);
+            };
             opened.add(reader);
             return reader;
         },
@@ -981,7 +1406,15 @@ function handleOf(memory, directory, identities, identity, pages){
          */
         link(end, handlers, options){
             open();
-            const link = openLink(end, handlers, { ...options, identity });
+            // Attached workers and their parents open links here. Only a
+            // range in this link's own memory can cross as an offset.
+            const local = end.memory === memory
+                || end.memory === /** @type {ArrayBufferLike} */ (memory.buffer);
+            const link = openLink(end, handlers, { arena: local ? arena : undefined,
+                ...options, identity });
+            // Let go of - closed, at once or as its own pump leaves, or ended by the
+            // other side - it leaves what the memory closes and holds.
+            link.whenReleased()?.then(()=>opened.delete(link));
             opened.add(link);
             return link;
         },
@@ -1045,59 +1478,57 @@ function handleOf(memory, directory, identities, identity, pages){
                     console.error(e);
                 }
             };
+            /**
+             * The end's steps: its thread repaired, then its link closed, then the link's
+             * range given back - never the range before the repair of the thread that
+             * held it.
+             */
+            const ending = resumable([
+                ['its repair', ()=>{
+                    if (theirs !== null)
+                    {
+                        identities.gone(theirs.id);
+                    }
+                }],
+                ['closing its link', ()=>{
+                    if (link !== null)
+                    {
+                        opened.delete(link);
+                        link.close();
+                    }
+                }],
+                ['giving back its link\'s range', ()=>{
+                    if (at < 0)
+                    {
+                        return;
+                    }
+                    // Closed from inside its own pump (this end made in one of its
+                    // handlers): its range given once that pump has left it.
+                    const pending = link?.whenReleased() ?? null;
+                    if (pending !== null)
+                    {
+                        pending.then(()=>end(/** @type {string} */ (ended)))
+                            .catch(e=>console.error(e));
+                        return LATER;
+                    }
+                    giveAt(at);
+                }],
+            ], ()=>false);
             /** @param {string} why */
             const end = why=>{
-                if (ended !== null)
-                {
-                    return;
-                }
-                ended = why;
-                if (workers.get(worker) === end)
-                {
-                    workers.delete(worker);
-                }
+                ended ??= why;
                 if (listening)
                 {
+                    listening = false;
                     worker.off?.('exit', onEnd);
                     worker.off?.('error', onEnd);
                     worker.removeEventListener?.('error', onEnd);
                 }
-                // Fenced first, then what it held: the link closed, its range back -
-                // each step whatever another throws, the failures thrown after.
-                /** @type {unknown[]} */
-                const failed = [];
-                /** @param {() => unknown} act */
-                const step = act=>{
-                    try
-                    {
-                        act();
-                    }
-                    catch (e){
-                        failed.push(e);
-                    }
-                };
-                const its = link;
-                if (theirs !== null)
+                // Done: no end is left to resume.
+                if (ending.run(`a worker's end (${ended})`, 'its next end (end(worker), the'
+                    + ' memory\'s close)') && workers.get(worker) === end)
                 {
-                    const id = theirs.id;
-                    step(()=>identities.gone(id));
-                }
-                if (its !== null)
-                {
-                    step(()=>{
-                        opened.delete(its);
-                        its.close();
-                    });
-                }
-                if (at >= 0)
-                {
-                    const range = at;
-                    step(()=>giveAt(range));
-                }
-                if (failed.length > 0)
-                {
-                    throw new AggregateError(failed, `memory: a worker's end (${why}): `
-                        + failed.map(e=>String(e)).join('; '));
+                    workers.delete(worker);
                 }
             };
             /** @type {import('./bell.js').Doorbell} */
@@ -1177,19 +1608,21 @@ function handleOf(memory, directory, identities, identity, pages){
             let runPages = 0;
             let runsHeld = 0;
             let reservedPages = 0;
-            for (let n = 0; n < runs.length; n += 3)
+            let spansHeld = 0;
+            for (let n = 0; n < runs.length; n += RUN_WORDS)
             {
-                if (runs[n + 2] !== 0)
+                if (runs[n + 1] !== 0)
                 {
                     runsHeld++;
-                    if (runs[n] < roomFirst)
+                    spansHeld += runs[n + 2] === KIND_SPANS ? 1 : 0;
+                    if (pageOf(n) < roomFirst)
                     {
-                        runPages += runs[n + 1];
+                        runPages += runs[n];
                         continue;
                     }
                     // A reservation is charged the pages it reached.
-                    reservedPages += runs[n + 1];
-                    for (let page = runs[n]; page < runs[n] + runs[n + 1]; page++)
+                    reservedPages += runs[n];
+                    for (let page = pageOf(n); page < pageOf(n) + runs[n]; page++)
                     {
                         runPages += pages.charged(page) ? 1 : 0;
                     }
@@ -1212,8 +1645,9 @@ function handleOf(memory, directory, identities, identity, pages){
                     committed: typeof committed === 'number' ? committed * PAGE_BYTES : null,
                     measured: typeof committed === 'number' },
                 identities: identities.figures(),
-                places: { small: { bytes: small.bytes, used: buddy.used(),
-                    largest: buddy.largest() }, runs: runsHeld, runBytes: runPages * PAGE_BYTES,
+                places: { small: { bytes: small.bytes, used: smalls.figures().usedBytes,
+                    largest: smalls.figures().largestBytes }, runs: runsHeld, spans: spansHeld,
+                runBytes: runPages * PAGE_BYTES,
                 reserve: self.reserve, reservedBytes: reservedPages * PAGE_BYTES,
                 foreignPages: Atomics.load(head, H_FOREIGN_PAGES) },
                 accounts: accountsNow,
@@ -1225,74 +1659,23 @@ function handleOf(memory, directory, identities, identity, pages){
         /**
          * Closes what this thread opened through the object, gives back every range it
          * placed (those primitives opened by hand live in too), ends its pages' opening
-         * and parts its identity: every step, whatever another throws. A step's failure
-         * other than the thread's own `Fenced` is thrown after the last, all of them in
-         * one AggregateError. A primitive opened by hand with this thread's identity is
-         * its opener's to close first: one left open loses its repair as the identity
-         * parts, and the close answers how many such repairs it dropped (0 where none).
+         * and parts its identity, in that order: its workers ended, what it opened
+         * closed, its ranges given back, its pages' opening ended, its identity parted.
+         * A step that throws stops the close there and throws, naming it: the object is
+         * closed to every other call, and the next `close()` resumes at that step - so
+         * the thread parts only once every range it holds is given back. The thread's
+         * own `Fenced` ends its step alone: a fenced thread changes nothing more, its
+         * gone gives its ranges and pages back. A primitive opened by hand with this
+         * thread's identity is its opener's to close first: one left open loses its
+         * repair as the identity parts, and the close that parts answers how many such
+         * repairs it dropped (0 where none, and 0 for a close done before).
          *
          * @returns {number}
          */
         close(){
-            if (closed)
-            {
-                return 0;
-            }
             closed = true;
-            // Every step runs whatever another throws, so a close is never half done:
-            // the thread's own Fenced ends its step alone (a fenced thread changes
-            // nothing more; its gone gave its ranges and pages back), and every other
-            // failure is kept and thrown, all of them, once the identity has parted.
-            /** @type {unknown[]} */
-            const failed = [];
-            /** @param {() => unknown} step */
-            const run = step=>{
-                try
-                {
-                    step();
-                }
-                catch (e){
-                    if (!(e instanceof Fenced && identity.fenced()))
-                    {
-                        failed.push(e);
-                    }
-                }
-            };
-            // Its workers ended first, each by its own end: said gone, its link
-            // closed, its range given back while this thread still may - an attach
-            // still waiting then fails as ended, and gives nothing back twice.
-            for (const end of [...workers.values()])
-            {
-                run(()=>end('the memory was closed'));
-            }
-            const all = [...opened];
-            opened.clear();
-            for (const one of all)
-            {
-                // The keeper this thread opened, closed, and its root cleared in the
-                // same step: letting go, which a fenced thread may do - a root left
-                // would lead every opening after to a keeper closed.
-                run(()=>{
-                    one.close();
-                });
-            }
-            run(unrepair);
-            run(()=>{
-                identity.check();
-                reclaim(identity.id);
-            });
-            run(()=>pages.close());
-            let dropped = 0;
-            run(()=>{
-                dropped = identity.part();
-            });
-            if (failed.length > 0)
-            {
-                // The count a close answers kept on what it throws.
-                throw Object.assign(new AggregateError(failed, `memory: closed,`
-                    + ` ${failed.length} of its steps failed: ${failed.map(e=>(e instanceof Error
-                        ? `${e.name}: ${e.message}` : String(e))).join('; ')}`), { dropped });
-            }
+            dropped = 0;
+            closing.run('a close', 'the next close');
             return dropped;
         },
     };
@@ -1320,17 +1703,19 @@ const joinings = new WeakMap();
 
 /**
  * This worker's part of the run, as `attach` hands it: the memory opened with the
- * place taken for it, its side of the link (answering with `handlers` and
- * `calls`), and the host's `extra`. Listens for the one message `attach` posts
- * and for nothing else: every other message goes to the host's own listeners as
- * though this were not there, and the attach message reaches none added after this
- * call - so a worker calls it before it adds its own. Throws where no attach came
+ * place taken for it, its side of the link to the thread that attached it
+ * (`parent`, answering with `handlers` and `calls`), and the host's `extra`; its
+ * `link` the method every thread's object has. Listens for the one message
+ * `attach` posts and for nothing else: every other message goes to the host's own
+ * listeners as though this were not there, and the attach message reaches none
+ * added after this call - so a worker calls it before it adds its own. Throws where no attach came
  * in `timeoutMs`.
  *
  * @param {{ handlers?: import('./link.js').Handlers,
  *     calls?: Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>,
  *     timeoutMs?: number }} [options]
- * @returns {Promise<MemoryHandle & { extra: any, link: import('./link.js').Link }>}
+ * @returns {Promise<MemoryHandle
+ *     & { extra: any, parent: import('./link.js').Link }>}
  */
 export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
     const port = workerPort();
@@ -1350,13 +1735,22 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
             try
             {
                 here = openMemory(envelope.memory, { id: envelope.id });
-                const link = here.link(envelope.link, handlers, calls);
+                const parent = here.link(envelope.link, handlers, calls);
                 joinings.get(here)();
-                resolve(Object.assign(here, { extra: envelope.extra, link }));
+                resolve(Object.assign(here, { extra: envelope.extra, parent }));
             }
             catch (e){
-                // What it opened is given back: its place, its pages, its link.
-                here?.close();
+                // What it opened is given back: its place, its pages, its link. A close
+                // that stops (a lock held) is said with the failure: thrown here, it
+                // would reach no caller, and the join would never settle.
+                try
+                {
+                    here?.close();
+                }
+                catch (_e){
+                    reject(new AggregateError([e, _e], `memory: joined() failed (${messageOf(e)}),`
+                        + ` and ${messageOf(_e)}`, { cause: _e }));
+                }
                 reject(e);
             }
         };

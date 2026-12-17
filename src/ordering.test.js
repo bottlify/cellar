@@ -14,7 +14,8 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { cutSources, fileOf, mutantCases, mutants } from './ordering.cases.fixture.js';
+import { MUTANT_RACES, cutSources, fileOf, mutantCases, mutants, raceAgain }
+    from './ordering.cases.fixture.js';
 
 /** A source file of this tree. @param {string} file */
 const read = file=>readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
@@ -43,4 +44,17 @@ test('a mutant naming no case is a configuration error said before any race', ()
     {
         mutants.pop();
     }
+});
+
+
+test('only a required mutant that tore nothing where its control tore is raced again', ()=>{
+    const control = { said: [], torn: 5, read: 100 };
+    const quiet = { said: [], torn: 0, read: 100 };
+    const required = { required: true };
+    assert.equal(raceAgain(required, quiet, control), true);
+    assert.equal(raceAgain({ required: false }, quiet, control), false);
+    assert.equal(raceAgain(required, { ...quiet, torn: 1, fail: 'torn' }, control), false);
+    assert.equal(raceAgain(required, { ...quiet, fail: 'no rounds' }, control), false);
+    assert.equal(raceAgain(required, quiet, { ...control, torn: 0 }), false);
+    assert.ok(MUTANT_RACES > 1);
 });

@@ -21,6 +21,10 @@
  * row is not read whole. The counts are atomic: a row filled before a count
  * was published is seen filled by a reader that read that count.
  *
+ * A local table has one thread for all access, including reads. Only
+ * there may ordinary cells be read and written in halves, without a BigInt.
+ * Its shape carries that contract even where placed in a shared arena.
+ *
  * A counting column (`counting`) only grows: it is added to by an amount not
  * below zero and never set, as a count of bytes or of calls is at every
  * call. Its cell is two Uint32 words, low and high, with no BigInt made: an
@@ -42,7 +46,7 @@
  * held and the claims ever made, where the next claim starts looking.
  */
 
-import { alignUp, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, placeIn } from './bytes.js';
 import { setOwn } from './codec.js';
 
 const USED = 0;
@@ -52,6 +56,8 @@ const LAYOUT = 2;
 const ROWS = 3;
 const WIDTH = 4;
 const SHAPE = 5;
+const SLOTS = 1;
+const LOCAL = 2;
 /**
  * A ring's place, apart from the count of rows written (which wraps at 32
  * bits): the row `advance` takes next, and whether it went round once, so
@@ -59,12 +65,18 @@ const SHAPE = 5;
  */
 const NEXT = 6;
 const LAPPED = 7;
-/** A whole number of cells: they are 64-bit. */
-const HEADER_BYTES = 32;
-const TABLE_LAYOUT = 0x54424c02;
+/**
+ * The columns' names and which of them count, as one word (`namesWord`): an
+ * opening that names them otherwise - another order, another name, a slot
+ * table's `type` and `owner` given again - would read every cell under the
+ * wrong name, so it is refused.
+ */
+const NAMES = 8;
+/** A line, a whole number of cells: they are 64-bit. */
+const HEADER_BYTES = 64;
+const TABLE_LAYOUT = 0x54424c03;
 /** The most a cell holds either way of zero: every integer up to it is exact. */
 const MOST = 2 ** 53;
-const MOST_BIG = BigInt(MOST);
 /** A counting cell's high word at 2^53: its low word 0 then. */
 const HIGH_MOST = MOST / 2 ** 32;
 /** A counting cell's high word while its writer is between its words: no count within 2^53 has it. */
@@ -80,11 +92,11 @@ const MAX_GENERATION = (1 << 29) - 1;
 const MAX_SLOTS = 1 << 24;
 
 /**
- * What a reader on another thread is handed: post it, then open it there.
+ * What a reader opens. Only shared tables may be passed to another thread.
  *
  * @typedef {{ buffer: SharedArrayBuffer, at?: number, rows: number, columns: string[],
- *     slots?: boolean, counting?: string[] }} TableMemory  `at`: its byte in `buffer`, 0 for
- *     a buffer of its own
+ *     slots?: boolean, local?: boolean, counting?: string[] }} TableMemory
+ *     `at` is the first byte in `buffer`, 0 for a buffer of its own
  */
 
 /**
@@ -112,6 +124,37 @@ const MAX_SLOTS = 1 << 24;
  * @property {(owner: number) => number} releaseOwner   Releases every row of an owner: how many.
  */
 
+/**
+ * The columns a table's rows hold: a table of slots `type` and `owner` before
+ * `columns`, the one place they are added - `createTableMemory`, `tableBytes`
+ * and `openTable` take the columns as given.
+ *
+ * @param {string[]} columns @param {boolean} slots
+ */
+const namedOf = (columns, slots)=>(slots ? ['type', 'owner', ...columns] : columns.slice());
+/**
+ * The names of a table's columns and which count, as a word: FNV-1a over each
+ * name's UTF-16 units, a column's end, and a mark where it counts.
+ *
+ * @param {string[]} named @param {string[]} counting
+ */
+const namesWord = (named, counting)=>{
+    let hash = 0x811c9dc5;
+    /** @param {number} unit */
+    const mix = unit=>{
+        hash = Math.imul(hash ^ unit, 0x01000193);
+    };
+    for (const name of named)
+    {
+        for (let k = 0; k < name.length; k++)
+        {
+            mix(name.charCodeAt(k));
+        }
+        mix(counting.includes(name) ? 0x10001 : 0x10000);
+    }
+    return hash | 0;
+};
+
 /** @param {{ rows: number, columns: string[], slots?: boolean }} shape */
 const shapeBytes = ({ rows, columns, slots = false })=>{
     const width = columns.length + (slots ? 2 : 0);
@@ -131,14 +174,17 @@ export const tableBytes = shape=>alignUp(shapeBytes(shape), 64);
  * memory, `tableBytes` long, as every primitive is placed), or in a buffer of
  * its own.
  *
- * @param {{ rows: number, columns: string[], slots?: boolean, counting?: string[],
+ * @param {{ rows: number, columns: string[], slots?: boolean, local?: boolean, counting?: string[],
  *     memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} shape
+ *     `local`: the caller keeps all access, reads too, on one thread
  *     `slots`: rows claimed by any thread, `type` and `owner` columns before `columns`;
  *     `counting`: the columns that only grow, by `add` of an amount not below zero
  * @returns {TableMemory}
  */
-export function createTableMemory({ rows, columns, slots = false, counting = [], memory, at }){
-    const named = slots ? ['type', 'owner', ...columns] : columns.slice();
+export function createTableMemory({ rows, columns, slots = false, local = false, counting = [],
+    memory, at })
+{
+    const named = namedOf(columns, slots);
     if (!Number.isInteger(rows) || rows < 1 || named.length < 1 || (slots && rows > MAX_SLOTS))
     {
         throw new RangeError(`table: ${rows} rows of ${columns.length} columns`);
@@ -151,10 +197,10 @@ export function createTableMemory({ rows, columns, slots = false, counting = [],
     const shape = { rows, columns, slots };
     const place = placeIn('table', { memory, at },
         memory === undefined ? shapeBytes(shape) : tableBytes(shape));
-    new Int32Array(place.buffer, place.at, 6).set([0, 0, TABLE_LAYOUT, rows, named.length,
-        slots ? 1 : 0]);
+    new Int32Array(place.buffer, place.at, NAMES + 1).set([0, 0, TABLE_LAYOUT, rows,
+        named.length, (slots ? SLOTS : 0) | (local ? LOCAL : 0), 0, 0, namesWord(named, counting)]);
     return { buffer: place.buffer, ...(place.at !== 0 ? { at: place.at } : {}), rows,
-        columns: named, ...(slots ? { slots } : {}),
+        columns: columns.slice(), ...(slots ? { slots } : {}), ...(local ? { local } : {}),
         ...(counting.length > 0 ? { counting: counting.slice() } : {}) };
 }
 
@@ -163,14 +209,17 @@ export function createTableMemory({ rows, columns, slots = false, counting = [],
  * @returns {Table}
  */
 export function openTable(memory){
-    const { buffer, at: base = 0, rows, columns, slots = false, counting = [] } = memory;
+    const { buffer, at: base = 0, rows, slots = false, local = false, counting = [] } = memory;
+    const columns = namedOf(memory.columns, slots);
     const width = columns.length;
     const head = new Int32Array(buffer, base, HEADER_BYTES / 4);
     if (head[LAYOUT] !== TABLE_LAYOUT || head[ROWS] !== rows || head[WIDTH] !== width
-        || head[SHAPE] !== (slots ? 1 : 0))
+        || head[SHAPE] !== ((slots ? SLOTS : 0) | (local ? LOCAL : 0))
+        || head[NAMES] !== namesWord(columns, counting))
     {
-        throw new RangeError(`table: memory not of a table of ${rows} rows of ${width} columns`
-            + `${slots ? ' of slots' : ''}`);
+        throw new WrongLayout('table', { at: base, detail: `${rows} rows of ${width} columns`
+            + ` (${columns.join(', ')}${counting.length > 0 ? `; counting ${counting.join(', ')}`
+                : ''})${slots ? ' of slots' : ''} asked` });
     }
     const counts = new Int32Array(buffer, base, HEADER_BYTES / 4);
     const cells = new BigInt64Array(buffer, base + HEADER_BYTES, rows * width);
@@ -196,10 +245,22 @@ export function openTable(memory){
             throw new RangeError(`table: ${value} is not a number a cell holds`);
         }
     };
+    /** @param {number} cell */
+    const own = cell=>(words[2 * cell + 1] | 0) * 2 ** 32 + words[2 * cell];
+    /** @param {number} cell @param {number} value */
+    const store = (cell, value)=>{
+        if (local)
+        {
+            words[2 * cell] = value;
+            words[2 * cell + 1] = Math.floor(value / 2 ** 32);
+            return;
+        }
+        Atomics.store(cells, cell, BigInt(value));
+    };
     /** The writer's: the cell at `cell` holds `value`. @param {number} cell @param {number} value */
     const put = (cell, value)=>{
         fits(value);
-        Atomics.store(cells, cell, BigInt(value));
+        store(cell, value);
     };
     /** A counting cell's count: its two words, read until they agree. @param {number} cell */
     const count = cell=>{
@@ -219,8 +280,11 @@ export function openTable(memory){
         }
     };
     /** @param {number} at @param {number} column */
-    const get = (at, column)=>(grows[column] === 1 ? count(cellOf(at, column))
-        : Number(Atomics.load(cells, cellOf(at, column))));
+    const get = (at, column)=>{
+        const cell = cellOf(at, column);
+        return grows[column] === 1 ? count(cell)
+            : local ? own(cell) : Number(Atomics.load(cells, cell));
+    };
     /**
      * The writer's: `amount` more in the counting cell whose low word is at
      * `low`, a plain store but where it carries. A function of its own, so
@@ -276,16 +340,17 @@ export function openTable(memory){
         {
             throw new RangeError(`table: ${amount} is not a number a cell holds`);
         }
-        // One writer: it reads its own value plainly and checks the sum before
-        // the one store a reader sees, so no refused sum is ever in the cell.
-        // A BigInt, since in a double 2^53 + 1 is 2^53.
-        const was = cells[cell];
-        const sum = was + BigInt(by);
-        if (sum > MOST_BIG || sum < -MOST_BIG)
+        // One writer: it reads its own value plainly, from its two words (exact as a
+        // number within 2^53), and checks the sum before the one store a reader sees,
+        // so no refused sum is ever in the cell. Checked against the operands, not the
+        // sum: in a double 2^53 + 1 is 2^53. The store is one of 64 bits, so a reader's
+        // load is never torn. A local table has no other reader.
+        const was = own(cell);
+        if (by > 0 ? was > MOST - by : was < -MOST - by)
         {
             throw new RangeError(`table: ${was} and ${amount} is not a number a cell holds`);
         }
-        Atomics.store(cells, cell, sum);
+        store(cell, was + by);
     };
     /** @param {number} at */
     const row = at=>{

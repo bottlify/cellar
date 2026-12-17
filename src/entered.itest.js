@@ -26,10 +26,10 @@ test('a worker terminated holding bodies is taken out of its long holds when sai
         const keeper = await openTestKeeper({ budget: 512 * KIB, segmentBytes: 64 * KIB,
             coldAfterMs: 1e9, readers: { places: 4, slots: 8 } });
         const count = 4;
-        const table = new SharedArrayBuffer(identitiesBytes(count));
+        const table = new SharedArrayBuffer(identitiesBytes({ count }));
         const identities = openIdentities({ memory: table, at: 0, count });
         const reader = createReader({ shared: keeper.shared, identity: identities.join(),
-            keeper: { reserve: keeper.reserve, raise: name=>keeper.raise(name),
+            keeper: { ownThread: true, reserve: keeper.reserve, raise: name=>keeper.raise(name),
                 raiseLater: ()=>{}, drop: name=>{
                     keeper.drop(name);
                 } } });

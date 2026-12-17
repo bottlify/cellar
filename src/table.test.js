@@ -139,6 +139,14 @@ test('a value past 2^53 either way is refused, not stored for a reader to stall 
     table.set(0, 0, 2 ** 53);
     assert.equal(table.get(0, 0), 2 ** 53);
     assert.throws(()=>table.add(0, 0, 2), RangeError, 'an add past it too');
+    // 2^53 + 1 is 2^53 as a double: refused all the same, and so below.
+    assert.throws(()=>table.add(0, 0, 1), RangeError, '2^53 and 1');
+    assert.equal(table.get(0, 0), 2 ** 53);
+    table.set(0, 0, -(2 ** 53));
+    assert.throws(()=>table.add(0, 0, -1), RangeError, '-2^53 and -1');
+    assert.equal(table.get(0, 0), -(2 ** 53));
+    table.add(0, 0, 2 ** 53);
+    assert.equal(table.get(0, 0), 0, 'from one end to 0');
 });
 
 test('an add that would step past 2^53 by any amount is refused and stores nothing, a count too',
@@ -466,6 +474,35 @@ test('memory not a table\'s, or a table of another shape, is refused at open', (
     assert.equal(openTable(memory).rows, 4, 'its own shape opens');
 });
 
+test('a table opened by the columns it was made with: other names, another order, other counting'
+    + ' columns, refused as WrongLayout', ()=>{
+    const memory = createTableMemory({ rows: 2, columns: ['a', 'b'], counting: ['b'] });
+    /** @type {[string, { columns?: string[], counting?: string[] }][]} */
+    const askings = [['another name', { columns: ['a', 'c'] }],
+        ['another order', { columns: ['b', 'a'] }], ['no counting', { counting: [] }],
+        ['another counting', { counting: ['a'] }]];
+    for (const [what, asked] of askings)
+    {
+        assert.throws(()=>openTable({ ...memory, ...asked }), (/** @type {any} */ e)=>e.name
+            === 'WrongLayout', what);
+    }
+    assert.equal(openTable(memory).get(0, 1), 0, 'its own names open');
+});
+
+test('a table of slots is described by the columns it was made with; its type and owner added'
+    + ' in one place, given again refused', ()=>{
+    const memory = createTableMemory({ rows: 4, columns: ['object'], slots: true });
+    assert.deepEqual(memory.columns, ['object'], 'the columns as given');
+    const table = openTable({ buffer: memory.buffer, rows: 4, columns: ['object'], slots: true });
+    assert.deepEqual(table.columns, ['type', 'owner', 'object']);
+    const handle = table.claim(3, 9);
+    assert.deepEqual(openTable(memory).row(table.slot(handle)), { type: 3, owner: 9, object: 0 });
+    assert.throws(()=>openTable({ ...memory, columns: ['type', 'owner', 'object'] }),
+        (/** @type {any} */ e)=>e.name === 'WrongLayout', 'type and owner given again');
+    assert.throws(()=>openTable({ ...memory, columns: ['thing'] }),
+        (/** @type {any} */ e)=>e.name === 'WrongLayout', 'a column of another name, as wide');
+});
+
 test('a ring table keeps its place and its rows across the wrap of its written count', ()=>{
     for (const rows of [1, 3, 4, 5])
     {
@@ -493,4 +530,46 @@ test('a ring table keeps its place and its rows across the wrap of its written c
             assert.deepEqual(all, expected, `rows ${rows}: oldest first after ${advanced}`);
         }
     }
+});
+
+test('a private table retains signed cells and bounds through both halves', ()=>{
+    const memory = createTableMemory({ rows: 2, columns: ['value', 'sum'],
+        local: true, counting: ['sum'] });
+    const table = openTable(memory);
+    const reader = openTable(memory);
+    table.use(2);
+    const most = 2 ** 53;
+    for (const n of [-most, -most + 1, -(2 ** 32) - 1, -1, 0, 0xffffffff, 2 ** 32, most - 1, most])
+    {
+        table.set(0, 0, n);
+        assert.equal(reader.get(0, 0), n);
+        table.add(0, 0, -n);
+        assert.equal(reader.get(0, 0), 0);
+    }
+    table.set(0, 0, -most);
+    table.set(1, 0, most);
+    assert.throws(()=>table.add(0, 0, -1), RangeError);
+    assert.throws(()=>table.add(1, 0, 1), RangeError);
+    table.add(1, 1, 0xffffffff);
+    table.add(1, 1, 2);
+    assert.deepEqual(reader.all(), [{ value: -most, sum: 0 }, { value: most, sum: 2 ** 32 + 1 }]);
+    assert.throws(()=>table.set(1, 1, 0), TypeError);
+});
+
+test('a private slot table respects generations and refuses a shared descriptor', ()=>{
+    const shape = { rows: 1, columns: ['rights'], slots: true };
+    const memory = createTableMemory({ ...shape, local: true });
+    const table = openTable(memory);
+    const lease = table.claim(7, 42);
+    table.set(table.slot(lease), 2, 0xffffffff);
+    assert.deepEqual(table.all(), [{ type: 7, owner: 42, rights: 0xffffffff }]);
+    assert.equal(table.release(lease), true);
+    const next = table.claim(8, 41);
+    assert.equal(table.slot(lease), -1);
+    assert.equal(table.release(lease), false);
+    assert.equal(table.get(table.slot(next), 2), 0);
+    assert.deepEqual(table.owned(41), [next]);
+    assert.throws(()=>openTable({ ...memory, local: false }), { name: 'WrongLayout' });
+    assert.throws(()=>openTable({ ...createTableMemory(shape), local: true }),
+        { name: 'WrongLayout' });
 });

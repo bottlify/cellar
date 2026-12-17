@@ -37,7 +37,7 @@ const sideB = (end, table, tag, calls)=>{
 
 test('a side opened anew after its thread was said gone: every call reaches the handler it'
     + ' names, both ways; a second opening of a live side throws', async()=>{
-    const table = new SharedArrayBuffer(identitiesBytes(count));
+    const table = new SharedArrayBuffer(identitiesBytes({ count }));
     const identities = openIdentities({ memory: table, at: 0, count });
     const { a, b } = createLinkMemory();
     /** @type {string[]} */

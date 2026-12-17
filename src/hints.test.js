@@ -26,7 +26,7 @@ import { reserveFlags } from './shared.js';
 const cacheWithDisk = async(disk = memoryDisk())=>{
     const cache = await cacheOf({ disk, coldAfterMs: 100 });
     const { keeper } = cache;
-    const reader = createReader({ shared: keeper.shared, keeper: {
+    const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);
@@ -142,6 +142,22 @@ test('cold now of a name with no body is no refusal', async()=>{
     assert.equal(reader.coolNow('gone'), false);
     assert.equal(reader.coolNow('never'), false);
     assert.equal(keeper.figures().coolNowRefused, 0);
+});
+
+test('a synchronous consumer failure releases its body before the next operation', async()=>{
+    const { keeper, reader } = await cacheWithDisk();
+    const short = Symbol('short write');
+    assert.equal(reader.put('source', bodyOf(3000, 4)), true);
+    for (let attempt = 0; attempt < 2; attempt++)
+    {
+        assert.throws(()=>reader.with('source', ()=>{
+            assert.equal(keeper.figures().entered, 1);
+            throw short;
+        }), (/** @type {unknown} */ error)=>error === short);
+        assert.equal(keeper.figures().entered, 0);
+        assert.equal(reader.figures().holding, 0);
+    }
+    assert.equal(reader.coolNow('source'), true);
 });
 
 test('a read that returns a promise holds its body until the promise settles, with no limit in'

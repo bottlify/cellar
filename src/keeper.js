@@ -51,24 +51,53 @@
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
-import { viewReaching, zero } from './bytes.js';
+import { drawNumber, viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
 import { enteredBytes, openEntries } from './entered.js';
+import { placeOfId } from './identity.js';
 import {
-    COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, GONE,
+    CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
+    F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
-    H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
-    H_TABLE_GENERATION, H_TABLE_SLOTS, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
+    H_KEEPER, H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
+    H_TABLE_GENERATION, H_TABLE_SLOTS, H_TAKEN_BACK, H_TICK, MAX_NAME_UNITS, MAX_RECORDS,
     RECORD_CHUNK, RECORD_CHUNK_WORDS, ROOT_BYTES, ROOT_RECORDS,
     MOVING, RECORD_WORDS, RETIRED, RETIRED_WRITING, R_FLAGS, R_HASH_A, R_HASH_B,
-    R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE, R_TICK,
-    WRITING,
-    P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkFlags, checkName, checkReserve,
-    TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex, wordPlace,
+    R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET, R_OWNER, R_PACK, R_PACK_OFFSET, R_SEGMENT, R_STATE,
+    R_TICK, TRANSFER, WRITING,
+    P_ID, P_MARK, P_OFFSET, P_SEGMENT, REFUSED_BUSY, REFUSED_DISK, REFUSED_LARGE, REFUSED_MAKING,
+    REFUSED_GONE, REFUSED_HELD, REFUSED_NOTHING, REFUSED_NOT_READY, REFUSED_RECORD, REFUSED_THERE,
+    checkFlags,
+    checkName,
+    checkReserve, TABLE_LEFT, hashName, placeWord, readersOf, stateOf, stateWord, viewIndex,
+    wordPlace,
 } from './shared.js';
 
 const MIB = 1024 * 1024;
+
+/**
+ * A reserve refused, why (`REFUSED_*`) written negated into its asker's place.
+ *
+ * @param {Int32Array} place @param {number} why @returns {false}
+ */
+const refusal = (place, why)=>{
+    place[P_ID] = -why;
+    return false;
+};
+
+/**
+ * Throws where `owner` is no identity's id nor 0 (none): what a record names
+ * as whose a claim or a reservation is (`R_OWNER`).
+ *
+ * @param {number} owner
+ */
+const checkOwner = owner=>{
+    if (!(Number.isInteger(owner) && owner >= 0 && owner <= 0x7fffffff))
+    {
+        throw new RangeError(`cache: an owner ${String(owner)}, not an identity's id or 0`);
+    }
+};
 
 /**
  * What the keeper's own ranges of its memory take at most beside the bodies:
@@ -85,6 +114,12 @@ const MAX_MARK = 0xffffff;
 const FIRST_TABLE = 1024;
 /** The names' room at first, in units: 64 KiB. */
 const FIRST_NAMES = 1 << 15;
+/**
+ * The part of the records and of the names' room the index keeps ahead: their
+ * next range is asked for once less than a quarter is left (`newRecord`,
+ * `nameRoom`), as the table's is at half its slots.
+ */
+const AHEAD = 4;
 /**
  * Units of names no record names any more past which the keeper packs the
  * names together, where they are as many as the names held too: a pack
@@ -170,6 +205,8 @@ const COOL_PASS_BYTES = 4 << 20;
  */
 const SWEEP_PASS_RECORDS = 1 << 14;
 
+/** The most bytes a pack holds, its offsets an int32: past `packBytes` only while the next opens. */
+const MOST_PACK_BYTES = 2 ** 31 - 1;
 /** What `append` answers where it wrote nothing: no pack open yet, or the disk refused. */
 const NOT_YET = -1;
 const REFUSED = -2;
@@ -194,6 +231,7 @@ const IO_PIECE = 1 << 20;
  * gone (`lostOnDisk`); an only copy stays cold, the read counted a failure,
  * for the keeper never lets an only copy go on its own judgement, and a run
  * reading its pack afresh skips it there if the pack is short (counted).
+ * The host implements it: a minor version adds to it only members that are optional.
  *
  * @typedef {Object} DiskFile
  * @property {(view: Uint8Array, options: { at: number }) => number} read
@@ -205,6 +243,9 @@ const IO_PIECE = 1 << 20;
  */
 
 /**
+ * The disk a keeper's idle bodies go to (`openKeeper({ disk })`).
+ * The host implements it: a minor version adds to it only members that are optional.
+ *
  * @typedef {Object} Disk
  * @property {(name: string) => DiskFile | Promise<DiskFile>} open  made where missing
  * @property {(name: string) => void | Promise<void>} [remove]
@@ -241,6 +282,12 @@ const IO_PIECE = 1 << 20;
  *     Never by default: a writer slow past the span would write on into the next body's
  *     room, so a reservation is taken back when its writer is said gone (`writerGone`)
  * @property {() => number} [now]
+ * @property {{ count: number, live: (id: number) => boolean }} [identities]  the table the
+ *     readers' identities are of (`openIdentities`), opened on the keeper's thread: a claim
+ *     or a reservation granted to an
+ *     identity said gone by then (its request answered after its thread ended) is taken back
+ *     at once and refused (`REFUSED_GONE`). None: such a grant waits for a lookup of its name
+ *     that finds its owner gone, `writerGone` or `abandonAfterMs`
  * @property {{ places: number, slots: number }} [readers]  entries for readers opened with an
  *     identity (`createReader({ identity })`): `places` as many as the identities' table has,
  *     `slots` the records a reader is inside at most at once; a thread said gone is taken out
@@ -255,6 +302,43 @@ const IO_PIECE = 1 << 20;
  * @param {KeeperOptions} options
  */
 export async function openKeeper(options){
+    /**
+     * What the open takes of its memory - the account, the root, the tables, the
+     * names, the readers' entries - from its first take: all given back where it
+     * fails, so a host's memory keeps nothing for a keeper that never opened.
+     */
+    const taking = { arena: /** @type {import('./arena.js').Arena | null} */ (null),
+        ranges: /** @type {Map<number, number> | null} */ (new Map()) };
+    try
+    {
+        const keeper = await keeperOf(options, taking);
+        taking.ranges = null;
+        return keeper;
+    }
+    catch (e){
+        const failed = [e];
+        for (const [at, bytes] of taking.ranges ?? [])
+        {
+            try
+            {
+                taking.arena?.give(at, bytes);
+            }
+            catch (_e){
+                failed.push(_e);
+            }
+        }
+        throw failed.length === 1 ? e : new AggregateError(failed, 'cache: the keeper did not'
+            + ` open, and ${failed.length - 1} of the ranges it took were not given back`);
+    }
+}
+
+/**
+ * `openKeeper`'s work, each range it takes recorded in `taking` while it opens.
+ *
+ * @param {KeeperOptions} options
+ * @param {{ arena: import('./arena.js').Arena | null, ranges: Map<number, number> | null }} taking
+ */
+async function keeperOf(options, taking){
     const {
         segmentBytes = 16 * MIB, segmentAlign = RANGE_UNIT, packBytes = 64 * MIB, kind = 'cache',
         controlKind = 'control',
@@ -308,6 +392,7 @@ export async function openKeeper(options){
     /** The memory everything the keeper holds lies in. */
     const arena = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
+    taking.arena = arena;
     const holds = arena.holds ?? 0;
     if (!(holds === 0 || (Number.isInteger(holds) && holds >= UNIT && holds <= 2 ** 30
         && (holds & (holds - 1)) === 0)))
@@ -355,6 +440,7 @@ export async function openKeeper(options){
         {
             throw new RangeError('cache: the memory has no room for the account\'s words');
         }
+        taking.ranges?.set(at, accountBytes());
         controlTaken += heldOf(accountBytes());
         return createAccountMemory({ ...shape, memory: arena.memory, at });
     }
@@ -366,6 +452,26 @@ export async function openKeeper(options){
     /** The memory's bytes, as far as the keeper last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(arena.memory.buffer);
     /**
+     * The ranges the memory refused the keeper - a segment, a segment's growth, a range
+     * of its own words (the index grown) - and the bytes of the last: a reserve refused
+     * for one says so (`REFUSED_HELD`) with what it lacked, for an urgent reserve to ask
+     * of the spaces of frames.
+     */
+    let rangesRefused = 0;
+    let refusedBytes = 0;
+    /**
+     * Why the index last could not grow, the spaces of frames asked for its range and
+     * refusing it (`Arena.ask`); null since a range was taken.
+     *
+     * @type {string | null}
+     */
+    let indexRefused = null;
+    /** The memory refused a range of `bytes`. @param {number} bytes */
+    const memoryRefused = bytes=>{
+        rangesRefused++;
+        refusedBytes = bytes;
+    };
+    /**
      * A range of `bytes` of the memory for the keeper's own words, zeroed, as
      * a range given back may hold anything: its offset, or -1 where the
      * memory has no room.
@@ -373,11 +479,23 @@ export async function openKeeper(options){
      * @param {number} bytes
      */
     const takeRange = bytes=>{
-        const at = arena.take(bytes);
+        // On a unit of ranges whatever the arena: the root names each by its place word.
+        const at = arena.take(bytes, RANGE_UNIT);
         if (at < 0)
         {
+            memoryRefused(bytes);
+            // The index cannot wait for room - its thread serves the page file the
+            // frames put out to - so the range is asked of them, not waited for: the
+            // part it keeps ahead serves meanwhile, and the next take finds it made.
+            const said = arena.ask?.(bytes) ?? null;
+            if (said !== null)
+            {
+                indexRefused = `the memory refused the index ${bytes} bytes; ${said}`;
+            }
             return -1;
         }
+        indexRefused = null;
+        taking.ranges?.set(at, bytes);
         memoryBytes = viewReaching(memoryBytes, arena.memory, at + bytes);
         zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
@@ -387,27 +505,61 @@ export async function openKeeper(options){
     /** @param {number} at @param {number} bytes */
     const giveRange = (at, bytes)=>{
         arena.give(at, bytes);
+        taking.ranges?.delete(at);
         controlTaken -= heldOf(bytes);
     };
     const root = takeRange(ROOT_BYTES);
     const firstTable = takeRange(FIRST_TABLE * 4);
     const firstNames = takeRange(FIRST_NAMES * 2);
+    // The first records too: a keeper opened over a RAM its frames fill later has
+    // room for the page file's first names, which a put-out could not wait for.
+    const firstRecords = takeRange(RECORD_CHUNK_WORDS * 4);
     const readers = options.readers;
+    const identities = options.identities;
+    /**
+     * Whether `owner` was said gone, where the keeper has the identities' table: asked
+     * after its claim or reservation is stored, as the repair of its gone fences first
+     * and walks the records after - one of the two sees the other.
+     *
+     * @param {number} owner
+     */
+    const ownerGone = owner=>owner !== 0 && identities !== undefined
+        && placeOfId(owner) <= identities.count && !identities.live(owner);
+    /**
+     * Record `id`, just granted to `owner` in `word`, taken back where `owner` was
+     * said gone meanwhile: true where it was, the asker refused.
+     *
+     * @param {number} id @param {number} word @param {number} owner
+     */
+    const grantedGone = (id, word, owner)=>{
+        if (!ownerGone(owner))
+        {
+            return false;
+        }
+        // Its room the keeper's again at the next reserve, as an abandon's is.
+        if (index.takeBack(id, word))
+        {
+            index.committed();
+        }
+        return true;
+    };
     const entriesAt = readers === undefined ? 0
         : takeRange(enteredBytes(readers.places, readers.slots));
-    if (root < 0 || firstTable < 0 || firstNames < 0 || entriesAt < 0)
+    if (root < 0 || firstTable < 0 || firstNames < 0 || firstRecords < 0 || entriesAt < 0)
     {
         throw new RangeError('cache: the memory has no room for the index');
     }
     {
         const rootWords = new Int32Array(arena.memory.buffer, root, ROOT_BYTES / 4);
         rootWords[H_LAYOUT] = CACHE_LAYOUT;
-        rootWords[H_TABLE] = firstTable / 4;
-        rootWords[H_NAMES_AT] = firstNames / 4;
+        drawNumber(rootWords, H_KEEPER);
+        rootWords[H_TABLE] = placeWord(firstTable);
+        rootWords[H_NAMES_AT] = placeWord(firstNames);
         rootWords[H_TABLE_SLOTS] = FIRST_TABLE;
+        rootWords[ROOT_RECORDS] = placeWord(firstRecords);
         if (readers !== undefined)
         {
-            rootWords[H_ENTRIES] = entriesAt / 4;
+            rootWords[H_ENTRIES] = placeWord(entriesAt);
             rootWords[H_ENTRY_PLACES] = readers.places;
             rootWords[H_ENTRY_SLOTS] = readers.slots;
         }
@@ -439,7 +591,7 @@ export async function openKeeper(options){
     afterTake = grownViews;
     /** The memory's word each chunk of records begins at, as the root lists them. */
     /** @type {number[]} */
-    const chunks = [];
+    const chunks = [firstRecords / 4];
     /** Where the names lie, as the memory's unit they begin at, and the units they have room for. */
     let namesAt = firstNames / 2;
     /** Where record `id`'s name lies in `names`: its place from the names' range. @param {number} id */
@@ -568,9 +720,11 @@ export async function openKeeper(options){
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
+        gaveForDemand: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
+        packNotOpen: 0, claims: 0, claimsRefused: 0,
     };
 
     /**
@@ -606,27 +760,43 @@ export async function openKeeper(options){
     };
     /** @param {number} id */
     const stateWordOf = id=>Atomics.load(words, recordAt(id) + R_STATE);
+    /**
+     * Whether record `id`, in `state`, is a claim and no more: claimed, or a
+     * claim retired - no body, no room.
+     *
+     * @param {number} id @param {number} state
+     */
+    const claimOnly = (id, state)=>state === CLAIMED
+        || (state === RETIRED_WRITING && get(id, R_SEGMENT) < 0);
     /** @param {number} id @param {number} state */
     const store = (id, state)=>Atomics.store(words, recordAt(id) + R_STATE, stateWord(state));
 
     /**
      * Room for a name of `length` units more: the names packed into a range
      * of twice the room at least, where the memory has one, else together
-     * where they are. Whether there is room now.
+     * where they are. Taken ahead (`AHEAD`): once the names fill three
+     * quarters of their room, a range is asked at each name, and the room
+     * left serves while the memory refuses one - a page put out, which may not
+     * wait, finds its name's room made before the RAM filled. Whether there
+     * is room now.
      *
      * @param {number} length
      */
     const nameRoom = length=>{
         const units = header[H_NAMES] + length;
-        if (units <= namesRoom)
+        if (units <= namesRoom - namesRoom / AHEAD || namesRoom >= MAX_NAME_UNITS
+            && units <= namesRoom)
         {
             return true;
         }
         const room = Math.min(MAX_NAME_UNITS, Math.max(units, namesRoom * 2));
-        const at = takeRange(room * 2);
+        const at = room > namesRoom ? takeRange(room * 2) : -1;
         if (at < 0)
         {
-            packNames(namesAt, namesRoom);
+            if (units > namesRoom)
+            {
+                packNames(namesAt, namesRoom);
+            }
             return header[H_NAMES] + length <= namesRoom;
         }
         grownViews();
@@ -654,8 +824,14 @@ export async function openKeeper(options){
     let left = 0;
     /** Units of the names in the table: the names a pack keeps, but for a record retired. */
     let namedUnits = 0;
-    /** The mark the next reservation takes (`WRITING`). */
+    /** The mark the next reservation or claim takes (`WRITING`, `CLAIMED`). */
     let nextMark = 1;
+    /** A mark of its own for a reservation or a claim. */
+    const newMark = ()=>{
+        const mark = nextMark;
+        nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
+        return mark;
+    };
     /** The last writer numbered (`newWriter`). */
     let lastWriter = 0;
     /**
@@ -705,6 +881,24 @@ export async function openKeeper(options){
     };
 
     /**
+     * The next chunk of records, its let-go bits with it, before any record of
+     * it is anyone's, so a reader letting one go finds its bit. A chunk is never
+     * moved: readers meet on its words in place. Whether the memory gave it.
+     */
+    const addChunk = ()=>{
+        const at = takeRange(RECORD_CHUNK_WORDS * 4);
+        if (at < 0)
+        {
+            return false;
+        }
+        Atomics.store(header, ROOT_RECORDS + chunks.length, placeWord(at));
+        chunks.push(at / 4);
+        grownViews();
+        settleControl();
+        return true;
+    };
+
+    /**
      * A record of no body yet, one given back or a new one at the end of the
      * records, not in the table: its id, or -1 where the records are full.
      *
@@ -718,20 +912,18 @@ export async function openKeeper(options){
         {
             return -1;
         }
-        // The next chunk where the record is its first: its let-go bits with
-        // it, before the record is anyone's, so a reader letting it go finds
-        // its bit. A chunk is never moved: readers meet on its words in place.
-        if ((id >>> 12) >= chunks.length)
+        // The chunk the record lies in, where the one taken ahead was refused.
+        if ((id >>> 12) >= chunks.length && !addChunk())
         {
-            const at = takeRange(RECORD_CHUNK_WORDS * 4);
-            if (at < 0)
-            {
-                return -1;
-            }
-            Atomics.store(header, ROOT_RECORDS + chunks.length, at / 4);
-            chunks.push(at / 4);
-            grownViews();
-            settleControl();
+            return -1;
+        }
+        // The next chunk taken ahead, while a quarter of the records is left: a
+        // page put out, which may not wait, takes a record of room made before the
+        // RAM filled. Refused, it is asked again at the next record.
+        if (id === count && id + RECORD_CHUNK / AHEAD >= chunks.length * RECORD_CHUNK
+            && chunks.length < MAX_RECORDS / RECORD_CHUNK)
+        {
+            addChunk();
         }
         if (id !== count)
         {
@@ -780,11 +972,12 @@ export async function openKeeper(options){
         }
         for (;;)
         {
-            // A reservation keeps its mark for its writer's commit; a body read
-            // keeps its readers.
+            // A reservation or a claim keeps its mark for its writer's commit or
+            // give-up; a body read keeps its readers.
             const word = stateWordOf(old);
-            const retired = stateOf(word) === WRITING ? stateWord(RETIRED_WRITING, readersOf(word))
-                : stateWord(RETIRED, readersOf(word));
+            const retired = stateOf(word) === WRITING || stateOf(word) === CLAIMED
+                ? stateWord(RETIRED_WRITING, readersOf(word))
+                : stateWord(RETIRED, readersOf(word)) | (word & TRANSFER);
             if (Atomics.compareExchange(words, recordAt(old) + R_STATE, word, retired) === word)
             {
                 break;
@@ -907,7 +1100,7 @@ export async function openKeeper(options){
             set(id, R_NAME, lastTo);
         }
         namesAt = into;
-        Atomics.store(header, H_NAMES_AT, into / 2);
+        Atomics.store(header, H_NAMES_AT, placeWord(into * 2));
         namesRoom = room;
         header[H_NAMES] = to;
         Atomics.store(header, H_NAMES_EPOCH, Atomics.load(header, H_NAMES_EPOCH) + 1);
@@ -972,7 +1165,7 @@ export async function openKeeper(options){
         // that sees the new generation reads the new place.
         const old = tableAt;
         const oldSlots = table.length;
-        Atomics.store(header, H_TABLE, at / 4);
+        Atomics.store(header, H_TABLE, placeWord(at));
         Atomics.store(header, H_TABLE_SLOTS, slots);
         Atomics.add(header, H_TABLE_GENERATION, 1);
         tableAt = at;
@@ -1177,6 +1370,7 @@ export async function openKeeper(options){
         if (base < 0)
         {
             counts.segmentFailures++;
+            memoryRefused(size);
         }
         grownViews();
         return base;
@@ -1278,6 +1472,7 @@ export async function openKeeper(options){
                 heldBytes -= bytes - one.reach;
                 account.give(bytes - one.reach, kind);
                 counts.segmentFailures++;
+                memoryRefused(bytes - one.reach);
             }
         }
         if (!extended)
@@ -1476,6 +1671,12 @@ export async function openKeeper(options){
      */
     let fruitlessAt = -1;
     let fruitlessTick = -1;
+    /**
+     * Whether the last `room` refused by what the tick's lists showed (`fruitless`),
+     * with no look of its own: a body left unread since may make the room at the
+     * next tick's look, which a busy refusal says (`busyHolds` -1).
+     */
+    let roomRemembered = false;
     /** @type {Set<string>} */
     const fruitless = new Set();
 
@@ -1809,6 +2010,7 @@ export async function openKeeper(options){
                 return -1;
             }
         }
+        roomRemembered = false;
         const block = ownSegment || memory ? segmentBytes : blockOf(length);
         /** Blocks found holding a body that cannot leave, or making no room, by segment and offset: each looked at once. */
         /** @type {Set<number> | null} */
@@ -1841,6 +2043,7 @@ export async function openKeeper(options){
                 }
                 if (fruitlessAt === roomNow || fruitless.has(asked))
                 {
+                    roomRemembered = true;
                     return -1;
                 }
                 listOldest();
@@ -1984,6 +2187,89 @@ export async function openKeeper(options){
     };
 
     /**
+     * The tick and record spared `busyHolds` was weighed for last, and what it found:
+     * the holds that keep room busy - a reader in a body, a reservation not
+     * committed - or -1 where something passes by itself (a move, a let-go, a
+     * body this tick's look passed over), 0 where nothing is busy.
+     */
+    let busyTick = -1;
+    let busySpare = -1;
+    let busyRemembered = false;
+    let busyHolds = 0;
+    /** The tick a reserve last met no pack open (`REFUSED_NOT_READY`). */
+    let notReadyTick = -1;
+    /** The pack bodies went to then. */
+    let notReadyPack = -1;
+    /**
+     * Why a reserve found no room (`REFUSED_*`): the disk refused a write in
+     * it (`diskWas` the disk's refusals counted before), no pack was open for
+     * one yet (`notOpenWas`, as counted before), or whether a body
+     * that holds room could leave by itself later - read, written, moved,
+     * let go of, or able to leave now and passed over by this tick's look
+     * (`fruitless`) - so that an urgent reserve waits only where waiting can
+     * help: how many holds keep it busy is `busyHolds`, which a busy refusal
+     * says (`refusedFor`), for the asker to wait only where some are not its
+     * own. A walk of the records, once a tick at most, as the look of the
+     * oldest is: a full cache refusing at every reserve pays it once a tick.
+     *
+     * @param {number} diskWas @param {number} notOpenWas
+     * @param {number} spare  the record the room was for
+     */
+    const whyNoRoom = (diskWas, notOpenWas, spare)=>{
+        if (counts.diskFull + counts.diskFailures !== diskWas)
+        {
+            return REFUSED_DISK;
+        }
+        const at = tick();
+        // A request the tick's remembered walk refused without a look wrote
+        // nothing: while no pack has opened since, it is the refusal of that
+        // tick's look; once one has, that look says nothing of now.
+        if (counts.packNotOpen !== notOpenWas)
+        {
+            notReadyTick = at;
+            notReadyPack = pack;
+        }
+        if (notReadyTick === at && readyPack === null && pack === notReadyPack)
+        {
+            return REFUSED_NOT_READY;
+        }
+        if (busyTick !== at || busySpare !== spare || busyRemembered !== roomRemembered)
+        {
+            busyTick = at;
+            busySpare = spare;
+            busyRemembered = roomRemembered;
+            busyHolds = 0;
+            for (let id = 0; id < header[H_COUNT] && busyHolds >= 0; id++)
+            {
+                const word = stateWordOf(id);
+                const state = stateOf(word);
+                const inside = state === HOT || state === RETIRED ? readersOf(word) : 0;
+                if (inside !== 0)
+                {
+                    busyHolds += inside;
+                }
+                // A claim, retired or not, holds no room to wait for.
+                else if ((state === RETIRED_WRITING && !claimOnly(id, state))
+                    || (state === WRITING && (get(id, R_FLAGS) & F_HELD) === 0))
+                {
+                    busyHolds++;
+                }
+                // A move ends with the keeper's call that made it; a body let go of and
+                // not taken back yet is taken back by the next ask; one unread that the
+                // tick's lists passed over is looked at again at the next tick. A body
+                // that could leave but that a look of this ask found no room by is none.
+                else if (state === MOVING || state === RETIRED
+                    || (state === GONE && get(id, R_SEGMENT) >= 0)
+                    || (roomRemembered && state === HOT && canLeave(id, spare)))
+                {
+                    busyHolds = -1;
+                }
+            }
+        }
+        return busyHolds !== 0 ? REFUSED_BUSY : REFUSED_NOTHING;
+    };
+
+    /**
      * Room in the account for `bytes` more of what it holds beside the
      * segments: empty segments let go, then the bodies no one reads, the least
      * recently read first, cooled with every other of their segment, so that
@@ -2019,13 +2305,30 @@ export async function openKeeper(options){
             counts.roomRefused++;
             return false;
         }
+        vacateUntil(fitsNow, bytes);
+        const made = account.fits(bytes);
+        counts[made ? 'roomMade' : 'roomRefused']++;
+        return made;
+    };
+    /** Whether the account holds `bytes` more: `makeRoom`'s end. @param {number} bytes */
+    const fitsNow = bytes=>account.fits(bytes);
+
+    /**
+     * Bodies that can leave cooled, the least recently read first, each with every other
+     * of its segment so that the segment goes (a body in a segment of its own goes with
+     * it); one that cannot leave keeps its segment - until `done(arg)`: the one way bodies
+     * leave for room, the budget's (`makeRoom`) and the run's memory's (`answerDemand`).
+     * The budget it gave back.
+     *
+     * @param {(arg: number) => boolean} done @param {number} arg
+     */
+    const vacateUntil = (done, arg)=>{
         /** Shared segments found holding a body that cannot leave. @type {Set<number>} */
         const held = new Set();
         /** The budget this pass has given back. */
         let freed = 0;
         listOldest();
-        for (let id = nextOldest(-1); !account.fits(bytes)
-            && id >= 0; id = nextOldest(-1))
+        for (let id = nextOldest(-1); !done(arg) && id >= 0; id = nextOldest(-1))
         {
             const segment = get(id, R_SEGMENT);
             // What the segment's going gives back, read before it goes.
@@ -2052,9 +2355,52 @@ export async function openKeeper(options){
             letGoEmpty(0);
         }
         counts.roomFreedBytes += freed;
-        const made = account.fits(bytes);
-        counts[made ? 'roomMade' : 'roomRefused']++;
-        return made;
+        return freed;
+    };
+
+    /** The budget held when the run's memory last found the keeper could give less than it said. */
+    let spareRefusedAt = -1;
+    /** Whether the keeper gave back `bytes` since `answerDemand` began: its end. @param {number} bytes */
+    const gaveBack = bytes=>heldAt - heldBytes >= bytes;
+    /** The budget held as `answerDemand` began. */
+    let heldAt = 0;
+    /**
+     * The run's memory's demand answered from the cold bodies, a giver beside the spaces
+     * of frames (`Arena.wanted`, the pages a space short of them or a taker that is no
+     * space wants): at a sweep, bodies cooled by the keeper's own rules until whole
+     * segments went and their pages are as many as it wants (`vacateUntil`), those given
+     * for it (`Arena.gave`). Then what it may give said for the next asker (`Arena.spare`):
+     * its segments' pages but held memory's - none where it was asked and gave less, until
+     * what it holds changes.
+     */
+    const answerDemand = ()=>{
+        const unit = arena.holds ?? 0;
+        const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
+        if (wanted > 0)
+        {
+            heldAt = heldBytes;
+            takeLetGo();
+            letGoEmpty(0);
+            prepareRoom();
+            vacateUntil(gaveBack, wanted * unit);
+            const given = Math.floor((heldAt - heldBytes) / unit);
+            if (given > 0)
+            {
+                counts.gaveForDemand += given;
+                arena.gave?.(given);
+            }
+            spareRefusedAt = given < wanted ? heldBytes : -1;
+        }
+        if (unit > 0 && arena.spare !== undefined)
+        {
+            let heldMemory = 0;
+            for (let i = 0; i < heldSegments.length; i++)
+            {
+                heldMemory += segmentAt(heldSegments[i]).reach;
+            }
+            arena.spare(heldBytes === spareRefusedAt ? 0
+                : Math.floor((heldBytes - heldMemory) / unit));
+        }
     };
 
     /**
@@ -2169,7 +2515,7 @@ export async function openKeeper(options){
      * @param {number} id @param {number} word
      */
     const takeBack = (id, word)=>{
-        const writing = stateOf(word) === WRITING;
+        const writing = stateOf(word) === WRITING || stateOf(word) === CLAIMED;
         if (!writing && stateOf(word) !== RETIRED_WRITING)
         {
             throw new Error(`cache: record ${id} taken back from state ${stateOf(word)}, not a`
@@ -2183,13 +2529,19 @@ export async function openKeeper(options){
         }
         if (writing)
         {
-            giveBack(id);
+            // A claim has no room yet.
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                giveBack(id);
+            }
             set(id, R_FLAGS, 0);
         }
         else
         {
             takeRetired(id);
         }
+        // A wait on the name learns its making ended.
+        index.committed();
         return true;
     };
 
@@ -2450,8 +2802,8 @@ export async function openKeeper(options){
 
     /**
      * The pack bodies go to with room for `length` more bytes at its top,
-     * the next one opened ahead where this one has none: false where the
-     * next is not open yet.
+     * the next one opened ahead where this one has none: false, counted
+     * (`packNotOpen`), where none is open yet.
      *
      * @param {number} length
      */
@@ -2473,6 +2825,16 @@ export async function openKeeper(options){
         if (readyPack === null)
         {
             openNextPack();
+            // The next pack is opened as this one is taken, but its open ends on a turn
+            // of the loop, which a burst of writes on the keeper's thread does not give
+            // (a page-out of many, synchronous): this one takes the bytes past its size,
+            // as far as an offset reaches, so a write never meets no pack open once one
+            // was. Refused only before any was, or past that.
+            if (pack >= 0 && packTop + length <= MOST_PACK_BYTES)
+            {
+                return true;
+            }
+            counts.packNotOpen++;
             return false;
         }
         pack = readyPack.number;
@@ -2695,8 +3057,10 @@ export async function openKeeper(options){
     /**
      * Lets go of pack `number`, which no record leads to and no index on the
      * disk names an only copy in: removed where the disk can (opened or not),
-     * else cut to nothing and flushed. It stays `going`, listed, until that
-     * is done; a disk that fails is counted, the file left to the next run.
+     * else cut to nothing and flushed. Out of what is written to at once; it
+     * stays `going`, listed, and its bytes counted on the disk until that is
+     * done, as its file still holds them; a disk that fails is counted, the
+     * file left to the next run.
      *
      * @param {number} number
      */
@@ -2707,7 +3071,6 @@ export async function openKeeper(options){
         const bytes = filled.get(number) ?? 0;
         packs.delete(number);
         live.delete(number);
-        unfill(number);
         durable.delete(number);
         setAside.delete(number);
         if (number === pack)
@@ -2719,6 +3082,7 @@ export async function openKeeper(options){
         /** The file is gone, or holds nothing: the next save need not list it. */
         const gone = ()=>{
             going.delete(number);
+            unfill(number);
             packsChanged = true;
             counts.reclaimedBytes += bytes;
         };
@@ -2870,7 +3234,7 @@ export async function openKeeper(options){
     const drop = id=>{
         const word = stateWordOf(id);
         const state = stateOf(word);
-        if (state === WRITING)
+        if (state === WRITING || state === CLAIMED)
         {
             // The body being written was made from what the drop says is old.
             set(id, R_FLAGS, get(id, R_FLAGS) | F_DROP);
@@ -2927,18 +3291,22 @@ export async function openKeeper(options){
 
     /**
      * Brings cold record `id` back into a segment: true where it is hot
-     * there now.
+     * there now. Refused for room, why is said into `place` as a reserve's
+     * is (`P_ID`, negated), the body cold as it was.
      *
-     * @param {number} id
+     * @param {number} id @param {Int32Array} [place]
      */
-    const raiseRecord = id=>{
+    const raiseRecord = (id, place)=>{
         const length = get(id, R_LENGTH);
         // Saved by a run of a larger budget: no segment of this one holds it.
         if (!fits(length))
         {
             counts.raiseFailed++;
-            return false;
+            return place !== undefined && refusal(place, REFUSED_LARGE);
         }
+        const diskWas = counts.diskFull + counts.diskFailures;
+        const notOpenWas = counts.packNotOpen;
+        const heldWas = rangesRefused;
         store(id, MOVING);
         const found = room(length);
         const segment = segmentOf(found);
@@ -2960,7 +3328,7 @@ export async function openKeeper(options){
         {
             store(id, COLD);
             counts.raiseFailed++;
-            return false;
+            return place !== undefined && refusedFor(place, diskWas, notOpenWas, heldWas, id);
         }
         const one = segmentAt(segment);
         /** Bytes read, -1 where the disk threw. */
@@ -3100,13 +3468,14 @@ export async function openKeeper(options){
         let out = 0;
         while (out < views.length)
         {
-            // As many as one piece holds and the pack they go to: what is left
-            // of the open one where the first page fits there (the next may
-            // not be open yet), else a whole one; a page past either alone.
+            // As many as one piece holds, the pack they go to and the disk's bound:
+            // what is left of the open pack where the first page fits there (the
+            // next may not be open yet), else a whole one; a page past any alone,
+            // which `packFor` refuses where the disk has no room for it.
             const first = out;
             let last = first + 1;
             let bytes = views[first].length;
-            const bound = Math.min(IO_PIECE,
+            const bound = Math.min(IO_PIECE, diskBytes - onDiskBytes,
                 pack >= 0 && packTop + bytes <= packBytes ? packBytes - packTop : packBytes);
             while (last < views.length && bytes + views[last].length <= bound)
             {
@@ -3148,6 +3517,7 @@ export async function openKeeper(options){
                     {
                         counts.deadDiskBytes += views[rest].length;
                     }
+                    index.committed();
                     return out;
                 }
                 set(id, R_SEGMENT, -1);
@@ -3164,6 +3534,7 @@ export async function openKeeper(options){
                 counts.pagesOutBytes += views[i].length;
                 out++;
             }
+            index.committed();
         }
         return out;
     };
@@ -3323,8 +3694,8 @@ export async function openKeeper(options){
         for (const [number, bytes] of filled)
         {
             const share = /** @type {number} */ (live.get(number)) / bytes;
-            if (number !== pack && !setAside.has(number) && bytes > 0 && share > 0
-                && share < COMPACT_LIVE
+            if (number !== pack && packs.has(number) && !setAside.has(number) && bytes > 0
+                && share > 0 && share < COMPACT_LIVE
                 && (emptiest < 0 || share < /** @type {number} */ (live.get(emptiest))
                     / /** @type {number} */ (filled.get(emptiest))))
             {
@@ -3583,8 +3954,248 @@ export async function openKeeper(options){
         throw e;
     }
 
+    /**
+     * Reservation `id`, placed at `found` and stored writing with `mark`, answered:
+     * its writer kept (`newWriter`), its place written into `place`.
+     *
+     * @param {number} id @param {number} found @param {number} mark @param {Int32Array} place
+     * @param {number} writer
+     */
+    const granted = (id, found, mark, place, writer)=>{
+        if (writer > 0)
+        {
+            writers.set(id, writer);
+        }
+        else if (writers.size > 0)
+        {
+            writers.delete(id);
+        }
+        counts.reserved++;
+        const segment = segmentOf(found);
+        place[P_ID] = id;
+        place[P_SEGMENT] = segment;
+        place[P_OFFSET] = placeWord(segmentAt(segment).base + offsetOf(found));
+        place[P_MARK] = mark;
+        return true;
+    };
+
+    /**
+     * `owner`'s claim, record `id` in `word`, made its reservation: the body placed
+     * at `found` in the claim's record, which goes from claimed to writing in one
+     * exchange, so the name is never unclaimed between. Apart from a reserve's own
+     * path, which a writer that claimed nothing takes at what it cost before.
+     *
+     * @param {number} id @param {number} word @param {number} found @param {number} length
+     * @param {number} flags @param {Int32Array} place @param {number} owner
+     * @param {number} writer
+     */
+    const placeInClaim = (id, word, found, length, flags, place, owner, writer)=>{
+        // A drop while it was claimed says the body made is old.
+        set(id, R_FLAGS, flags | (get(id, R_FLAGS) & (F_DROP | F_OWNED)));
+        placeBody(id, segmentOf(found), offsetOf(found));
+        set(id, R_LENGTH, length);
+        set(id, R_TICK, tick());
+        const mark = newMark();
+        if (Atomics.compareExchange(words, recordAt(id) + R_STATE, word,
+            stateWord(WRITING, mark)) !== word)
+        {
+            // Taken back meanwhile by the repair of its claimer's gone, from another
+            // thread: the room placed goes back here, as no let-go bit names it any more.
+            giveBack(id);
+            counts.refusedRoom++;
+            return refusal(place, REFUSED_RECORD);
+        }
+        if (grantedGone(id, stateWord(WRITING, mark), owner))
+        {
+            return refusedGone(place);
+        }
+        return granted(id, found, mark, place, writer);
+    };
+    /**
+     * A reserve of record `id` refused for room, its name's body as it was (`held`: a
+     * hot body held while room was looked for, hot again), why said into `place`: a
+     * function of its own, so the path a reserve granted takes stays small enough for
+     * the engine to inline its callees into it (a refusal's walk is not on it).
+     *
+     * @param {number} id @param {boolean} held @param {Int32Array} place
+     * @param {number} diskWas @param {number} notOpenWas @param {number} heldWas
+     */
+    const refusedRoom = (id, held, place, diskWas, notOpenWas, heldWas)=>{
+        if (held)
+        {
+            store(id, HOT);
+        }
+        counts.refusedRoom++;
+        return refusedFor(place, diskWas, notOpenWas, heldWas, id);
+    };
+    /**
+     * Room for record `id` refused, why said into `place` by what the counts were
+     * before it was looked for: the memory refused a range though the budget had it
+     * (`REFUSED_HELD`), else `whyNoRoom`; a busy refusal says in `P_SEGMENT` the
+     * holds that keep it busy (`busyHolds`), a held one the bytes the memory refused
+     * (`refusedBytes`). A reserve's refusal and a raise's say
+     * it alike.
+     *
+     * @param {Int32Array} place @param {number} diskWas @param {number} notOpenWas
+     * @param {number} heldWas @param {number} id
+     */
+    const refusedFor = (place, diskWas, notOpenWas, heldWas, id)=>{
+        const why = heldWas !== rangesRefused ? REFUSED_HELD
+            : whyNoRoom(diskWas, notOpenWas, id);
+        if (why === REFUSED_BUSY)
+        {
+            place[P_SEGMENT] = busyHolds;
+        }
+        else if (why === REFUSED_HELD)
+        {
+            place[P_SEGMENT] = refusedBytes;
+        }
+        return refusal(place, why);
+    };
+    /**
+     * The room found at `found` for record `id` (its state `word` when the reserve
+     * looked; `held`, a hot body held while room was looked for) made the
+     * reservation, answered into `place`. The second half of `reserve`, a function of
+     * its own: each half small enough for the engine to inline its own callees within
+     * its budget, which the whole outgrew (a reserve of 1291 bytes of bytecode inlined
+     * neither `placeBody` nor its buddy's `own`, 1.4.2's of 1012 did).
+     *
+     * @param {number} id @param {number} word @param {boolean} held @param {boolean} ownClaim
+     * @param {number} found @param {number} length @param {number} flags
+     * @param {Int32Array} place @param {number} owner @param {number} writer
+     */
+    const placeReserved = (id, word, held, ownClaim, found, length, flags, place, owner,
+        writer)=>
+    {
+        if (held)
+        {
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                giveBack(id);
+            }
+        }
+        else if (stateOf(word) === HOT || stateOf(word) === WRITING
+            || (stateOf(word) === CLAIMED && !ownClaim))
+        {
+            id = replacedFor(id, found, length);
+            if (id < 0)
+            {
+                return refusal(place, REFUSED_RECORD);
+            }
+        }
+        if (ownClaim)
+        {
+            return placeInClaim(id, word, found, length, flags, place, owner, writer);
+        }
+        forgetDisk(id);
+        set(id, R_FLAGS, flags);
+        store(id, MOVING);
+        placeBody(id, segmentOf(found), offsetOf(found));
+        set(id, R_LENGTH, length);
+        // Now, not the last sweep's tick: a reservation's age, which
+        // `abandonAfterMs` takes it back by, counts from when it was made.
+        set(id, R_TICK, tick());
+        if (owner !== 0)
+        {
+            set(id, R_OWNER, owner);
+            set(id, R_FLAGS, flags | F_OWNED);
+        }
+        const mark = nextMark;
+        nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
+        Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+        // Asked only for a reservation of an identity: a writer of none pays nothing.
+        if (owner !== 0 && grantedGone(id, stateWord(WRITING, mark), owner))
+        {
+            return refusedGone(place);
+        }
+        // Answered here, not through `granted`: its bytecode would count against the
+        // budget the engine inlines `placeBody` within.
+        if (writer > 0)
+        {
+            writers.set(id, writer);
+        }
+        else if (writers.size > 0)
+        {
+            writers.delete(id);
+        }
+        counts.reserved++;
+        const segment = segmentOf(found);
+        place[P_ID] = id;
+        place[P_SEGMENT] = segment;
+        place[P_OFFSET] = placeWord(segmentAt(segment).base + offsetOf(found));
+        place[P_MARK] = mark;
+        return true;
+    };
+    /**
+     * Record `id`, read or written now (or another's claim), left to those inside,
+     * its name led to a new record for a body placed at `found`: the new one's id, or
+     * -1 where the records are full, the room given back and the refusal counted. Off
+     * a reserve's own path, so it stays small enough for the engine to inline its
+     * callees into it.
+     *
+     * @param {number} id @param {number} found @param {number} length
+     */
+    const replacedFor = (id, found, length)=>{
+        const fresh = replaceRecord(id);
+        if (fresh < 0)
+        {
+            giveRoom(segmentOf(found), offsetOf(found), length);
+            counts.refusedRoom++;
+            return -1;
+        }
+        counts.replaced++;
+        return fresh;
+    };
+    /** Record `id`, gone with room let go of and not given back yet: given back now. @param {number} id */
+    const abandoned = id=>{
+        giveBack(id);
+        counts.abandoned++;
+    };
+    /**
+     * Whether record `id`, claimed, is `owner`'s claim: off a reserve's own path, so a
+     * writer of no identity pays one test of the state for claims.
+     *
+     * @param {number} id @param {number} owner
+     */
+    const isOwnClaim = (id, owner)=>owner !== 0 && get(id, R_OWNER) === owner;
+    /** A reservation refused, its identity said gone before the grant. @param {Int32Array} place */
+    const refusedGone = place=>{
+        counts.refusedRoom++;
+        return refusal(place, REFUSED_GONE);
+    };
+
+    /**
+     * What a reader on the keeper's own thread calls it by
+     * (`createReader({ shared: keeper.shared, keeper: keeper.calls })`), as a
+     * remote client's `keeper` is on another: made once. A raise not waited
+     * on is made at once, as nothing else on this thread would make it; its
+     * packs open on a turn of this thread's loop (`ownThread`).
+     *
+     * @type {import('./reader.js').KeeperCalls}
+     */
+    const calls = {
+        ownThread: true,
+        reserve: (name, length, flags, place, owner)=>keeper.reserve(name, length, flags, place,
+            owner),
+        claim: (name, owner, place)=>keeper.claim(name, owner, place),
+        raise: (name, place)=>keeper.raise(name, place),
+        raiseLater: name=>{
+            keeper.raise(name);
+        },
+        raiseAsync: async(name, place)=>keeper.raise(name, place),
+        drop: name=>{
+            keeper.drop(name);
+        },
+        coolNow: name=>keeper.coolNow(name),
+        release: prefix=>keeper.release(prefix),
+    };
     const keeper = {
         shared,
+
+        /**
+         * What a reader on the keeper's own thread calls it by (`calls` above).
+         */
+        calls,
 
         /**
          * Room for `bytes` more in the account, beside the segments: what a
@@ -3629,7 +4240,8 @@ export async function openKeeper(options){
                 writers.delete(id);
                 const word = stateWordOf(id);
                 const state = stateOf(word);
-                if ((state === WRITING || state === RETIRED_WRITING) && takeBack(id, word))
+                if ((state === WRITING || state === CLAIMED || state === RETIRED_WRITING)
+                    && takeBack(id, word))
                 {
                     counts.takenBack++;
                 }
@@ -3645,28 +4257,52 @@ export async function openKeeper(options){
          * keeps writing and reading in place, never committed and never taken
          * back by `abandonAfterMs` (`Reader.hold`).
          *
+         * A name `owner` claimed (`claim`) has its body placed in the claim's
+         * record, so the name is being made from the claim to the commit; a
+         * name another claimed is written anew, as one being written is.
+         *
          * @param {string} name @param {number} length @param {number} flags
          * @param {Int32Array} place
+         * @param {number} [owner]  the identity reserving (`R_OWNER`), whose gone takes the
+         *     reservation back; 0 for none
          * @param {number} [writer]  whose it is (`newWriter`),
          *     taken back as it goes; 0 the keeper's thread
          * @returns {boolean}
          */
-        reserve(name, length, flags, place, writer = 0){
+        reserve(name, length, flags, place, owner = 0, writer = 0){
             checkName(name);
             checkReserve(length, flags);
+            if (owner !== 0)
+            {
+                checkOwner(owner);
+            }
             // Refused before anything is moved for it.
             if (!fits(length))
             {
                 counts.refusedLarge++;
-                return false;
+                return refusal(place, REFUSED_LARGE);
             }
+            const heldWas = rangesRefused;
             let id = recordOf(name);
             if (id < 0)
             {
                 counts.refusedRoom++;
-                return false;
+                // No record for want of the memory's room to grow the index: held, as a
+                // segment refused is, not the index full.
+                if (heldWas === rangesRefused)
+                {
+                    return refusal(place, REFUSED_RECORD);
+                }
+                place[P_SEGMENT] = refusedBytes;
+                return refusal(place, REFUSED_HELD);
             }
-            const state = stateOf(stateWordOf(id));
+            const diskWas = counts.diskFull + counts.diskFailures;
+            const notOpenWas = counts.packNotOpen;
+            const word = stateWordOf(id);
+            const state = stateOf(word);
+            // The asker's own claim: its record stays claimed, no one's to enter
+            // and the repair's alone to take, until it is the reservation.
+            const ownClaim = state === CLAIMED && isOwnClaim(id, owner);
             // The body the name has may be written over in place now: a part
             // of it on its way to the disk would be half the old one's.
             giveUpOutgoing(id);
@@ -3674,8 +4310,7 @@ export async function openKeeper(options){
             takeLetGo();
             if (state === GONE && get(id, R_SEGMENT) >= 0)
             {
-                giveBack(id);
-                counts.abandoned++;
+                abandoned(id);
             }
             // A hot body no one is in is held while room is found, so that a
             // reservation refused leaves the name's body as it was.
@@ -3706,47 +4341,72 @@ export async function openKeeper(options){
             }
             if (found < 0)
             {
-                if (held)
-                {
-                    store(id, HOT);
-                }
-                counts.refusedRoom++;
-                return false;
+                return refusedRoom(id, held, place, diskWas, notOpenWas, heldWas);
             }
-            if (held)
+            return placeReserved(id, word, held, ownClaim, found, length, flags, place, owner,
+                writer);
+        },
+
+        /**
+         * `name` claimed for `owner`, an identity, where it has no body and no
+         * one makes it: true with the claim's record and mark in `place`, its
+         * segment -1 (no room until the owner reserves the body: its length is
+         * not known yet); false with why (`REFUSED_MAKING`, another's claim or a
+         * reservation not committed; `REFUSED_THERE`, a body hot, cold or being
+         * moved; `REFUSED_RECORD`, no record for the name). Throws for a name
+         * holding memory (`hold`), which nothing makes. The claim is lifted by
+         * the owner's put of the name or its give-up (`Reader.abandon`), by the
+         * repair of its gone, and as a reservation is taken back - `writerGone`,
+         * `abandonAfterMs`, a release of its prefix.
+         *
+         * @param {string} name @param {number} owner @param {Int32Array} place
+         * @param {number} [writer]  as `reserve`'s
+         * @returns {boolean}
+         */
+        claim(name, owner, place, writer = 0){
+            checkName(name);
+            checkOwner(owner);
+            if (owner === 0)
             {
-                if (get(id, R_SEGMENT) >= 0)
-                {
-                    giveBack(id);
-                }
+                throw new RangeError('cache: a claim is an identity\'s, not owner 0');
             }
-            else if (state === HOT || state === WRITING)
+            const id = recordOf(name);
+            if (id < 0)
             {
-                // A body being read or written is left to those inside, the
-                // name led to a new record.
-                const fresh = replaceRecord(id);
-                if (fresh < 0)
-                {
-                    giveRoom(segmentOf(found), offsetOf(found), length);
-                    counts.refusedRoom++;
-                    return false;
-                }
-                counts.replaced++;
-                id = fresh;
+                counts.claimsRefused++;
+                return refusal(place, REFUSED_RECORD);
             }
+            const state = stateOf(stateWordOf(id));
+            if (state === WRITING && (get(id, R_FLAGS) & F_HELD) !== 0)
+            {
+                throw new RangeError(`cache: ${name} holds memory, which nothing makes`);
+            }
+            if (state !== GONE)
+            {
+                counts.claimsRefused++;
+                return refusal(place, state === CLAIMED || state === WRITING ? REFUSED_MAKING
+                    : REFUSED_THERE);
+            }
+            if (get(id, R_SEGMENT) >= 0)
+            {
+                // A reservation let go of: its room back first, as a reserve does.
+                giveBack(id);
+                counts.abandoned++;
+            }
+            // Its owner lies in the word of a copy's place on the disk, which it has none of.
             forgetDisk(id);
-            set(id, R_FLAGS, flags);
-            store(id, MOVING);
-            const segment = segmentOf(found);
-            const offset = offsetOf(found);
-            placeBody(id, segment, offset);
-            set(id, R_LENGTH, length);
-            // Now, not the last sweep's tick: a reservation's age, which
-            // `abandonAfterMs` takes it back by, counts from when it was made.
+            set(id, R_FLAGS, F_OWNED);
+            set(id, R_LENGTH, 0);
+            set(id, R_OWNER, owner);
+            // Its age (`oldestClaimMs`, `abandonAfterMs`) from now.
             set(id, R_TICK, tick());
-            const mark = nextMark;
-            nextMark = nextMark === MAX_MARK ? 1 : nextMark + 1;
-            Atomics.store(words, recordAt(id) + R_STATE, stateWord(WRITING, mark));
+            const mark = newMark();
+            Atomics.store(words, recordAt(id) + R_STATE, stateWord(CLAIMED, mark));
+            if (grantedGone(id, stateWord(CLAIMED, mark), owner))
+            {
+                counts.claimsRefused++;
+                return refusal(place, REFUSED_GONE);
+            }
             if (writer > 0)
             {
                 writers.set(id, writer);
@@ -3755,22 +4415,28 @@ export async function openKeeper(options){
             {
                 writers.delete(id);
             }
-            counts.reserved++;
+            counts.claims++;
             place[P_ID] = id;
-            place[P_SEGMENT] = segment;
-            place[P_OFFSET] = placeWord(segmentAt(segment).base + offset);
+            place[P_SEGMENT] = -1;
+            place[P_OFFSET] = 0;
             place[P_MARK] = mark;
             return true;
         },
 
         /**
          * Brings `name`'s cold body back into a segment: true where it is hot
-         * there now.
+         * there now. False where the name has no body, the disk could not give
+         * it back, or there was no room: for room, why is said into `place`
+         * (`P_ID`, negated: `REFUSED_*`, as a reserve's), which is 0 otherwise.
          *
-         * @param {string} name
+         * @param {string} name @param {Int32Array} [place]
          */
-        raise(name){
+        raise(name, place){
             checkName(name);
+            if (place !== undefined)
+            {
+                place[P_ID] = 0;
+            }
             const id = index.find(name);
             if (id < 0)
             {
@@ -3783,7 +4449,7 @@ export async function openKeeper(options){
             }
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
-            return raiseRecord(id);
+            return raiseRecord(id, place);
         },
 
         /**
@@ -3907,7 +4573,8 @@ export async function openKeeper(options){
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
-                if (state !== GONE && namedUnder(id, prefix))
+                // A claim is no body yet.
+                if (state !== GONE && !claimOnly(id, state) && namedUnder(id, prefix))
                 {
                     const length = get(id, R_LENGTH);
                     bodies++;
@@ -3951,6 +4618,13 @@ export async function openKeeper(options){
                 let state = stateOf(word);
                 if (state === GONE || !namedUnder(id, prefix))
                 {
+                    continue;
+                }
+                // A claim is no body: the owner going takes it back, as it does a
+                // reservation.
+                if (claimOnly(id, state))
+                {
+                    takeBack(id, word);
                     continue;
                 }
                 bodies++;
@@ -4041,7 +4715,8 @@ export async function openKeeper(options){
                 // A reservation committed or let go of in the shared words
                 // tells the keeper nothing: its writer is forgotten as the
                 // sweep passes it, not kept until the writer ends.
-                if (writers.size > 0 && state !== WRITING && state !== RETIRED_WRITING)
+                const writing = state === WRITING || state === CLAIMED || state === RETIRED_WRITING;
+                if (writers.size > 0 && !writing)
                 {
                     writers.delete(id);
                 }
@@ -4050,8 +4725,7 @@ export async function openKeeper(options){
                     takeRetired(id);
                     continue;
                 }
-                if ((state === WRITING || state === RETIRED_WRITING)
-                    && (get(id, R_FLAGS) & F_HELD) === 0
+                if (writing && (get(id, R_FLAGS) & F_HELD) === 0
                     && age(at, get(id, R_TICK)) >= abandonAfterMs)
                 {
                     writers.delete(id);
@@ -4130,6 +4804,7 @@ export async function openKeeper(options){
             }
             // An own segment went with its body.
             letGoEmpty(releaseAfterMs);
+            answerDemand();
             for (const number of [...packs.keys()])
             {
                 flushPack(number);
@@ -4393,13 +5068,21 @@ export async function openKeeper(options){
             let hot = 0;
             let cold = 0;
             let entered = 0;
+            let claiming = 0;
+            let oldestClaim = -1;
+            const at = tick();
             for (let id = 0; id < header[H_COUNT]; id++)
             {
                 const state = stateOf(stateWordOf(id));
                 entered += readersOf(stateWordOf(id)) > 0 && (state === HOT || state === RETIRED)
                     ? 1 : 0;
-                if (state === HOT || state === WRITING || state === RETIRED
-                    || state === RETIRED_WRITING)
+                if (state === CLAIMED)
+                {
+                    claiming++;
+                    oldestClaim = Math.max(oldestClaim, age(at, get(id, R_TICK)));
+                }
+                else if ((state === HOT || state === WRITING || state === RETIRED
+                    || state === RETIRED_WRITING) && !claimOnly(id, state))
                 {
                     hot++;
                     hotBytes += get(id, R_LENGTH);
@@ -4431,9 +5114,17 @@ export async function openKeeper(options){
                 // The root, the chunks of records and of names, the table, the disk's
                 // piece and the keeper's own account: its ranges, as the memory holds them.
                 indexBytes: controlTaken,
+                indexRefused,
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,
                 writerReservations: writers.size,
+                // Claims held now (`claim`), and how long the oldest has been held,
+                // in the keeper's clock: one never lifted shows here.
+                claiming,
+                oldestClaimMs: oldestClaim < 0 ? null : oldestClaim,
+                // Claims and reservations of threads said gone, taken back by another
+                // thread (the repair of a gone, or a claim that found its claimer gone).
+                takenBackGone: Atomics.load(header, H_TAKEN_BACK),
                 // The shared segments' room lists, beside their memory: 9 bytes a grain.
                 metadataBytes: shares.reduce((sum, one)=>sum + one.metadataBytes(), 0),
                 // The list of the oldest bodies: 12 bytes a record it has room for.

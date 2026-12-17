@@ -8,13 +8,17 @@
  * A worker of a run (`memory.itest.js`): it takes its part with `joined()` and
  * from then on talks over the link alone - places a ring and fills it, asks the
  * run back - while the host's own messages go on around it: those it is sent it
- * keeps, in order, and answers them when asked. In a browser or under node;
+ * keeps, in order, and answers them when asked; attaches a worker of its own
+ * (`child`), opens a second link through its object's `link` (`second`); places
+ * and reaches ranges where the RAM is full of frames (`hold`, `reach`). In a
+ * browser or under node;
  * under node, `workerData` may say `role: 'throws'`, a worker that ends before
  * it joins, or give `timeoutMs`, for a worker no run attaches.
  */
 
 import { joined } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
+import { createLinkMemory, linkBytes } from './link.js';
 
 // Asked for at once, not awaited: the host's listener is added in the same turn
 // as joined()'s, before any message is dispatched.
@@ -42,6 +46,39 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
         here.give(at);
         return at;
     },
+    /** A range of `bytes` placed here and kept: its place. @param {number} bytes */
+    hold: bytes=>here.place(bytes),
+    /**
+     * Bytes `[from, to)` of a range placed reaching, reached here.
+     *
+     * @param {number} at @param {number} from @param {number} to
+     */
+    reach(at, from, to){
+        here.reach(at, from, to);
+        return true;
+    },
+    /**
+     * A second link opened here through the object's `link`, beside the parent: both
+     * its sides, one asking the other, then both closed. What the asking side heard.
+     */
+    async second(){
+        const at = here.place(linkBytes({ capacity: 4096 }));
+        const ends = createLinkMemory({ capacity: 4096, memory: here.memory, at });
+        const answering = here.link(ends.a, { side: { plus: (/** @type {number} */ n)=>n + 1 } });
+        const asking = here.link(ends.b);
+        const serving = [answering.serve(), asking.serve()];
+        try
+        {
+            return await asking.call('side', 'plus', [41]);
+        }
+        finally
+        {
+            asking.close();
+            answering.close();
+            await Promise.allSettled(serving);
+            here.give(at);
+        }
+    },
     /** A ring placed here, `count` records written to it: its place. @param {number} count */
     ring(count){
         const at = here.place(ringBytes({ capacity: 4096 }));
@@ -54,13 +91,36 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
     },
     /** The run asked back, at depth: its answer plus one. @param {number} value */
     async askBack(value){
-        return await here.link.call('run', 'twice', [value]) + 1;
+        return await here.parent.call('run', 'twice', [value]) + 1;
     },
+    echo: (/** @type {string} */ text)=>text,
     extra: ()=>here.extra,
     /** A text sent on the port the host moved with attach. @param {string} text */
     portSend(text){
         /** @type {any} */ (here.extra).port.postMessage(text);
         return true;
+    },
+    /**
+     * A worker of its own attached from here, a joined worker's handle: what the
+     * child was handed, and its call back here at depth, then the child ended.
+     */
+    async child(){
+        const worker = node === undefined
+            ? new Worker(import.meta.url, { type: 'module' })
+            : new node.Worker(new URL(import.meta.url));
+        const { link } = await here.attach(worker, { extra: { name: 'child' },
+            handlers: { run: { twice: (/** @type {number} */ value)=>2 * value } } });
+        const serving = link.serve();
+        try
+        {
+            return { extra: await link.call('worker', 'extra', []),
+                asked: await link.call('worker', 'askBack', [5]) };
+        }
+        finally
+        {
+            await here.end(worker);
+            await serving.catch(()=>{});
+        }
     },
 } } });
 // The host's own messages: added after joined(), as a worker does.
@@ -78,7 +138,7 @@ try
 {
     here = await joining;
     port.send('worker after');
-    await here.link.serve();
+    await here.parent.serve();
 }
 catch (e){
     port.send({ failed: /** @type {Error} */ (e).message });

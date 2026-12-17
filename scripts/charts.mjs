@@ -6,10 +6,9 @@
 
 /**
  * Draws the charts of the README and docs/benchmarks.md into docs/: bars of
- * what the examples measured, each pair postMessage against Cellar. The
- * numbers are docs/benchmarks.md's tables
- * (`examples/call-a-worker.mjs`, `examples/memory.mjs`, `examples/ring.mjs`,
- * node 22, a 4-core x86 VM, medians of 3 runs); measured again, they are
+ * what was measured, each pair plain JS against Cellar. The numbers are
+ * docs/benchmarks.md's tables - "Against plain JS" (`scripts/bench-vs-js.mjs`)
+ * and "RPC and memory" (`examples/memory.mjs`); measured again, they are
  * changed here and in the tables together.
  *
  *   node scripts/charts.mjs
@@ -25,22 +24,25 @@ const DOCS = join(ROOT, 'docs');
 /**
  * @typedef {Object} Pair
  * @property {string} what
- * @property {number} plain  postMessage's
+ * @property {number} plain  plain JS's
  * @property {number} cellar
+ * @property {string} [plainName]  what plain JS used; postMessage where not said
+ * @property {string} [cellarName]  what Cellar used; Cellar where not said
  */
 
 /** @param {string} text */
 const escape = text=>text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
 
 /**
- * A chart of pairs of bars, each pair on its own scale, the ratio beside it.
+ * A chart of pairs of bars, each pair on its own scale, the ratio beside it:
+ * "less" where Cellar's bar is the shorter, "more" where plain JS's is.
  *
  * @param {{ title: string, note: string, unit: string, pairs: Pair[], better: string }} chart
  */
 function chartOf({ title, note, unit, pairs, better }){
     const width = 720;
-    const left = 120;
-    const barMax = 470;
+    const left = 170;
+    const barMax = 440;
     const rowHeight = 28;
     const heading = 26;
     const pairGap = 16;
@@ -57,7 +59,8 @@ function chartOf({ title, note, unit, pairs, better }){
                 : `${(pair.cellar / pair.plain).toFixed(1)}x more`;
         parts.push(`<text class="what" x="16" y="${y + 16}">${escape(pair.what)}`
             + `<tspan class="ratio" dx="10">${escape(ratio)}</tspan></text>`);
-        [['postMessage', pair.plain, 'plain'], ['Cellar', pair.cellar, 'cellar']]
+        [[pair.plainName ?? 'postMessage', pair.plain, 'plain'],
+            [pair.cellarName ?? 'Cellar', pair.cellar, 'cellar']]
             .forEach(([name, value, kind], row)=>{
                 const barY = y + heading + row * rowHeight;
                 const length = Math.max(2, Math.round(barMax * Number(value) / scale));
@@ -90,6 +93,27 @@ ${parts.join('\n')}
 }
 
 await mkdir(DOCS, { recursive: true });
+const VS_JS = 'Cellar 2.0.0, node 24, a 4-vCPU x86 VM, medians of 3 runs';
+await writeFile(join(DOCS, 'threads.svg'), chartOf({
+    title: 'Work handed to another thread',
+    note: VS_JS,
+    better: 'lower is better',
+    unit: 'us',
+    pairs: [
+        { what: 'A call of 3 numbers, answered', plain: 33.7, cellar: 1.42,
+            plainName: 'postMessage', cellarName: 'link ask' },
+        { what: 'A call with a string, answered', plain: 34.1, cellar: 1.9,
+            plainName: 'postMessage', cellarName: 'link ask' },
+        { what: 'A burst of 32 calls, in order', plain: 130.1, cellar: 3.83,
+            plainName: '32 postMessage', cellarName: 'link tellEach' },
+        { what: 'A 64 B record, read whole', plain: 5.03, cellar: 0.57,
+            plainName: 'postMessage', cellarName: 'ring' },
+        { what: '64 KiB handed over and read', plain: 21.6, cellar: 2.38,
+            plainName: 'slice + transfer', cellarName: 'lending' },
+        { what: '16 words written and read whole', plain: 1.86, cellar: 0.32,
+            plainName: 'snapshot posted', cellarName: 'seqlock' },
+    ],
+}));
 await writeFile(join(DOCS, 'latency.svg'), chartOf({
     title: 'A round trip between two threads',
     note: 'Cellar 1.1.1, node 22, a 4-core x86 VM, medians of 3 runs',
@@ -102,13 +126,13 @@ await writeFile(join(DOCS, 'latency.svg'), chartOf({
 }));
 await writeFile(join(DOCS, 'memory.svg'), chartOf({
     title: 'Summing 8 MiB of samples in a worker, 200 times',
-    note: 'Cellar 1.1.1, node 22, a 4-core x86 VM, medians of 3 runs',
+    note: 'Cellar 2.0.0, node 26, Apple M1, medians of 3 runs',
     better: 'lower is better',
     unit: '',
     pairs: [
-        { what: 'Peak resident (MiB)', plain: 137, cellar: 74 },
-        { what: 'Worker collections', plain: 51, cellar: 0 },
-        { what: 'Time a sum (ms)', plain: 6.3, cellar: 1.1 },
+        { what: 'Peak resident (MiB)', plain: 170, cellar: 73, cellarName: 'channel' },
+        { what: 'Worker collections', plain: 50, cellar: 0, cellarName: 'channel' },
+        { what: 'Time a sum (ms)', plain: 1.86, cellar: 1.17, cellarName: 'channel' },
     ],
 }));
-console.log('charts: docs/latency.svg, docs/memory.svg');
+console.log('charts: docs/threads.svg, docs/latency.svg, docs/memory.svg');

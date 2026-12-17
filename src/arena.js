@@ -40,12 +40,19 @@ export const RANGE_UNIT = 4096;
  * from their take has it, holds `[offset + from, offset + to)` more right after a
  * range it took, where those bytes are free (false where another holds one): so a
  * keeper's segment holds the pages its bodies reach, not the whole of it, and is
- * given back by what it holds.
+ * given back by what it holds. `ask(bytes)`, where an arena shares its memory's room with
+ * others who can give it back (the spaces of frames), asks for a range `take` refused,
+ * not waited for, so a take after finds it made: null while asked, the refusal in words
+ * once those it asked refused it. `wanted()`, where those others may want pages back of
+ * it (the run's memory's demand and run asked: `pages.js`), how many; `gave(pages)` says
+ * that many given for it; `spare(pages)` how many its user may give the next time.
  *
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
- *     extend?: (offset: number, from: number, to: number) => boolean }} Arena
+ *     extend?: (offset: number, from: number, to: number) => boolean,
+ *     ask?: (bytes: number) => string | null, wanted?: () => number,
+ *     gave?: (pages: number) => void, spare?: (pages: number) => void }} Arena
  */
 
 /** @param {number} bytes @param {number} unit */

@@ -7,21 +7,33 @@ An account is one memory budget in shared memory, counted by kind and by holder.
 ```js
 // the Keeper's thread
 import { createAccountMemory, openAccount, openKeeper } from '@bottlify/cellar';
-const account = createAccountMemory({ limit: 1536 << 20, kinds: { cache: 160 << 20, guest: Infinity } });
-const keeper = await openKeeper({ account, segmentBytes: 16 << 20 });
-worker.postMessage({ account });
-
-// a worker, its remote keeper's client at hand (`openKeeperClient`)
-const guest = openAccount(account, { room: client.room, onRefused: ({ bytes })=>console.error('no room', bytes) });
-if (guest.take(64 << 20, 'guest'))
+const account = createAccountMemory({
+    limit: 1536 << 20, kinds: { cache: 160 << 20, control: Infinity, guest: Infinity }
+});
+const keeper = await openKeeper({ account, segmentBytes: 16 << 20, disk: null });
+const guest = openAccount(account, { room: keeper.makeRoom, onRefused: ({ bytes })=>console.error('no room', bytes) });
+const memory = new WebAssembly.Memory({ initial: 0 });
+try
 {
-    memory.grow(1024);                  // the take came first; a grow that fails gives it back
+    if (guest.take(64 << 20, 'guest'))
+    {
+        try { memory.grow(1024); }
+        catch (error)
+        {
+            guest.give(64 << 20, 'guest');
+            throw error;
+        }
+    }
+}
+finally
+{
+    await keeper.close();
 }
 ```
 
 ## API
 
-`createAccountMemory({ limit, kinds, memory, at })` makes the memory: `{ buffer, at, kinds }`, the buffer its words lie in, the byte they start at and the kinds' names. Placed as every primitive is ([Placing a primitive](api.md#placing-a-primitive)): at byte `at` (a multiple of 64) of a shared `memory`, a `WebAssembly.Memory` or a `SharedArrayBuffer`, `accountBytes()` long, the range zeroed and nothing written outside it - a machine's or a tab's account in a range of the memory it counts. With no `memory`, a `SharedArrayBuffer` of its own (an `ArrayBuffer` where memory cannot be shared). A Keeper that makes its own account places it so in a range of its memory. `limit` is in bytes, `Infinity` for none. `kinds` names up to 16 kinds, each with its ceiling inside the limit, `Infinity` for none. Post the memory as it is; `openAccount(memory, options)` opens it on any thread, and refuses memory not of an account's layout, or named with other kinds, with a `RangeError`.
+`createAccountMemory({ limit, kinds, memory, at })` makes the memory: `{ buffer, at, kinds }`, the buffer its words lie in, the byte they start at and the kinds' names. Placed as every primitive is ([Placing a primitive](api.md#placing-a-primitive)): at byte `at` (a multiple of 64) of a shared `memory`, a `WebAssembly.Memory` or a `SharedArrayBuffer`, `accountBytes()` long, the range zeroed and nothing written outside it - a machine's or a tab's account in a range of the memory it counts. With no `memory`, a `SharedArrayBuffer` of its own (an `ArrayBuffer` where memory cannot be shared). A Keeper that makes its own account places it so in a range of its memory. `limit` is in bytes, `Infinity` for none. `kinds` names up to 16 kinds, each with its ceiling inside the limit, `Infinity` for none. Post the memory as it is; `openAccount(memory, options)` opens it on any thread, and refuses memory not of an account's layout with `WrongLayout` ([Placing a primitive](api.md#placing-a-primitive)), and one named with other kinds with a `RangeError`.
 
 Every amount is a number of bytes from 0 to what the words count (2^31 - 2 units of 4 KiB); NaN, a negative, Infinity or more is a `RangeError` before anything is counted, in every call and in `openCharge`; so is the `given` of `fits` that is not a finite amount.
 
@@ -43,7 +55,7 @@ Options of `openAccount`: `holder`, the holder this view takes for (`RUN_HOLDER`
 
 `openKeeper({ account, kind })` takes its segments from the account as `kind` (`cache` unless said), bounded by that kind's ceiling or, without one, the limit; an account that bounds the kind by neither is refused. `openKeeper({ budget })` without an account makes one of its own, its kind's ceiling the budget. Either way `figures().account` is the account's report.
 
-Its own memory beside the segments - the index's records, names and table, the reclaim bits (a bit a record, grown with the records: 128 bytes at first, 128 KiB at the most), the shared segments' room lists (9 bytes a grain), the disk's piece, the list of the oldest bodies it makes room from (12 bytes a record it has room for, grown by doubling, once room is first made: `listBytes`) - is charged too, as `controlKind` (`control` unless said; an account of its own has that kind with no ceiling, and a host's account must name one it has, or the Keeper does not open). It is made before it is charged, so it is taken past the limit where there is no room (`overdraw`), and the room then comes from the segments as for any take; it is settled where it changes - as the Keeper opens, as the index, the names, a list or the disk's piece grows - what making room needs is made and charged before room is weighed, so the weighing holds it - as each segment is made or let go - so `figures()` (`controlBytes`) only reads it, and looking changes nothing.
+Its own memory beside the segments - the index's records, names and table, the reclaim bits (a bit a record, grown with the records: 512 bytes at first, 128 KiB at the most), the shared segments' room lists (9 bytes a grain), the disk's piece, the list of the oldest bodies it makes room from (12 bytes a record it has room for, grown by doubling, once room is first made: `listBytes`) - is charged too, as `controlKind` (`control` unless said; an account of its own has that kind with no ceiling, and a host's account must name one it has, or the Keeper does not open). It is made before it is charged, so it is taken past the limit where there is no room (`overdraw`), and the room then comes from the segments as for any take; it is settled where it changes - as the Keeper opens, as the index, the names, a list or the disk's piece grows - what making room needs is made and charged before room is weighed, so the weighing holds it - as each segment is made or let go - so `figures()` (`controlBytes`) only reads it, and looking changes nothing.
 
 ### What is counted where
 
@@ -52,11 +64,11 @@ Its own memory beside the segments - the index's records, names and table, the r
 | Segments (bodies) | the Keeper, made and let go by it | `kind`, taken before made: refused, or room made |
 | The Keeper's own memory | the Keeper, as long as it is open | `controlKind`, charged as made |
 | The memory's pages no range lies in (an arena grows a page at a time and gives nothing back to the engine) | the memory's maker: the Keeper's own, or a host's | not counted: a range given back is placed again |
-| A primitive's shared memory (a ring, a link, a journal, a table, a doorbell, a channel) | whoever made it, fixed at its making | that maker's to charge, as a kind it names; `memoryBytes(memory)` states the exact bytes, once |
+| A primitive's shared memory (a ring, a link, a journal, a table, a doorbell, a channel) | whoever made it, fixed at its making | that maker's to charge, as a kind it names; its `...Bytes(options)` states the exact bytes |
 | Calls and records waiting on a side of a link | that side, until sent or answered | not counted: bounded instead (`unsentLimit`, `waitingLimit`; [Link](link.md)) |
 | A host's own memory (a guest's, an engine's) | the host | the host's kinds (`take`, `openCharge`) |
 
-`memoryBytes(memory)` answers the exact bytes a `create*Memory` answer, a channel's `SharedArrayBuffer`, or an account memory holds; an account whose words lie in a memory given (`createAccountMemory({ limit, kinds, memory, at })`) is that memory, which its maker counts. It walks every buffer the object reaches, not a list of known fields; a typed array or a `DataView` is its buffer, and a growable or resizable buffer counts the `byteLength` it has now, not its maximum. It counts each buffer once by identity: a link's two sides share their rings and their word block, and a ring may share a doorbell, so adding the sides would charge the same bytes twice. A maker takes that number from the account once, under a kind it names, when the memory is made; a host does not guess a primitive's size with a constant. Its limits are what it is for: it walks plain objects and arrays by their own enumerable fields (a `Map`, a `Set`, a symbol or a hidden field is not walked), its once is within one call (a doorbell given to two rings and each ring charged apart is two charges; charge the doorbell once, with the first, or measure the rings together), and a buffer that grows after the charge is the maker's to charge again as it grows. It is not a process's memory.
+A primitive's memory is as long as its `...Bytes(options)` says (`ringBytes`, `linkBytes`, `channelBytes` and the rest, [Placing a primitive](api.md#placing-a-primitive)), whether it is placed in a memory given or made in a buffer of its own. A maker takes that number from the account once, under a kind it names, when the memory is made; a host does not guess a primitive's size with a constant. What two primitives share (a doorbell given to two rings) is charged once, by whoever made it. An account whose words lie in a memory given (`createAccountMemory({ limit, kinds, memory, at })`) is that memory, which its maker counts. None of this is a process's memory.
 
 A segment given back is the account's at once; whether the engine frees its pages then, or a collection later, is the engine's, so `used` is what is held, not a process's resident size.
 

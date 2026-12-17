@@ -14,18 +14,19 @@
  * kind its maker wrote down (`adoptMemory`): nothing here looks at a memory to
  * guess it.
  *
- * Engines, measured 2026-12-06: Node 24 (V8 13.6) and Chrome 158 make a shared
- * memory64 of up to 262 144 pages (16 GiB), the standard API with BigInt sizes;
- * views, `subarray`, `DataView` and Atomics, `wait` and `notify` included,
- * work at offsets past 4 GiB, and a reservation costs no resident memory until
- * its pages are touched. A memory32 is up to 65 536 pages (4 GiB) on every
- * engine with shared memory.
+ * How large a memory64 may be is the engine's to say, not Cellar's: a memory is
+ * asked for at the size the host wants, and an engine's refusal is said in its
+ * own words, which name its bound. Measured 2026-12-13: Node 24 (V8 13.6) makes a
+ * shared memory64 of up to 262 144 pages (16 GiB) and refuses one more ("value
+ * 262145 is above the upper bound 262144"), whatever `--wasm-max-mem-pages`
+ * says, as Node 26 and Chrome 158 did on 2026-12-06; views, `subarray`,
+ * `DataView` and Atomics, `wait` and `notify` included, work at offsets past 4
+ * GiB, and a reservation costs no resident memory until its pages are touched.
+ * A memory32 is up to 65 536 pages (4 GiB), the standard's own bound.
  */
 
 /** The most bytes a memory32 holds: 65 536 pages. */
 export const MEMORY32_MOST = 2 ** 32;
-/** The most bytes a memory64 holds on the engines measured: 262 144 pages, 16 GiB. */
-export const MEMORY64_MOST = 2 ** 34;
 const PAGE = 65536;
 
 /** @typedef {'i32' | 'i64'} MemoryKind */
@@ -39,8 +40,9 @@ const kinds = new WeakMap();
 
 /**
  * A memory of `bytes` now and `most` at most (whole 64 KiB pages), shared unless
- * `shared` is false: refused past 16 GiB, as a memory64 on an engine without
- * one, or with no room (`ulimit -v`), `refused`'s RangeError.
+ * `shared` is false: refused past the most this engine makes, as a memory64 on
+ * an engine without one, or with no room (`ulimit -v`), `refused`'s RangeError
+ * with the engine's own words.
  *
  * @param {{ bytes: number, most: number, shared?: boolean }} sizes
  * @returns {{ memory: WebAssembly.Memory, kind: MemoryKind }}
@@ -53,11 +55,6 @@ export function newMemory({ bytes, most, shared = true }){
             + ' the most no less than the first');
     }
     const kind = most > MEMORY32_MOST ? 'i64' : 'i32';
-    if (most > MEMORY64_MOST)
-    {
-        throw new RangeError(`memory: ${most} bytes at most, past the ${MEMORY64_MOST} a`
-            + ' memory64 holds on Node 24 and Chrome');
-    }
     /** @type {WebAssembly.Memory} */
     let memory;
     try
@@ -69,9 +66,10 @@ export function newMemory({ bytes, most, shared = true }){
     }
     catch (e){
         // An engine with no memory64 drops the descriptor's `address` and refuses a
-        // memory32's maximum past 65 536 pages: said here with the rule.
-        const rule = kind === 'i64' ? `a memory64 is needed past ${MEMORY32_MOST} bytes; Node 24`
-            + ` and Chrome take up to ${MEMORY64_MOST}` : `a memory32 holds up to ${MEMORY32_MOST}`;
+        // memory32's maximum past 65 536 pages; one with it refuses past its own bound,
+        // which its words name: said here with the rule.
+        const rule = kind === 'i64' ? `a memory64 is needed past ${MEMORY32_MOST} bytes, up to`
+            + ' the most this engine makes' : `a memory32 holds up to ${MEMORY32_MOST}`;
         throw refused(`${shared ? 'shared ' : ''}${kind === 'i64' ? 'memory64' : 'memory32'} of`
             + ` ${bytes} bytes, ${most} at most (${rule})`, e);
     }

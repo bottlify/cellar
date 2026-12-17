@@ -9,15 +9,17 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
 import { bodyOf, cacheOf, placeOf } from './cache.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { crashDisk } from './disk.fixture.js';
+import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { createReader } from './reader.js';
+import { CannotWait } from './bell.js';
 import {
-    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_LET_GO, H_NAMES,
+    F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_COMMITS,
+    H_COMMIT_SLEEPS, H_LET_GO, H_NAMES,
     H_TABLE_GENERATION,
     H_TICK, MOVING, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
@@ -106,7 +108,7 @@ test(
         const asked = [];
         // A reader in another thread: what it asks of the keeper is answered
         // once the keeper is done with the move it is in.
-        const other = createReader({ shared: keeper.shared, keeper: {
+        const other = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: keeper.reserve,
             raise: name=>{
                 asked.push(`raise ${name}`);
@@ -131,7 +133,7 @@ test(
         // A reader that never found it before reads it the same.
         Atomics.store(words, at, stateWord(MOVING));
         asked.length = 0;
-        const fresh = createReader({ shared: keeper.shared, keeper: {
+        const fresh = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: ()=>false,
             raise: name=>{
                 asked.push(`raise ${name}`);
@@ -208,7 +210,8 @@ test('a reader that remembers a record given since to another name reads its nam
     reader.put('x', bodyOf(100, 1));
     // Readers of other threads, which found x before.
     const others = Array.from({ length: 4 }, ()=>createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } }));
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } }));
     for (const other of others)
     {
         assert.equal(other.with('x', body=>body[1]), (31 + 1) & 255);
@@ -246,7 +249,8 @@ test('a record given to another name between a reader\'s lookup and its entering
     reader.put('x', bodyOf(100, 1));
     const first = recordOf(keeper, 'x');
     const fresh = createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } });
     const { at } = stateIndex(keeper, first);
     const compareExchange = Atomics.compareExchange;
     let armed = true;
@@ -316,7 +320,8 @@ test('a reader that remembers a name gone, its record and the place of its name 
     + ' another name of its length, misses: it never reads the other name\'s body', async()=>{
     const { keeper, reader, step } = await cacheOf({ coldAfterMs: 1e6, goneAfterMs: 1e6 });
     const other = createReader({ shared: keeper.shared,
-        keeper: { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
+        keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
+            drop: ()=>{} } });
     /** Names put and dropped, as many as make the names worth packing. @param {string} wave */
     const junk = wave=>{
         for (let i = 0; i < 4000; i++)
@@ -551,7 +556,7 @@ test('a place granted ahead and handed to the writer after it was taken back is'
     assert.equal(keeper.figures().takenBack, 1);
     // The room goes to another body meanwhile.
     assert.equal(reader.put('other', bodyOf(9000, 5)), true);
-    const late = createReader({ shared: keeper.shared, keeper: {
+    const late = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: (name, length, flags, place)=>{
             place.set([granted?.id ?? 0, granted?.segment ?? 0, granted?.offset ?? 0,
                 granted?.mark ?? 0]);
@@ -595,7 +600,8 @@ test('a drop that reaches a name being written takes the body written, once comm
     // The write the drop reached, then a newer one of the name: the newer stays.
     assert.ok(reader.reserve('v', 100));
     assert.equal(keeper.drop('v'), false);
-    const later = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const later = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     assert.equal(later.put('v', bodyOf(300, 3)), true);
     assert.equal(reader.commit('v'), true, 'written, and written anew since');
@@ -749,7 +755,8 @@ test('a commit\'s stamp lands on its own body, not on the reservation its record
             const { keeper, reader, step, wait } = await cacheOf({ abandonAfterMs: 10,
                 coldAfterMs: 1e6 });
             // Another thread's reader of the same cache: the other writer.
-            const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+            const other = createReader({ shared: keeper.shared, keeper: {
+                ownThread: true, reserve: keeper.reserve,
                 raise: name=>keeper.raise(name), raiseLater(){}, drop(){} } });
             const into = reader.reserve('a', 16);
             assert.ok(into, label);
@@ -1016,7 +1023,7 @@ test('a reader made before the index grew finds, reads and writes names past its
     async()=>{
         const { keeper, reader } = await cacheOf({ budget: 16 * 1024 * KIB,
             segmentBytes: 1024 * KIB });
-        const early = createReader({ shared: keeper.shared, keeper: {
+        const early = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: keeper.reserve,
             raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{},
         } });
@@ -1042,7 +1049,8 @@ test('a reader made before the index grew finds, reads and writes names past its
 
 test('a reader is refused over memory that is not a cache of this layout', async()=>{
     const { keeper } = await cacheOf();
-    const keeperCalls = { reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} };
+    const keeperCalls = {
+        ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} };
     // Zeroed words would read as an empty cache whose every lookup misses.
     const zeroed = /** @type {any} */ ({ memory: new WebAssembly.Memory({ initial: 1, maximum: 1,
         shared: true }), root: 0 });
@@ -1128,7 +1136,7 @@ test('a reserve made while another waits for the keeper, growing the places held
     const { keeper } = await cacheOf();
     let nested = /** @type {(() => void) | null} */ (null);
     const reader = createReader({
-        shared: keeper.shared, keeper: {
+        shared: keeper.shared, keeper: { ownThread: true,
             reserve: (name, length, flags, place)=>{
                 const inner = nested;
                 nested = null;
@@ -1174,8 +1182,8 @@ async()=>{
     // next body's room; only the writer's end says it stopped.
     const { keeper, step } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writerOf = (/** @type {number} */ writer)=>createReader({
-        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
-            keeper.reserve(name, length, flags, place, writer),
+        shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
+            keeper.reserve(name, length, flags, place, 0, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     const first = keeper.newWriter();
     const second = keeper.newWriter();
@@ -1204,8 +1212,8 @@ test('a numbered writer\'s reservation is tracked while it is written, and not p
         coldAfterMs: 1e9, goneAfterMs: 1e9 });
     const writer = keeper.newWriter();
     const remote = createReader({
-        shared: keeper.shared, keeper: { reserve: (name, length, flags, place)=>
-            keeper.reserve(name, length, flags, place, writer),
+        shared: keeper.shared, keeper: { ownThread: true, reserve: (name, length, flags, place)=>
+            keeper.reserve(name, length, flags, place, 0, writer),
         raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
     for (let i = 0; i < 2000; i++)
     {
@@ -1226,7 +1234,8 @@ test('a commit a newer write of its name overtook is in time and counted superse
     + ' name is the newer one\'s',
 async()=>{
     const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
-    const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const other = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: name=>keeper.raise(name), raiseLater: ()=>{},
         drop: ()=>{} } });
     reader.reserve('x', 4)?.set([1, 1, 1, 1]);
@@ -1343,7 +1352,8 @@ test('a record a reserve retires that no one is in by then, its reader gone or i
     for (const meanwhile of ['its reader leaves', 'its writer commits', 'its writer abandons'])
     {
         const { keeper, reader } = await cacheOf({ coldAfterMs: 1e9, goneAfterMs: 1e9 });
-        const other = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+        const other = createReader({ shared: keeper.shared, keeper: {
+            ownThread: true, reserve: keeper.reserve,
             raise: name=>keeper.raise(name), raiseLater: ()=>{}, drop: ()=>{} } });
         const index = viewIndex(keeper.shared);
         let old = -1;
@@ -1388,6 +1398,64 @@ for (const size of [48 * KIB, 3 * KIB])
     });
 }
 
+/** @param {WebAssembly.Memory} memory @param {boolean} [refresh] */
+function staleMemory(memory, refresh = true){
+    // As V8 hands a thread a shared memory another grew: its old buffer, until
+    // the thread is interrupted or grows it itself (`grow(0)`).
+    let seen = memory.buffer;
+    return new Proxy(memory, { get(target, key){
+        if (key === 'buffer')
+        {
+            return seen;
+        }
+        if (key === 'grow')
+        {
+            return (/** @type {number} */ pages)=>{
+                const was = target.grow(pages);
+                if (refresh)
+                {
+                    seen = target.buffer;
+                }
+                return was;
+            };
+        }
+        const value = Reflect.get(target, key, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+    } });
+}
+
+test('lend reaches a body another thread placed past the old buffer and leaves on failure',
+    async()=>{
+        const { keeper, reader } = await cacheOf({ budget: 8 << 20 });
+        const bytes = bodyOf(64 * KIB, 7);
+        assert.ok(reader.put('first', bytes));
+        const { memory } = keeper.shared;
+        const other = (/** @type {boolean} */ refresh)=>createReader({
+            shared: { ...keeper.shared, memory: staleMemory(memory, refresh) },
+            keeper: keeper.calls,
+        });
+        const borrower = other(true);
+        const stuck = other(false);
+        const before = memory.buffer.byteLength;
+        for (let n = 0; n < 128; n++)
+        {
+            const name = `grown/${n}`;
+            assert.ok(reader.put(name, bytes));
+            if (reader.with(name, body=>body.byteOffset + body.length > before))
+            {
+                const lent = borrower.lend(name);
+                assert.ok(lent);
+                assert.deepEqual(new Uint8Array(lent.memory.buffer, lent.at, lent.length), bytes);
+                borrower.unlend(lent.hold);
+                assert.throws(()=>stuck.lend(name), RangeError);
+                assert.equal(stuck.figures().lent, 0);
+                assert.equal(keeper.release(name).waiting, 0);
+                return;
+            }
+        }
+        assert.fail('no body past the old buffer');
+    });
+
 /**
  * Reserves bodies of `size` through a reader whose thread sees the memory as
  * it was, until one lies past where it saw the memory end.
@@ -1397,26 +1465,9 @@ for (const size of [48 * KIB, 3 * KIB])
 async function reservedPastStale(size){
     const { keeper } = await cacheOf({ budget: 8 << 20, segmentBytes: 64 * KIB });
     const memory = keeper.shared.memory;
-    // As V8 hands a thread a shared memory another grew: its old buffer, until
-    // the thread is interrupted or grows it itself (`grow(0)`).
-    let seen = memory.buffer;
-    const stale = new Proxy(memory, { get(target, key){
-        if (key === 'buffer')
-        {
-            return seen;
-        }
-        if (key === 'grow')
-        {
-            return (/** @type {number} */ pages)=>{
-                const was = target.grow(pages);
-                seen = target.buffer;
-                return was;
-            };
-        }
-        const value = Reflect.get(target, key, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-    } });
+    const stale = staleMemory(memory);
     const reader = createReader({ shared: { ...keeper.shared, memory: stale }, keeper: {
+        ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);
@@ -1424,7 +1475,7 @@ async function reservedPastStale(size){
         drop: name=>{
             keeper.drop(name);
         } } });
-    const before = seen.byteLength;
+    const before = stale.buffer.byteLength;
     // Bodies until one lies past where this reader's thread saw the memory end.
     for (let n = 0; n < 2048; n++)
     {
@@ -1452,4 +1503,190 @@ test('a keeper\'s disk bound: an only copy that would pass it stays hot, counted
         keeper.close();
     }
     await assert.rejects(cacheOf({ diskBytes: -1 }), /a disk of -1 bytes at most/);
+});
+
+test('a wait for a name answers once a body of it is committed, a commit of another name only'
+    + ' a look again; a wait whose time runs out answers false', async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(reader.waitFor('here', 0), true, 'there already: no wait');
+    const before = performance.now();
+    assert.equal(reader.waitFor('never', 40), false);
+    assert.ok(performance.now() - before >= 39, 'waited its time');
+    assert.equal(await reader.waitForAsync('never', 20), false);
+    let answered = false;
+    const waiting = reader.waitForAsync('late', 5000).then(found=>{
+        answered = true;
+        return found;
+    });
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    reader.put('other', bodyOf(10, 2));
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    assert.equal(answered, false, 'another name\'s commit: looked again, not there');
+    const view = reader.reserve('late', 10);
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    assert.equal(answered, false, 'reserved and not committed: not there');
+    view?.fill(3);
+    reader.commit('late');
+    // Woken by the commit: a wait that ran its time out looks again and finds it too.
+    let since = performance.now();
+    assert.equal(await waiting, true);
+    assert.ok(performance.now() - since < 2000, 'woken by the commit');
+    // A page the keeper put out is a body of its name too.
+    const page = reader.waitForAsync('frames/1', 5000);
+    assert.equal(keeper.evict('frames/1', bodyOf(65536, 4)), true);
+    since = performance.now();
+    assert.equal(await page, true);
+    assert.ok(performance.now() - since < 2000, 'woken by the page put out');
+});
+
+test('on a thread that may not block a wait for a name throws, naming waitForAsync, and sleeps on'
+    + ' nothing; waitForAsync there answers once the name is committed, and false on a timeout',
+async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    const header = viewIndex(keeper.shared).header;
+    const commits = Atomics.load(header, H_COMMITS);
+    assert.throws(()=>asOnAPage(()=>reader.waitFor('late', 5000)), (/** @type {any} */ e)=>e
+        instanceof CannotWait && e.message === 'cache: a wait for a name: this thread may not'
+        + ' block (a page\'s own thread); use `waitForAsync`');
+    assert.deepEqual([Atomics.load(header, H_COMMIT_SLEEPS), Atomics.load(header, H_COMMITS)],
+        [0, commits], 'no sleeper counted, the word not moved');
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(asOnAPage(()=>reader.waitFor('here', 5000)), true, 'there: no wait asked');
+    await asOnAPage(async()=>{
+        assert.equal(await reader.waitForAsync('never', 30), false);
+        setTimeout(()=>reader.put('late', bodyOf(10, 2)), 20);
+        assert.equal(await reader.waitForAsync('late', 5000), true);
+    });
+    assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0);
+});
+
+test('a cache whose memory is not shared: a blocking wait for a name throws CannotWait at once,'
+    + ' as no other thread commits into it; waitForAsync answers a commit of this thread\'s',
+async()=>{
+    // A page that cannot share memory makes the cache in memory of its own.
+    const { reader, keeper } = await replacing(globalThis, 'SharedArrayBuffer', undefined,
+        ()=>cacheOf({}));
+    assert.equal(keeper.shared.memory.buffer instanceof SharedArrayBuffer, false);
+    const started = performance.now();
+    assert.throws(()=>reader.waitFor('late', 5000), (/** @type {any} */ e)=>e
+        instanceof CannotWait && /^cache: a wait for a name: its memory is not shared/
+        .test(e.message));
+    assert.ok(performance.now() - started < 1000, 'at once, not at its time');
+    reader.put('here', bodyOf(10, 1));
+    assert.equal(reader.waitFor('here', 5000), true, 'there: no wait');
+    assert.equal(await reader.waitForAsync('never', 30), false);
+    setTimeout(()=>reader.put('late', bodyOf(10, 2)), 20);
+    assert.equal(await reader.waitForAsync('late', 5000), true);
+});
+
+test('a commit between a wait\'s look and its sleep wakes it: the wait is counted before it looks,'
+    + ' and a commit with no wait counted moves no word', async()=>{
+    const { reader, keeper } = await cacheOf({ disk: memoryDisk() });
+    const header = viewIndex(keeper.shared).header;
+    const commits = Atomics.load(header, H_COMMITS);
+    reader.put('alone', bodyOf(10, 1));
+    assert.equal(Atomics.load(header, H_COMMITS), commits, 'nobody waits: the word stays');
+    // The name committed just after the wait's look missed it, before it sleeps.
+    const look = reader.look;
+    let looks = 0;
+    reader.look = name=>{
+        const where = look(name);
+        if (name === 'race' && ++looks === 2)
+        {
+            reader.put('race', bodyOf(10, 2));
+        }
+        return where;
+    };
+    try
+    {
+        const started = performance.now();
+        assert.equal(reader.waitFor('race', 3000), true);
+        assert.ok(performance.now() - started < 1000, 'woken by the commit, not its time');
+        assert.equal(Atomics.load(header, H_COMMITS), commits + 1, 'the counted wait moved it');
+    }
+    finally
+    {
+        reader.look = look;
+    }
+    assert.equal(Atomics.load(header, H_COMMIT_SLEEPS), 0, 'the count let go of');
+});
+
+test('a disk whose files open slowly: pages put out synchronously, past a pack in one turn of the'
+    + ' loop, all go out, none refused for a pack not open yet', async()=>{
+    const memory = memoryDisk();
+    /** @type {import('./keeper.js').Disk} */
+    const disk = { ...memory, open: name=>new Promise(resolve=>setTimeout(resolve, 30))
+        .then(()=>memory.open(name)) };
+    const { keeper } = await cacheOf({ disk, packBytes: 256 * KIB });
+    assert.equal(await keeper.ready(), true, 'the first pack open');
+    const names = Array.from({ length: 12 }, (_, k)=>`frames/${k}`);
+    // 768 KiB, three packs' worth, in one turn: the packs ahead never get a turn to open.
+    for (const name of names)
+    {
+        assert.equal(keeper.evict(name, bodyOf(64 * KIB, name.length)), true, name);
+    }
+    const out = keeper.evictAll(names.map(name=>`${name}b`), names.map(()=>bodyOf(64 * KIB, 7)));
+    assert.equal(out, names.length);
+    for (const name of names)
+    {
+        assert.equal(keeper.restore(name, new Uint8Array(64 * KIB)), true, name);
+    }
+    assert.equal(keeper.figures().packNotOpen, 0);
+});
+
+test('a put-out with no pack open - the first pack\'s open failed - is refused, counted and said'
+    + ' by ready, the page kept by its caller; once a pack opens it goes out', async()=>{
+    const memory = memoryDisk();
+    let fail = true;
+    /** @type {import('./keeper.js').Disk} */
+    const disk = { ...memory, open: async name=>{
+        if (fail && name.startsWith('pack'))
+        {
+            fail = false;
+            throw new Error('not now');
+        }
+        return memory.open(name);
+    } };
+    const { keeper } = await cacheOf({ disk });
+    assert.equal(keeper.figures().diskFailures, 1);
+    const page = bodyOf(64 * KIB, 3);
+    assert.equal(keeper.evict('frames/0', page), false, 'no pack open: not out');
+    assert.equal(keeper.figures().packNotOpen, 1, 'counted');
+    assert.equal(await keeper.ready(), true, 'the next pack opened');
+    assert.equal(keeper.evict('frames/0', page), true);
+    const back = new Uint8Array(64 * KIB);
+    assert.equal(keeper.restore('frames/0', back), true);
+    assert.deepEqual(back, page);
+});
+
+test('unlend refuses a duplicate at zero without changing the state word', async()=>{
+    const { keeper, reader } = await cacheOf();
+    assert.ok(reader.put('file', bodyOf(KIB, 7)));
+    const loan = reader.lend('file');
+    assert.ok(loan);
+    const { words, at } = stateIndex(keeper, recordOf(keeper, 'file'));
+    reader.unlend(loan.hold);
+    assert.equal(words[at], stateWord(HOT, 0));
+    reader.unlend(loan.hold);
+    assert.equal(words[at], stateWord(HOT, 0));
+    assert.equal(reader.figures().leavesRefused, 1);
+    assert.equal(reader.figures().unlent, 1);
+    keeper.close();
+});
+
+test('the last unlend of a replaced body notifies the keeper only once', async()=>{
+    const { keeper, reader } = await cacheOf();
+    assert.ok(reader.put('file', bodyOf(KIB, 7)));
+    const loan = reader.lend('file');
+    assert.ok(loan);
+    assert.ok(reader.put('file', bodyOf(KIB, 8)));
+    const { header } = viewIndex(keeper.shared);
+    const before = header[H_LET_GO];
+    reader.unlend(loan.hold);
+    assert.equal(header[H_LET_GO], before + 1);
+    reader.unlend(loan.hold);
+    assert.equal(header[H_LET_GO], before + 1);
+    assert.equal(reader.figures().leavesRefused, 1);
+    keeper.close();
 });

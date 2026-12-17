@@ -27,9 +27,9 @@ const KIB = 1024;
 const cacheWithIdentities = async()=>{
     const keeper = await openTestKeeper({ budget: 512 * KIB, segmentBytes: 64 * KIB,
         coldAfterMs: 1e9, readers: { places: 8, slots: 4 } });
-    const table = new SharedArrayBuffer(identitiesBytes(8));
+    const table = new SharedArrayBuffer(identitiesBytes({ count: 8 }));
     const identities = openIdentities({ memory: table, at: 0, count: 8, boundMs: 5 });
-    const calls = { reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
+    const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: ()=>{}, drop: (/** @type {string} */ name)=>{
             keeper.drop(name);
         } };
@@ -100,7 +100,8 @@ test('a reader closed lets its long holds go, its keeps counted let go of; one w
     assert.equal(reader.figures().leavesRefused, 1, 'its own leave after the close');
     assert.throws(()=>reader.keep('a'), /closed/);
 
-    const plain = createReader({ shared: keeper.shared, keeper: { reserve: keeper.reserve,
+    const plain = createReader({ shared: keeper.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} } });
     const later = pending();
     const held = plain.with('a', ()=>later.promise);
@@ -123,7 +124,8 @@ test('a reader closed lets its long holds go, its keeps counted let go of; one w
     assert.equal(keeper.figures().entered, 0);
     assert.equal(plain.figures().leavesRefused, 1);
     const without = await openTestKeeper({ budget: 64 * KIB, segmentBytes: 64 * KIB });
-    assert.throws(()=>createReader({ shared: without.shared, keeper: { reserve: keeper.reserve,
+    assert.throws(()=>createReader({ shared: without.shared, keeper: {
+        ownThread: true, reserve: keeper.reserve,
         raise: ()=>false, raiseLater: ()=>{}, drop: ()=>{} }, identity: readerOf().identity }),
     /openKeeper\(\{ readers \}\)/, 'an identity needs entries the keeper made');
 });
@@ -215,6 +217,17 @@ const OPERATIONS = {
             });
         } };
     },
+    // The entry kept ready used by the first: the second's is the one made ready after it.
+    'a second read held': reader=>({ before: ()=>{
+        reader.with('a', ()=>new Promise(()=>{}));
+    }, under: ()=>{
+        reader.with('a', ()=>new Promise(()=>{}));
+    } }),
+    'a read held after a keep': reader=>({ before: ()=>{
+        reader.keep('a');
+    }, under: ()=>{
+        reader.with('a', ()=>new Promise(()=>{}));
+    } }),
     'a keep': reader=>({ under: ()=>{
         reader.keep('a');
     } }),
@@ -272,3 +285,37 @@ test('the death probe: a reader stopped between any two changes of a long hold, 
             }
         }
     });
+
+test('two readers of one identity each claim entries of their own: each keeps its name, the'
+    + ' counts are right, and a close leaves only its own holds', async()=>{
+    const { keeper, identities } = await cacheWithIdentities();
+    const identity = identities.join();
+    const calls = { ownThread: true, reserve: keeper.reserve, raise: (/** @type {string} */ name)=>keeper.raise(name),
+        raiseLater: ()=>{}, drop: ()=>{} };
+    const one = createReader({ shared: keeper.shared, keeper: calls, identity });
+    const two = createReader({ shared: keeper.shared, keeper: calls, identity });
+    assert.equal(one.put('a', bodyOf(1000, 1)), true);
+    assert.equal(one.put('b', bodyOf(1000, 2)), true);
+    assert.equal(one.keep('a'), true);
+    assert.equal(two.keep('b'), true);
+    assert.equal(keeper.figures().entered, 2, 'two entries, one a keep');
+    assert.deepEqual([one.figures().keeping, two.figures().keeping], [1, 1]);
+    one.close();
+    assert.equal(keeper.figures().entered, 1, 'the other reader\'s keep held still');
+    assert.equal(keeper.coolNow('b'), false, 'b is held: not cooled');
+    assert.equal(keeper.coolNow('a'), true, 'a let go of');
+    assert.equal(two.unkeep('b'), true);
+    assert.equal(two.figures().leavesRefused, 0, 'its own leave not refused');
+    assert.equal(keeper.figures().entered, 0);
+    // Entries in use by one reader are no room for the other: the place's four in all.
+    for (let k = 0; k < 4; k++)
+    {
+        assert.equal(two.keep('b'), true);
+    }
+    const three = createReader({ shared: keeper.shared, keeper: calls, identity });
+    assert.throws(()=>three.keep('b'), /holds 4 records/);
+    two.close();
+    assert.equal(three.keep('b'), true, 'the entries free again, found by the other');
+    three.close();
+    assert.equal(keeper.figures().entered, 0);
+});

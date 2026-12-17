@@ -4,13 +4,15 @@
  * See LICENSE for details
  */
 
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { BELLS, CLOSED_WORD, COUNTS, ChannelClosed, ChannelFailed, ChannelNotAnswered,
     ChannelNotSent,
     createChannel, openClient, openServer } from './channel.js';
+import { CannotWait } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { openIdentities } from './identity.js';
 import { tableOf } from './identity.fixture.js';
 
 /** A handler answering each request with its bytes reversed. @param {Uint8Array} request */
@@ -145,6 +147,45 @@ test('closing ends every wait on either side', async()=>{
     const serving = openServer(idle).serveAsync(reversed);
     openClient(idle).close();
     await assert.rejects(serving, ChannelClosed);
+});
+
+test('the client leaves reusable memory only after the last sleeping call wakes', async()=>{
+    const memory = createChannel();
+    const client = openClient(memory);
+    const server = openServer(memory);
+    const done = server.clientFinished();
+    const pending = client.call([1]);
+    client.close();
+    await assert.rejects(pending, ChannelClosed);
+    assert.equal(await done, true);
+    memory.fill(7);
+    client.close();
+    assert.throws(()=>client.ask([2]), ChannelClosed);
+    await assert.rejects(client.call([3]), ChannelClosed);
+    await Promise.resolve();
+    assert.ok(memory.every(byte=>byte === 7));
+});
+
+test('closing from a synchronous reader finishes after its last read', async()=>{
+    const memory = createChannel();
+    const server = openServer(memory);
+    const client = openClient(memory);
+    const serving = server.serveAsync(reversed);
+    const done = server.clientFinished();
+    const byte = client.ask([4], { read: answer=>{
+        client.close();
+        return answer[0];
+    } });
+    assert.equal(byte, 4);
+    await serving.catch(error=>assert.ok(error instanceof ChannelClosed));
+    assert.equal(await done, true);
+});
+
+test('a server can stop waiting for a client that never opened', async()=>{
+    const server = openServer(createChannel());
+    const done = server.clientFinished();
+    server.close();
+    assert.equal(await done, false);
 });
 
 test('a reader that throws fails its own call alone', async()=>{
@@ -332,7 +373,7 @@ test('an ask whose wait throws (a thread that may not block) leaves its request 
     };
     try
     {
-        assert.throws(()=>client.ask([1]), TypeError);
+        assert.throws(()=>client.ask([1]), CannotWait, 'Cellar\'s error, not the engine\'s');
     }
     finally
     {
@@ -490,9 +531,8 @@ test('a serving side\'s blocking waits learn their spin from requests that'
     await asking.terminate();
     assert.equal(server.spin?.waits, 3, 'each wait for a request took the learning spin');
     assert.equal(server.spin?.looks, 3351, 'an eighth less for each of three waits that slept');
-    assert.equal(openServer(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0.01 }).spin,
-        null,
-        'a spin of its own learns nothing');
+    assert.equal(openServer(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0.01 }).spin
+        .most, 1000, 'a spin asked for learns too, up to what was asked');
 });
 
 test('an asking side\'s blocking waits learn their spin from answers that'
@@ -525,8 +565,8 @@ test('an asking side\'s blocking waits learn their spin from answers that'
     await serving.terminate();
     assert.equal(client.spin?.waits, 3, 'each wait for an answer took the learning spin');
     assert.equal(client.spin?.looks, 3351, 'an eighth less for each of three waits that slept');
-    assert.equal(openClient(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0 }).spin,
-        null, 'a spin of its own learns nothing');
+    assert.equal(openClient(createChannel({ slots: 2, slotBytes: 8 }), { spinMs: 0 }).spin.most,
+        0, 'no spin asked for is none');
 });
 
 /**
@@ -730,6 +770,19 @@ test('a blocking ask to a server on the same thread is served in place, not wait
         'no wait on this thread: the serving side is taken to be elsewhere');
 });
 
+
+test('a blocking ask to a server of the same thread opened through another copy of the memory is'
+    + ' served in place: the two find each other by the channel\'s number', async()=>{
+    const memory = createChannel({ slots: 4, slotBytes: 64 });
+    // A copy as a message carries it: another object over the same memory.
+    const [one, two] = [structuredClone(memory.buffer), structuredClone(memory.buffer)];
+    assert.notEqual(one, two, 'two objects over one memory');
+    const server = openServer(new Uint8Array(one, memory.byteOffset, memory.byteLength));
+    const client = openClient(new Uint8Array(two, memory.byteOffset, memory.byteLength));
+    const serving = server.serveAsync(request=>[request[0] + 1]);
+    assert.deepEqual([...client.ask([41], { timeoutMs: 1000 })], [42]);
+    assert.equal(await serving, 0);
+});
 
 test('an ask that finds every slot out to a server of its own thread has it make room, in order',
     async()=>{
@@ -1117,4 +1170,85 @@ test('an asking end opened anew after its thread was said gone takes no answer o
     const mine = after.call([3]);
     assert.equal(server.serve(request=>[request[0] * 10], { timeoutMs: 0 }), 3);
     assert.deepEqual([...await mine], [30], 'its own answer, not the first opening\'s');
+});
+
+test('closing the server first does not erase the final client acknowledgement', async()=>{
+    const memory = createChannel();
+    const client = openClient(memory);
+    const server = openServer(memory);
+    server.close();
+    assert.equal(await server.clientFinished(), false);
+    client.close();
+    assert.equal(await server.clientFinished(), true);
+});
+
+test('a terminated channel client wakes the server after repair across openings',
+    { timeout: 5000 }, async t=>{
+        const where = { memory: new SharedArrayBuffer(256), at: 0, count: 4 };
+        const ids = openIdentities(where);
+        const memory = createChannel({ memory: new SharedArrayBuffer(1 << 18) });
+        const server = openServer(memory, { identity: ids.join() });
+        const done = server.clientFinished();
+        const worker = new Worker(`
+            const { workerData: w, parentPort } = require('node:worker_threads');
+            import(w.api).then(api=>{
+                const identity = api.openIdentities(w.where).join();
+                api.openClient(w.memory, { identity });
+                parentPort.postMessage(identity.id);
+                parentPort.on('message', ()=>{});
+            });
+        `, { eval: true, workerData: { where, memory, api: new URL('./index.js', import.meta.url)
+            .href } });
+        t.after(async()=>{ await worker.terminate(); });
+        /** @type {number} */
+        const id = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        t.after(()=>server.close());
+        openIdentities(where).gone(id);
+        assert.equal(await done, true);
+        assert.equal(server.closed(), true);
+        server.close();
+        const block = /** @type {SharedArrayBuffer} */ (memory.buffer);
+        const again = createChannel({ memory: block, at: memory.byteOffset });
+        assert.equal(openClient(again).closed(), false);
+    });
+
+test('a later repair confirms retirement even when the server closed first', async()=>{
+    const where = { memory: new SharedArrayBuffer(256), at: 0, count: 4 };
+    const ids = openIdentities(where);
+    const memory = createChannel();
+    const server = openServer(memory, { identity: ids.join() });
+    const owner = ids.join();
+    openClient(memory, { identity: owner });
+    const pending = server.clientFinished();
+    server.close();
+    assert.equal(await pending, false);
+    openIdentities(where).gone(owner.id);
+    assert.equal(await server.clientFinished(), true);
+});
+
+test('a client taking its end as the server closes preserves cancellation', async()=>{
+    const ids = tableOf(2);
+    const memory = createChannel();
+    const server = openServer(memory, { identity: ids.join() });
+    const owner = ids.join();
+    const swap = Atomics.compareExchange;
+    let raced = false;
+    const client = replacing(Atomics, 'compareExchange', (/** @type {any[]} */ ...args)=>{
+        const was = /** @type {any} */ (swap)(...args);
+        if (!raced && args[2] === 0 && args[3] === owner.id && was === 0)
+        {
+            raced = true;
+            server.close();
+        }
+        return was;
+    }, ()=>openClient(memory, { identity: owner }));
+    assert.ok(raced);
+    const pending = server.clientFinished();
+    client.close();
+    assert.equal(await pending, false);
+    assert.equal(await server.clientFinished(), true);
 });

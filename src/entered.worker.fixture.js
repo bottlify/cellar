@@ -19,7 +19,8 @@ const identity = openIdentities({ memory: table, at: 0, count }).join();
 const refuse = ()=>{
     throw new Error('long holds gate: the worker asks the keeper nothing');
 };
-const reader = createReader({ shared, identity, keeper: { reserve: refuse, raise: refuse,
+const reader = createReader({ shared, identity, keeper: {
+    ownThread: false, reserve: refuse, raise: refuse,
     raiseLater: ()=>{}, drop: refuse } });
 for (const name of ['held/1', 'held/2'])
 {

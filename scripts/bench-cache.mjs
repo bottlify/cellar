@@ -51,14 +51,7 @@ new PerformanceObserver(list=>{
 async function cacheOf(budget, segmentBytes){
     const keeper = await openKeeper({ budget, segmentBytes, disk: null });
     const reader = createReader({
-        shared: keeper.shared, keeper: {
-            reserve: keeper.reserve,
-            raise: name=>keeper.raise(name),
-            raiseLater: ()=>{},
-            drop: name=>{
-                keeper.drop(name);
-            },
-        },
+        shared: keeper.shared, keeper: keeper.calls,
     });
     return { keeper, reader };
 }

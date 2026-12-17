@@ -108,6 +108,7 @@ export default [
             'style/non-ascii': 'error',
             'style/spaces-around-assignment': 'error',
             'style/no-bit-align': 'error',
+            'style/word-wrap': 'error',
 
             // --- backlog: warnings, not errors ---
             // These four arrived with an existing codebase and have no autofix, so
@@ -121,6 +122,11 @@ export default [
             'style/oneline-ifs': 'warn',
             'style/error-names': 'warn',
         },
+    },
+    {
+        files: ['src/**/*.js'],
+        ignores: ['src/**/*.test.js', 'src/**/*.itest.js', 'src/**/*.fixture.js'],
+        rules: { 'style/no-loop-closure': 'error' },
     },
     {
         // A test's time limit is its own: `test` comes from the fixture that

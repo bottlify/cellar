@@ -22,6 +22,15 @@
  *   shows this gate can see what the bracket is for.
  * - the journal itself: it must never hand on a torn record, anywhere.
  *
+ * And the ring of many writers (`words.js`): guest writers in generated wasm
+ * and a JS writer racing its one reader, every record checked whole, at the
+ * place its writer reserved and next of its writer - its tear, a reader
+ * reaching a record its writer has not finished, needs no reordering either.
+ *
+ * And the stamps (`stamps.js`): markers on two threads racing a taker, no mark
+ * done before a take ever missed by it (`stamps-race.fixture.js`); their loss,
+ * a mark's stores landing after a take passed the page, needs no reordering.
+ *
  * And the frame table's 8-byte entries (`frame-table.js`): a writer remapping
  * them while readers race it, each reading every frame in JS (`placeOf`, an
  * `Atomics.load` of the entry) and by a generated wasm `i64.load`, neither
@@ -39,6 +48,8 @@ import { createArena } from './arena.js';
 import { createLendingMemory, lendingBytes } from './lending.js';
 import { createRingMemory } from './ring.js';
 import { FRAME_BYTES, mapFrame } from './frame-table.js';
+import { createStampsTable, stampsTableBytes } from './stamps.js';
+import { RACE_PAGES, raceMemory } from './stamps-race.fixture.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict} Verdict */
 
@@ -51,6 +62,8 @@ export const RACE_MS = 3000;
 /** How long a mutant's race runs. */
 export const MUTANT_RACE_MS = 10_000;
 const READERS = 2;
+/** The ring of many writers' writers: a JS writer and two guests in wasm. */
+const MANY_RING_WRITERS = 3;
 /**
  * A record of many writers' journal: 256 bytes, five lines with its slot's
  * stamp, so a copy is long and most of it lies on lines other than the
@@ -66,6 +79,17 @@ export const MANY_MUTANT_RACE_MS = 30_000;
 const ONE_WRITER = 'the journal never hands on a torn record to readers racing its writer';
 const MANY_WRITERS = 'the journal of many writers never hands on a torn record to readers'
     + ' racing them';
+const MANY_RING = 'the ring of many writers never hands on a record not whole, in its place and'
+    + ' order, guest writers in wasm and a JS writer racing its reader';
+const STAMPS = 'stamps never lose a mark done before a take, two threads marking the same pages'
+    + ' while a third takes';
+/**
+ * The marks the stamps' taker must find begun during the take before it - a mark and
+ * a take met - or the race showed nothing.
+ */
+const STAMPS_MET = 1000;
+/** The stamps' markers. */
+const STAMPS_MARKERS = 2;
 const WIDE = 'an 8-byte frame table never gives a reader a place half of one mapping and half of'
     + ' another, readers in JS and in wasm racing a writer that remaps it';
 /** The wide table's frames, and the null frame its entries were made whole at. */
@@ -103,6 +127,8 @@ const wideMemory = ()=>{
  * the one case its lines serve, and is killed only by that case's torn
  * records: a case failing any other way under a mutant is an error of the
  * mutant or the case, not a kill.
+ *
+ * @type {{ name: string, case: string, cut: string[], required: boolean }[]}
  */
 export const mutants = [
     { name: 'no bracket', case: ONE_WRITER, cut: ['reader', 'writer'], required: true },
@@ -116,7 +142,77 @@ export const mutants = [
         required: false },
     { name: 'wide table: the high half stored before FRAME_CHECK', case: WIDE,
         cut: ['wideCheck'], required: true },
+    { name: 'many-writer ring: the guest publishes a record\'s length before its body',
+        case: MANY_RING, cut: ['guestPublishFirst'], required: true },
+    { name: 'many-writer ring: the reader leaves the bytes it consumed', case: MANY_RING,
+        cut: ['ringUncleared'], required: true },
+    { name: 'stamps: a mark does not look at the clock again', case: STAMPS,
+        cut: ['stampsRecheck'], required: true },
+    { name: 'stamps: a page\'s word stored, not raised', case: STAMPS, cut: ['stampsPage'],
+        required: true },
+    { name: 'stamps: a block\'s word stored, not raised', case: STAMPS, cut: ['stampsBlock'],
+        required: true },
+    { name: 'stamps: a top\'s word stored, not raised', case: STAMPS, cut: ['stampsTop'],
+        required: true },
+    // A mark that finds its pages at the stamp raises nothing, as whoever raised them
+    // raised the coarser words first; a page raised before them breaks that.
+    { name: 'stamps: a mark raises its pages before their tops and blocks', case: STAMPS,
+        cut: ['stampsFinestFirst'], required: true },
 ];
+
+/**
+ * The stamps' race (`stamps-race.fixture.js`), over stamps or, `bare`, the shape
+ * written by hand with nothing that keeps a mark: its verdict.
+ *
+ * @param {number} ms @param {boolean} bare
+ * @returns {Promise<Verdict>}
+ */
+const stampsRace = async(ms, bare)=>{
+    const memory = raceMemory(bare ? undefined
+        : createStampsTable({ pages: RACE_PAGES, memory: new SharedArrayBuffer(stampsTableBytes({
+            pages: RACE_PAGES })), at: 0 }));
+    const raced = await race(bare ? 'stampsBare' : 'stamps', memory, ms, STAMPS_MARKERS, 1);
+    const said = [`${bare ? 'bare stamps' : 'stamps'}: ${raced.torn} pages lost in ${raced.read}`
+        + ` takes, ${raced.written} marks, ${raced.met} met a take`];
+    // The control tears or not, and fails nothing: its tear says the race can see a loss.
+    if (bare)
+    {
+        return { said, torn: raced.torn, read: raced.read };
+    }
+    if (raced.torn > 0)
+    {
+        return { said, torn: raced.torn, read: raced.read,
+            fail: `${raced.torn} pages marked before a take listed by none` };
+    }
+    // A race in which marks met too few takes says nothing: not measured, never passed -
+    // and no torn count, so a mutant run under it is an error, never survived by luck.
+    return raced.met < STAMPS_MET ? { said, read: raced.read, notMeasured: `not measured:`
+        + ` ${raced.met} marks met a take in ${ms} ms, fewer than ${STAMPS_MET}: the race`
+        + ' showed nothing' } : { said, torn: 0, read: raced.read };
+};
+
+/**
+ * The memory of the ring of many writers' case: a ring in a shared wasm memory,
+ * the guests' and the JS writer's, its guests publishing each length first where
+ * `publishFirst` (the matched control), as the guest fixture says where not given
+ * (the case, which its mutant cuts there).
+ *
+ * @param {boolean} [publishFirst]
+ */
+const manyRing = publishFirst=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    return { memory, publishFirst,
+        ring: createRingMemory({ mode: 'writers', capacity: 4096, memory, at: 0 }) };
+};
+/**
+ * The places past its fourth lap the ring of many writers' reader must meet
+ * the writers' front at (`reading`), or the race showed nothing: each meeting
+ * reads a length word an earlier lap wrote, so a reader leaving its bytes
+ * uncleared is caught at the first, by the case's design. The race still runs
+ * its time, for the guest publishing a length before its body, whose tear
+ * needs the reader inside a write's few stores.
+ */
+const MANY_RING_FRONTS = 100;
 
 /**
  * Each journal case's matched control and how long its mutants race: the
@@ -146,20 +242,58 @@ export const mutantCases = {
         return { said: [`bare slots: ${bare.torn} torn of ${bare.read} records read,`
             + ` ${bare.missed} lapped as they were read`], torn: bare.torn, read: bare.read };
     } },
+    [MANY_RING]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
+        const bare = await race('manyRing', manyRing(true), ms, MANY_RING_WRITERS, 1);
+        return { said: [`guests publishing each length before its body: ${bare.torn} torn of`
+            + ` ${bare.read} records read, the writers' front met at ${bare.fronts} places in`
+            + ` ${bare.laps} laps`], torn: bare.torn, read: bare.read };
+    } },
+    [STAMPS]: { ms: MUTANT_RACE_MS, reordering: false, control: ms=>stampsRace(ms, true) },
     [WIDE]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
         const bare = await race('wideBare', wideMemory(), ms);
         return { said: [`wide entries stored high half first, no FRAME_CHECK: ${bare.torn} torn`
             + ` of ${bare.read} reads`], torn: bare.torn, read: bare.read };
     } },
 };
-/** @type {Record<string, { file: string, line: string }>} */
+/**
+ * A mark's raise of the words of one level (`stamps.js`: from word `at` - the pages',
+ * the blocks' or the tops' - each word over 2^`shift` pages, from page `from`) made a
+ * store, so a word of it may go back.
+ *
+ * @param {string} at @param {string} shift @param {string} from
+ */
+const storedAt = (at, shift, from)=>({ file: 'stamps.js',
+    line: `                    raiseLevel(words, ${at}, ${shift}, ${from}, last, stamp);\n`,
+    with: `                    for (let word = ${from} >>> ${shift}; word <= last >>> ${shift};`
+        + ` word++) Atomics.store(words, ${at} + word, stamp);\n` });
+/**
+ * Each side a mutant cuts: a line of a file, taken out, or put `with` another.
+ *
+ * @type {Record<string, { file: string, line: string, with?: string }>}
+ */
 const SIDES = {
     reader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 0);\n' },
-    writer: { file: 'journal.js', line: '            Atomics.load(words, HEAD);\n' },
+    writer: { file: 'journal.js',
+        line: '            waited = Atomics.load(words, SLEEPS) !== 0;\n' },
     slotsReader: { file: 'journal.js', line: '            Atomics.store(this.ownWord, 0, 1);\n' },
-    slotsWriter: { file: 'journal.js', line: '            Atomics.load(words, stamp);\n' },
+    slotsWriter: { file: 'journal.js',
+        line: '            waits = Atomics.load(words, SLEEPS) !== 0;\n' },
     wideCheck: { file: 'frame-table.js',
         line: '            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);\n' },
+    guestPublishFirst: { file: 'words-guest.fixture.js', line: 'const PUBLISH_FIRST = false;\n',
+        with: 'const PUBLISH_FIRST = true;\n' },
+    ringUncleared: { file: 'words.js', line: '                    bytes.fill(0, at, end);\n' },
+    stampsRecheck: { file: 'stamps.js',
+        line: '            if (now === stamp && stamp !== 0)\n',
+        with: '            if (stamp !== 0)\n' },
+    stampsPage: storedAt('this.#pageWords', '0', 'page'),
+    stampsBlock: storedAt('this.#blocks', 'BLOCK_SHIFT', 'first'),
+    stampsTop: storedAt('this.#tops', 'TOP_SHIFT', 'first'),
+    stampsFinestFirst: { file: 'stamps.js',
+        line: '                    raiseLevel(words, this.#tops, TOP_SHIFT, first, last, stamp);\n',
+        with: '                    raiseLevel(words, this.#pageWords, 0, page, last, stamp);\n'
+            + '                    raiseLevel(words, this.#tops, TOP_SHIFT, first, last,'
+            + ' stamp);\n' },
 };
 
 /** The source file a mutant cuts. @param {{ cut: string[] }} mutant */
@@ -168,6 +302,22 @@ export const fileOf = mutant=>SIDES[mutant.cut[0]].file;
 /** Each case's matched control by the case's name, as a runner asks for a case. */
 export const mutantControls = Object.fromEntries(Object.entries(mutantCases)
     .map(([name, { control }])=>[name, control]));
+
+/**
+ * Races a required mutant may take in all. Some tears show once or twice in a race
+ * (on GitHub's ARM runner a stamps mutant lost one page in 1-2 million takes, a race
+ * making 5 million; the ring's guest one or two records): a survivor is raced again
+ * until one race kills it, so a rare tear fails the gate only where it never shows.
+ */
+export const MUTANT_RACES = 6;
+
+/**
+ * Whether a mutant's race is run again: required, its matched control tore here,
+ * and it tore nothing with no other failure.
+ * @param {{ required: boolean }} mutant @param {Verdict} verdict @param {Verdict} control
+ */
+export const raceAgain = (mutant, verdict, control)=>mutant.required
+    && (control.torn ?? 0) > 0 && verdict.torn === 0 && verdict.fail === undefined;
 
 /** @param {number} torn @param {number} read */
 const perMillion = (torn, read)=>`${read > 0 ? (torn * 1e6 / read).toPrecision(2)
@@ -212,7 +362,7 @@ export function cutSource(code, mutant){
     let cut = code;
     for (const side of mutant.cut)
     {
-        const { file, line } = SIDES[side];
+        const { file, line, with: instead = '' } = SIDES[side];
         const found = cut.split(line).length - 1;
         if (found !== 1 || file !== fileOf(mutant))
         {
@@ -220,7 +370,7 @@ export function cutSource(code, mutant){
                 + ` ${found} times in ${file}, not once - the mutant does not cut what it`
                 + ' names');
         }
-        cut = cut.replace(line, '');
+        cut = cut.replace(line, instead);
     }
     if (cut === code || mutant.cut.length === 0)
     {
@@ -294,24 +444,34 @@ async function start(data){
 }
 
 /**
- * One writer and the readers of a shape over `memory`, for `ms`.
+ * One writer and the readers of a shape over `memory`, for `ms` at the most: a
+ * thread that stops the race (the ring's reader, at a record wrong) ends it sooner.
  *
  * @param {string} shape @param {unknown} memory @param {number} ms @param {number} [writers]
  * @param {number} [readerCount]
- * @returns {Promise<{ written: number, read: number, torn: number, missed: number }>}
+ * @returns {Promise<{ written: number, read: number, torn: number, missed: number,
+ *     fronts: number, laps: number, met: number }>}
  */
 async function race(shape, memory, ms, writers = 1, readerCount = READERS){
     const control = new SharedArrayBuffer(4);
+    const stop = new Int32Array(control);
     const readers = Array.from({ length: readerCount }, ()=>start({ role: `${shape}Reader`, memory,
         control }));
     const writing = Array.from({ length: writers }, (_, id)=>start({ role: `${shape}Writer`, memory,
         control, id }));
-    await new Promise(resolve=>setTimeout(resolve, ms));
-    Atomics.store(new Int32Array(control), 0, 1);
+    for (const end = performance.now() + ms; Atomics.load(stop, 0) === 0
+        && performance.now() < end;)
+    {
+        await new Promise(resolve=>setTimeout(resolve, Math.min(20, end - performance.now())));
+    }
+    Atomics.store(stop, 0, 1);
     const w = await Promise.all(writing);
     const r = await Promise.all(readers);
-    return { written: w.reduce((n, x)=>n + x.written, 0), read: r.reduce((n, x)=>n + x.read, 0),
-        torn: r.reduce((n, x)=>n + x.torn, 0), missed: r.reduce((n, x)=>n + (x.missed ?? 0), 0) };
+    /** @param {Record<string, number>[]} all @param {string} key */
+    const sum = (all, key)=>all.reduce((n, x)=>n + (x[key] ?? 0), 0);
+    return { written: sum(w, 'written'), read: sum(r, 'read'), torn: sum(r, 'torn'),
+        missed: sum(r, 'missed'), fronts: sum(r, 'fronts'), laps: sum(r, 'laps'),
+        met: sum(r, 'met') };
 }
 
 /**
@@ -330,7 +490,8 @@ export const orderingCases = {
                 : journal.torn > 0 ? `${journal.torn} records handed on torn` : undefined };
     },
     async [MANY_WRITERS](ms){
-        const ids = { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 };
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })), at: 0,
+            count: 2 };
         // Eight slots of five lines, the writers lapping them hard, the readers
         // on the slots lapped next.
         const slots = await race('slots', { journal: createJournalMemory({ writers: 2,
@@ -348,13 +509,26 @@ export const orderingCases = {
             stash: 1 << 14 });
         const memory = { lending, ring: createRingMemory({ capacity: 1 << 12 }),
             from: arena.take(4096, 64),
-            ids: { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 } };
+            ids: { memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })), at: 0,
+                count: 2 } };
         const lends = await race('lending', memory, ms, 1, 1);
         const said = [`lending: ${lends.torn} torn of ${lends.read} lends read,`
             + ` ${lends.written} lent`];
         return { said, fail: lends.read === 0 ? 'the borrower read no lend'
             : lends.torn > 0 ? `${lends.torn} lends handed on torn` : undefined };
     },
+    async [MANY_RING](ms){
+        const many = await race('manyRing', manyRing(), ms, MANY_RING_WRITERS, 1);
+        const said = [`ring of many writers: ${many.torn} torn or out of place of ${many.read}`
+            + ` records read, ${many.written} written, the writers' front met at`
+            + ` ${many.fronts} places in ${many.laps} laps`];
+        return { said, torn: many.torn, read: many.read,
+            fail: many.torn > 0 ? `${many.torn} records handed on torn or out of place`
+                : many.fronts < MANY_RING_FRONTS ? `the reader met the writers' front past its`
+                    + ` fourth lap at ${many.fronts} places in ${ms} ms, fewer than`
+                    + ` ${MANY_RING_FRONTS}: the race showed nothing` : undefined };
+    },
+    [STAMPS]: ms=>stampsRace(ms, false),
     async [WIDE](ms){
         const wide = await race('wide', wideMemory(), ms);
         const said = [`wide table: ${wide.torn} torn of ${wide.read} reads, ${wide.written}`

@@ -19,10 +19,10 @@ import { identitiesBytes, openIdentities } from './identity.js';
  * @param {number} [count] @param {number} [boundMs]
  */
 export const tableOf = (count = 64, boundMs = undefined)=>openIdentities({
-    memory: new SharedArrayBuffer(identitiesBytes(count)), at: 0, count, boundMs });
+    memory: new SharedArrayBuffer(identitiesBytes({ count })), at: 0, count, boundMs });
 
 /** Where the table this thread's tests share lies: a worker opens it from this, and joins. */
-export const idsWhere = { memory: new SharedArrayBuffer(identitiesBytes(4000)), at: 0,
+export const idsWhere = { memory: new SharedArrayBuffer(identitiesBytes({ count: 4000 })), at: 0,
     count: 4000 };
 /** The table this thread's tests share. */
 export const ids = openIdentities(idsWhere);

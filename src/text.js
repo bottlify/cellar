@@ -120,6 +120,51 @@ export const readText = (bytes, at, length)=>{
 export const textOf = bytes=>readText(bytes, 0, bytes.length);
 
 /**
+ * Writes `text`'s UTF-16 units into `bytes` from `at`: two bytes each,
+ * little-endian (`wide`, the default), a lone surrogate as it is, or one each,
+ * every unit below 256 - `readUnits`' two widths. The bytes written, -1 where
+ * they would pass `end` (nothing cut). What a name is on a wire that must give
+ * it back unit for unit.
+ *
+ * @param {Uint8Array} bytes @param {number} at @param {string} text @param {number} [end]
+ * @param {boolean} [wide]
+ */
+export const writeUnits = (bytes, at, text, end = bytes.length, wide = true)=>{
+    const size = wide ? 2 : 1;
+    if (at + text.length * size > end)
+    {
+        return -1;
+    }
+    for (let n = 0; n < text.length; n++)
+    {
+        const unit = text.charCodeAt(n);
+        bytes[at + size * n] = unit;
+        if (wide)
+        {
+            bytes[at + 2 * n + 1] = unit >>> 8;
+        }
+    }
+    return text.length * size;
+};
+
+/**
+ * Whether every UTF-16 unit of `text` is below 256: it is written one byte a
+ * unit (`writeUnits`' narrow width).
+ *
+ * @param {string} text
+ */
+export const narrowText = text=>{
+    for (let n = 0; n < text.length; n++)
+    {
+        if (text.charCodeAt(n) > 0xff)
+        {
+            return false;
+        }
+    }
+    return true;
+};
+
+/**
  * The text of `count` UTF-16 units of `bytes` from `at`: two bytes each,
  * little-endian (`wide`), or one each, every unit below 256.
  *

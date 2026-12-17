@@ -107,7 +107,13 @@ const spreadOf = runs=>(quantile(runs.reference, 0.75) - quantile(runs.reference
 
 try
 {
-    const first = rounds(ROUNDS, []);
+    const measured = rounds(ROUNDS, []);
+    // A workload of what the reference does not have (a primitive newer than it) is
+    // measured here alone: said, and not judged against nothing.
+    const absent = Object.keys(measured).filter(name=>measured[name].reference.length === 0
+        && measured[name].now.length === ROUNDS);
+    const first = Object.fromEntries(Object.entries(measured)
+        .filter(([name])=>!absent.includes(name)));
     // A workload with a round missing or not a time on either side was not
     // measured, and a gate that passes it says nothing about it.
     const unmeasured = Object.keys(first).filter(name=>[first[name].now, first[name].reference]
@@ -124,6 +130,11 @@ try
     const unjudged = [];
     console.log(`speed gate: this tree against ${reference.commit}`
         + ` (${reference.reason}), ${ROUNDS} rounds`);
+    for (const name of absent)
+    {
+        console.log(`  ${name.padEnd(28)} ${median(measured[name].now).toFixed(1).padStart(9)} ns`
+            + '  not in the reference: not judged');
+    }
     for (const [name, runs] of Object.entries(first))
     {
         const second = again[name];

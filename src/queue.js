@@ -13,59 +13,68 @@
  * A push answers a ticket, the item's number since the queue began, kept
  * beside it; tickets only grow, so the list is in their order. Taking from
  * the head is O(1); taking out by ticket finds it by halves, O(log n), and
- * leaves a hole; the list is made again without its holes once they are half
- * of it, wherever they lie - one item stuck at the head while others come
- * and go leaves no list that grows. An array's own shift or splice moves
+ * leaves a hole; the list is closed up in place once its holes are half of
+ * it, wherever they lie - one item stuck at the head while others come and
+ * go leaves no list that grows. An array's own shift or splice moves
  * everything after the item, so a queue of n emptied that way costs n^2 (an
- * `unkeep` of 32 000 keeps of a name took 368 ms; this way 5).
+ * `unkeep` of 32 000 keeps of a name took 368 ms; this way 5). The arrays
+ * are never cut: `length = 0` lets an array's room go, and a queue that
+ * empties and fills again, as one under back-pressure does at each turn,
+ * made it again each time (a push and a take of two, emptied each time:
+ * 133 ns, 43 kept).
  *
  * @template T
  */
 export function createQueue(){
-    /** The items, a taken-out one `undefined`; an item is never `undefined` itself. @type {(T | undefined)[]} */
-    let items = [];
+    /**
+     * The items, the first `tail`, a taken-out one `undefined`; an item is never
+     * `undefined` itself, and none past `tail` is kept.
+     *
+     * @type {(T | undefined)[]}
+     */
+    const items = [];
     /** Each item's ticket, beside it. @type {number[]} */
-    let tickets = [];
+    const tickets = [];
     /** Where the head lies in `items`: every one before it is gone. */
     let head = 0;
+    let tail = 0;
     /** The items waiting, holes not counted. */
     let count = 0;
     let next = 0;
-    /** The head moved past the holes; the list made again once half of it is holes. */
+    /** The head moved past the holes; the list closed up once half of it is holes. */
     const tidy = ()=>{
-        while (head < items.length && items[head] === undefined)
+        while (head < tail && items[head] === undefined)
         {
             head++;
         }
         if (count === 0)
         {
-            items.length = 0;
-            tickets.length = 0;
             head = 0;
+            tail = 0;
         }
-        else if (items.length > 32 && count * 2 < items.length)
+        else if (tail > 32 && count * 2 < tail)
         {
-            /** @type {(T | undefined)[]} */
-            const kept = [];
-            /** @type {number[]} */
-            const keptTickets = [];
-            for (let at = head; at < items.length; at++)
+            let kept = 0;
+            for (let at = head; at < tail; at++)
             {
                 if (items[at] !== undefined)
                 {
-                    kept.push(items[at]);
-                    keptTickets.push(tickets[at]);
+                    items[kept] = items[at];
+                    tickets[kept++] = tickets[at];
                 }
             }
-            items = kept;
-            tickets = keptTickets;
+            for (let at = kept; at < tail; at++)
+            {
+                items[at] = undefined;
+            }
             head = 0;
+            tail = kept;
         }
     };
     /** Where `ticket` lies in the list, -1 where it is not there. @param {number} ticket */
     const find = ticket=>{
         let low = head;
-        let high = items.length - 1;
+        let high = tail - 1;
         while (low <= high)
         {
             const middle = (low + high) >>> 1;
@@ -92,8 +101,8 @@ export function createQueue(){
         },
         /** `item` at the tail: its ticket. @param {T} item */
         push(item){
-            items.push(item);
-            tickets.push(next);
+            items[tail] = item;
+            tickets[tail++] = next;
             count++;
             return next++;
         },
@@ -135,17 +144,17 @@ export function createQueue(){
         takeAll(){
             /** @type {T[]} */
             const all = [];
-            for (let at = head; at < items.length; at++)
+            for (let at = head; at < tail; at++)
             {
                 const item = items[at];
                 if (item !== undefined)
                 {
                     all.push(item);
+                    items[at] = undefined;
                 }
             }
-            items.length = 0;
-            tickets.length = 0;
             head = 0;
+            tail = 0;
             count = 0;
             return all;
         },

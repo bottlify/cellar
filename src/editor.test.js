@@ -20,7 +20,8 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import {
     createAccountMemory, createJournalMemory, createReader, createRingMemory, createTableMemory,
-    memoryBytes, openAccount, openJournal, openRing, openTable, reserveFlags,
+    journalBytes, openAccount, openJournal, openRing, openTable, reserveFlags, ringBytes,
+    tableBytes,
 } from './index.js';
 import { openTestKeeper } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
@@ -112,6 +113,7 @@ test('a video editor on the declared API: frames in place, a window on disk,'
         disk: memoryDisk(), coldAfterMs: 100, goneAfterMs: 1e9, releaseAfterMs: 1e9,
         now: ()=>clock });
     const calls = {
+        ownThread: true,
         reserve: keeper.reserve,
         raise: (/** @type {string} */ name)=>keeper.raise(name),
         raiseLater: (/** @type {string} */ name)=>{
@@ -125,15 +127,16 @@ test('a video editor on the declared API: frames in place, a window on disk,'
     readers.push(reader);
     await keeper.ready();
     const queues = openAccount(account);
-    // The queues' own memory, charged to their kind as a host charges it.
-    const ringMemory = createRingMemory({ capacity: 1 << 16 });
-    const tableMemory = createTableMemory({ rows: 1, columns: ['epoch', 'progress'],
-        counting: ['progress'] });
-    const journalMemory = createJournalMemory({ records: 64, bytes: 1 << 12 });
-    for (const memory of [ringMemory, tableMemory, journalMemory])
-    {
-        assert.equal(queues.take(memoryBytes(memory), 'queues'), true);
-    }
+    // The queues' own memory, charged to their kind as a host charges it: by the
+    // bytes each one's options say.
+    const ringShape = { capacity: 1 << 16 };
+    const tableShape = { rows: 1, columns: ['epoch', 'progress'], counting: ['progress'] };
+    const journalShape = { records: 64, bytes: 1 << 12 };
+    const ringMemory = createRingMemory(ringShape);
+    const tableMemory = createTableMemory(tableShape);
+    const journalMemory = createJournalMemory(journalShape);
+    assert.equal(queues.take(ringBytes(ringShape) + tableBytes(tableShape)
+        + journalBytes(journalShape), 'queues'), true);
     const table = openTable(tableMemory);
     const journal = openJournal(journalMemory);
     const ring = openRing(ringMemory);

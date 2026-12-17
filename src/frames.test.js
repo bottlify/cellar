@@ -11,21 +11,24 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from './test.fixture.js';
+import { Worker } from 'node:worker_threads';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import { FRAME_CHECK, FRAME_BYTES, FRAME_OUT, FRAME_TRIMMED, placeOf } from './frame-table.js';
-import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, keeperFile, layoutOf, memoryFor,
-    openSpace, readByte, spaceOf, writeByte,
+import { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, fileSource, keeperFile, layoutOf,
+    memoryFor, openSpace, readByte, spaceOf, writeByte,
     whole } from './frames.fixture.js';
+import { accountOf } from './frames-space.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
-import { openPages, pageArena } from './pages.js';
+import { BINDING_LOCK, openPages, pageArena } from './pages.js';
 import { MOST_PINS, framesBytes, openFrames } from './frames.js';
 import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
-import { whileWaiting } from './bell.js';
-import { GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
+import { CannotWait, serveWhileWaiting } from './bell.js';
+import { WrongLayout } from './bytes.js';
+import { Fenced, GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
 
@@ -134,7 +137,7 @@ test('a restore that outlived a free does nothing, its page given back', async()
     during = ()=>{
         assert.equal(s.space.unmap(0, F), true);
     };
-    assert.equal(s.space.fault(0), 'ok', 'access again: it finds the frame unmapped');
+    assert.equal(s.space.fault(0), 'later', 'access again: it finds the frame unmapped');
     assert.equal(s.space.fault(0), 'real');
     assert.equal(s.taken(), 0, 'the page read into is given back');
     assert.equal(s.onDisk(), 0, 'the copy dropped by the free');
@@ -367,7 +370,7 @@ test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s 
 test('a frame pinned as often as its state word holds refuses one pin more, pinning none of'
     + ' its range; every pin released, it is freed', async()=>{
     const s = await spaceOf(4, 4);
-    assert.equal(MOST_PINS, 2 ** 23 - 1, 'the word\'s bits above its state and flags');
+    assert.equal(MOST_PINS, 2 ** 22 - 1, 'the word\'s bits above its state and flags');
     assert.equal(s.space.map(0, 2 * F), 'ok');
     for (let k = 0; k < MOST_PINS; k++)
     {
@@ -829,7 +832,8 @@ const spacesInPages = async(frames, ram, spaces, mosts = [])=>{
     const memory = memoryFor(frames, ram);
     const { identitiesAt, quietAt } = layoutOf(frames, ram);
     const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
-    const metaBytes = Math.ceil(frames * 4 / 64) * 64 + framesBytes(frames, ram);
+    const metaBytes = Math.ceil(frames * 4 / 64) * 64 + framesBytes({ count: frames,
+        pageCount: ram });
     const metaPages = Math.ceil(metaBytes / F);
     const opened = [];
     for (let n = 0; n < spaces; n++)
@@ -946,8 +950,8 @@ async()=>{
     assert.equal(b.space.map(5 * F, 3 * F), 'ok');
     assert.equal(a.space.figures().resident, aResident, 'a\'s frames as they were');
     assert.ok(b.space.figures().evictions > bEvictions, 'b evicted its own');
-    // ...and one with none of its own resident is not starved: it asks the account
-    // (its demand), and the space over its share gives at its next call.
+    // ...and one with none of its own resident is not starved: it puts out a's coldest
+    // frame itself, as a system trims any process's working set - a never called.
     b.space.evictNow(0, 8 * F);
     b.space.settle();
     assert.equal(b.space.figures().resident, 0);
@@ -955,13 +959,15 @@ async()=>{
     assert.equal(a.space.map(5 * F, free * F), 'ok', `a takes the ${free} pages free`);
     a.space.settle();
     assert.equal(a.pages.free(), 0);
-    assert.equal(b.space.map(20 * F, F), 'later', 'b has no frame of its own: it asks');
-    assert.equal(a.pages.figures().demand, 1);
-    assert.ok(a.space.figures().held > a.pages.share(), 'a holds more than its share');
-    a.space.settle();
-    assert.ok(a.space.figures().gaveForDemand >= 1, 'a gave at its next call');
-    assert.equal(b.space.map(20 * F, F), 'ok', 'b mapped');
-    assert.equal(a.pages.figures().demand, 0, 'the demand met');
+    const aOut = a.space.figures().pagesOut;
+    assert.equal(b.space.map(20 * F, F), 'ok', 'b puts out a frame of a\'s itself');
+    assert.equal(b.space.figures().othersPutOut, 1);
+    assert.equal(a.space.figures().pagesOut, aOut + 1, 'a\'s frame on the disk');
+    assert.equal(a.pages.figures().demand, 0, 'nothing asked of a');
+    for (let frame = 0; frame < 5; frame++)
+    {
+        assert.equal(a.read(frame * F + 2), 12 + frame, `a's frame ${frame}, read back by a`);
+    }
     // Process a ends: its thread said gone, its space ended by the host.
     const host = s.identities.join();
     const hostPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: ram,
@@ -971,10 +977,13 @@ async()=>{
         + Math.ceil(32 * 4 / 64) * 64, nullFrame: NULL_FRAME, pages: hostPages,
     quiet: openQuiet({ memory: s.memory, at: layoutOf(32, ram).quietAt, slots: SLOTS,
         identity: host }), pageFile: keeperFile(s.keeper), prefix: 'p0/' });
-    ending.close({ end: true });
+    assert.equal(ending.close({ end: true }), true);
+    // The pages under a's head and table are the host's: placed still, given back by it.
     for (let page = a.meta; page < a.meta + s.metaPages; page++)
     {
-        assert.equal(hostPages.taken(page), false, `page ${page} of a's state given back last`);
+        assert.ok(hostPages.taken(page) && hostPages.takerOf(page) === 0,
+            `page ${page} under a's state the host's still`);
+        hostPages.give(page);
     }
     assert.equal(s.keeper.under('p0/').bodies, 0, 'a\'s copies in the page file dropped');
     for (let frame = 0; frame < 5; frame++)
@@ -1003,33 +1012,36 @@ test('the demand across three spaces: only a space over its share gives, at its 
     a.space.settle();
     b.space.settle();
     assert.equal(a.pages.free(), 1, 'a page left: c\'s state page, taken at its first map');
-    assert.equal(c.space.map(0, 3 * F), 'later', 'c holds nothing of its own to evict');
-    assert.equal(c.pages.figures().demand, 3);
+    // A demand of two pages on the account, as a taker that is no space leaves it, or a
+    // space whose put-outs wait for quiet.
+    const seen = c.pages.roomSeen();
+    c.pages.want(2);
     // a, under its share, gives nothing; b, two over, gives two.
     a.space.settle();
     assert.equal(a.space.figures().gaveForDemand, 0, 'a space under its share never gives');
     // c waits on the bell; b's next call, made while c waits, rings it.
-    whileWaiting(()=>{
+    const unserve = serveWhileWaiting(()=>{
         b.space.settle();
     });
     const started = performance.now();
     try
     {
-        c.space.waitRoom(5000);
+        assert.equal(c.pages.waitRoom(seen, 5000), true);
     }
     finally
     {
-        whileWaiting(null);
+        unserve();
     }
     assert.ok(performance.now() - started < 4000, 'woken, not timed out');
     assert.equal(b.space.figures().gaveForDemand, 2);
     assert.equal(b.space.figures().held, 6, 'b down to its share');
+    assert.equal(c.pages.figures().demand, 0, 'the demand met');
     assert.equal(c.space.map(0, 2 * F), 'ok', 'c maps what b gave');
     // The third: no space over its share any more, so c makes room from its own.
     const before = c.space.figures().evictions;
     assert.equal(c.space.map(2 * F, F), 'ok');
     assert.ok(c.space.figures().evictions > before, 'c evicted its own');
-    assert.equal(c.pages.figures().demand, 0, 'c\'s want taken off once it found room');
+    assert.equal(c.pages.figures().demand, 0);
     // c ended: its want and its word off the account.
     const host = s.identities.join();
     const hostPages = openPages({ memory: s.memory, at: 0, first: FIRST_PAGE, count: 18,
@@ -1109,11 +1121,15 @@ test('a space that wants pages wakes at once where another gives for it between 
     pageFile: keeperFile(s.keeper), prefix: 'p1/' });
     assert.equal(a.space.map(0, a.pages.free() * F), 'ok');
     a.space.settle();
+    // a's thread inside its section: the frame b puts out of a's waits for quiet, so b
+    // wants the page, and waits for it.
+    a.quiet.enter(a.quiet.join());
     assert.equal(space.map(0, F), 'later');
     const started = performance.now();
     space.waitRoom(2000);
     const waited = performance.now() - started;
     assert.ok(waited < 500, `woke after ${waited.toFixed(0)} ms, not at once`);
+    a.quiet.leave(a.identity.place - 1);
 });
 
 test('a space that wants pages ended, or its thread gone: its want and its word off the account,'
@@ -1122,8 +1138,11 @@ test('a space that wants pages ended, or its thread gone: its want and its word 
     const [a, b] = s.spaces;
     assert.equal(a.space.map(0, a.pages.free() * F), 'ok');
     a.space.settle();
+    // a's thread inside its section: the frame b puts out of a's waits for quiet.
+    a.quiet.enter(a.quiet.join());
     assert.equal(b.space.map(0, F), 'later');
     assert.equal(a.pages.figures().demand, 1);
+    a.quiet.leave(a.identity.place - 1);
     assert.equal(a.pages.figures().spaces, 2);
     // a's count on the account said wrong, as a thread of a ended between its
     // two stores would leave it: a's repair at the next gone makes it again.
@@ -1181,7 +1200,7 @@ test('a page given back again while another settle takes it off the pages waitin
     const s = await spaceOf(4, 1);
     const other = openSpace(s.memory, 4, 1, keeperFile(s.keeper)).space;
     const executor = s.quiet.join();
-    const length = framesBytes(4, s.pages.count) / 4;
+    const length = framesBytes({ count: 4, pageCount: s.pages.count }) / 4;
     assert.equal(s.space.map(0, F), 'ok');
     s.write(0, 1);
     s.quiet.enter(executor);
@@ -1221,4 +1240,1662 @@ test('a page given back again while another settle takes it off the pages waitin
     assert.equal(s.space.figures().giving, 0, 'the page given back');
     assert.equal(s.taken(), 0);
     s.keeper.close();
+});
+
+/** A refusal of Cellar's for a thread that may not block, not the engine's. @param {any} e */
+const cannotWait = e=>e instanceof CannotWait && /this thread may not block/.test(e.message);
+
+test('where the thread may not block, a frame another opening reads back answers later, counted,'
+    + ' and a wait for room throws CannotWait', async()=>{
+    const s = await spaceOf(8, 6);
+    const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+        { stop: { at: 'pages.placed' } }).space;
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(F + 5, 9);
+    assert.equal(s.space.evictNow(F, F), 1);
+    assert.throws(()=>dead.fault(1), STOPPED, 'stopped reading frame 1 back');
+    const later = s.space.figures().later;
+    assert.equal(asOnAPage(()=>s.space.fault(1)), 'later', 'not waited for');
+    assert.equal(s.space.figures().later, later + 1);
+    assert.equal(s.space.figures().waitTimedOut, 0);
+    assert.throws(()=>asOnAPage(()=>s.space.waitRoom(10)), (/** @type {any} */ e)=>cannotWait(e)
+        && /^frames: a wait for room/.test(e.message));
+    s.space.gone(dead.id);
+    assert.equal(s.read(F + 5), 9);
+    whole(s, 'after the opening stopped reading back');
+});
+
+test('where the thread may not block, a space\'s end whose gives wait for quiet is recorded under'
+    + ' way, never half done: a thread entering a section between the check and the gives holds'
+    + ' them, the next settle ends the space; one with nothing to wait for ends at once', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(5, 7);
+    // Another thread enters a section at the first ticket of the close's gives: the race
+    // made exact, the close's look past and its gives not yet taken.
+    const other = openSpace(s.memory, 8, 6, null);
+    const slot = other.quiet.join();
+    let entered = false;
+    const enter = ()=>{
+        if (!entered)
+        {
+            entered = true;
+            other.quiet.enter(slot);
+        }
+    };
+    const closing = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+        { before: { at: 'quiet.ticket', run: enter } });
+    assert.equal(asOnAPage(()=>closing.space.close({ end: true })), false, 'under way');
+    assert.ok(entered, 'the section entered inside the close');
+    const ending = s.space.figures();
+    assert.deepEqual([ending.ending, ending.backed - ending.zero, ending.giving > 0],
+        [true, 0, true], 'every frame let go of, its gives waiting: nothing half done');
+    assert.equal(ending.pages.spaces, 1, 'the space not ended yet');
+    assert.throws(()=>s.space.map(4 * F, F), /the space is ending/);
+    assert.throws(()=>s.space.fault(0), /the space is ending/);
+    assert.equal(asOnAPage(()=>s.space.settle()), ending.giving, 'held by the section');
+    other.quiet.leave(slot);
+    assert.equal(asOnAPage(()=>s.space.settle()), 0, 'the gives done: the end finished here');
+    assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+        s.pages.free()], [0, 0, s.pages.count], 'the space ended, every page back');
+    assert.equal(closing.space.figures().ending, false, 'its end no longer under way: done');
+    assert.throws(()=>s.space.map(0, F), /closed/, 'the opening that finished it is closed');
+    // The opening whose close began it closes again: the end done once, nothing given twice.
+    assert.equal(asOnAPage(()=>closing.space.close({ end: true })), true);
+    assert.deepEqual([s.pages.figures().spaces, s.pages.free()], [0, s.pages.count]);
+    // Nothing waits: ended at once there.
+    const idle = await spaceOf(8, 6);
+    assert.equal(idle.space.map(0, 3 * F), 'ok');
+    assert.equal(asOnAPage(()=>idle.space.close({ end: true })), true);
+    assert.deepEqual([idle.pages.figures().committed, idle.pages.free()],
+        [0, idle.pages.count]);
+});
+
+for (const at of ['quiet.ticket', 'pages.hold', 'file.drop', 'pages.give', 'pages.give#2',
+    'pages.met', 'pages.endSpace', 'pages.retake', 'pages.give#3'])
+{
+    test(`a space's end on a thread that may not block, stopped at ${at}: said gone, the space`
+        + ' whole, and ended by a close of another opening, every step done once', async()=>{
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(0, 3 * F), 'ok');
+        s.write(F + 5, 9);
+        assert.equal(s.space.evictNow(F, F), 1, 'one frame on the disk: its copy dropped');
+        s.space.settle();
+        const [call, nth] = at.split('#');
+        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+            { stop: { at: call, nth: Number(nth ?? 1) } });
+        assert.throws(()=>asOnAPage(()=>dying.space.close({ end: true })), STOPPED);
+        s.identities.gone(dying.identity.id);
+        assert.equal(s.space.close({ end: true }), true, 'ended by the live opening');
+        assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+            s.pages.figures().unplaced, s.pages.free()], [0, 0, 0, s.pages.count],
+        `stopped at ${at}: no page held, the space ended`);
+    });
+}
+
+for (const at of ['pages.give#3', 'pages.met', 'pages.endSpace', 'pages.retake', 'pages.give#4'])
+{
+    test(`a space's end stopped at ${at}, a new space joining the account's words before it is`
+        + ' resumed: the resumed end ends only its own space, the new one\'s charge and word'
+        + ' intact', async()=>{
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(0, 3 * F), 'ok');
+        const [call, nth] = at.split('#');
+        const dying = openSpace(s.memory, 8, 6, keeperFile(s.keeper),
+            { stop: { at: call, nth: Number(nth ?? 1) } });
+        assert.throws(()=>asOnAPage(()=>dying.space.close({ end: true })), STOPPED);
+        s.identities.gone(dying.identity.id);
+        // The lowest word free: the one the end freed, where it got that far.
+        const fresh = s.pages.joinSpace();
+        s.pages.joined(fresh);
+        s.pages.hold(fresh, 1);
+        assert.equal(s.pages.commit(fresh, 2), true);
+        assert.equal(s.space.close({ end: true }), true, 'the end resumed and done');
+        assert.equal(s.pages.commit(fresh, 1), true, 'the new space charged as one open');
+        assert.deepEqual([s.pages.heldBy(fresh), s.pages.figures().committed], [1, 3],
+            `stopped at ${at}: the new space's count and charge intact`);
+        s.pages.hold(fresh, -1);
+        s.pages.endSpace(fresh);
+        assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed,
+            s.pages.figures().unplaced, s.pages.free()], [0, 0, 0, s.pages.count]);
+    });
+}
+
+test('a space\'s end with pins outstanding refuses before it changes anything; the pins'
+    + ' released, the close again ends it', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(F + 5, 9);
+    assert.equal(s.space.pin(F, F), 'ok');
+    const before = s.space.figures();
+    assert.throws(()=>s.space.close({ end: true }),
+        /^Error: frames: the space cannot end with 1 pins on its frames: release them/);
+    assert.deepEqual(s.space.figures(), before, 'nothing changed');
+    assert.equal(s.read(F + 5), 9, 'the opening still open, the frame still there');
+    assert.equal(s.space.release(F, F), true);
+    assert.equal(s.space.close({ end: true }), true);
+    assert.deepEqual([s.pages.figures().spaces, s.pages.figures().committed, s.pages.free()],
+        [0, 0, s.pages.count], 'ended, every page back');
+});
+
+test('releaseAll lets go of every pin on the space, whichever opening took it and however often,'
+    + ' a gone one\'s too; the frames stay as they were, and the space then ends', async()=>{
+    const s = await spaceOf(64, 24);
+    const other = openSpace(s.memory, 64, 24, keeperFile(s.keeper));
+    assert.equal(s.space.map(0, 20 * F), 'ok');
+    assert.equal(s.space.map(40 * F, 4 * F), 'ok');
+    s.write(41 * F + 3, 7);
+    // Pins over many frames, some pinned again, some by an opening said gone after.
+    assert.equal(s.space.pin(0, 20 * F), 'ok');
+    assert.equal(s.space.pin(3 * F, 5 * F), 'ok');
+    assert.equal(other.space.pin(40 * F, 4 * F), 'ok');
+    assert.equal(other.space.pin(41 * F, 1), 'ok');
+    s.identities.gone(other.identity.id);
+    assert.equal(s.space.figures().pinsAtGone, 30);
+    const before = { taken: s.taken(), committed: s.pages.figures().committed,
+        releases: s.space.figures().releases, resident: s.space.figures().resident };
+    assert.equal(s.space.releaseAll(), 30, 'every pin, counted once');
+    const after = s.space.figures();
+    assert.deepEqual([after.pinsNow, after.pinned, after.releases - before.releases],
+        [0, 0, 30], 'none left, each counted as a release');
+    assert.deepEqual([s.taken(), s.pages.figures().committed, after.resident],
+        [before.taken, before.committed, before.resident], 'the frames, pages and charge kept');
+    whole(s, 'every pin let go of');
+    assert.equal(s.read(41 * F + 3), 7);
+    assert.equal(s.space.evictNow(0, 64 * F), 24, 'evictable again');
+    assert.equal(s.space.releaseAll(), 0, 'none: nothing');
+    assert.equal(s.space.release(0, F), false, 'nothing left to release');
+    assert.equal(s.space.close({ end: true }), true);
+    assert.deepEqual([s.pages.figures().committed, s.pages.free()], [0, s.pages.count],
+        'ended, every page back');
+    s.keeper.close();
+});
+
+test('releaseAll revokes every debug view still handed out', async()=>{
+    const s = await spaceOf(4, 4, { debug: true });
+    s.space.map(0, 2 * F);
+    const one = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    const two = /** @type {Uint8Array[]} */ (s.space.view(F, 16));
+    const again = /** @type {Uint8Array[]} */ (s.space.view(0, 16));
+    assert.equal(s.space.releaseAll(), 3);
+    for (const pieces of [one, two, again])
+    {
+        assert.throws(()=>pieces[0][3], TypeError);
+    }
+    s.keeper.close();
+});
+
+for (const [call, back] of /** @type {const} */ ([
+    ['map', (/** @type {any} */ s)=>s.space.map(4 * F, 2 * F)],
+    // A source charges nothing; making its frames the program's own does.
+    ['own', (/** @type {any} */ s)=>{
+        if (s.space.sourceOf(4 * F) === null)
+        {
+            assert.equal(s.space.source(4 * F, 2 * F, fileSource().source), 'ok');
+        }
+        return s.space.own(4 * F, 2 * F) === 2 ? 'ok' : 'failed';
+    }],
+]))
+{
+    test(`a ${call} whose charge meets the account's lock held by a live thread throws`
+        + ' LockHeld, the frames\' lock let go of and every page it took given back', async()=>{
+        const s = await spaceOf(8, 6);
+        // The memory grown and the chunk's state page taken: only the charge takes the lock.
+        assert.equal(s.space.map(0, 4 * F), 'ok');
+        assert.equal(s.space.unmap(0, 4 * F), true);
+        const free = s.pages.free();
+        const account = new Int32Array(s.memory.buffer, 0, 1);
+        Atomics.store(account, 0, s.identities.join().id);
+        assert.throws(()=>back(s), LockHeld);
+        assert.deepEqual([s.space.figures().lockedBy, s.pages.figures().unplaced, s.pages.free()],
+            [0, 0, free], 'nothing held');
+        Atomics.store(account, 0, 0);
+        assert.equal(back(s), 'ok', 'once let go of, the same call goes on');
+        whole(s, `after the ${call}`);
+    });
+}
+
+test('a repair says the commit charge under the frames\' lock: a map another opening makes'
+    + ' after its walk is charged, not overwritten by the count it walked', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    const dead = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    assert.equal(dead.space.map(2 * F, F), 'ok');
+    const other = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    const gone = s.pages.gone;
+    let mapped = false;
+    // The repair's next step after its walk: another thread maps there.
+    replacing(s.pages, 'gone', (/** @type {[number, any]} */ ...args)=>{
+        if (!mapped)
+        {
+            mapped = true;
+            assert.equal(other.space.map(4 * F, 2 * F), 'ok');
+        }
+        return gone(...args);
+    }, ()=>s.space.gone(dead.identity.id));
+    assert.ok(mapped);
+    assert.equal(s.space.figures().backed, 5);
+    whole(s, 'the charge is every frame backed');
+});
+
+/**
+ * The parts of an opening of a space of `frames` over `ram` pages in `memory`, its
+ * frames not opened yet: `open()` opens them, making the head where it is not.
+ *
+ * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
+ */
+const partsOf = (memory, frames, ram)=>{
+    const { identitiesAt, quietAt, tableAt, stateAt } = layoutOf(frames, ram);
+    const identities = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 });
+    const joined = identities.join();
+    const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: accountOf(frames, ram),
+        identity: joined });
+    const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity: joined });
+    const table = new Uint32Array(memory.buffer, tableAt, frames);
+    closeTable(table);
+    return { identities, identity: joined, pages, stateAt,
+        open: ()=>openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME, pages,
+            quiet }) };
+};
+
+/**
+ * Runs `work`, every change by Atomics from the `stop`-th on throwing, as a thread
+ * terminated there makes none: whether it was stopped.
+ *
+ * @param {number} stop @param {() => void} work
+ */
+const stoppedAfter = (stop, work)=>{
+    const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
+        'compareExchange']);
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    const STOP = new Error('stopped');
+    let changes = 0;
+    for (const name of names)
+    {
+        /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
+            if (++changes >= stop)
+            {
+                throw STOP;
+            }
+            return real[name](...args);
+        };
+    }
+    try
+    {
+        work();
+        return false;
+    }
+    catch (e){
+        if (e !== STOP)
+        {
+            throw e;
+        }
+        return true;
+    }
+    finally
+    {
+        Object.assign(Atomics, real);
+    }
+};
+
+test('a space\'s head whose maker stopped after any change of its making, said gone, is made'
+    + ' by the next open: one space joined, no word left to the maker', ()=>{
+    for (let stop = 1; ; stop++)
+    {
+        const memory = memoryFor(8, 6);
+        const dying = partsOf(memory, 8, 6);
+        if (!stoppedAfter(stop, ()=>dying.open()))
+        {
+            assert.ok(stop > 1, 'the open made no change to stop after');
+            break;
+        }
+        const said = `stopped at change ${stop}`;
+        dying.identities.gone(dying.identity.id);
+        const next = openSpace(memory, 8, 6, null);
+        assert.equal(next.space.map(0, F), 'ok', said);
+        assert.equal(next.pages.figures().spaces, 1, `${said}: one space`);
+        assert.equal(next.pages.unjoin(dying.identity.id), 0, `${said}: none left joining`);
+        assert.equal(next.space.close({ end: true }), true, said);
+        assert.deepEqual([next.pages.figures().spaces, next.pages.free()],
+            [0, next.pages.count], `${said}: ended, every page back`);
+    }
+});
+
+test('an open that finds the head being made by a live thread is LockHeld within the bound,'
+    + ' and makes it once the maker is said gone', ()=>{
+    const memory = memoryFor(8, 6);
+    const dying = partsOf(memory, 8, 6);
+    // Its making's lock taken, the rest not done.
+    assert.ok(stoppedAfter(2, ()=>dying.open()));
+    const started = performance.now();
+    assert.throws(()=>openSpace(memory, 8, 6, null), LockHeld);
+    const waited = performance.now() - started;
+    assert.ok(waited >= GONE_BOUND_MS && waited < 3 * GONE_BOUND_MS,
+        `LockHeld after ${waited.toFixed(0)} ms`);
+    dying.identities.gone(dying.identity.id);
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.space.map(0, F), 'ok');
+    assert.deepEqual([next.pages.figures().spaces, next.space.figures().locksBroken], [1, 1]);
+});
+
+test('an open refused as every space of the account is taken leaves the head unmade, and the'
+    + ' next open makes it', ()=>{
+    const memory = memoryFor(8, 6);
+    const host = partsOf(memory, 8, 6);
+    const taken = Array.from({ length: host.pages.spaces }, ()=>host.pages.joinSpace());
+    assert.throws(()=>openSpace(memory, 8, 6, null), /all 64 spaces of frames/);
+    assert.equal(new Int32Array(memory.buffer, host.stateAt, 1)[0], 0, 'its count not said');
+    for (const space of taken)
+    {
+        host.pages.endSpace(space);
+    }
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.space.map(0, F), 'ok');
+    assert.equal(next.pages.figures().spaces, 1);
+});
+
+test('a map whose pages, taken one at a time, meet the grow lock held by a live thread throws'
+    + ' LockHeld and gives back the pages it took before', async()=>{
+    const s = await spaceOf(8, 6);
+    // Frames 0-3 and 6 on the account's pages 1-5 after the state page, the memory grown to
+    // them; frame 1's page a hole. Frames 4 and 5 find no run: one page, then one past the
+    // memory, which grows under the lock.
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    assert.equal(s.space.map(6 * F, F), 'ok');
+    assert.equal(s.space.unmap(F, F), true);
+    const free = s.pages.free();
+    const account = new Int32Array(s.memory.buffer, 0, 1);
+    Atomics.store(account, 0, s.identities.join().id);
+    assert.throws(()=>s.space.map(4 * F, 2 * F), LockHeld);
+    assert.deepEqual([s.space.figures().lockedBy, s.pages.figures().unplaced, s.pages.free()],
+        [0, 0, free], 'nothing held');
+    Atomics.store(account, 0, 0);
+    assert.equal(s.space.map(4 * F, 2 * F), 'ok');
+    whole(s, 'after the map');
+});
+
+test('an unmap while a live thread holds the account\'s lock gives its charge back at once, never'
+    + ' waiting: the charge is the frames backed, the frames\' lock free', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    const account = new Int32Array(s.memory.buffer, 0, 1);
+    Atomics.store(account, 0, s.identities.join().id);
+    const started = performance.now();
+    assert.equal(s.space.unmap(0, 2 * F), true);
+    assert.ok(performance.now() - started < 500, 'no wait for the lock');
+    assert.deepEqual([s.pages.figures().committed, s.space.figures().backed], [1, 1],
+        'the charge is the one frame still backed');
+    assert.equal(s.space.figures().lockedBy, 0, 'the frames\' lock free');
+    Atomics.store(account, 0, 0);
+    assert.equal(s.space.map(4 * F, F), 'ok', 'the space goes on');
+    whole(s, 'after the unmap');
+});
+
+test('every section of the frames runs under `locked`: no bare lock() or unlock() past it',
+    async()=>{
+        const { readFile } = await import('node:fs/promises');
+        const source = await readFile(new URL('./frames.js', import.meta.url), 'utf8');
+        const body = source.slice(source.indexOf('const locked = (work, '));
+        const definition = body.slice(0, body.indexOf('\n    };') + 7);
+        const rest = source.replace(definition, '');
+        assert.deepEqual([...definition.matchAll(/\b(un)?lock\(\);/g)].length, 2,
+            'locked takes and lets go of the lock');
+        const bare = rest.split('\n').map((line, at)=>[at + 1, line])
+            .filter(([, line])=>/(^|[^.\w])(un)?lock\(\);/.test(/** @type {string} */ (line)));
+        assert.deepEqual(bare, [], 'a section with a bare lock()/unlock()');
+    });
+
+test('a maker stopped between taking its space word and recording it leaves that one word taken'
+    + ' until the head is opened again, and that open frees it', ()=>{
+    const memory = memoryFor(8, 6);
+    const dying = partsOf(memory, 8, 6);
+    // Its making's lock (1), its ceiling (2), where its parts lie (3 to 39), the account's
+    // lock, the word's epoch, the head's place, the word and the lock let go of (40 to 44):
+    // stopped at the record (45).
+    assert.ok(stoppedAfter(45, ()=>dying.open()));
+    dying.identities.gone(dying.identity.id);
+    const host = partsOf(memory, 8, 6);
+    /** How many spaces could be joined now, each given back after. */
+    const free = ()=>{
+        const joined = [];
+        for (;;)
+        {
+            try
+            {
+                joined.push(host.pages.joinSpace());
+            }
+            catch {
+                break;
+            }
+        }
+        joined.forEach(space=>host.pages.endSpace(space));
+        return joined.length;
+    };
+    assert.equal(free(), host.pages.spaces - 1, 'one word taken, recorded nowhere');
+    assert.equal(new Int32Array(memory.buffer, host.stateAt, 16)[10], 0, 'the head records none');
+    const next = openSpace(memory, 8, 6, null);
+    assert.equal(next.pages.figures().spaces, 1);
+    assert.equal(free(), host.pages.spaces - 1, 'the open freed it and took one of its own');
+    assert.equal(next.space.close({ end: true }), true);
+    assert.equal(free(), host.pages.spaces, 'every word free');
+});
+
+test('a thread fenced inside the frames\' lock, broken free of it and the lock taken by another,'
+    + ' lets go of nobody\'s lock as its section unwinds', async()=>{
+    const s = await spaceOf(8, 6);
+    const x = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    const lockAt = layoutOf(8, 6).stateAt / 4 + 1;
+    const words = new Int32Array(s.memory.buffer);
+    // Inside its unmap's section, at the ticket of a page given back once quiet: said gone,
+    // its lock broken and taken by X meanwhile, as another thread's repair and take would.
+    const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at: 'quiet.ticket',
+        run: ()=>{
+            assert.equal(Atomics.load(words, lockAt), o.identity.id, 'inside the lock');
+            s.identities.fence(o.identity.id);
+            Atomics.store(words, lockAt, x.identity.id);
+        } } });
+    assert.equal(o.space.map(2 * F, F), 'ok');
+    assert.throws(()=>o.space.unmap(2 * F, F), Fenced);
+    assert.equal(Atomics.load(words, lockAt), x.identity.id, 'X\'s lock still X\'s');
+    Atomics.store(words, lockAt, 0);
+    s.identities.gone(o.identity.id);
+    whole(s, 'the zombie said gone');
+});
+
+test('a gone of a live opening fences it before its repair: the opening, racing on, changes'
+    + ' nothing once the repair has walked its frames', async()=>{
+    const base = await spaceOf(8, 6);
+    const x = openSpace(base.memory, 8, 6, keeperFile(base.keeper));
+    // After the frames' repair, as the account's begins: X maps where it may, as a live
+    // thread would between the two.
+    /** @type {unknown} */
+    let raced = null;
+    const s = openSpace(base.memory, 8, 6, keeperFile(base.keeper), { before: { at: 'pages.gone',
+        run: ()=>{
+            try
+            {
+                raced = x.space.map(5 * F, F);
+            }
+            catch (e){
+                raced = e;
+            }
+        } } });
+    s.space.gone(x.identity.id);
+    assert.ok(raced instanceof Fenced, `X refused after the repair, not ${String(raced)}`);
+    assert.equal(base.space.figures().mapped, 0, 'nothing mapped behind the repair');
+    s.identities.gone(x.identity.id);
+    whole(base, 'X said gone');
+});
+
+test('a fault on a frame let go of (zero) that another thread unmaps before it is given a page'
+    + ' backs nothing: the frame stays unmapped', async()=>{
+    let races = 0;
+    for (const at of ['pages.take', 'pages.takeAt', 'pages.takeRun'])
+    {
+        const s = await spaceOf(8, 6);
+        assert.equal(s.space.map(3 * F, F), 'ok');
+        assert.equal(s.space.discard(3 * F, F), 1);
+        let raced = false;
+        // Between the fault's look at the frame and its page: the other thread unmaps it.
+        const o = openSpace(s.memory, 8, 6, keeperFile(s.keeper), { before: { at,
+            run: ()=>{
+                if (!raced)
+                {
+                    raced = true;
+                    assert.equal(s.space.unmap(3 * F, F), true);
+                }
+            } } });
+        const answer = o.space.fault(3);
+        if (!raced)
+        {
+            continue;
+        }
+        races++;
+        assert.ok(answer === 'ok' || answer === 'real', `${at}: ${answer}`);
+        assert.equal(o.space.fault(3), 'real', `${at}: unmapped, so a real fault`);
+        assert.equal(s.space.figures().backed, 0, `${at}: nothing backed behind the unmap`);
+        s.space.settle();
+        whole(s, at);
+    }
+    assert.ok(races > 0, 'the race was made');
+});
+
+test('frame bindings across spaces share the original pages until all readers leave', async()=>{
+    const { spaces: [a, b], memory } = await spacesInPages(16, 20, 2);
+    assert.equal(a.space.map(F, 2 * F), 'ok');
+    assert.equal(b.space.map(4 * F, 2 * F), 'ok');
+    a.write(F, 19);
+    a.write(3 * F - 1, 21);
+    const original = placeOf(a.table, F);
+    const before = a.pages.free();
+    const parent = a.space.share(F, 2 * F);
+    assert.ok(parent);
+    const child = b.space.share(4 * F, 2 * F, parent);
+    assert.ok(child);
+    assert.equal(placeOf(b.table, 4 * F), original);
+    assert.equal(b.read(6 * F - 1), 21);
+    assert.equal(a.pages.free(), before + 2);
+    assert.equal(a.space.figures().shared, 2);
+    assert.equal(a.space.figures().backed, 2);
+    assert.equal(b.space.figures().shared, 2);
+    assert.equal(b.read(4 * F), 19);
+    b.write(4 * F, 33);
+    assert.equal(a.read(F), 33);
+    assert.equal(a.space.unmap(F, F), false);
+    assert.equal(b.space.pin(4 * F, F), 'failed');
+    assert.equal(b.space.discard(4 * F, F), 0);
+    assert.equal(a.space.evictNow(F, 2 * F), 0);
+    assert.throws(()=>a.space.close({ end: true }), /binding/);
+    const slot = a.quiet.join();
+    a.quiet.enter(slot);
+    assert.equal(parent.release(), true);
+    assert.equal(a.space.unmap(F, 2 * F), true);
+    assert.equal(a.space.figures().shared, 0);
+    assert.equal(b.read(4 * F), 33);
+    new Uint8Array(memory.buffer)[original] = 77;
+    assert.equal(b.read(4 * F), 77);
+    assert.equal(child.release(), false);
+    assert.equal(b.space.unmap(4 * F, 2 * F), true);
+    assert.equal(a.pages.free(), before + 2);
+    a.quiet.leave(slot);
+    assert.equal(child.release(), true);
+    assert.equal(child.release(), true);
+    assert.equal(a.pages.free(), before + 4);
+    assert.equal(a.pages.figures().committed, 0);
+});
+
+test('section refusals preserve private frames, pins and the first binding', async()=>{
+    const s = await spaceOf(16, 8);
+    const other = await spaceOf(16, 8);
+    assert.equal(s.space.map(0, 5 * F), 'ok');
+    assert.equal(other.space.map(0, F), 'ok');
+    assert.equal(s.space.pin(F, F), 'ok');
+    s.write(0, 32);
+    assert.equal(s.space.share(0, 2 * F), null);
+    assert.equal(s.space.share(1, F), null);
+    assert.equal(s.space.share(0, F - 1), null);
+    assert.equal(s.space.figures().shared, 0);
+    const root = s.space.share(0, F);
+    assert.ok(root);
+    assert.equal(other.space.share(0, F, root), null);
+    assert.equal(s.space.share(2 * F, 2 * F, root), null);
+    assert.equal(s.space.share(F, F, root), null);
+    assert.equal(s.space.release(F, F), true);
+    assert.equal(s.space.share(0, F), null);
+    const second = s.space.share(F, F, root);
+    assert.ok(second);
+    s.write(F, 79);
+    assert.equal(s.read(0), 79);
+    assert.equal(second.release(), true);
+    assert.equal(s.space.share(2 * F, F, second), null);
+    assert.equal(s.read(F), 0);
+    assert.equal(s.read(0), 79);
+    assert.equal(root.release(), true);
+    assert.equal(s.space.unmap(0, 5 * F), true);
+    assert.equal(s.taken(), 0);
+});
+
+test('a binding made private keeps its bytes, other writers and later unmaps independent',
+    async()=>{
+        const { spaces: [a, b] } = await spacesInPages(16, 20, 2);
+        assert.equal(a.space.map(F, 2 * F), 'ok');
+        assert.equal(b.space.map(0, 2 * F), 'ok');
+        const parent = a.space.share(F, 2 * F);
+        assert.ok(parent);
+        const child = b.space.share(0, 2 * F, parent);
+        assert.ok(child);
+        a.write(F, 75);
+        b.write(2 * F - 1, 84);
+        assert.equal(child.makePrivate(), true);
+        assert.equal(child.makePrivate(), false);
+        assert.equal(child.release(), true);
+        assert.equal(b.space.figures().shared, 0);
+        assert.equal(b.space.figures().resident, 2);
+        b.write(0, 90);
+        a.write(3 * F - 1, 42);
+        assert.equal(a.read(F), 75);
+        assert.equal(b.read(2 * F - 1), 84);
+        assert.equal(parent.release(), true);
+        assert.equal(a.space.unmap(F, 2 * F), true);
+        assert.equal(b.read(0), 90);
+        assert.equal(b.space.unmap(0, 2 * F), true);
+        assert.equal(a.pages.figures().committed, 0);
+    });
+
+test('private separation short of a page keeps every shared byte and returns the first page',
+    async()=>{
+        const s = await spaceOf(4, 3);
+        assert.equal(s.space.map(0, 2 * F), 'ok');
+        const binding = s.space.share(0, 2 * F);
+        assert.ok(binding);
+        s.write(F, 17);
+        const original = placeOf(s.table, F);
+        assert.equal(binding.makePrivate(), false);
+        assert.equal(s.pages.free(), 1);
+        assert.equal(s.space.figures().shared, 2);
+        assert.equal(placeOf(s.table, F), original);
+        assert.equal(s.read(F), 17);
+        assert.equal(binding.release(), true);
+        assert.equal(s.space.unmap(0, 2 * F), true);
+        assert.equal(s.taken(), 0);
+    });
+
+test('the last mapping takes the original pages back only after earlier readers leave', async()=>{
+    const { spaces: [a, b] } = await spacesInPages(16, 20, 2);
+    assert.equal(a.space.map(F, F), 'ok');
+    assert.equal(b.space.map(0, F), 'ok');
+    a.write(F, 91);
+    const original = placeOf(a.table, F);
+    const first = a.space.share(F, F);
+    assert.ok(first);
+    const last = b.space.share(0, F, first);
+    assert.ok(last);
+    assert.equal(first.takeBack(), false);
+    const slot = a.quiet.join();
+    a.quiet.enter(slot);
+    assert.equal(first.release(), true);
+    assert.equal(last.takeBack(), false);
+    a.quiet.leave(slot);
+    const free = b.pages.free();
+    assert.equal(last.takeBack(), true);
+    assert.equal(last.takeBack(), false);
+    assert.equal(last.release(), true);
+    assert.equal(b.pages.free(), free);
+    assert.equal(placeOf(b.table, 0), original);
+    assert.equal(b.space.figures().shared, 0);
+    assert.equal(b.space.figures().held, 1);
+    assert.equal(b.space.evictNow(0, F), 1);
+    assert.equal(b.read(0), 91);
+    assert.equal(b.space.unmap(0, F), true);
+    assert.equal(a.space.unmap(F, F), true);
+    assert.equal(b.pages.figures().committed, 0);
+});
+
+test('private bindings reserve the whole selection before separating any frame', async()=>{
+    const s = await spaceOf(8, 5);
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    const one = s.space.share(0, F);
+    const two = s.space.share(2 * F, 2 * F);
+    assert.ok(one && two);
+    s.write(0, 11);
+    s.write(2 * F, 22);
+    s.write(4 * F - 1, 33);
+    const old = placeOf(s.table, 0);
+    assert.equal(one.makePrivateTogether([one, two]), false);
+    assert.equal(s.pages.free(), 1);
+    assert.equal(s.space.figures().shared, 3);
+    assert.equal(placeOf(s.table, 0), old);
+    assert.equal(s.read(0), 11);
+    assert.equal(s.read(2 * F), 22);
+    assert.equal(s.read(4 * F - 1), 33);
+    assert.equal(one.release(), true);
+    assert.equal(two.release(), true);
+    assert.equal(s.space.unmap(0, 4 * F), true);
+    assert.equal(s.taken(), 0);
+});
+
+test('private bindings accept only ordered live ranges of one opening', async()=>{
+    const { spaces: [a, b] } = await spacesInPages(16, 20, 2);
+    assert.equal(a.space.map(0, 4 * F), 'ok');
+    assert.equal(b.space.map(0, F), 'ok');
+    const one = a.space.share(0, F);
+    const two = a.space.share(2 * F, 2 * F);
+    assert.ok(one && two);
+    const other = b.space.share(0, F, one);
+    assert.ok(other);
+    b.write(0, 45);
+    a.write(3 * F, 77);
+    assert.equal(one.makePrivateTogether([]), false);
+    assert.equal(one.makePrivateTogether([one, one]), false);
+    assert.equal(one.makePrivateTogether([two, one]), false);
+    assert.equal(one.makePrivateTogether([other, two]), false);
+    assert.equal(one.makePrivateTogether([one, two]), true);
+    assert.equal(one.makePrivateTogether([one, two]), false);
+    assert.equal(a.space.figures().shared, 0);
+    b.write(0, 99);
+    assert.equal(a.read(0), 45);
+    assert.equal(a.read(3 * F), 77);
+    assert.equal(one.release(), true);
+    assert.equal(two.release(), true);
+    assert.equal(other.release(), true);
+    assert.equal(a.space.unmap(0, 4 * F), true);
+    assert.equal(b.space.unmap(0, F), true);
+    assert.equal(a.pages.figures().committed, 0);
+});
+
+test('private aliases of one group keep the old page until the last reader leaves', async()=>{
+    const s = await spaceOf(8, 6);
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    const first = s.space.share(0, F);
+    assert.ok(first);
+    const second = s.space.share(F, F, first);
+    assert.ok(second);
+    s.write(0, 86);
+    const reader = s.quiet.join();
+    s.quiet.enter(reader);
+    assert.equal(first.makePrivateTogether([first, second]), true);
+    assert.equal(first.release(), true);
+    assert.equal(second.release(), false);
+    assert.equal(s.read(F), 86);
+    s.write(0, 99);
+    assert.equal(s.read(F), 86);
+    s.quiet.leave(reader);
+    assert.equal(second.release(), true);
+    assert.equal(first.release(), true);
+    assert.equal(s.space.unmap(0, 2 * F), true);
+    assert.equal(s.taken(), 0);
+});
+
+test('old unversioned frame heads are refused before any opening changes them', async()=>{
+    const s = await spaceOf(4, 2);
+    const head = new Int32Array(s.memory.buffer, layoutOf(4, 2).stateAt, 1);
+    head[0] = 4;
+    assert.throws(()=>openFrames({ pages: s.pages, table: s.table, nullFrame: NULL_FRAME,
+        quiet: s.quiet, memory: s.memory, at: head.byteOffset }), WrongLayout);
+    assert.throws(()=>openFrames({ pages: s.pages, space: 0 }), WrongLayout);
+    assert.equal(head[0], 4);
+});
+
+test('a lost alias owner leaves its pages only until the last reader exits', ()=>{
+    const memory = memoryFor(8, 6);
+    const a = openSpace(memory, 8, 6, null);
+    closeTable(a.table);
+    const b = openSpace(memory, 8, 6, null);
+    assert.equal(a.space.map(0, 2 * F), 'ok');
+    assert.ok(a.space.share(0, 2 * F));
+    const free = b.pages.free();
+    const slot = b.quiet.join();
+    b.quiet.enter(slot);
+    b.identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 0);
+    assert.equal(b.pages.free(), free);
+    assert.equal(b.space.close({ end: true }), false);
+    b.quiet.leave(slot);
+    assert.equal(b.space.close({ end: true }), true);
+    assert.equal(b.pages.free(), free + 3);
+});
+
+test('a lost space returns the surviving alias to the eviction clock in place', async()=>{
+    const { spaces: [a, b], identities } = await spacesInPages(8, 12, 2);
+    a.space.map(F, 2 * F);
+    b.space.map(3 * F, 2 * F);
+    a.write(F, 44);
+    const root = a.space.share(F, 2 * F);
+    assert.ok(root);
+    const child = b.space.share(3 * F, 2 * F, root);
+    assert.ok(child);
+    const original = placeOf(b.table, 3 * F);
+    identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 0);
+    assert.equal(b.space.figures().resident, 2);
+    assert.equal(placeOf(b.table, 3 * F), original);
+    assert.equal(b.read(3 * F), 44);
+    assert.equal(child.release(), true);
+    assert.equal(b.space.close({ end: true }), true);
+});
+
+test('a stopped share rolls the whole range back, including already unframed pages', ()=>{
+    const memory = memoryFor(8, 6);
+    const a = openSpace(memory, 8, 6, null, { stop: { at: 'pages.unframe', nth: 2 } });
+    closeTable(a.table);
+    const b = openSpace(memory, 8, 6, null);
+    assert.equal(a.space.map(F, 3 * F), 'ok');
+    writeByte(memory, a.table, a.space, F, 83);
+    const free = b.pages.free();
+    assert.throws(()=>a.space.share(F, 3 * F), STOPPED);
+    b.identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 0);
+    assert.equal(b.space.figures().resident, 3);
+    assert.equal(b.space.figures().held, 3);
+    assert.equal(readByte(memory, b.table, b.space, F), 83);
+    assert.equal(b.pages.free(), free);
+    assert.equal(b.space.close({ end: true }), true);
+});
+
+test('a worker reads and writes a live alias directly through the frame table', async()=>{
+    const { spaces: [a, b], memory } = await spacesInPages(8, 12, 2);
+    a.space.map(0, F);
+    b.space.map(F, F);
+    a.write(3, 73);
+    const root = a.space.share(0, F);
+    assert.ok(root);
+    const child = b.space.share(F, F, root);
+    assert.ok(child);
+    const worker = new Worker(`
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ placeOf })=>{
+            const bytes = new Uint8Array(workerData.memory.buffer);
+            const at = placeOf(workerData.table, workerData.address);
+            parentPort.postMessage(Atomics.exchange(bytes, at, 91));
+        });
+    `, { eval: true, workerData: { memory, table: b.table, address: F + 3,
+        url: new URL('./frame-table.js', import.meta.url).href } });
+    try
+    {
+        const old = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        assert.equal(old, 73);
+        assert.equal(a.read(3), 91);
+    }
+    finally
+    {
+        await worker.terminate();
+    }
+    assert.ok(root.release());
+    assert.ok(child.release());
+});
+
+test('a late opening can end an orphaned space after all coordinator handles were lost', ()=>{
+    const memory = memoryFor(8, 6);
+    const a = openSpace(memory, 8, 6, null);
+    closeTable(a.table);
+    assert.equal(a.space.map(0, F), 'ok');
+    assert.ok(a.space.share(0, F));
+    const host = openIdentities({ memory, at: layoutOf(8, 6).identitiesAt, count: SLOTS });
+    host.gone(a.identity.id);
+    const b = openSpace(memory, 8, 6, null);
+    assert.equal(b.space.close({ end: true }), true);
+    assert.equal(b.pages.free(), accountOf(8, 6));
+});
+
+/**
+ * Pause a real repair at the return of a page, or inside the ticket
+ * recount. A contender releases it upon meeting the binding lock. Without
+ * the lock the entire competing operation runs before repair continues.
+ * @param {boolean} recount
+ */
+async function raceBindingRepair(recount){
+    const ram = recount ? 10 : 6;
+    const { memory, identities, spaces: [a, b] } = await spacesInPages(8, ram, 2);
+    const dead = identities.join();
+    assert.equal(a.space.map(0, recount ? 2 * F : F), 'ok');
+    assert.equal(b.space.map(0, F), 'ok');
+    const page = placeOf(a.table, 0) / F;
+    const root = a.space.share(0, F);
+    assert.ok(root);
+    const child = recount ? b.space.share(0, F, root) : null;
+    const extra = recount ? a.space.share(F, F) : null;
+    const slot = a.quiet.join();
+    a.quiet.enter(slot);
+    assert.equal(root.release(), recount);
+    if (recount)
+    {
+        assert.ok(child && extra);
+        assert.equal(extra.release(), false);
+    }
+    a.quiet.leave(slot);
+    const before = a.pages.free();
+    const gate = new Int32Array(new SharedArrayBuffer(4));
+    const worker = new Worker(`
+        const { workerData: w, parentPort } = require('node:worker_threads');
+        import(w.api).then(api=>{
+            const ids = api.openIdentities(w.where);
+            const identity = ids.join();
+            const pages = api.openPages({ memory: w.memory, at: 0, first: w.first,
+                count: w.ram, identity });
+            const frames = api.openFrames({ pages, space: 0 });
+            let paused = false;
+            const pause = ()=>{
+                if (!paused)
+                {
+                    paused = true;
+                    parentPort.postMessage(identity.id);
+                    if (Atomics.wait(w.gate, 0, 0, 5000) === 'timed-out')
+                        throw new Error('test coordination timed out');
+                }
+            };
+            const retake = pages.retake;
+            pages.retake = (page, mark)=>{
+                if (!w.recount && page === w.page) pause();
+                return retake(page, mark);
+            };
+            const store = Atomics.store;
+            Atomics.store = (words, index, value)=>{
+                const was = store(words, index, value);
+                // H_DRAIN is the word after the three join journal words.
+                if (w.recount && words.byteOffset === w.head && index === 55 && value === 0)
+                    pause();
+                return was;
+            };
+            frames.gone(w.dead);
+            if (!paused) throw new Error('repair did not reach the race');
+        });
+    `, { eval: true, workerData: { gate, ram, page, recount, memory, first: FIRST_PAGE,
+        head: a.meta * F + 64, dead: dead.id, api: new URL('./index.js', import.meta.url).href,
+        where: { memory, at: layoutOf(8, ram).identitiesAt, count: SLOTS } } });
+    const resume = ()=>{
+        Atomics.store(gate, 0, 1);
+        Atomics.notify(gate, 0);
+    };
+    try
+    {
+        /** @type {number} */
+        const owner = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        const exited = new Promise((resolve, reject)=>{
+            worker.once('exit', resolve);
+            worker.once('error', reject);
+        });
+        const swap = Atomics.compareExchange;
+        const fresh = replacing(Atomics, 'compareExchange', (/** @type {any[]} */ ...args)=>{
+            const was = /** @type {any} */ (swap)(...args);
+            if (args[2] === 0 && was === owner)
+            {
+                resume();
+            }
+            return was;
+        }, ()=>{
+            if (child)
+            {
+                child.takeBack();
+                return null;
+            }
+            assert.ok(root.release());
+            assert.equal(b.space.map(F, F), 'ok');
+            assert.equal(placeOf(b.table, F), page * F);
+            b.write(F, 67);
+            return b.space.share(F, F);
+        });
+        resume();
+        assert.equal(await exited, 0);
+        if (recount)
+        {
+            assert.equal(a.pages.free(), before + 1, 'the second ticket was not skipped');
+            assert.equal(b.space.figures().resident, 1);
+        }
+        else
+        {
+            assert.ok(fresh);
+            assert.equal(b.pages.free(), 0, 'a stale drain must not give a new placement');
+            assert.equal(b.read(F), 67);
+            assert.ok(fresh.takeBack());
+        }
+    }
+    finally
+    {
+        resume();
+        await worker.terminate();
+    }
+}
+
+test('drain cannot reclaim a page another worker has shared again',
+    ()=>raceBindingRepair(false));
+test('a concurrent takeBack cannot subtract an uncounted ticket during repair',
+    ()=>raceBindingRepair(true));
+
+test('a failed second claim leaves the whole alias range available for a retry', async()=>{
+    const { spaces: [a] } = await spacesInPages(8, 6, 1);
+    assert.equal(a.space.map(0, 2 * F), 'ok');
+    const binding = a.space.share(0, 2 * F);
+    assert.ok(binding);
+    const frameShared = a.pages.frameShared;
+    let attempts = 0;
+    replacing(a.pages, 'frameShared', (/** @type {number} */ page, /** @type {number} */ place)=>
+        ++attempts !== 2 && frameShared(page, place), ()=>assert.equal(binding.takeBack(), false));
+    assert.equal(a.space.figures().shared, 2);
+    assert.equal(a.space.figures().held, 0);
+    assert.ok(binding.takeBack());
+    assert.equal(a.space.figures().held, 2);
+});
+
+test('a shared page reuses the trim record without growing every space', async()=>{
+    // Both counts need a single word of waiting bits.
+    assert.equal(framesBytes({ count: 8, pageCount: 16 }) - framesBytes({ count: 8,
+        pageCount: 8 }), 8 * 16);
+    const { spaces: [a], identities } = await spacesInPages(8, 8, 1);
+    a.space.map(F, F);
+    a.write(F, 77);
+    const free = a.pages.free();
+    const first = a.space.share(F, F);
+    assert.ok(first);
+    assert.equal(a.pages.free(), free);
+    assert.ok(first.takeBack());
+    assert.equal(a.space.evictNow(F, F), 1);
+    assert.equal(a.read(F), 77);
+    identities.gone(identities.join().id);
+    assert.equal(a.space.figures().shared, 0);
+    assert.ok(a.space.close({ end: true }));
+});
+
+for (const survivors of [0, 1, 2])
+{
+    test(`a terminated worker leaves ${survivors} live views on the same bytes`, async t=>{
+        const ram = 14;
+        const { memory, identities, spaces: [a, b, c] } = await spacesInPages(8, ram, 3);
+        const worker = new Worker(`
+            const { workerData: w, parentPort } = require('node:worker_threads');
+            import(w.api).then(api=>{
+                const identity = api.openIdentities(w.where).join();
+                const pages = api.openPages({ memory: w.memory, at: 0, first: w.first,
+                    count: w.ram, identity });
+                const space = api.openFrames({ pages, space: 0 });
+                if (space.map(0, 2 * w.f) !== 'ok' || !space.share(0, 2 * w.f))
+                    throw new Error('share failed');
+                const bytes = new Uint8Array(w.memory.buffer);
+                bytes[api.placeOf(w.table, 3)] = 76;
+                bytes[api.placeOf(w.table, w.f + 5)] = 41;
+                parentPort.postMessage(identity.id);
+                parentPort.on('message', ()=>{});
+            });
+        `, { eval: true, workerData: { memory, first: FIRST_PAGE, ram, f: F, table: a.table,
+            api: new URL('./index.js', import.meta.url).href,
+            where: { memory, at: layoutOf(8, ram).identitiesAt, count: SLOTS } } });
+        t.after(async()=>{ await worker.terminate(); });
+        /** @type {number} */
+        const owner = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        const at = placeOf(a.table, 3);
+        const view = a.space.sharedAt(0, 2 * F);
+        assert.ok(view);
+        assert.equal(a.space.sharedAt(0, F), null, 'a partial group cannot be borrowed');
+        const bindings = [];
+        for (const other of [b, c].slice(0, survivors))
+        {
+            assert.equal(other.space.map(F, 2 * F), 'ok');
+            const binding = other.space.share(F, 2 * F, view);
+            assert.ok(binding);
+            bindings.push(binding);
+        }
+        const before = a.pages.free();
+        await worker.terminate();
+        identities.gone(owner);
+        assert.equal(a.space.figures().aliasesLost, 2);
+        assert.equal(a.space.figures().zero, 0, 'retire the view without installing zeros');
+        assert.equal(a.space.figures().backed, 0);
+        assert.equal(a.pages.free(), before + (survivors ? 0 : 2));
+        if (survivors)
+        {
+            assert.equal(placeOf(b.table, F + 3), at);
+            assert.equal(b.read(F + 3), 76);
+            assert.equal(b.read(2 * F + 5), 41);
+            assert.equal(b.space.figures().aliasesLost, 0);
+        }
+        if (survivors === 1)
+        {
+            assert.equal(b.space.figures().resident, 2);
+            assert.equal(b.space.evictNow(F, 2 * F), 2);
+            assert.equal(b.read(F + 3), 76);
+            assert.equal(b.read(2 * F + 5), 41);
+        }
+        if (survivors === 2)
+        {
+            assert.equal(b.space.figures().shared, 2);
+            assert.equal(c.space.figures().shared, 2);
+            b.write(F + 3, 92);
+            assert.equal(c.read(F + 3), 92);
+        }
+        for (const binding of bindings)
+        {
+            assert.ok(binding.release());
+        }
+        assert.equal(a.space.map(0, 2 * F), 'ok');
+        const replacement = a.space.share(0, 2 * F);
+        assert.ok(replacement);
+        assert.equal(c.space.map(4 * F, 2 * F), 'ok');
+        assert.equal(c.space.share(4 * F, 2 * F, view), null, 'old generation refused');
+        assert.ok(replacement.release());
+    });
+}
+
+test('a survivor in the same space keeps its bytes and returns to the clock', async()=>{
+    const { memory, identities, spaces: [a] } = await spacesInPages(8, 8, 1);
+    const owner = identities.join();
+    const pages = openPages({ memory, at: 0, first: FIRST_PAGE, count: 8, identity: owner });
+    const another = openFrames({ pages, space: 0 });
+    assert.equal(a.space.map(0, 4 * F), 'ok');
+    a.write(3, 83);
+    const root = another.share(0, 2 * F);
+    assert.ok(root);
+    const survivor = a.space.share(2 * F, 2 * F, root);
+    assert.ok(survivor);
+    identities.gone(owner.id);
+    assert.equal(a.read(2 * F + 3), 83);
+    assert.equal(a.space.figures().resident, 2);
+    assert.equal(a.space.figures().shared, 0);
+    assert.equal(a.space.figures().aliasesLost, 2);
+    assert.ok(survivor.release());
+});
+
+test('settling after the last reader restores the survivor of a lost binding', async()=>{
+    const { identities, spaces: [a, b] } = await spacesInPages(8, 9, 2);
+    a.space.map(F, F);
+    b.space.map(0, F);
+    a.write(F, 77);
+    const root = a.space.share(F, F);
+    assert.ok(root);
+    assert.ok(b.space.share(0, F, root));
+    const slot = b.quiet.join();
+    b.quiet.enter(slot);
+    identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 1);
+    const peer = openFrames({ pages: b.pages, space: 0 });
+    assert.ok(peer.settle() > 0);
+    b.quiet.leave(slot);
+    assert.equal(peer.settle(), 0);
+    assert.equal(b.space.figures().resident, 1);
+    assert.equal(b.read(0), 77);
+});
+
+for (const stage of ['during ticket removal', 'before retake', 'after retake', 'after give'])
+{
+    test(`a returning worker can die holding the binding guard ${stage}`, async t=>{
+        const ram = 6;
+        const { memory, spaces: [a, b] } = await spacesInPages(8, ram, 2);
+        a.space.map(0, F);
+        b.space.map(0, F);
+        const page = placeOf(a.table, 0) / F;
+        const root = a.space.share(0, F);
+        assert.ok(root);
+        const slot = a.quiet.join();
+        a.quiet.enter(slot);
+        assert.equal(root.release(), false);
+        a.quiet.leave(slot);
+        const worker = new Worker(`
+            const { workerData: w, parentPort } = require('node:worker_threads');
+            import(w.api).then(api=>{
+                const identity = api.openIdentities(w.where).join();
+                const pages = api.openPages({ memory: w.memory, at: 0, first: w.first,
+                    count: w.ram, identity });
+                const frames = api.openFrames({ pages, space: 0 });
+                const stop = ()=>{
+                    parentPort.postMessage(identity.id);
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+                };
+                const retake = pages.retake;
+                const give = pages.give;
+                pages.retake = (page, mark)=>{
+                    if (page === w.page && w.stage === 'before retake') stop();
+                    const taken = retake(page, mark);
+                    if (taken && page === w.page && w.stage === 'after retake') stop();
+                    return taken;
+                };
+                pages.give = page=>{
+                    give(page);
+                    if (page === w.page && w.stage === 'after give') stop();
+                };
+                // Pause after the ticket and wait bit are gone, just
+                // before subtracting the pending count in this space.
+                const sub = Atomics.sub;
+                Atomics.sub = (words, index, value)=>{
+                    if (w.stage === 'during ticket removal' && words.byteOffset === w.head
+                        && value === 1) stop();
+                    return sub(words, index, value);
+                };
+                frames.settle();
+                throw new Error('test missed retake');
+            });
+        `, { eval: true, workerData: { stage, page, ram, first: FIRST_PAGE, memory,
+            head: a.meta * F + 64, api: new URL('./index.js', import.meta.url).href,
+            where: { memory, at: layoutOf(8, ram).identitiesAt, count: SLOTS } } });
+        t.after(async()=>{ await worker.terminate(); });
+        /** @type {number} */
+        const owner = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        if (stage === 'before retake')
+        {
+            assert.equal(b.pages.takerOf(page), 0);
+            assert.equal(b.pages.markOf(page), 0);
+            assert.equal(b.pages.figures().unplaced, 0);
+        }
+        // The first repairer knows nothing of a's ticket. It must still be
+        // safe to reuse the page, both as raw storage and as a new frame.
+        if (stage === 'after give')
+        {
+            assert.equal(b.pages.take()?.page, page);
+            b.pages.placed(page);
+        }
+        b.space.gone(owner);
+        if (stage !== 'after give')
+        {
+            assert.equal(b.pages.free(), 1);
+            assert.equal(b.pages.take()?.page, page);
+            b.pages.placed(page);
+        }
+        assert.equal(a.space.settle(), 0);
+        assert.equal(b.pages.free(), 0, 'an old ticket must not free a new placement');
+        b.pages.give(page);
+        assert.equal(b.space.map(F, F), 'ok');
+        const fresh = b.space.share(F, F);
+        assert.ok(fresh);
+        assert.equal(a.space.settle(), 0);
+        assert.ok(fresh.takeBack());
+    });
+}
+
+test('a sole survivor retries on its own settle after the resident ceiling has room', async()=>{
+    const { identities, spaces: [a, b] } = await spacesInPages(8, 12, 2, [8, 2]);
+    a.space.map(0, F);
+    a.write(3, 83);
+    const at = placeOf(a.table, 3);
+    const parent = a.space.share(0, F);
+    assert.ok(parent);
+    b.space.map(0, F);
+    assert.ok(b.space.share(0, F, parent));
+    assert.equal(b.space.map(F, 2 * F), 'ok');
+    identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 1);
+    assert.ok(b.space.settle() > 0, 'the survivor advertises the deferred return');
+    assert.ok(b.space.unmap(F, 2 * F));
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().shared, 0);
+    assert.equal(b.space.figures().resident, 1);
+    assert.equal(placeOf(b.table, 3), at);
+    assert.equal(b.space.evictNow(0, F), 1);
+    assert.equal(b.read(3), 83);
+});
+
+test('a third space behind quiet cannot strand a surviving alias', async()=>{
+    const { memory, identities, spaces: [a, b, c] } = await spacesInPages(8, 14, 3);
+    for (const other of [a, b, c])
+    {
+        other.space.map(0, F);
+    }
+    const root = a.space.share(0, F);
+    assert.ok(root);
+    assert.ok(b.space.share(0, F, root));
+    const last = c.space.share(0, F, root);
+    assert.ok(last);
+    b.write(0, 7);
+    const slot = c.quiet.join();
+    c.quiet.enter(slot);
+    assert.ok(last.release());
+    identities.gone(a.identity.id);
+    assert.equal(b.space.figures().shared, 1);
+    c.quiet.leave(slot);
+    const head = new Int32Array(memory.buffer, b.meta * F + 64, 2);
+    Atomics.store(head, 1, c.identity.id);
+    try
+    {
+        assert.ok(asOnAPage(()=>b.space.settle()) > 0);
+    }
+    finally
+    {
+        Atomics.store(head, 1, 0);
+    }
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().resident, 1);
+    assert.equal(b.read(0), 7);
+    assert.equal(c.space.settle(), 0);
+});
+
+test('release never enters a sibling frame lock left by a fenced thread', async()=>{
+    const { memory, identities, spaces: [a, b] } = await spacesInPages(8, 12, 2);
+    a.space.map(0, F);
+    b.space.map(0, F);
+    const parent = a.space.share(0, F);
+    assert.ok(parent);
+    const child = b.space.share(0, F, parent);
+    assert.ok(child);
+    const stopped = identities.join();
+    const head = new Int32Array(memory.buffer, b.meta * F + 64, 2);
+    Atomics.store(head, 1, stopped.id);
+    identities.fence(stopped.id);
+    assert.ok(parent.release());
+    assert.equal(Atomics.load(head, 1), stopped.id);
+    b.space.gone(stopped.id);
+    assert.ok(child.takeBack());
+});
+
+test('release cancels a deferred restoration without leaving a pending count', async()=>{
+    const { identities, spaces: [a, b] } = await spacesInPages(8, 12, 2, [8, 2]);
+    a.space.map(0, F);
+    b.space.map(0, F);
+    const parent = a.space.share(0, F);
+    assert.ok(parent);
+    const child = b.space.share(0, F, parent);
+    assert.ok(child);
+    b.space.map(F, 2 * F);
+    identities.gone(a.identity.id);
+    assert.ok(b.space.settle() > 0);
+    assert.ok(child.release());
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().shared, 0);
+});
+
+test('a new peer cancels the sole survivor retry while both mappings stay shared', async()=>{
+    const { identities, spaces: [a, b, c] } = await spacesInPages(8, 14, 3, [8, 2]);
+    for (const other of [a, b, c])
+    {
+        other.space.map(0, F);
+    }
+    const root = a.space.share(0, F);
+    assert.ok(root);
+    const child = b.space.share(0, F, root);
+    assert.ok(child);
+    b.space.map(F, 2 * F);
+    identities.gone(a.identity.id);
+    assert.ok(b.space.settle() > 0);
+    assert.ok(c.space.share(0, F, child));
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().shared, 1);
+    c.write(0, 94);
+    assert.equal(b.read(0), 94);
+});
+
+test('settling pending tickets never spins on a busy binding guard on the main thread',
+    async()=>{
+        const { memory, spaces: [a, b] } = await spacesInPages(8, 8, 2);
+        a.space.map(0, F);
+        const binding = a.space.share(0, F);
+        assert.ok(binding);
+        const slot = a.quiet.join();
+        a.quiet.enter(slot);
+        assert.equal(binding.release(), false);
+        a.quiet.leave(slot);
+        const head = new Int32Array(memory.buffer, a.pages.at, 10);
+        Atomics.store(head, BINDING_LOCK, b.identity.id);
+        try
+        {
+            assert.ok(asOnAPage(()=>a.space.settle()) > 0);
+        }
+        finally
+        {
+            Atomics.store(head, BINDING_LOCK, 0);
+        }
+        assert.equal(a.space.settle(), 0);
+    });
+
+test('settle walks sparse waits even with a shared ticket and an ordinary give', async()=>{
+    const { spaces: [a] } = await spacesInPages(8, 256, 1);
+    a.space.map(0, 2 * F);
+    const binding = a.space.share(0, F);
+    assert.ok(binding);
+    const slot = a.quiet.join();
+    a.quiet.enter(slot);
+    assert.equal(binding.release(), false);
+    a.space.unmap(F, F);
+    const load = Atomics.load;
+    let reads = 0;
+    replacing(Atomics, 'load', (/** @type {any[]} */ ...args)=>{
+        if (args[0].byteOffset === a.meta * F + 64)
+        {
+            reads++;
+        }
+        return /** @type {any} */ (load)(...args);
+    }, ()=>assert.equal(a.space.settle(), 2));
+    assert.ok(reads > 0 && reads < 100, `one ticket and one give took ${reads} loads`);
+    a.quiet.leave(slot);
+    assert.equal(a.space.settle(), 0);
+});
+
+for (const stage of ['claim', 'commit', 1, 2])
+{
+    test(`a stopped restoration keeps both live pages during ${stage}`, async t=>{
+        const ram = 18;
+        const { memory, identities, spaces: [a, b, c] } = await spacesInPages(8, ram, 3);
+        a.space.map(0, 2 * F);
+        b.space.map(0, 2 * F);
+        a.write(0, 53);
+        a.write(F, 67);
+        const root = a.space.share(0, 2 * F);
+        assert.ok(root);
+        const binding = b.space.share(0, 2 * F, root);
+        assert.ok(binding);
+        const peer = openFrames({ pages: c.pages, space: 1 });
+        const saved = peer.sharedAt(0, 2 * F);
+        assert.ok(saved);
+        assert.equal(c.space.map(0, 2 * F), 'ok');
+        c.write(0, 91);
+        const page = placeOf(b.table, 0) / F;
+        const second = placeOf(b.table, F) / F;
+        const slot = b.quiet.join();
+        b.quiet.enter(slot);
+        identities.gone(a.identity.id);
+        assert.equal(b.space.figures().shared, 2);
+        b.quiet.leave(slot);
+        const worker = new Worker(`
+            const { workerData: w, parentPort } = require('node:worker_threads');
+            import(w.api).then(api=>{
+                const identity = api.openIdentities(w.where).join();
+                const pages = api.openPages({ memory: w.memory, at: 0, first: w.first,
+                    count: w.ram, identity });
+                const frames = api.openFrames({ pages, space: 1 });
+                const stop = ()=>{
+                    parentPort.postMessage(identity.id);
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+                };
+                // The only negative owner published by this restoration
+                // is the range commit. Stop before any frame is updated.
+                const store = Atomics.store;
+                Atomics.store = (words, index, value)=>{
+                    const result = store(words, index, value);
+                    if (w.stage === 'commit' && words.byteOffset === w.head
+                        && value === -identity.id) stop();
+                    return result;
+                };
+                const claim = pages.frameShared;
+                pages.frameShared = (page, place)=>{
+                    const taken = claim(page, place);
+                    if (taken && page === w.page && w.stage === 'claim') stop();
+                    return taken;
+                };
+                const hold = pages.hold;
+                let stored = 0;
+                pages.hold = (space, delta)=>{
+                    const result = hold(space, delta);
+                    if (delta === 1 && ++stored === w.stage) stop();
+                    return result;
+                };
+                frames.settle();
+                throw new Error('test missed the stop point');
+            });
+        `, { eval: true, workerData: { stage, page, ram, first: FIRST_PAGE, memory,
+            head: b.meta * F + 64, api: new URL('./index.js', import.meta.url).href,
+            where: { memory, at: layoutOf(8, ram).identitiesAt, count: SLOTS } } });
+        t.after(async()=>{ await worker.terminate(); });
+        /** @type {number} */
+        const owner = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        const free = c.pages.free();
+        if (stage === 'commit' || stage === 'claim')
+        {
+            // No gone() on the source yet. A third identity breaks the
+            // account lock and tries both new and previously issued handles.
+            identities.fence(owner);
+            const view = peer.sharedAt(0, 2 * F);
+            if (view)
+            {
+                assert.equal(c.space.share(0, 2 * F, view), null);
+            }
+            assert.equal(view, null);
+            assert.equal(c.space.share(0, 2 * F, saved), null);
+            assert.equal(c.space.share(0, 2 * F, binding), null);
+            assert.equal(c.read(0), 91);
+            if (stage === 'commit')
+            {
+                // Acquiring the source lock replays the journal. A
+                // release that entered as an alias must recheck it.
+                assert.ok(binding.release());
+                assert.equal(b.space.figures().resident, 2);
+            }
+        }
+        c.space.gone(owner);
+        assert.ok(c.pages.taken(page), 'an unrelated space must not free a live alias');
+        assert.equal(c.pages.free(), free);
+        b.space.gone(owner);
+        assert.equal(b.space.settle(), 0);
+        assert.equal(b.space.figures().resident, 2);
+        assert.equal(b.space.figures().held, 2);
+        assert.equal(c.pages.free(), free);
+        assert.equal(b.space.figures().shared, 0);
+        assert.equal(placeOf(b.table, 0), page * F);
+        assert.equal(placeOf(b.table, F), second * F);
+        assert.equal(b.read(0), 53);
+        assert.equal(b.read(F), 67);
+        assert.equal(b.space.evictNow(0, 2 * F), 2);
+        assert.equal(c.read(0), 91);
+        assert.equal(b.read(F), 67);
+    });
+}
+
+for (const stage of ['survivor', 'ticket', 'before survivor', 'before ticket',
+    'bit survivor', 'bit ticket'])
+{
+    test(`an interrupted wait publication remains visible to settle (${stage})`, async t=>{
+        const ram = 15;
+        const { memory, spaces: [a, b, c] } = await spacesInPages(8, ram, 3);
+        a.space.map(0, F);
+        a.write(3, 73);
+        const page = placeOf(a.table, 0) / F;
+        const survivor = stage.endsWith('survivor');
+        if (survivor)
+        {
+            b.space.map(0, F);
+            const binding = a.space.share(0, F);
+            assert.ok(binding);
+            assert.ok(b.space.share(0, F, binding));
+        }
+        const target = survivor ? b : a;
+        const worker = new Worker(`
+            const { workerData: w, parentPort } = require('node:worker_threads');
+            import(w.api).then(api=>{
+                const identity = api.openIdentities(w.where).join();
+                const pages = api.openPages({ memory: w.memory, at: 0, first: w.first,
+                    count: w.ram, identity });
+                const frames = api.openFrames({ pages, space: 0 });
+                const binding = !w.survivor && frames.share(0, w.bytes);
+                const store = Atomics.store;
+                const stop = ()=>{
+                    parentPort.postMessage(identity.id);
+                    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+                };
+                const or = Atomics.or;
+                Atomics.or = (words, index, value)=>{
+                    const result = or(words, index, value);
+                    if (w.stage.startsWith('bit') && words.byteOffset === w.head) stop();
+                    return result;
+                };
+                Atomics.store = (words, index, value)=>{
+                    const publish = words.byteOffset === w.head && value < 0
+                        && (!w.survivor || value < -0x40000000);
+                    if (publish && w.stage.startsWith('before')) stop();
+                    const result = store(words, index, value);
+                    if (publish && !w.stage.startsWith('bit')) stop();
+                    return result;
+                };
+                if (binding) binding.release();
+                else frames.gone(w.dead);
+                throw new Error('test missed the published wait');
+            });
+        `, { eval: true, workerData: { stage, survivor, first: FIRST_PAGE, ram, memory, bytes: F,
+            dead: a.identity.id, head: target.meta * F + 64,
+            api: new URL('./index.js', import.meta.url).href,
+            where: { memory, at: layoutOf(8, ram).identitiesAt, count: SLOTS } } });
+        t.after(async()=>{ await worker.terminate(); });
+        /** @type {number} */
+        const owner = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        // This unrelated space cannot rebuild the target's wait set.
+        c.space.gone(owner);
+        assert.equal(target.space.settle(), 0);
+        if (survivor)
+        {
+            assert.equal(b.space.figures().resident, 1);
+            assert.equal(placeOf(b.table, 0), page * F);
+            assert.equal(b.read(3), 73);
+        }
+        else
+        {
+            assert.equal(c.pages.taken(page), false);
+        }
+    });
+}
+
+test('a survivor lost before its deferred retry returns the page once', async()=>{
+    const { identities, spaces: [a, b, c] } = await spacesInPages(8, 15, 3, [8, 2]);
+    a.space.map(0, F);
+    b.space.map(0, F);
+    const page = placeOf(a.table, 0) / F;
+    const root = a.space.share(0, F);
+    assert.ok(root);
+    assert.ok(b.space.share(0, F, root));
+    assert.equal(b.space.map(F, 2 * F), 'ok');
+    identities.gone(a.identity.id);
+    assert.equal(b.space.settle(), 1);
+    const peer = openFrames({ pages: c.pages, space: 1 });
+    const free = c.pages.free();
+    identities.gone(b.identity.id);
+    assert.equal(peer.settle(), 0);
+    assert.equal(peer.figures().shared, 0);
+    assert.equal(c.pages.taken(page), false);
+    assert.equal(c.pages.free(), free + 1);
+    assert.equal(peer.settle(), 0);
+    assert.equal(c.pages.free(), free + 1);
+});
+
+test('settle skips the account guard while only full-ceiling restores wait', async()=>{
+    const { memory, identities, spaces: [a, b] } = await spacesInPages(8, 24, 2, [8, 2]);
+    for (const address of [0, F])
+    {
+        a.space.map(address, F);
+        b.space.map(address, F);
+        const source = a.space.share(address, F);
+        assert.ok(source);
+        assert.ok(b.space.share(address, F, source));
+    }
+    assert.equal(b.space.map(2 * F, 2 * F), 'ok');
+    identities.gone(a.identity.id);
+    assert.equal(b.space.settle(), 2);
+    // The hint must apply to another opening without a thread-local cache.
+    const peer = openFrames({ pages: b.pages, space: 1 });
+    const guard = b.pages.at / 4 + BINDING_LOCK;
+    const swap = Atomics.compareExchange;
+    let attempts = 0;
+    replacing(Atomics, 'compareExchange', (/** @type {any[]} */ ...args)=>{
+        if (args[0].buffer === memory.buffer && args[0].byteOffset / 4 + args[1] === guard)
+        {
+            attempts++;
+        }
+        return /** @type {any} */ (swap)(...args);
+    }, ()=>{
+        assert.equal(b.space.settle(), 2);
+        assert.equal(peer.settle(), 2);
+    });
+    assert.equal(attempts, 0);
+    assert.ok(b.space.unmap(2 * F, F));
+    assert.equal(peer.settle(), 1);
+    assert.equal(b.space.figures().shared, 1);
+    assert.ok(b.space.unmap(3 * F, F));
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().resident, 2);
+});
+
+test('a ticket added at a full ceiling still drains after its reader leaves', async()=>{
+    const { identities, spaces: [a, b] } = await spacesInPages(8, 16, 2, [8, 2]);
+    a.space.map(0, F);
+    b.space.map(0, F);
+    const source = a.space.share(0, F);
+    assert.ok(source);
+    assert.ok(b.space.share(0, F, source));
+    b.space.map(F, 2 * F);
+    identities.gone(a.identity.id);
+    assert.equal(b.space.settle(), 1);
+    const next = b.space.share(F, F);
+    assert.ok(next);
+    assert.equal(b.space.map(3 * F, F), 'ok');
+    const slot = b.quiet.join();
+    b.quiet.enter(slot);
+    assert.equal(next.release(), false);
+    assert.equal(b.space.settle(), 2);
+    b.quiet.leave(slot);
+    assert.equal(b.space.settle(), 1);
+    assert.equal(next.release(), true);
+    b.space.unmap(2 * F, F);
+    assert.equal(b.space.settle(), 0);
+    assert.equal(b.space.figures().shared, 0);
 });

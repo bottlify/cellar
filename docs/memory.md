@@ -22,18 +22,22 @@ const ring = createRingMemory({ memory: here.memory, at, capacity: 1 << 16 });
 Four sizes, each saying one thing:
 
 - **`hot`** - the RAM: the pages of the shared `WebAssembly.Memory` the account hands out, what is
-  resident. Up to 16 GiB. The memory's addresses are `hot` and `reserve`: past 4 GiB of them it is a
-  64-bit one (memory64), at or under 4 GiB a 32-bit one. The kind follows the size: a 64-bit
+  resident. Up to what the engine makes: the memory's addresses are `hot` and `reserve`, past 4 GiB
+  of them it is a 64-bit one (memory64), at or under 4 GiB a 32-bit one. The kind follows the size: a 64-bit
   memory under 4 GiB buys nothing, and there is no separate flag.
 - **`reserve`** - address room past the RAM, 0 by default: where a place `reaching` lies, charged
   a page of the RAM as each of its pages is reached ([Places charged as reached](#places-charged-as-reached)).
-  `hot` and `reserve` together are up to 16 GiB of addresses. Room nothing reached costs addresses
-  only: no page of the account and nothing resident.
+  `hot` and `reserve` together are up to 2 TiB of addresses, the farthest a word of Cellar's names
+  (a place in grains of 512 bytes; a page's number, an account's units and a frame's page reach
+  further), and up to what the engine makes of a memory64 ([The engine's bound](#the-engines-bound)).
+  Room nothing reached costs addresses only: no page of the account and nothing resident.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says
-  `diskRoom`; under node, with neither, `3 * hot`). `limit` and `diskRoom` are finite numbers, or a `RangeError` names them. A limit not given is that most: a page file of
-  twice the RAM where the disk has the room. A limit out of the rule is switched to the
+  `diskRoom`; under node, with neither, `3 * hot` for a limit the host gives). `limit` and `diskRoom` are finite numbers, or a `RangeError` names them. A limit not given is that most where the disk's room is known: a page file of
+  twice the RAM where the disk has the room. Where it is not known (under node, no `diskRoom`),
+  no page file is, and a limit not given is `hot`: the RAM the frames can have, never a promise of
+  pages no disk was named to hold. A limit out of the rule is switched to the
   nearest it allows and said once with `console.error`: the run starts, and `run.limit` is what
   it got. `createMemory` answers a promise
   everywhere, so a host's code is one. The keeper's disk budget is `limit - hot`
@@ -46,8 +50,19 @@ Four sizes, each saying one thing:
 
 `hot`, `reserve` and `limit` are rounded up to whole 64 KiB pages, as the head and the pages'
 account count them. A value out of its range throws at once, naming the rule and the numbers: `hot`
-past 16 GiB or past what the engine can make, `hot` and `reserve` past 16 GiB together; a `limit`
-that is not a number.
+and `reserve` past 2 TiB together; a `limit` that is not a number. Past what the engine makes, the
+engine's refusal is said in its own words.
+
+### The engine's bound
+
+How large a memory64 may be is the engine's, not Cellar's: `createMemory` asks the engine for a
+memory of `hot + reserve` at most and, where it refuses, throws a `RangeError` (`memory: this engine
+made no shared memory64 of ... bytes, ... at most (...)`) whose message ends with the engine's own
+words and whose `cause` is the engine's error - in V8 they name its bound (`value 278528 is above
+the upper bound 262144`). Measured 2026-12-13, Node 24.22 (V8 13.6) makes a shared memory64 of up to
+262 144 pages, 16 GiB, whatever `--wasm-max-mem-pages` says; Node 26 and Chrome 158 measured the same
+on 2026-12-06. A host that must know before it asks reads it from that refusal; nothing in Cellar
+holds the number, so an engine that makes more gives a run more with no change here.
 
 ## Places charged as reached
 
@@ -75,16 +90,147 @@ account has no free page throws, as a `place` with no room does, and charges not
 stopped at, nor marks it for the next place to zero. `figures().places` counts `runBytes`, the pages charged (a place `reaching`'s as
 reached), and `reservedBytes`, the room its places take.
 
+
+## Room from the frames
+
+A place's run and a reach's page come from the account the frames' spaces take from too, and a
+RAM full of frames - cold ones included, that could go to the page file - would refuse them. So
+every taker of pages that is not a space takes through one path (`pages.withRoom`): where no page
+is free and a space's frames hold pages, it adds what the account lacks to the demand once, of
+which it is the takers' part, and on a thread that may wait (`mayWait()`) waits on the room bell,
+a second at most, serving meanwhile, taking again each time a space gives; then it takes its part
+off the demand, whether it got the pages or not. Its take and the message of its refusal are
+functions made once and handed the taker's values (`withRoom(wanted, take, refused, a, b)` calls
+`take(a, b)`), so a reach or a place makes no closure for them. A space gives for the takers' part past its
+share: the run's own memory comes before a frame ([Frames](frames.md#the-frames), several spaces on one account).
+On a thread with a page file (a space its host opened there with one, the first such on that
+thread's opening of the account), the taker does not wait for any space: it puts the
+frames out itself by the run's clock (below), and where no frame of any space can go and no giver
+that is no space said it may give, it is refused at once (`'pinned'`). On a thread with none, the
+pages come at a space's own next slow path, as a space's giving for the demand does, or from the
+keeper's sweep (below). Refused - no space holds a page, the thread may not wait, nothing can go, or
+the second ran out - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
+which: `'none'`, `'cannot-wait'`, `'pinned'`, `'timed-out'`), and leaves no demand behind.
+
+### The run's clock
+
+A thread short of pages is answered by the run as a whole, as the Windows memory manager trims any
+process's working set, not only by the space that holds the pages at its own next slow path - a
+space whose threads all sleep, or that sits on the waiter's own thread, would never give, and the
+wait would have no end but a timeout. Each space records where its head lies on the account, by its
+place, and its head records where its table, null frame, base, quiet's words and
+the prefix of its names lie; a frame's page names the space that holds it (`framedBy(place)`). So any thread opens any space by its place alone (`openFrames({ pages, space,
+pageFile })`, through the one opening path, quiet opened for tickets alone), and one clock walks the
+account's pages from a hand of its own, a count in the account's head: a frame of whichever space it meets is looked
+at under that space's lock by that space's own look - trimmed at a first lap, put out at a second, at
+once at a third - and put out by the same put-out its own clock makes (`beginEvict`, written once
+quiet through the asking thread's page file, under the space's own names). A space's lock and its
+frames' states keep its own faults and maps safe from a put-out by any thread, as from its own
+threads. A space short of pages runs it once its own clock found nothing (`othersPutOut`); a taker
+that is no space runs it through the way its thread's page file gives, and makes a run asked of every space's frames at once,
+reading their words (`runFor` over every space, refused for all at once where none can be made).
+Where the asking thread has no page file and only frames that must be written could go, the map is
+`failed` at once (`noPageFile`); where nothing of any space can go (every frame pinned or busy, and
+no giver that is no space said it may give: `pages.spare()`), `failed` at once (`refused`), never a
+wait. A space's own clock, its own slow path and a take with nothing asked cost what they did: the
+run's clock runs only past them.
+
+### The keeper, a giver to the same want
+
+The cache's cold bodies give pages to the same want as the frames, by one mechanism: a keeper over
+the run's pages (`pageArena`) reads the account's demand and a run asked that no space chose yet at
+each `sweep` (`Arena.wanted`), and where any is, cools bodies by its own rules - the least recently
+read first, each with every other of its segment - until whole segments went and their pages given
+back are as many as wanted: the vacating its own budget's room makes (`vacateUntil`, one loop for
+both). Those it gave are taken off the demand and the room bell rung (`Arena.gave`, the keeper's
+`figures().gaveForDemand`); its bodies read back from the disk at their next read. After each sweep
+it says what it may give the next time (`Arena.spare`, `pages.spare()`): its segments' pages, held
+memory's not - none where it was asked and gave less, until what it holds changes. The number is
+advisory, not a promise: what the next sweep gives may be less. A space short of
+pages whose run's clock found nothing to put out, or a taker that is no space, wants of it while
+that word says it may give - answered at the keeper's next sweep, `later` meanwhile - and is
+refused at once where it says none.
+
+### A run of pages
+
+A place's run, a keeper's segment or a range of its index is pages one after another, and pages a
+space gives apart do not make one: a RAM with pages 34, 44, 45 and 46 free has no room for a
+200 KiB run, however many cold frames go. So a taker that wants more than one page asks the spaces
+for the run itself, one run asked on the account at a time, and adds
+nothing to the demand. A run is made of the frames of every space that holds its pages, as each
+process of a run is a space and their frames lie interleaved: a space places a frame's page as one
+of its own (`framedBy(place)` in the account, `pages.framed(page)`), so every
+space can tell a page another space's frame holds - which can leave - from one that cannot. A taker
+on a thread with a page file makes the run itself from every space's words at once (the run's clock,
+above); at their slow paths, the spaces make it as follows, each reading only its own. The first space to look chooses where the run is made: the lowest run, from
+the ask's floor on, whose pages are each free, waiting to be given, a frame on its way out, a frame
+of this space resident and not pinned, or any other space's frame (`frames.js`'s `runFor`). Every
+space that holds a page then looks at that choice: one with a frame there it cannot put out - pinned,
+or dirty with no page file - takes the choice back and raises the floor past that page
+(`unchooseRun`), so the next choice passes over it; the floor only rises, and as the choice is the
+lowest run that can be made, it passes over no run that could. Once every space that holds a page
+has looked and found nothing of its own in the way, each puts out its own frames in the
+run, as the clock would, counted as `gaveForRun`, and the run is made once all its pages are given
+back - none is put out for a run another space's pin then refuses. Once chosen, the run's pages are
+kept for it: given back they are free, but no take takes them - not a single page (a fault's), not
+an adjacent take, not a run of another length - but a run of exactly them, which lets the ask go;
+`free()` does not count them. An ask is let go of by that take, by its asker (`dropRun`, as
+`withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask,
+by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
+on the one clock every thread reads (`Date.now()`), so an asker that does not take its run (an index
+that asked and needs no more names) holds the slot and its pages no longer than a wait would, and a
+run asked meanwhile is made, not timed out. In the example, the frame at 47 goes.
+
+Where a space can make no run of that length it refuses the ask, once, saying why: `RUN_PINNED`,
+every run crosses a frame pinned there (its own, or a page another space's pin raised the floor
+past); `RUN_APART`, every one crosses a page that cannot leave (a page placed by another than the
+frames - a place, the keeper's index, a space's state page - or a dirty frame with no page file).
+Once every space that holds a page refused it, `withRoom` throws at once (`'pinned'` or `'apart'`,
+the causes in its words); where the pages free and the frames' together are fewer than the run, at
+once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
+run is made, or refused, once every space that holds a page answers: a space whose threads all sleep
+answers nothing, and the run ends at its bound. A run asked while another's is waits for that one to
+be let go of, at most until its bound, its refusal on a timeout saying so.
+
+The keeper is such a taker too, and its arena does not wait inside it: it makes room from its own
+bodies first, and its thread serves the page file the frames write out to, so a wait inside a
+reserve would meet the space's put-outs arriving at a half-done reserve. A range the memory
+refuses it - a segment, or its index grown - is a refusal that says the room is held (`'held'`,
+with the bytes refused). An urgent reserve's reader (`run.reader`, which hands it the account)
+asks the spaces for those pages through `withRoom` outside the keeper, the keeper asked again at
+each ring of the room bell: the space puts its coldest frames out through the keeper, served by
+the wait's hook between the keeper's calls, and the reserve is granted. Where the spaces give
+none in the second, none holds a page, or the thread may not wait, it throws `NoRoom` (`'held'`,
+`'nothing'`, `'cannot-wait'`) with withRoom's words in its detail ([Urgent room](cache.md#urgent-room)).
+A segment is a run of pages, asked as one ([A run of pages](#a-run-of-pages)). The keeper's index
+grows in the same RAM, and ahead of need, as a page put out cannot wait for it inside a space's
+give: its first chunk of records is taken at open, and each part takes its next range while room
+is left - the records their next chunk (4096 records, a run of pages) once a quarter of the last is
+left, the names a room twice as large once a quarter of theirs is, the table twice the slots at
+half full - asked again at each name while the memory refuses, the room left serving meanwhile.
+A range the memory refuses the index is asked of the spaces as a run (`Arena.ask`), not waited
+for: in a RAM the frames fill, a page is free only for the moment between a put-out and the next
+fault's take, which no index growth meets, so without the ask the index never grew and a put-out
+of a new name was refused once the margin ran out (the table's 1024 first slots: 1023 pages out).
+Asked, the spaces put frames out to make the run at their next slow path, the margin serving those
+put-outs' names, and the next name finds the run made and kept for it. A range taken lets the ask
+go. Where the spaces refuse it, `keeper.figures().indexRefused` says why, in their words (null
+since a range was taken), and only once the margin runs out too is a put-out of a new name refused -
+`evict` answers false and the space counts it (`evictFailed`), the frame kept where it was.
+
 ## Commit
 
 A frame is charged against `limit` when it becomes backed - mapped or given a source, all the
 frames of the call at once, before any has a page - and the charge is released when it is unmapped
 or its space ends; a fault never charges, as the frame it brings a page to was charged when it was
-backed. The account keeps the charge and the limit in its head (`H_COMMITTED`, `H_COMMIT_LIMIT`, in
-frames) and each space's own charge beside its word. A
+backed. The account keeps each space's charge beside its word and the limit (`H_COMMIT_LIMIT`, in
+frames) in its head; its own charge is the spaces' summed, and a charge given back is one step on its
+space's word, with no lock ([Commit](frames.md#commit)). A
 frame on the disk still counts: that is what the limit is for. `discard` and `offer` keep the
 charge, as `MEM_RESET` keeps commit: the frame stays backed, only its contents may go. A map or a
-source that would pass the limit answers `failed`, counted as `overCommit`, and maps nothing.
+source that would pass the limit answers `failed`, counted as `overCommit`, and maps nothing. A map
+`deferred` charges its frames the same and gives each its page at its first access ([Commit](frames.md#commit),
+where it says how far the charge makes that page's room and where it cannot).
 `figures()` reports committed against the limit: `commit.committed` is the pages' account's
 charge, in bytes.
 
@@ -103,23 +249,30 @@ object:
 | `hot`, `limit`, `reserve` | The RAM, the commit limit and the address room past the RAM, in bytes, as the head records them. |
 | `address` | `'i32'`, or `'i64'` past 4 GiB: the memory's address type in WebAssembly's words, what a module importing it declares. A translator emits its loads and stores with that address type. |
 | `entryBytes` | The frame table's entry width over this memory, 4 or 8 - the frames' rule, 4 while every page lies below 4 GiB. A translator's lookup of a guest address loads an entry of that width. |
-| `place(bytes)` | A range of the account for a ring, table, journal, link, channel or doorbell, this thread's. A range of a quarter of the small segment (1 MiB by default, `small`) or less comes from it, its lists (`buddy.js`) kept in the head, so small ranges share pages; a larger one is a run of whole pages. Its bytes are zeros, a range given back and placed again included. The placing thread's `memory.buffer` reaches it, so a view made over it there at once holds; a thread it is handed to by its place makes its view with `bufferReaching(memory, at + bytes)` (or opens the primitive, which does), as that thread may still see the memory as it was before another grew it. Throws where there is no room. |
+| `place(bytes)` | A range of the account for a ring, table, journal, link, channel or doorbell, this thread's. A range of a quarter of the small segment (1 MiB by default, `small`) or less is a span of it ([Spans](spans.md)), their head kept in the memory's head, so small ranges share pages; a larger one, or a small one the segment has no block for, is a run of whole pages. A run is recorded by the page it starts - a record for each page of the account and of the room, 12 bytes a 64 KiB page - so runs have no cap but the pages, and a give or a reach finds its run's record by its place. Its bytes are zeros, a range given back and placed again included. The placing thread's `memory.buffer` reaches it, so a view made over it there at once holds; a thread it is handed to by its place makes its view with `bufferReaching(memory, at + bytes)` (or opens the primitive, which does), as that thread may still see the memory as it was before another grew it. Where no run is free and frames hold the RAM, asks them for room and waits ([Room from the frames](#room-from-the-frames)); throws where there is still none. |
 | `place(bytes, { reaching: true })` | A run of whole pages in the address room past the RAM (`reserve`), charged nothing until it is reached; see [Places charged as reached](#places-charged-as-reached). Throws where the room has no free run that long. |
-| `reach(at, from, to)` | Bytes `[from, to)` of a place `reaching` at `at`, about to be written: each of its pages not reached before charged a page of the RAM's account. From any thread that holds the range. Throws where `at` is no such range or the bytes lie outside it, and where the account has no free page (the pages before that one charged). |
-| `give(at)` | Gives back the range `place` answered, from any live thread: its primitive is closed. `at` names the range until its give: a give of an `at` given already - its place perhaps another range's since - is the caller's error, as a double free is. A thread said gone (fenced) gives nothing: `Fenced`. Throws where none is placed at `at`. A range is always someone's: recorded with its owner before its pages are placed, and given from its last page, so a thread that ends inside a place or a give leaves nothing its `gone` cannot give back. A page of a run a host gave by hand through the pages is not the run's any more and is never given again: `give` clears the record, gives the rest and throws `RunBroken`; a `gone` giving such a run counts it (`figures().places.foreignPages`). A primitive's own close does not give its range back: the range is the object's, given back by `give` or by the thread's `close`, while one placed at a place of the host's own (not from `place`) has none. |
-| `account(name)` | An account named in `createMemory({ accounts })`, its words in the head. |
-| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own, as the page it starts (its arena's ranges are whole pages), so a root anywhere in 16 GiB reads back as a root. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes once: a second close answers what the first did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; `reader` refuses until the root is there. |
-| `reader(calls)` | A reader of that keeper on this thread, with this thread's identity. |
-| `link(end, handlers, options)` | A side of a link opened with this thread's identity. |
+| `grow(at, bytes)` | The range at `at` made `bytes` long where it lies, never moved: whoever reads it in place reads it there still, and its bytes past the old end are zeros. A run of whole pages, from the thread that holds it, takes the pages right after it; a small range grows inside the block of the small segment it lies in, over grains free ([Spans](spans.md#growing-in-place)). Growing in place depends on the room right after the range being free: where it is held, `grow` throws `NoRoom` (`reason: 'after'`) naming the first page held and by whom (a run of an identity, the keeper, a taker, the small ranges, frames or a host), and changes nothing. So a registry that must grow plans for the refusal: it places a next chunk and links it from the last. A place `reaching`, and a run of spans, do not grow. In a 32-bit memory with no `reserve` this is how a place grows as the run goes. |
+| `spans(bytes)` | Spans of `bytes` in a run of whole pages of their own, this thread's: byte spans any thread places, gives, lends and takes back, each its owner's, given back at their owner's gone by the memory's own repair ([Spans of a run](#spans-of-a-run)). |
+| `spansAt(at)` | The spans `spans(bytes)` placed at `at`, opened on this thread with its identity: the way another thread, handed `at`, reaches them. Throws where no spans' run starts there. |
+| `reach(at, from, to)` | Bytes `[from, to)` of a place `reaching` at `at`, about to be written: each of its pages not reached before charged a page of the RAM's account. From any thread that holds the range. Throws where `at` is no such range or the bytes lie outside it, and where the account has still no free page once the frames were asked ([Room from the frames](#room-from-the-frames); the pages before that one charged). |
+| `give(at)` | Gives back the range `place` answered, from any live thread: its primitive is closed. `at` names the range until its give: a give of an `at` given already - its place perhaps another range's since - is the caller's error, as a double free is. A thread said gone (fenced) gives nothing: `Fenced`. Throws where none is placed at `at`, and for the run of `spans(bytes)` while another thread holds a span of it (given back by that thread first, or at its gone). A range is always someone's: recorded with its owner before its pages are placed, and given from its last page, so a thread that ends inside a place or a give leaves nothing its `gone` cannot give back. A page of a run a host gave by hand through the pages is not the run's any more and is never given again: `give` clears the record, gives the rest and throws `RunBroken`; a `gone` giving such a run counts it (`figures().places.foreignPages`). A primitive's own close does not give its range back: the range is the object's, given back by `give` or by the thread's `close`, while one placed at a place of the host's own (not from `place`) has none. |
+| `account(name, options)` | An account named in `createMemory({ accounts })`, its words in the head, opened as `openAccount(memory, options)` opens one ([Account](account.md)). |
+| `openKeeper(options)` | The run's keeper, its readers' entries a thread each, its disk budget `limit - hot`; one a memory, claimed in the head with its opener's id before it is opened, so of two threads opening it one does and the other is refused; its root written there once open, while the claim is still its own, as the page it starts (its arena's ranges are whole pages), so a root anywhere in the memory reads back as a root. The keeper takes its memory through an arena of its own, its pages placed with a mark no other keeper of the memory has; its `close()` - the host's, or the object's at its close - gives back every page it held while its root still keeps any other keeper from opening, then clears the root: a new `openKeeper` starts from the same free pages. It closes in two steps, each once: the keeper's own close (its disk, its side on this thread), then its place in the memory given back (its pages, then its root); a step that throws - its place's give meeting the places' lock held by a live thread (`LockHeld`) - stops the close there, naming the step, and the next close, the host's or the object's, resumes at it, so a keeper whose close failed is opened again once a close has ended it. A close after both answers what the keeper's own close did and touches nothing. A keeper is ended under the places' lock, and only while its root and its own mark are still those its close or its `gone` read: ended twice, it gives nothing twice, and a keeper opened since is never ended for it. A fenced thread's close changes neither the root nor the pages: the head records the keeper's opener, and its `gone` - or that of an opener that ended without a close, or in the middle of it - gives the pages back and frees the root; a close the fence stopped returns as any close does, its end left to that `gone`. A `gone` ends the keeper's memory, not its disk: what the keeper last saved stays as saved, its files go with its thread, and a keeper opened after reads the disk as a crash leaves it. An opening that fails leaves the word free, and so does the `gone` of an opener that died meanwhile; one whose give back stops (the places' lock held by a live thread) rejects with both failures in one `AggregateError`, and the keeper stays the thread's to close: its next `close()` resumes the end. From its claim on, the keeper is among what the thread opened: a `close()` while it opens stops for it (`still closing`), the open then fails as closed, and the close after it settled ends it; `reader` refuses until the root is there. |
+| `reader(calls)` | A reader of that keeper on this thread, with this thread's identity; closed by `close()` where it is still open then. One its holder closes leaves the object at its close: the object neither closes it again nor holds it. |
+| `link(end, handlers, options)` | Links in this memory use its arena for oversized records by default, including both ends of an attachment. An explicit arena overrides it. Links in other memories get no implicit arena. A peer still reading a placed record can make memory.close() report a link still closing. Drain or close the peer, await whenReleased(), then retry close(). A side of a link opened with this thread's identity, on every thread's object, a joined worker's too; closed by `close()` where it is still open then. One let go of - closed (inside its own pump: once that pump has left, `whenReleased`), or ended by the other side - leaves the object: the object neither closes it again nor holds it. |
 | `attach(worker, options)`, `end(worker)` | A worker handed its part of the run; see [Workers](#workers). |
-| `figures()` | One report for the whole memory: sizes, pages, commit, identities, places, accounts, keeper, workers. |
-| `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - then parts its identity. An attach still waiting fails as ended. Every step runs, whatever another throws, a fenced thread's close included: the thread's own `Fenced` ends its step alone, and every other failure (a worker's end that met a lock held, a give refused) is thrown after the last step, all of them in one `AggregateError` - a close is never half done, and no failure is silent. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and `close()` answers how many such repairs it dropped (0 where none) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. The `AggregateError` a close throws carries that count as its `dropped`. A close runs once: one called again after its `AggregateError` answers 0 and does not try a failed step again - what that step held is the thread's `gone`'s to repair. After it, `place`, `give`, `link`, `attach` and `openKeeper` throw: the thread closed it. |
+| `figures()` | One report for the whole memory: sizes, pages, commit, identities, places (`runs`, of them `spans` the runs of spans, `runBytes`, `reservedBytes`, `small`, `foreignPages`), accounts, keeper, workers. |
+| `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - ends its pages' opening, then parts its identity: steps in that order, each done once. An attach still waiting fails as ended. A step that throws stops the close there and throws, naming the step (`a close stopped at giving back its ranges, resumed by the next close`, the failure as its `cause`): the thread is closed meanwhile (`place` and the rest throw), and the next `close()` resumes at that step - so a thread parts only once every range it holds is given back, and a range a worker's repair has not finished with is never given back. A step over many - the workers, what the thread opened - runs for every one whatever another throws and is done once none is left: a worker's end not done (its repair met a lock held), what did not close, a link closed inside its own pump (this close made in one of its handlers; finished as the pump leaves, `whenReleased`), or a keeper being opened (until its open settles) stops it, and the next close resumes those alone; a worker's end made inside its own link's handler gives the link's range back once that pump has left. The thread's own `Fenced` ends its step alone, a fenced thread's close goes on to the end: a fenced thread changes nothing more, its `gone` gives its ranges and pages back. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and the close that parts answers how many such repairs it dropped (0 where none, and 0 for a close done before) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. After it, `place`, `give`, `link`, `attach` and `openKeeper` throw: the thread closed it. |
 
 `openMemory` refuses a memory whose head is not Cellar's or is of another layout, naming both. Every
 thread of a run uses the same version of Cellar.
 
 A thread said gone - by its `attach`, or by `identities.gone(id)` - has every range it placed given
 back by the repair the object gives its identity, and the places' lock broken where it held it.
+
+## Spans of a run
+
+`run.spans(bytes)` places spans in a run of whole pages of their own ([Spans](spans.md)) and records the run as spans, so the memory's repair - the one that gives back a gone thread's ranges, run on any thread that holds the object - visits them too: the small ranges, then every spans' run, each span of the gone thread given back or returned to its lender. A spans' run is its placer's; at its placer's gone or close it is held on by a live thread that holds a span of it - a borrower among them, so a span lent to another thread outlives its lender - and given back once no live thread holds one. Spans opened by hand in a range of the memory (`openSpans`) are repaired by their opening's own repair, as any primitive's.
 
 ## Workers
 
@@ -131,9 +284,11 @@ it; its key (`@bottlify/cellar attach`) is no host's. In the worker,
 `await joined({ handlers, calls })` takes that message, opens the memory with the place taken for
 it, opens its side of the link, and rings a word of the head that `attach` waits on - a word, not a
 reply, so nothing in the host's messages answers for it. `attach` answers `{ id, link }`: the
-worker's id and this thread's side of the link; `here.link` is the worker's, and `here.extra` what
-the host sent. From then on the two talk over the link (value calls and word calls, [Link](link.md));
-the message `attach` posts is the only one the program sends.
+worker's id and this thread's side of the link; `here.parent` is the worker's, and `here.extra`
+what the host sent. From then on the two talk over the link (value calls and word calls, [Link](link.md));
+the message `attach` posts is the only one the program sends. `here.link` stays the method that
+opens a side of a link, as on every thread's object: the worker opens links of its own and attaches
+workers of its own, each over a link `attach` opens.
 
 `joined()` listens for that message only, and lets every other message go to the host's own
 listeners as though it were not there, in order. The attach message reaches none added after
@@ -145,16 +300,23 @@ lost to one added later.
 
 `attach` watches the worker's end: node's `exit` and `error` events, a browser's `error` event. On an
 end it says the worker gone (`identities.gone`: fenced, the bounded wait, the repairs), closes the
-link and gives its range back, each step whatever another throws; an event's listener has no caller,
-so a step that failed there is said with `console.error`, and `run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
+link and gives its range back, in that order and each once: a step that fails (a repair that meets a
+lock held by a live thread, `LockHeld`) stops the end there - the range is never given back before
+the repair of the thread that held it - and the worker stays attached, its end resumed at that step by
+the next one (`run.end(worker)`, the memory's `close()`), which removes it once every step is done. An
+event's listener has no caller, so a step that failed there is said with `console.error`, and
+`run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
 is of no use. A browser has no event for a worker that ended otherwise, so a host there ends one with
 `run.end(worker)`, which terminates it and says it gone - the one way a browser knows. `attach`
 throws for a worker attached already, and where the worker ends, or does not join in `timeoutMs`,
 first; whatever it took before a throw - the place, the link's range, the listeners - its `end`
 gives back, as at the worker's end. A worker whose `joined()` fails after it opened the memory
-closes what it opened, its place given back at once. A primitive one thread places and another
+closes what it opened, its place given back at once; where that close stops (a lock a live thread
+holds), `joined()` rejects with both failures in one `AggregateError`, and the worker's end gives
+back the rest. A primitive one thread places and another
 opens is handed by its place over the link: a ring is opened from it with
-`ringMemoryAt(memory, at)`.
+`ringMemoryAt(memory, at)`, and a link with `linkMemoryAt(memory, at)` - so two workers the run
+attached talk over a link a third made, with no message between them.
 
 The primitives still take `{ memory, at }` for a host that places by hand
 ([Placing a primitive](api.md#placing-a-primitive)); the object is the ordinary way, and uses that
@@ -163,5 +325,5 @@ same path underneath.
 ## Requirements
 
 Node.js 24 or later; in a browser, shared memory (cross-origin isolation), and memory64 only for
-`hot` past 4 GiB - a page or worker without it is refused only when it would make or open such a
-memory.
+`hot` and `reserve` together past 4 GiB - a page or worker without it is refused only when it would make or
+open such a memory.

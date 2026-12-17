@@ -37,7 +37,7 @@ async function stress(writers, slots, count, readers = 2){
     const total = writers * count;
     const reading = Array.from({ length: readers }, ()=>run({ role: 'reader', memory, done,
         total }));
-    const ids = { memory: new SharedArrayBuffer(identitiesBytes(writers)), at: 0,
+    const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: writers })), at: 0,
         count: writers };
     const written = await Promise.all(Array.from({ length: writers }, (_, id)=>run({
         role: 'writer', memory, id, count, ids })));
@@ -117,7 +117,8 @@ test('a writer terminated mid-run and said gone: the losses stop', { timeout: 40
     for (let round = 0; round < rounds; round++)
     {
         const memory = createJournalMemory({ writers: 2, records: 8, slotBytes: 8 });
-        const ids = { memory: new SharedArrayBuffer(identitiesBytes(2)), at: 0, count: 2 };
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })), at: 0,
+            count: 2 };
         // A terminated writer never leaves its call: gone waits 5 ms for it,
         // not the second a live thread is given.
         const table = openIdentities({ ...ids, boundMs: 5 });

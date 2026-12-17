@@ -33,7 +33,7 @@ const refuse = ()=>{
 };
 /** A body met while the keeper held it to drop it is asked back for later: counted only. */
 let raisedLater = 0;
-const reader = createReader({ shared, keeper: { reserve: refuse, raise: refuse,
+const reader = createReader({ shared, keeper: { ownThread: false, reserve: refuse, raise: refuse,
     raiseLater: ()=>{
         raisedLater++;
     },

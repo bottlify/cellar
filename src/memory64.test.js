@@ -18,13 +18,14 @@ import { framesBytes, openFrames } from './frames.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { openKeeper } from './keeper.js';
 import { memoryDisk } from './disk.fixture.js';
-import { MEMORY32_MOST, MEMORY64_MOST, growMemory, memoryKind, newBuffer, newMemory }
+import { MEMORY32_MOST, growMemory, memoryKind, newBuffer, newMemory }
     from './memory64.js';
 import { openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { createReader } from './reader.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { reaches, viewReaching, zero } from './bytes.js';
 import { createMemory } from './memory.js';
+import { PLACE_GRAIN, PLACE_REACH, placeWord, wordAt } from './shared.js';
 
 const F = FRAME_BYTES;
 const G4 = 2 ** 32;
@@ -32,10 +33,69 @@ const G4 = 2 ** 32;
 /** This process's resident memory, in bytes: the engine's own count, on every platform. */
 const rss = ()=>process.memoryUsage.rss();
 
-test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to it; past'
-    + ' 16 GiB refused, the limit named', ()=>{
-    assert.throws(()=>newMemory({ bytes: F, most: MEMORY64_MOST + F }),
-        new RegExp(`past the ${MEMORY64_MOST}`));
+/**
+ * What this engine itself answers for a shared memory64 of `most` bytes at most:
+ * null where it makes one, else its refusal.
+ *
+ * @param {number} most
+ */
+const engineRefusal = most=>{
+    try
+    {
+        new WebAssembly.Memory(/** @type {any} */ ({ address: 'i64', initial: 1n,
+            maximum: BigInt(most / F), shared: true }));
+        return null;
+    }
+    catch (e){
+        return /** @type {Error} */ (e);
+    }
+};
+
+test('a memory64 past 16 GiB is asked of the engine, not refused by a bound of Cellar\'s:'
+    + ' made where the engine makes it, else the engine\'s refusal said in its own words', ()=>{
+    for (const most of [2 ** 34 + F, 2 ** 35, 2 ** 40])
+    {
+        const engine = engineRefusal(most);
+        if (engine === null)
+        {
+            const made = newMemory({ bytes: F, most });
+            assert.equal(made.kind, 'i64');
+            continue;
+        }
+        let thrown = /** @type {any} */ (null);
+        try
+        {
+            newMemory({ bytes: F, most });
+        }
+        catch (e){
+            thrown = e;
+        }
+        assert.ok(thrown instanceof RangeError, `${most}: refused as the engine refused it`);
+        assert.ok(thrown.cause instanceof Error, `${most}: the engine's refusal its cause`);
+        assert.equal(thrown.cause.message, engine.message);
+        assert.match(thrown.message, /this engine made no shared memory64 of 65536 bytes/);
+        assert.ok(thrown.message.includes(engine.message), 'the engine\'s words, its bound');
+    }
+});
+
+test('the keeper\'s index names each of its ranges by a place word: one past 16 GiB is read'
+    + ' back where it lies, up to 2 TiB, and one past that or off a grain refused', ()=>{
+    // The root's word, as `Atomics.store` keeps it: an int32.
+    const word = new Int32Array(1);
+    for (const at of [0, PLACE_GRAIN, 2 ** 32, 2 ** 34 - 4096, 2 ** 34, 2 ** 34 + 4096,
+        20 * 2 ** 30, 2 ** 40, PLACE_REACH - PLACE_GRAIN])
+    {
+        word[0] = placeWord(at);
+        assert.equal(wordAt(word[0]) * 4, at, `a range at ${at}`);
+        // A name's 16-bit unit there, as the names' readers make it.
+        assert.equal(wordAt(word[0]) * 2 * 2, at);
+    }
+    assert.equal(PLACE_REACH, 2 ** 41);
+    assert.throws(()=>placeWord(PLACE_REACH), /a word holds a place on a grain of 512 below/);
+    assert.throws(()=>placeWord(2 ** 34 + 4), /a place at 17179869188/);
+});
+
+test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to it', ()=>{
     assert.throws(()=>newMemory({ bytes: 100, most: F }), /whole 64 KiB pages/);
     const small = newMemory({ bytes: F, most: MEMORY32_MOST });
     assert.equal(small.kind, 'i32');
@@ -73,11 +133,11 @@ test('pages, frames of 8-byte entries and a keeper\'s page file over pages past 
     const FRAMES = 64;
     const RAM = 32;
     const first = G4 / F + 2;
-    const identitiesAt = Math.ceil(pagesAccountBytes(RAM) / 64) * 64;
-    const quietAt = identitiesAt + Math.ceil(identitiesBytes(4) / 64) * 64;
-    const tableAt = quietAt + Math.ceil(quietBytes(4) / 64) * 64;
+    const identitiesAt = Math.ceil(pagesAccountBytes({ count: RAM }) / 64) * 64;
+    const quietAt = identitiesAt + Math.ceil(identitiesBytes({ count: 4 }) / 64) * 64;
+    const tableAt = quietAt + Math.ceil(quietBytes({ slots: 4 }) / 64) * 64;
     const headAt = tableAt + FRAMES * 8;
-    assert.ok(headAt + framesBytes(FRAMES, RAM) <= F);
+    assert.ok(headAt + framesBytes({ count: FRAMES, pageCount: RAM }) <= F);
     const identity = openIdentities({ memory, at: identitiesAt, count: 4, boundMs: 5 }).join();
     const pages = openPages({ memory, at: 0, first, count: RAM, identity });
     const quiet = openQuiet({ memory, at: quietAt, slots: 4, identity });
@@ -143,12 +203,13 @@ test('a keeper whose segments lie past 4 GiB of a memory64 keeps each body where
     + ' read there, dropped and its room given back, placed again', async()=>{
     // The keeper's pages from just past 4 GiB: every body's place is past it.
     const { memory } = newMemory({ bytes: 2 * F, most: 2 * G4 });
-    const identity = openIdentities({ memory, at: Math.ceil(pagesAccountBytes(64) / 64) * 64,
+    const identity = openIdentities({ memory,
+        at: Math.ceil(pagesAccountBytes({ count: 64 }) / 64) * 64,
         count: 4, boundMs: 5 }).join();
     const pages = openPages({ memory, at: 0, first: G4 / F + 2, count: 64, identity });
     const keeper = await openKeeper({ budget: 2 << 20, segmentBytes: 1 << 16, disk: null,
         memory: pageArena(memory, pages) });
-    const reader = createReader({ shared: keeper.shared, keeper: {
+    const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
         reserve: keeper.reserve, raise: name=>keeper.raise(name),
         raiseLater: name=>{
             keeper.raise(name);

@@ -97,7 +97,8 @@ else
     /** @param {string} kind @param {number} writers */
     const recordsASecond = async(kind, writers)=>{
         const memory = memoryOf(kind);
-        const ids = { memory: new SharedArrayBuffer(identitiesBytes(8)), at: 0, count: 8 };
+        const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: 8 })), at: 0,
+            count: 8 };
         const gate = new SharedArrayBuffer(8);
         const threads = Array.from({ length: writers }, ()=>new Worker(new URL(import.meta.url),
             { workerData: { kind, memory, count, gate, ids } }));
@@ -121,7 +122,7 @@ else
     const readCost = kind=>{
         const memory = memoryOf(kind);
         write(kind, memory, SLOTS,
-            { memory: new SharedArrayBuffer(identitiesBytes(1)), at: 0, count: 1 });
+            { memory: new SharedArrayBuffer(identitiesBytes({ count: 1 })), at: 0, count: 1 });
         let sum = 0;
         const rounds = 200;
         const began = performance.now();

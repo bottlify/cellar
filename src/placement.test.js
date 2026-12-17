@@ -17,6 +17,9 @@ import { channelBytes, createChannel, openClient, openServer } from './channel.j
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { createRingMemory, openByteRing, openRing, ringBytes } from './ring.js';
+import { createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
+import { createDictionaryMemory, dictionaryBytes, openDictionary } from './dictionary.js';
+import { createSpansMemory, openSpans, spansBytes } from './spans.js';
 import { createTableMemory, openTable, tableBytes } from './table.js';
 import { tableOf } from './identity.fixture.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
@@ -68,7 +71,7 @@ test('a ring of records and a ring of bytes, placed: written, read, nothing outs
     }
 });
 
-test('a table, a journal of one writer and of many, a channel, a link and a doorbell, placed',
+test('placed: a table, journals of one writer and many, a channel, a link, a doorbell, a seqlock',
     async()=>{
         {
             const shape = { rows: 4, columns: ['a', 'b'], slots: true };
@@ -126,6 +129,33 @@ test('a table, a journal of one writer and of many, a channel, a link and a door
             bell.ring();
             assert.notEqual(bell.seen(), seen);
             assert.ok(untouched(), 'doorbell');
+        }
+        {
+            const { memory, at, untouched } = rangeOf(seqlockBytes({ words: 20 }));
+            const lock = openSeqlock(createSeqlockMemory({ words: 20, memory, at }));
+            lock.write(Array.from({ length: 20 }, (_, i)=>i + 1));
+            const into = new Int32Array(20);
+            assert.equal(lock.tryRead(into), 2);
+            assert.equal(into[19], 20);
+            assert.ok(untouched(), 'seqlock');
+        }
+        {
+            const { memory, at, untouched } = rangeOf(dictionaryBytes({ entries: 4, bytes: 64 }));
+            const identity = tableOf(2).join();
+            const names = openDictionary(createDictionaryMemory({ entries: 4, bytes: 64, memory,
+                at }), { identity });
+            assert.equal(names.intern('placed'), 1);
+            assert.equal(names.text(1), 'placed');
+            assert.ok(untouched(), 'dictionary');
+        }
+        {
+            const { memory, at, untouched } = rangeOf(spansBytes({ bytes: 8192 }));
+            const spans = openSpans(createSpansMemory({ bytes: 8192, memory, at }),
+                { identity: tableOf(2).join() });
+            const span = spans.place(8192);
+            new Uint8Array(memory.buffer).fill(1, span, span + 8192);
+            spans.give(span);
+            assert.ok(untouched(), 'spans');
         }
     });
 

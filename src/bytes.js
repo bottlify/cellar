@@ -134,9 +134,36 @@ export function viewReaching(view, memory, end){
         throw new RangeError(`memory: ${end} bytes asked of a memory of`
             + ` ${memory.buffer.byteLength}`);
     }
-    const Type = /** @type {new (buffer: ArrayBufferLike) => V} */ (view.constructor);
-    return new Type(memory.buffer);
+    const Type = /** @type {new (buffer: ArrayBufferLike, at: number, length: number) => V} */ (
+        view.constructor);
+    // The buffer read once, as another thread may grow the memory between two reads;
+    // whole elements only, as a shared buffer may end mid-word.
+    const buffer = memory.buffer;
+    const made = new Type(buffer, 0, Math.floor(buffer.byteLength / view.BYTES_PER_ELEMENT));
+    if (made.byteLength < end)
+    {
+        throw new RangeError(`memory: ${end} bytes asked of a view of whole elements of a`
+            + ` memory of ${buffer.byteLength}`);
+    }
+    return made;
 }
+
+/**
+ * The options a `...Bytes` takes, checked to be an object: one of 1.4.3's took a
+ * number, which read as options would size nothing and say so nowhere.
+ *
+ * @template {object} T
+ * @param {string} name  the call, in the refusal @param {string} shape  the object it takes
+ * @param {T} options
+ * @returns {T}
+ */
+export const bytesOptions = (name, shape, options)=>{
+    if (typeof options !== 'object' || options === null)
+    {
+        throw new TypeError(`${name} takes ${shape}, not ${String(options)}`);
+    }
+    return options;
+};
 
 /**
  * `memory`'s length now, a stale buffer refreshed (`reaches`).
@@ -182,6 +209,50 @@ export function placeIn(what, { memory, at = 0 }, bytes){
         : /** @type {{ buffer: ArrayBufferLike }} */ (memory).buffer, what);
     zero(buffer, at, bytes);
     return { buffer, at };
+}
+
+/**
+ * A number drawn at random into words `at` and `at + 1` of `words` as a primitive is
+ * made: what names it on every thread whatever object a thread reaches its memory
+ * through - two copies of one memory posted apart are two objects over one primitive
+ * (a keeper's index, a link, a channel). Drawn into a buffer of its own: the platform
+ * fills no view of shared memory.
+ *
+ * @param {Int32Array} words @param {number} at
+ */
+export const drawNumber = (words, at)=>{
+    words.set(crypto.getRandomValues(new Int32Array(2)), at);
+};
+
+/**
+ * The number `drawNumber` wrote at `at` of `words`, as one integer of 53 bits: a key
+ * the same on every thread and through every copy of the memory.
+ *
+ * @param {Int32Array} words @param {number} at
+ */
+export const numberOf = (words, at)=>(words[at] & 0x1fffff) * 2 ** 32 + (words[at + 1] >>> 0);
+
+/**
+ * The one refusal of every primitive opened from memory by its layout word (a
+ * ring, a table, a journal, a channel, a link, a seqlock, an account, a run's
+ * memory, a lending, a cache's index a reader opens): the memory holds none of it there - zeros,
+ * another primitive, a layout of another version - or one of another shape
+ * than the open names. A caller tells it from every other failure by its
+ * class, and the primitive by `kind` (an open set, as a minor version may add a
+ * primitive); nothing of the memory is changed.
+ */
+export class WrongLayout extends RangeError {
+    /**
+     * @param {string} kind  the primitive, as its messages name it
+     * @param {{ at?: number, detail?: string }} [where]  its place, and what was found
+     */
+    constructor(kind, { at, detail } = {}){
+        super(`${kind}: the memory${at === undefined ? '' : ` at ${at}`} is not`
+            + ` a${/^[aeiou]/.test(kind) ? 'n' : ''} ${kind} of this layout`
+            + `${detail === undefined ? '' : ` (${detail})`}`);
+        this.name = 'WrongLayout';
+        this.kind = kind;
+    }
 }
 
 /**

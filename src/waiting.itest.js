@@ -5,7 +5,7 @@
  */
 
 /**
- * A thread that blocks still serves what it serves (`whileWaiting`): a thread
+ * A thread that blocks still serves what it serves (`serveWhileWaiting`): a thread
  * waiting on another that needs it back answers it from inside the wait, the
  * one mechanism every blocking wait of Cellar goes through.
  */

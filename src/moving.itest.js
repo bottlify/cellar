@@ -56,7 +56,7 @@ test('a thread waiting on a body the keeper is moving to the disk reads it once 
             coldAfterMs: 10, goneAfterMs: 1e9, releaseAfterMs: 1e9, now: ()=>clock });
         // The first pack opens behind a promise.
         await new Promise(resolve=>setTimeout(resolve, 0));
-        const reader = createReader({ shared: keeper.shared, keeper: {
+        const reader = createReader({ shared: keeper.shared, keeper: { ownThread: true,
             reserve: keeper.reserve,
             raise: name=>keeper.raise(name),
             raiseLater: ()=>{}, drop: ()=>{},

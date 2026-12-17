@@ -157,4 +157,18 @@ test('a writer makes nothing on the heap, copying records in or building them in
         });
         assert.ok(written < NOISE_BYTES, `${written.toFixed(2)} bytes a record built in the`
             + ` ring: ${allocatedWhere()}`);
+        // Field by field, its length known at its end (`ring.record`).
+        /** @type {DataView | undefined} */
+        let inRecord;
+        const fielded = await bytesWriting((ring, n)=>{
+            inRecord ??= new DataView(ring.bytes.buffer, ring.bytes.byteOffset,
+                ring.bytes.byteLength);
+            inRecord.setUint32(ring.record.reserveWaiting(4), n, true);
+            ring.record.wrote(4);
+            inRecord.setUint32(ring.record.reserveWaiting(4), n * 2, true);
+            ring.record.wrote(4);
+            ring.record.end();
+        });
+        assert.ok(fielded < NOISE_BYTES, `${fielded.toFixed(2)} bytes a record built field by`
+            + ` field: ${allocatedWhere()}`);
     });

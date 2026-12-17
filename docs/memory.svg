@@ -12,26 +12,26 @@
 </style>
 <rect class="bg" width="100%" height="100%" rx="8"/>
 <text class="title" x="16" y="30">Summing 8 MiB of samples in a worker, 200 times</text>
-<text class="note" x="16" y="52">Cellar 1.1.1, node 22, a 4-core x86 VM, medians of 3 runs · lower is better</text>
-<text class="what" x="16" y="88">Peak resident (MiB)<tspan class="ratio" dx="10">1.9x less</tspan></text>
-<text class="arm" x="112" y="114" text-anchor="end">postMessage</text>
-<rect class="plain" x="120" y="98" width="470" height="18" rx="3"/>
-<text class="value" x="598" y="114">137 </text>
-<text class="arm" x="112" y="142" text-anchor="end">Cellar</text>
-<rect class="cellar" x="120" y="126" width="254" height="18" rx="3"/>
-<text class="value" x="382" y="142">74 </text>
-<text class="what" x="16" y="186">Worker collections<tspan class="ratio" dx="10">51 to 0</tspan></text>
-<text class="arm" x="112" y="212" text-anchor="end">postMessage</text>
-<rect class="plain" x="120" y="196" width="470" height="18" rx="3"/>
-<text class="value" x="598" y="212">51 </text>
-<text class="arm" x="112" y="240" text-anchor="end">Cellar</text>
-<rect class="cellar" x="120" y="224" width="2" height="18" rx="3"/>
-<text class="value" x="130" y="240">0 </text>
-<text class="what" x="16" y="284">Time a sum (ms)<tspan class="ratio" dx="10">5.7x less</tspan></text>
-<text class="arm" x="112" y="310" text-anchor="end">postMessage</text>
-<rect class="plain" x="120" y="294" width="470" height="18" rx="3"/>
-<text class="value" x="598" y="310">6.3 </text>
-<text class="arm" x="112" y="338" text-anchor="end">Cellar</text>
-<rect class="cellar" x="120" y="322" width="82" height="18" rx="3"/>
-<text class="value" x="210" y="338">1.1 </text>
+<text class="note" x="16" y="52">Cellar 2.0.0, node 26, Apple M1, medians of 3 runs · lower is better</text>
+<text class="what" x="16" y="88">Peak resident (MiB)<tspan class="ratio" dx="10">2.3x less</tspan></text>
+<text class="arm" x="162" y="114" text-anchor="end">postMessage</text>
+<rect class="plain" x="170" y="98" width="440" height="18" rx="3"/>
+<text class="value" x="618" y="114">170 </text>
+<text class="arm" x="162" y="142" text-anchor="end">channel</text>
+<rect class="cellar" x="170" y="126" width="189" height="18" rx="3"/>
+<text class="value" x="367" y="142">73 </text>
+<text class="what" x="16" y="186">Worker collections<tspan class="ratio" dx="10">50 to 0</tspan></text>
+<text class="arm" x="162" y="212" text-anchor="end">postMessage</text>
+<rect class="plain" x="170" y="196" width="440" height="18" rx="3"/>
+<text class="value" x="618" y="212">50 </text>
+<text class="arm" x="162" y="240" text-anchor="end">channel</text>
+<rect class="cellar" x="170" y="224" width="2" height="18" rx="3"/>
+<text class="value" x="180" y="240">0 </text>
+<text class="what" x="16" y="284">Time a sum (ms)<tspan class="ratio" dx="10">1.6x less</tspan></text>
+<text class="arm" x="162" y="310" text-anchor="end">postMessage</text>
+<rect class="plain" x="170" y="294" width="440" height="18" rx="3"/>
+<text class="value" x="618" y="310">1.86 </text>
+<text class="arm" x="162" y="338" text-anchor="end">channel</text>
+<rect class="cellar" x="170" y="322" width="277" height="18" rx="3"/>
+<text class="value" x="455" y="338">1.17 </text>
 </svg>

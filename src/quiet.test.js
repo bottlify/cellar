@@ -17,7 +17,7 @@ import { Fenced } from './identity.js';
 
 /** Quiet's words for `slots` threads, and a table of as many identities: `open` is a thread. */
 const quietOf = (slots = 4)=>{
-    const memory = new SharedArrayBuffer(quietBytes(slots) + 64);
+    const memory = new SharedArrayBuffer(quietBytes({ slots }) + 64);
     const table = tableOf(slots);
     const open = ()=>openQuiet({ memory, at: 8, slots, identity: table.join() });
     return { memory, table, open, quiet: open() };
@@ -103,6 +103,7 @@ test('words over a memory that is not shared are refused at open', ()=>{
     const identity = tableOf(2).join();
     assert.throws(()=>openQuiet({ memory: new WebAssembly.Memory({ initial: 1 }), at: 0,
         slots: 2, identity }), /not shared/);
-    assert.throws(()=>openQuiet({ memory: new ArrayBuffer(quietBytes(2)), at: 0, slots: 2,
+    assert.throws(()=>openQuiet({ memory: new ArrayBuffer(quietBytes({ slots: 2 })), at: 0,
+        slots: 2,
         identity }), /not shared/);
 });

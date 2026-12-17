@@ -34,12 +34,27 @@ const root = resolve(args.find((one, k)=>!one.startsWith('--') && args[k - 1] !=
 /** @param {string} path */
 const load = path=>import(pathToFileURL(resolve(root, path)).href);
 const { mapFrame } = await load('src/frame-table.js');
-const { framesBytes, openFrames } = await load('src/frames.js');
-const { openPages, pagesAccountBytes } = await load('src/pages.js');
-const { openQuiet, quietBytes } = await load('src/quiet.js');
+const frames = await load('src/frames.js');
+const { openFrames } = frames;
+const pagesModule = await load('src/pages.js');
+const { openPages } = pagesModule;
+const quietModule = await load('src/quiet.js');
+const { openQuiet } = quietModule;
+// Sizes by an options object from 2.0.0; a tree before it takes numbers.
+const objectSizes = typeof (await load('src/index.js')).createSpansMemory === 'function';
+/** @param {{ count: number, pageCount: number }} options */
+const framesBytes = options=>(objectSizes ? frames.framesBytes(options)
+    : frames.framesBytes(options.count, options.pageCount));
+/** @param {{ count: number }} options */
+const pagesAccountBytes = options=>(objectSizes ? pagesModule.pagesAccountBytes(options)
+    : pagesModule.pagesAccountBytes(options.count));
+/** @param {{ slots: number }} options */
+const quietBytes = options=>(objectSizes ? quietModule.quietBytes(options)
+    : quietModule.quietBytes(options.slots));
 // A tree before the identities has none; its openings take no identity.
 const identityOf = await load('src/identity.js').then(({ identitiesBytes, openIdentities })=>
-    ()=>openIdentities({ memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0, count: 4 })
+    ()=>openIdentities({ memory: new SharedArrayBuffer(objectSizes
+        ? identitiesBytes({ count: 4 }) : identitiesBytes(4)), at: 0, count: 4 })
         .join(), ()=>()=>undefined);
 
 const F = 65536;
@@ -51,7 +66,8 @@ const RAM = 256;
  * 4096 frames where the frames keep their words in state pages (1.4), none where
  * the host's range holds them all (16 bytes a frame or more, before).
  */
-const STATE_PAGES = framesBytes(FRAMES, RAM) < FRAMES * 16 ? Math.ceil(FRAMES / 4096) : 0;
+const STATE_PAGES = framesBytes({ count: FRAMES,
+    pageCount: RAM }) < FRAMES * 16 ? Math.ceil(FRAMES / 4096) : 0;
 
 /**
  * One space laid out: account, quiet, table, state; the null frame; then the RAM,
@@ -59,10 +75,10 @@ const STATE_PAGES = framesBytes(FRAMES, RAM) < FRAMES * 16 ? Math.ceil(FRAMES / 
  */
 const spaceOf = (ram = RAM)=>{
     const account = ram + STATE_PAGES;
-    const quietAt = Math.ceil(pagesAccountBytes(account) / 64) * 64;
-    const tableAt = quietAt + Math.ceil(quietBytes(4) / 64) * 64;
+    const quietAt = Math.ceil(pagesAccountBytes({ count: account }) / 64) * 64;
+    const tableAt = quietAt + Math.ceil(quietBytes({ slots: 4 }) / 64) * 64;
     const stateAt = tableAt + FRAMES * 4;
-    const nullPage = Math.ceil((stateAt + framesBytes(FRAMES, account)) / F);
+    const nullPage = Math.ceil((stateAt + framesBytes({ count: FRAMES, pageCount: account })) / F);
     const first = nullPage + 1;
     const memory = new WebAssembly.Memory({ initial: first, maximum: first + account,
         shared: true });

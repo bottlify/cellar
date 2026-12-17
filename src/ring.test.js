@@ -7,9 +7,12 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { ROOM_WORD, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
-    from './ring.js';
+import { READ_WORD, ROOM_WORD, RingClosed, WRITTEN_WORD, createRingMemory, openRing, ringBytes,
+    ringMemoryAt } from './ring.js';
 import { createDoorbell, openDoorbell } from './bell.js';
+import { WrongLayout } from './bytes.js';
+import { GONE_BOUND_MS, identitiesBytes, openIdentities } from './identity.js';
+import { openWritersRing } from './words.js';
 
 /** @param {number} seed */
 function random(seed){
@@ -775,8 +778,8 @@ test('a writer whose wait for room ran out takes a last look: room made while it
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
             assert.equal(ring.write(new Uint8Array(ring.maxRecord)), true);
             const control = /** @type {Int32Array} */ (memory.control);
-            const freeAll = ()=>Atomics.store(control, 2, Atomics.load(control,
-                0));   // read = written
+            const freeAll = ()=>Atomics.store(control, READ_WORD, Atomics.load(control,
+                WRITTEN_WORD));   // read = written
             const wait = Atomics.wait;
             const waitAsync = /** @type {any} */ (Atomics).waitAsync;
             Atomics.wait = (...args)=>{
@@ -816,6 +819,14 @@ test('memory that is not a ring of this layout is refused at open, not read as c
         bell: a.bell }),
     /not a ring/, 'a control block too short');
     assert.equal(openRing(a).capacity, 64);
+    // 1.4's layout, whose length words carry no flags of parts: refused, not read.
+    const old = createRingMemory({ capacity: 64 });
+    old.control[5] = 0x524e4702;
+    assert.throws(()=>openRing(old), /not a ring/, 'a ring of the layout before parts');
+    const placed = new SharedArrayBuffer(ringBytes({ capacity: 64 }));
+    createRingMemory({ capacity: 64, memory: placed, at: 0 });
+    new Int32Array(placed)[5] = 0x524e4702;
+    assert.throws(()=>ringMemoryAt(placed, 0), /not a ring/, 'nor opened from its place');
 });
 
 test('a writer waiting on the event loop for room is woken when the reader'
@@ -904,6 +915,191 @@ test('a ring placed in a memory is opened elsewhere from its place alone; no rin
         read.push([...bytes]);
     });
     assert.deepEqual(read, [[4, 5]]);
-    assert.throws(()=>ringMemoryAt(memory, at + ringBytes({ capacity: 256 })), /no ring lies at/);
+    const after = at + ringBytes({ capacity: 256 });
+    assert.throws(()=>ringMemoryAt(memory, after),
+        new RegExp(`^WrongLayout: ring: the memory at ${after} is not a ring of this layout$`));
     assert.throws(()=>ringMemoryAt(memory, 30), /a place of 30/);
+});
+
+test('a ring opened from its place alone rings the bells it was made with', ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    const at = 1024;
+    const bell = createDoorbell({ memory, at: 4096 });
+    const roomBell = createDoorbell({ memory, at: 4160 });
+    createRingMemory({ capacity: 128, memory, at, bell, roomBell });
+    // Both sides opened from the place alone, as a thread handed only that number opens them.
+    const placed = ringMemoryAt(memory, at);
+    assert.deepEqual([placed.bell.index, placed.roomBell?.index], [bell.index, roomBell.index]);
+    const writer = openRing(placed);
+    const reader = openRing(ringMemoryAt(memory, at));
+    const rung = openDoorbell(bell);
+    const roomRung = openDoorbell(roomBell);
+    let seen = rung.seen();
+    assert.equal(writer.write(new Uint8Array(40)), true);
+    assert.notEqual(rung.seen(), seen, 'a record rings the bell it was made with');
+    writer.wantRoom(true);
+    seen = roomRung.seen();
+    assert.equal(reader.drain(()=>{}), 1);
+    assert.notEqual(roomRung.seen(), seen, 'room freed rings the room bell it was made with');
+    seen = rung.seen();
+    const roomSeen = roomRung.seen();
+    reader.close();
+    assert.notEqual(rung.seen(), seen, 'a close rings the bell');
+    assert.notEqual(roomRung.seen(), roomSeen, 'and the room bell');
+    // None given: the ring's own bell, and no room bell.
+    createRingMemory({ capacity: 128, memory, at: 8192 });
+    const own = ringMemoryAt(memory, 8192);
+    assert.deepEqual([own.bell.index, own.roomBell], [8192 / 4 + 17, null]);
+});
+
+test('a ring whose bell lies in another buffer is refused from its place, saying why', ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+    createRingMemory({ capacity: 128, memory, at: 0, bell: createDoorbell() });
+    assert.throws(()=>ringMemoryAt(memory, 0), e=>e instanceof WrongLayout
+        && /made with its doorbell in another buffer/.test(e.message));
+    createRingMemory({ capacity: 128, memory, at: 1024, roomBell: createDoorbell() });
+    assert.throws(()=>ringMemoryAt(memory, 1024), /made with its room bell in another buffer/);
+});
+
+test('a writer waiting for room on a full ring wakes, refused, once its reader\'s identity is'
+    + ' said gone on another thread', { timeout: 20000 }, async t=>{
+    const where = { memory: new SharedArrayBuffer(identitiesBytes({ count: 8 })), at: 0, count: 8 };
+    const table = openIdentities(where);
+    const memory = createRingMemory({ capacity: 256 });
+    // The reader: its end held by its identity, which a host says gone as its worker ended.
+    const reader = table.join();
+    openRing(memory, { side: 'reader', identity: reader });
+    const writer = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        Promise.all([import(workerData.ring), import(workerData.identity)]).then(([ring,
+            { openIdentities }])=>{
+            const identity = openIdentities(workerData.where).join();
+            const r = ring.openRing(workerData.memory, { side: 'writer', identity });
+            while (r.write(new Uint8Array(100))) {}
+            parentPort.postMessage('full');
+            try
+            {
+                parentPort.postMessage({ written: r.writeWaiting(new Uint8Array(100), 15000) });
+            }
+            catch (e)
+            {
+                parentPort.postMessage({ name: e.name, message: e.message, gone: e.gone,
+                    side: e.side, at: performance.now() + performance.timeOrigin });
+            }
+        });`, { eval: true, workerData: { ring: new URL('./ring.js', import.meta.url).href,
+        identity: new URL('./identity.js', import.meta.url).href, where, memory } });
+    t.after(()=>writer.terminate());
+    const said = new Promise(resolve=>{
+        writer.on('message', message=>{
+            if (message === 'full')
+            {
+                // Asleep in its wait for room by now, or soon: the gone is seen either way.
+                setTimeout(()=>{
+                    table.gone(reader.id);
+                    resolve(performance.now() + performance.timeOrigin);
+                }, 50);
+            }
+        });
+    });
+    const ended = await new Promise(resolve=>{
+        writer.on('message', message=>{
+            if (message !== 'full')
+            {
+                resolve(message);
+            }
+        });
+    });
+    const goneAt = await said;
+    assert.equal(ended.name, 'RingClosed', JSON.stringify(ended));
+    assert.deepEqual([ended.gone, ended.side], [reader.id, 'reader']);
+    assert.match(ended.message, new RegExp(`its reader \\(identity ${reader.id}\\) said gone`));
+    assert.ok(ended.at - goneAt < GONE_BOUND_MS, `woken ${ended.at - goneAt} ms after the gone`);
+    const ring = openRing(memory);
+    assert.equal(ring.closed(), true, 'closed for both sides');
+    assert.throws(()=>ring.write(Uint8Array.of(1)), e=>e instanceof RingClosed
+        && e.gone === reader.id, 'a write after names the gone reader');
+});
+
+test('a writer waiting on its event loop, and one waiting for room only, end once the reader is'
+    + ' said gone; the reader learns of a writer gone by asking', async()=>{
+    const table = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes({ count: 8 })),
+        at: 0,
+        count: 8 });
+    for (const way of ['writeWaitingAsync', 'roomAsync'])
+    {
+        const memory = createRingMemory({ capacity: 256 });
+        const reader = table.join();
+        openRing(memory, { side: 'reader', identity: reader });
+        const writer = openRing(memory, { side: 'writer', identity: table.join() });
+        while (writer.write(new Uint8Array(100)))
+        {
+            // full
+        }
+        const began = performance.now();
+        const waiting = way === 'roomAsync' ? writer.roomAsync(writer.room())
+            : writer.writeWaitingAsync(new Uint8Array(100), 10000);
+        setTimeout(()=>table.gone(reader.id), 20);
+        if (way === 'roomAsync')
+        {
+            assert.equal(await waiting, 'closed');
+            assert.throws(()=>writer.write(Uint8Array.of(1)), /its reader .* said gone/);
+        }
+        else
+        {
+            await assert.rejects(waiting, e=>e instanceof RingClosed && e.side === 'reader');
+        }
+        assert.ok(performance.now() - began < GONE_BOUND_MS, `${way}`);
+    }
+    // A ring of many writers: a writer holds no end, and watches the reader all the same.
+    const many = createRingMemory({ capacity: 256, mode: 'writers' });
+    const manyReader = table.join();
+    openWritersRing(many, { side: 'reader', identity: manyReader });
+    const one = openWritersRing(many, { side: 'writer', identity: table.join() });
+    openWritersRing(many, { side: 'writer', identity: table.join() });
+    while (one.write(new Uint8Array(100)))
+    {
+        // full
+    }
+    const waiting = one.writeWaitingAsync(new Uint8Array(100), 10000);
+    setTimeout(()=>table.gone(manyReader.id), 20);
+    await assert.rejects(waiting, e=>e instanceof RingClosed && e.gone === manyReader.id);
+    // The reverse: a reader asks, between its waits on the bell, whether its writer went.
+    const memory = createRingMemory({ capacity: 256 });
+    const writer = table.join();
+    openRing(memory, { side: 'writer', identity: writer });
+    const reader = openRing(memory, { side: 'reader', identity: table.join() });
+    assert.throws(()=>openRing(memory, { side: 'reader', identity: table.join() }),
+        /ring: its reader is open already, by identity/, 'one reader at a time');
+    assert.equal(reader.otherGone(), false);
+    table.gone(writer.id);
+    assert.equal(reader.otherGone(), true);
+    assert.equal(reader.closed(), true);
+    // A writer with no reader named watches nothing: its waits are as they were.
+    const plain = openRing(createRingMemory({ capacity: 64 }), { side: 'writer',
+        identity: table.join() });
+    assert.equal(plain.otherGone(), false);
+    assert.throws(()=>openRing(createRingMemory({ capacity: 64 }),
+        /** @type {any} */ ({ side: 'both', identity: table.join() })), /names its side/);
+});
+
+test('a reader waiting on its bell notices a writer lost through another opening', async()=>{
+    const where = { memory: new SharedArrayBuffer(identitiesBytes({ count: 8 })), at: 0, count: 8 };
+    const table = openIdentities(where);
+    const memory = createRingMemory({ capacity: 256 });
+    const writer = table.join();
+    const out = openRing(memory, { side: 'writer', identity: writer });
+    const reader = openRing(memory, { side: 'reader', identity: table.join() });
+    const seen = reader.bell.seen();
+    assert.equal(reader.waitBell(seen, 0), 'timed-out');
+    assert.equal(await reader.waitBellAsync(seen, 0), 'timed-out');
+    const arrived = reader.waitBellAsync(seen, 1000);
+    out.write(Uint8Array.of(42));
+    assert.notEqual(await arrived, 'timed-out');
+    const waiting = reader.waitBellAsync(reader.bell.seen());
+    openIdentities(where).gone(writer.id);
+    assert.equal(await waiting, 'closed');
+    assert.equal(reader.waitBell(reader.bell.seen(), 0), 'closed');
+    assert.deepEqual(reader.peek(), Uint8Array.of(42));
+    reader.release();
+    reader.close();
 });

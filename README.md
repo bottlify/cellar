@@ -8,29 +8,30 @@ Built for [Bottlify](https://github.com/bottlify/bottlify), and useful wherever 
 
 | Primitive | What it does |
 | --- | --- |
-| [Memory](docs/memory.md) | The run's one shared memory as one object: `createMemory({ memory: { hot, limit, reserve } })` makes it and lays out Cellar's head, `openMemory` hands it to every thread; `hot` up to 16 GiB, `limit` the commit limit up to `hot + min(2 * hot, the disk's room)`, `reserve` address room for ranges charged as they are reached, frame spaces up to 64 GiB. |
+| [Memory](docs/memory.md) | The run's one shared memory as one object: `createMemory({ memory: { hot, limit, reserve } })` makes it and lays out Cellar's head, `openMemory` hands it to every thread; `hot` up to what the engine makes (Cellar's words reach 2 TiB), `limit` the commit limit up to `hot + min(2 * hot, the disk's room)`, `reserve` address room for ranges charged as they are reached, frame spaces up to 64 GiB. |
 | [Cache](docs/cache.md) | Shared bodies by name in one `WebAssembly.Memory`, read in place, one memory budget, optional disk storage. |
 | [Account](docs/account.md) | One budget for every byte: the cache's segments and the memory it does not place (a WebAssembly memory, compiled code), by kind and by holder; a take that does not fit has cold bodies go first. |
 | [Pages](docs/cache.md#pages-of-one-memory) | A shared memory's 64 KiB pages handed out to every thread from one account kept in that memory; a keeper can take its memory from the same pages. |
-| [Frames](docs/frames.md) | A virtual space whose addresses stay put over one memory: a frame table, frames trimmed to learn use, cold ones in the cache's page file and read back on the access that needs them; contents that may go with no write (`discard`, `offer`), and frames backed by a file, read on first touch (or answered `later` while its bytes are on their way) and the program's own once it makes them writable (`own`). |
+| [Frames](docs/frames.md) | A virtual space whose addresses stay put over one memory: a frame table, frames trimmed to learn use, cold ones in the cache's page file and read back on the access that needs them; contents that may go with no write (`discard`, `offer`), and frames backed by a file, read on first touch (or answered `later` while its bytes are on their way) and the program's own once it makes them writable (`own`); resident pages shared between spaces (`share`), each space's view repaired when the thread that made it dies. |
 | [Remote keeper](docs/remote.md) | The cache's keeper from another thread: one binary protocol over a channel or a link. |
 | [Channel](docs/channel.md) | Blocking or asynchronous RPC between two threads. |
-| [Link](docs/link.md) | Calls both ways with values; a waiting side answers the other's calls meanwhile, and small word calls take turns in place. |
+| [Link](docs/link.md) | Calls both ways with values, or told with no answer; a waiting side answers the other's calls meanwhile, small word calls take turns in place, and bytes cross by where they lie - shared memory by its range, private bytes lent once. |
 | [Ring](docs/ring.md) | A bounded one-writer, one-reader stream of records or of bytes, with backpressure and in-place writing; a byte ring's reader never waits, so it runs in an AudioWorklet. |
 | [Lending](docs/lending.md) | A range lent to another thread and read there in place later; the lender claims it before writing it again, which stashes, waits or does nothing. |
 | [Journal](docs/journal.md) | One writer or many, many readers; older records are overwritten, a writer never waits for readers, and a reader is told what it lost. |
 | [Table](docs/table.md) | Named integer counters and rows one thread stores and any thread reads, with no request to the writer; or slots any thread claims and releases, named by handles a reuse makes stale. |
 | [Identity](docs/lifecycle.md#one-identity-a-thread-and-its-fence) | One identity a thread, every primitive opened with it; a thread said gone is fenced from shared memory and what it held is repaired, even where the browser gives no end to wait for. |
-| [Bell](docs/bell.md) | Wait on a shared word; notify only when a wait is registered; a thread can serve others while it waits (`whileWaiting`). |
+| [Spans](docs/spans.md) | Byte spans of one range any thread places and gives, each its owner's, lent and taken back, given back for a thread said gone; values of 240 bytes or fewer packed many to a 512-byte grain. |
+| [Dictionary](docs/dictionary.md) | Strings that only grow, each named by a word any thread reads once its count is published: a journal's interned names. |
+| [Seqlock](docs/seqlock.md) | A block of words one thread writes and any thread copies whole with no lock; a reader that may not block (an AudioWorklet) never waits. |
+| [Stamps](docs/stamps.md) | Which 4 KiB pages of a space were written since a watcher last looked (`createStamps`, in `@bottlify/cellar/advanced`): a stamp a page in the run's memory, read in place, a table a MiB of the space made at its first write, nothing missed. |
+| [Words](docs/words.md) | Words guest code (x86 translated to WebAssembly) and host threads share by one contract - each operation's guest instruction and the wasm a translator emits for it: ordered loads, stores and read-modify-writes, a wait that serves meanwhile, a lock a guest takes with one `xchg`, and a ring many writers reserve in, guest and host, one reader reading in order. |
+| [Bell](docs/bell.md) | Every wait of Cellar: it notifies only when a wait is registered, and a thread serves others while it waits (`serveWhileWaiting`). The word-level wait and wake a host builds its own protocol on are in `@bottlify/cellar/advanced`. |
 | [Doorbell](docs/bell.md#doorbell) | One wait for several sources of work. |
-
-![Round trip between two threads: postMessage against Cellar](docs/latency.svg)
-
-![Memory of a worker summing shared samples: postMessage against a channel](docs/memory.svg)
 
 ## A machine's memory and page file
 
-A run's shared memory is one object Cellar makes: `createMemory({ memory: { hot, limit } })` on the run's thread allocates it and lays out Cellar's head, and `openMemory(memory)` gives every other thread the same object, read from the memory itself ([Memory](docs/memory.md)). `hot` is the RAM, up to 16 GiB (a 64-bit memory where its addresses, `reserve`'s included, pass 4 GiB); `limit` is the commit limit, `hot` plus the page file's room on the disk, up to `hot + min(2 * hot, the disk's room)`; one past it is switched to the most allowed and said on the console. `reserve` is address room past the RAM: a range placed there (`place(bytes, { reaching: true })`) holds no page of the RAM until a part of it is about to be written (`reach`), so a table indexed directly over a large space costs what its writes reach. A program's address space is another size: a space of up to 64 GiB maps onto that RAM through frames, its cold frames on the disk, whatever the memory's kind. No host computes an offset in the memory.
+A run's shared memory is one object Cellar makes: `createMemory({ memory: { hot, limit } })` on the run's thread allocates it and lays out Cellar's head, and `openMemory(memory)` gives every other thread the same object, read from the memory itself ([Memory](docs/memory.md)). `hot` is the RAM, up to what the engine makes of a memory (a 64-bit memory where its addresses, `reserve`'s included, pass 4 GiB); `limit` is the commit limit, `hot` plus the page file's room on the disk, up to `hot + min(2 * hot, the disk's room)`; one past it is switched to the most allowed and said on the console. `reserve` is address room past the RAM: a range placed there (`place(bytes, { reaching: true })`) holds no page of the RAM until a part of it is about to be written (`reach`), so a table indexed directly over a large space costs what its writes reach. A program's address space is another size: a space of up to 64 GiB maps onto that RAM through frames, its cold frames on the disk, whatever the memory's kind. No host computes an offset in the memory.
 
 The cache's keeper can hold a machine's memory itself. Give it the memory (`openKeeper({ memory })`, an arena or the host's own `{ memory, take, give }`) and everything it holds lies there: its index, every body, its own account. Each thread is handed that memory and the index's root once (`keeper.shared`) and reads every body where it lies, so a guest's pages and the cache's bodies are one store under one budget, with no buffer outside it. The keeper is that machine's page file as well: `evict` writes pages out to the disk from where they lie and frees their memory, `restore` reads them back into place, and `drop` forgets a page freed, its copy on the disk with it ([Cache](docs/cache.md#one-memory)). `segmentAlign` makes every segment start on a frame the host names, so a body can be mapped straight into a program's pages.
 
@@ -42,7 +43,7 @@ The pages themselves can come from one account in the memory (`openPages`, `page
 npm install @bottlify/cellar
 ```
 
-Two entries: `@bottlify/cellar` is the primitives above; `@bottlify/cellar/advanced` is what a host that builds on the cache's own format needs (the saved index's files and packing, the placement words, the value codec). Each [release](https://github.com/bottlify/cellar/releases) also carries `cellar.js`, `cellar.min.js`, the TypeScript declarations and checksums, for a page without a bundler; its notes are the [changelog](CHANGELOG.md). Every thread of a run uses the same version: the shared layouts are part of it.
+Two entries: `@bottlify/cellar` is the primitives above; `@bottlify/cellar/advanced` is what wiring and tools need past them (the saved index's files and packing, the placement words, the value codec, the bell's word-level waits, stamps and a shared section's store). Members the source marks `@internal` are Cellar's own wiring and are left out of the types ([API](docs/api.md)). Each [release](https://github.com/bottlify/cellar/releases) also carries `cellar.js`, `cellar.min.js`, the TypeScript declarations and checksums, for a page without a bundler; its notes are the [changelog](CHANGELOG.md). Every thread of a run uses the same version: the shared layouts are part of it.
 
 ## Quick start
 
@@ -71,11 +72,11 @@ import { joined } from '@bottlify/cellar';
 
 const here = await joined({
     handlers: { math: { sum: async values=>{
-        await here.link.call('page', 'log', [`summing ${values.length}`]);
+        await here.parent.call('page', 'log', [`summing ${values.length}`]);
         return values.reduce((a, b)=>a + b, 0);
     } } },
 });
-here.link.serve();
+here.parent.serve();
 ```
 
 `run.end(worker)` terminates the worker and says it gone: what it held in the memory comes back. Under node a worker's exit does that by itself. See [Memory](docs/memory.md#workers) and [Link](docs/link.md); for one thread asking another many small requests, [Channel](docs/channel.md).
@@ -95,16 +96,11 @@ here.link.serve();
 
 ## Performance
 
-Selected round-trip and memory measurements (Cellar 1.1.1, Node.js 22, 4-core x86 VM, median of three runs):
+![Work handed to another thread: plain JS against Cellar](docs/threads.svg)
 
-| Work | postMessage | Cellar |
-| --- | ---: | ---: |
-| Small RPC | 37.6 µs | 2.0 µs |
-| Idle event round trip | 44 µs | 2.0 µs |
-| Sum 8 MiB of samples | 6.3 ms | 1.1 ms |
-| Peak RSS, 8 MiB samples | 137 MiB | 74 MiB |
+![Memory of a worker summing shared samples: postMessage against a channel](docs/memory.svg)
 
-These measurements compare the example workloads, not every use of `postMessage`. The batch benchmarks also compare transferred buffers with copied and in-place ring writes. See [Benchmarks](docs/benchmarks.md) for the full numbers, methods and limitations.
+Each contract against the same behaviour written in plain JS with what the platform gives - `postMessage` over a `MessagePort`, `structuredClone`, an array, a `Map`, a `Set` - the same bytes delivered and the same order kept (`npm run bench:vs-js`). Whatever crosses to another thread costs 6 to 34 times less through Cellar. See [Benchmarks](docs/benchmarks.md) for every run, the quartiles, the bytes and collections an operation costs, the method and its limits.
 
 ## Requirements and important contracts
 
@@ -123,7 +119,7 @@ For browser isolation, a common starting configuration is `Cross-Origin-Opener-P
 
 ## Documentation and examples
 
-[API](docs/api.md) · [Memory](docs/memory.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
+[API](docs/api.md) · [Memory](docs/memory.md) · [Lifecycle](docs/lifecycle.md) · [Cache](docs/cache.md) · [Frames](docs/frames.md) · [Account](docs/account.md) · [Remote keeper](docs/remote.md) · [Channel](docs/channel.md) · [Link](docs/link.md) · [Ring](docs/ring.md) · [Journal](docs/journal.md) · [Lending](docs/lending.md) · [Table](docs/table.md) · [Spans](docs/spans.md) · [Dictionary](docs/dictionary.md) · [Seqlock](docs/seqlock.md) · [Stamps](docs/stamps.md) · [Words](docs/words.md) · [Bell and Doorbell](docs/bell.md) · [A video editor](docs/editor.md) · [Benchmarks](docs/benchmarks.md)
 
 [How Cellar works, drawn](examples/README.md) - diagrams and runnable examples.
 
@@ -134,7 +130,7 @@ npm ci
 npm run check
 ```
 
-The check runs type checking, unit tests, integration gates, the speed gate and the build. `npm run build` writes the ES modules, declarations and checksums to `dist/`. GitHub CI runs the checks on a push to main; for a new version it makes the GitHub release and stages the version on npm, and a maintainer publishes it with 2FA (`npm stage approve`).
+The check runs type checking, unit tests, integration gates, the memory and speed gates, lint, the text gate, the build and the package gate. `npm run build` writes the ES modules, declarations and checksums to `dist/`. GitHub CI runs the checks on a push to main; for a new version it makes the GitHub release and stages the version on npm, and a maintainer publishes it with 2FA (`npm stage approve`).
 
 `npm run test:browser` runs the gates whose answer depends on the engine in a headless Chrome: the memory-ordering gate and its mutants, and the cases where a browser treats shared memory otherwise than Node.js (its text encoder and decoder refuse a shared view, its page thread may not block, OPFS's synchronous handles take shared views). They are the same case bodies Node.js runs (`src/*.cases.fixture.js`), served cross-origin isolated and driven over the DevTools protocol, so the gate needs a Chrome and no package. `CHROME` names the browser if it is not in a usual place. It is not part of `npm run check`; CI runs it on the arm Mac.
 

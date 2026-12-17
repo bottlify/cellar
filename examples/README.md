@@ -2,7 +2,7 @@
 
 [Home](../README.md) · [Benchmarks](../docs/benchmarks.md)
 
-What each part does, shown as the threads see it. The examples run from the repository root with Node.js 22 or later.
+What each part does, shown as the threads see it. The examples run from the repository root with Node.js 24 or later.
 
 | Example | What it shows | Run |
 | --- | --- | --- |

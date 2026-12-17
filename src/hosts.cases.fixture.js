@@ -18,7 +18,7 @@
  * thread has no part in (no OPFS under node, none on a page's own thread).
  */
 
-import { createDoorbell, mayWait, openDoorbell } from './bell.js';
+import { createDoorbell, mayWait, openDoorbell, serveWhileWaiting } from './bell.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { createLinkMemory, openLink } from './link.js';
 import { FRAME_BYTES, placeOf } from './frame-table.js';
@@ -29,6 +29,8 @@ import { bodyOf, cacheOf } from './cache.fixture.js';
 import { F_ONLY_COPY } from './shared.js';
 import { readText, writeText } from './text.js';
 import { createMemory } from './memory.js';
+import { createArena } from './arena.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { openRing, ringMemoryAt } from './ring.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict & { skip?: string }} HostVerdict */
@@ -165,6 +167,57 @@ const workerOf = async url=>{
 
 /** @type {Record<string, () => Promise<HostVerdict>>} */
 export const hostCases = {
+    async ['a doorbell\'s turn settles after the timers due and the messages queued before it,'
+        + ' begun from a timer, a message and a promise'](){
+        /** @type {string[]} */
+        const said = [];
+        const bell = openDoorbell(createDoorbell());
+        /** @type {Record<string, (go: () => void) => void>} */
+        const from = {
+            timer: go=>setTimeout(go, 0),
+            message: go=>{
+                const { port1, port2 } = new MessageChannel();
+                port2.onmessage = ()=>{
+                    port2.close();
+                    go();
+                };
+                port1.postMessage(0);
+            },
+            promise: go=>{
+                Promise.resolve().then(go);
+            },
+        };
+        for (const [where, begin] of Object.entries(from))
+        {
+            for (let round = 0; round < 10; round++)
+            {
+                /** @type {string[]} */
+                const seen = [];
+                await new Promise(resolve=>begin(()=>{
+                    setTimeout(()=>seen.push('timer'), 0);
+                    const { port1, port2 } = new MessageChannel();
+                    port2.onmessage = ()=>{
+                        seen.push('message');
+                        port2.close();
+                    };
+                    port1.postMessage(0);
+                    // The timer due, past a browser's clamp of a nested timeout.
+                    const started = performance.now();
+                    while (performance.now() - started < 6)
+                    {
+                        // Spun: the thread's own tasks wait behind it.
+                    }
+                    resolve(bell.turn().then(()=>seen.push('turn')));
+                }));
+                if (seen.at(-1) !== 'turn' || !seen.includes('timer') || !seen.includes('message'))
+                {
+                    return { said, fail: `begun from a ${where}: ${seen.join(', ')}` };
+                }
+            }
+            said.push(`begun from a ${where}: the timer and the message ran first, 10 rounds`);
+        }
+        return { said };
+    },
     async ['a run attaches a module worker with no message of its own: it joins, a call each'
         + ' way over the link, a ring it placed read here, the host\'s own messages pass in'
         + ' order around attach, and end says it gone, its places back'](){
@@ -249,16 +302,61 @@ export const hostCases = {
             await worker.terminate();
         }
     },
+    async ['a worker that joined attaches a worker of its own: the two talk over that link,'
+        + ' it opens a second link of its own, and the child goes with its end'](){
+        /** @type {string[]} */
+        const said = [];
+        const url = new URL('./memory.worker.fixture.js', import.meta.url);
+        const inNode = typeof process === 'object' && typeof window !== 'object'
+            && typeof (/** @type {any} */ (globalThis).WorkerGlobalScope) === 'undefined';
+        /** @type {any} */
+        const worker = inNode ? new (await import('node:worker_threads')).Worker(url)
+            : new Worker(url, { type: 'module' });
+        const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+        const before = run.figures();
+        try
+        {
+            const { link } = await run.attach(worker, { extra: { name: 'one' } });
+            const serving = link.serve();
+            const child = await link.call('worker', 'child', []);
+            if (child?.extra?.name !== 'child' || child?.asked !== 11)
+            {
+                return { said, fail: `the child answered ${JSON.stringify(child)}` };
+            }
+            said.push('the child joined the worker that attached it; a call each way answered');
+            const second = await link.call('worker', 'second', []);
+            if (second !== 42)
+            {
+                return { said, fail: `a second link of the worker's answered ${second}` };
+            }
+            said.push('the worker opened a second link through its object\'s link()');
+            await run.end(worker);
+            await serving.catch(()=>{});
+            const after = run.figures();
+            if (after.identities.live !== 1 || after.places.small.used !== before.places.small.used)
+            {
+                return { said, fail: `after end: ${after.identities.live} live,`
+                    + ` ${after.places.small.used} bytes placed` };
+            }
+            said.push('both gone: their identities and ranges back');
+            return { said };
+        }
+        finally
+        {
+            run.close();
+            await worker.terminate();
+        }
+    },
     async ['a link between this thread and a worker: value calls both ways by name, small,'
         + ' past the room tried and in parts, and a word call, each checked by value; the'
         + ' worker terminated mid-call, its calls fail as closed and it is said gone'](){
         /** @type {string[]} */
         const said = [];
         const count = 4;
-        const table = new SharedArrayBuffer(identitiesBytes(count));
+        const table = new SharedArrayBuffer(identitiesBytes({ count }));
         const identities = openIdentities({ memory: table, at: 0, count });
-        // A ring of 16 KiB: a record past 8 KiB goes in parts.
-        const { a, b } = createLinkMemory({ capacity: 16 * 1024, words: 2 });
+        // A ring of 16 KiB: a record past 8 KiB goes in parts, gathered in a place of 32 KiB.
+        const { a, b } = createLinkMemory({ capacity: 16 * 1024, words: 2, gather: 32 * 1024 });
         const sizes = [8, 600, 3000, 20_000];
         const link = openLink(a, { page: { echo: (/** @type {unknown} */ value)=>value } },
             { words: (request, answer)=>{
@@ -391,9 +489,184 @@ export const hostCases = {
             blocked = `throws ${/** @type {Error} */ (e).name}`;
         }
         said.push(`a blocking wait here: ${blocked}`);
-        const want = PAGE ? 'throws TypeError' : 'timed-out';
+        const want = PAGE ? 'throws CannotWait' : 'timed-out';
         return blocked === want ? { said } : { said,
             fail: `a blocking wait here ended "${blocked}", not "${want}"` };
+    },
+    async ['where the thread may not block, a wait for a name throws and its async form answers,'
+        + ' a place asks no space for room and a claim throws CannotWait sending nothing; where'
+        + ' it may, all three wait'](){
+        /** @type {string[]} */
+        const said = [];
+        /** What `call` threw, or that it did not. @param {() => unknown} call */
+        const thrown = call=>{
+            try
+            {
+                return `answered ${String(call())}`;
+            }
+            catch (e){
+                return /** @type {Error} */ (e).message;
+            }
+        };
+        const { reader } = await cacheOf({});
+        const waited = thrown(()=>reader.waitFor('never', 20));
+        setTimeout(()=>reader.put('late', bodyOf(10, 1)), 10);
+        const late = await reader.waitForAsync('late', 5000);
+        said.push(`waitFor: ${waited}; waitForAsync: ${late}`);
+        const wantWait = PAGE ? 'cache: a wait for a name: this thread may not block (a page\'s'
+            + ' own thread); use `waitForAsync`' : 'answered false';
+        if (waited !== wantWait || late !== true)
+        {
+            return { said, fail: `waitFor "${waited}", not "${wantWait}"; waitForAsync ${late}` };
+        }
+        // Every page of the RAM taken, a space's frames said to hold five: no room but a
+        // space's to give, the run of five asked of it.
+        const run = await createMemory({ memory: { hot: 8 * 2 ** 20 }, threads: 4 });
+        const taken = [];
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            taken.push(page.page);
+        }
+        const space = run.pages.joinSpace();
+        run.pages.joined(space);
+        run.pages.hold(space, 5);
+        try
+        {
+            const placed = thrown(()=>run.place(5 * 65536));
+            const left = [run.pages.demand(), run.pages.takersDemand()];
+            said.push(`a place: ${placed}; demand left ${left.join(', ')}`);
+            const wantPlace = PAGE ? 'this thread may not wait for the spaces of frames'
+                : 'not made in 1000 ms';
+            if (!placed.includes(wantPlace) || left.some(n=>n !== 0))
+            {
+                return { said, fail: `a place said "${placed}", not "${wantPlace}", and left`
+                    + ` ${left.join(', ')}` };
+            }
+            // A claim of a lend longer than the stash, whose copy finds no room: here
+            // CannotWait, nothing sent; where the thread may block, its batch sent and the
+            // read waited for to its limit.
+            const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
+            const lending = createLendingMemory({ memory: arena.memory, slots: 4, stash: 4096,
+                at: arena.take(lendingBytes({ slots: 4, stash: 4096 }), 64) });
+            const ids = openIdentities({
+                memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })), at: 0,
+                count: 2 });
+            let sent = 0;
+            const lender = openLender(lending, { base: 0 }, { identity: ids.join(),
+                waitLimitMs: 30, beforeWait: ()=>{
+                    sent++;
+                } });
+            const from = arena.take(8192, 64);
+            const lend = lender.lend(from, 8192);
+            let claimed = 'returned';
+            try
+            {
+                lender.claim(from, 64);
+            }
+            catch (e){
+                claimed = /** @type {Error} */ (e).name;
+            }
+            said.push(`a claim of a lend with no room: ${claimed}, ${sent} batch sent`);
+            const wantClaim = PAGE ? ['CannotWait', 0] : ['LendTimedOut', 1];
+            lender.withdraw(lend);
+            if (claimed !== wantClaim[0] || sent !== wantClaim[1])
+            {
+                return { said, fail: `a claim ended ${claimed} with ${sent} sent, not`
+                    + ` ${wantClaim.join(' with ')}` };
+            }
+            return { said };
+        }
+        finally
+        {
+            run.pages.hold(space, -5);
+            run.pages.endSpace(space);
+            for (const page of taken)
+            {
+                run.pages.give(page);
+            }
+            run.close();
+        }
+    },
+    async ['where the thread may not block, a lender\'s close with a read in progress throws'
+        + ' CannotWait and changes nothing, and a space\'s end held by a section is under way,'
+        + ' finished by a settle; where it may, both wait it out'](){
+        /** @type {string[]} */
+        const said = [];
+        // A lend being read by a borrower of this thread: on a thread that may block, the
+        // close's wait serves the borrower's done.
+        const arena = createArena({ bytes: 1 << 20, most: 1 << 22 });
+        const lending = createLendingMemory({ memory: arena.memory, slots: 4, stash: 4096,
+            at: arena.take(lendingBytes({ slots: 4, stash: 4096 }), 64) });
+        const ids = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })),
+            at: 0,
+            count: 2 });
+        const lender = openLender(lending, { base: 0 }, { identity: ids.join() });
+        const borrower = openBorrower(lending, { base: 0 }, { identity: ids.join() });
+        const from = arena.take(4096, 64);
+        const reading = lender.lend(from, 64);
+        const waiting = lender.lend(from + 64, 64);
+        borrower.begin(reading);
+        let closed = 'closed';
+        const unserveRead = serveWhileWaiting(()=>borrower.done(reading));
+        try
+        {
+            lender.close();
+        }
+        catch (e){
+            closed = /** @type {Error} */ (e).name;
+        }
+        finally
+        {
+            unserveRead();
+        }
+        const unchanged = lender.figures().withdrawn === 0 && !lender.settled(waiting);
+        said.push(`a lender's close with a read in progress: ${closed}${PAGE && unchanged
+            ? ', nothing changed' : ''}`);
+        if (closed !== (PAGE ? 'CannotWait' : 'closed') || (PAGE && !unchanged))
+        {
+            return { said, fail: `the close ended ${closed}, ${unchanged ? '' : 'not '}unchanged` };
+        }
+        // A space's end whose gives a section holds: under way here, or waited out.
+        const memory = memoryFor(8, 6);
+        const s = openSpace(memory, 8, 6, null);
+        closeTable(s.table);
+        const other = openSpace(memory, 8, 6, null);
+        const slot = other.quiet.join();
+        s.space.map(0, 3 * FRAME_BYTES);
+        other.quiet.enter(slot);
+        const unserve = serveWhileWaiting(()=>{
+            if (other.quiet.inside(slot))
+            {
+                other.quiet.leave(slot);
+            }
+        });
+        /** @type {boolean | string} */
+        let ended;
+        try
+        {
+            ended = s.space.close({ end: true });
+        }
+        catch (e){
+            ended = /** @type {Error} */ (e).name;
+        }
+        finally
+        {
+            unserve();
+        }
+        const ending = PAGE && s.space.figures().ending;
+        if (PAGE && other.quiet.inside(slot))
+        {
+            other.quiet.leave(slot);
+        }
+        const left = PAGE ? s.space.settle() : 0;
+        said.push(`a space's end held by a section: ${ended}${PAGE ? `, under way ${ending},`
+            + ` settled ${left}` : ''}; ${s.pages.free()} of ${s.pages.count} pages free`);
+        if (ended !== !PAGE || (PAGE && !ending) || left !== 0
+            || s.pages.free() !== s.pages.count)
+        {
+            return { said, fail: 'the space\'s end not as asked' };
+        }
+        return { said };
     },
     async ['frames over a keeper on OPFS: a space larger than its RAM written, put out, read'
         + ' back whole beside a second reader, the reader terminated and said gone'](){

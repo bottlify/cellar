@@ -25,7 +25,7 @@ const count = 8;
 test('a zombie on a link and a channel after its ends were taken over writes nothing into'
     + ' them: refused as Fenced, the new opening\'s records whole and its own',
 { timeout: 40_000 }, async()=>{
-    const table = new SharedArrayBuffer(identitiesBytes(count));
+    const table = new SharedArrayBuffer(identitiesBytes({ count }));
     const identities = openIdentities({ memory: table, at: 0, count });
     const { a, b } = createLinkMemory({ capacity: 4096 });
     const channel = createChannel({ slots: 4, slotBytes: 8 });

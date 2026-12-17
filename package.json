@@ -1,6 +1,6 @@
 {
   "name": "@bottlify/cellar",
-  "version": "1.4.3",
+  "version": "2.0.0",
   "type": "module",
   "sideEffects": false,
   "license": "MPL-2.0",
@@ -67,7 +67,8 @@
     "test:package": "node scripts/package-gate.mjs",
     "test:text": "node scripts/text-gate.mjs",
     "bench:editor": "node scripts/bench-editor.mjs",
-    "bench:latency": "node scripts/bench-latency.mjs"
+    "bench:latency": "node scripts/bench-latency.mjs",
+    "bench:vs-js": "node scripts/bench-vs-js.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

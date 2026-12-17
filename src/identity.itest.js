@@ -14,7 +14,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { identitiesBytes, openIdentities } from './identity.js';
+import { LockHeld, identitiesBytes, lockOwned, openIdentities, unlockOwned } from './identity.js';
 import { openPages } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
@@ -50,7 +50,8 @@ test('a worker said gone while it works is refused from then on, and every primi
     { timeout: 40_000 }, async()=>{
         for (let round = 0; round < 3; round++)
         {
-            const ids = { memory: new SharedArrayBuffer(identitiesBytes(4)), at: 0, count: 4 };
+            const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: 4 })), at: 0,
+                count: 4 };
             const table = openIdentities(ids);
             const host = table.join();
             const count = 16;
@@ -58,7 +59,7 @@ test('a worker said gone while it works is refused from then on, and every primi
                 shared: true });
             const pages = openPages({ memory: pagesMemory, at: 0, first: 1, count,
                 identity: host });
-            const quietMemory = new SharedArrayBuffer(quietBytes(4));
+            const quietMemory = new SharedArrayBuffer(quietBytes({ slots: 4 }));
             const quiet = openQuiet({ memory: quietMemory, at: 0, slots: 4, identity: host });
             const journalMemory = createJournalMemory({ writers: 4, records: 16, slotBytes: 16 });
             const journal = openJournal(journalMemory, { identity: host });
@@ -160,4 +161,45 @@ test('a worker said gone while it maps, writes and unmaps frames: refused from t
         assert.equal(host.taken(), 0, `${said}: every page given back`);
         console.log(`${said}: ${Atomics.load(words, 0)} calls, ${refused} refused as a zombie`);
     }
+});
+
+test('two threads contend for an owned lock: one holder at a time; one that died holding it is'
+    + ' LockHeld past the bound, and repaired once said gone', { timeout: 40_000 }, async()=>{
+    const ids = { memory: new SharedArrayBuffer(identitiesBytes({ count: 4 })), at: 0, count: 4 };
+    const table = openIdentities(ids);
+    const host = table.join();
+    const words = new Int32Array(new SharedArrayBuffer(12));
+    const times = 200_000;
+    const worker = new Worker(WORKER, { workerData: { role: 'lock', ids, words, times,
+        hold: true } });
+    /** @param {string} what */
+    const said = what=>new Promise((resolve, reject)=>{
+        worker.on('message', message=>message[what] && resolve(undefined));
+        worker.once('error', reject);
+    });
+    const counted = said('counted');
+    const done = said('done');
+    const { id } = /** @type {{ id: number }} */ (await new Promise(resolve=>{
+        worker.once('message', resolve);
+    }));
+    for (let n = 0; n < times; n++)
+    {
+        lockOwned(words, 0, host, null, 'a lock');
+        words[1] = words[1] + 1;
+        unlockOwned(words, 0, host);
+    }
+    await counted;
+    assert.equal(words[1], 2 * times, 'no add lost: one holder at a time');
+    Atomics.store(words, 2, 1);
+    Atomics.notify(words, 2);
+    await done;
+    assert.equal(Atomics.load(words, 0), id, 'the worker holds it for good');
+    const started = performance.now();
+    assert.throws(()=>lockOwned(words, 0, host, null, 'a lock'), LockHeld);
+    const waited = performance.now() - started;
+    assert.ok(waited >= 1000 && waited < 5000, `LockHeld after ${waited.toFixed(0)} ms`);
+    await worker.terminate();
+    table.gone(id);
+    lockOwned(words, 0, host, null, 'a lock');
+    assert.equal(Atomics.load(words, 0), host.id, 'repaired on the way, taken');
 });

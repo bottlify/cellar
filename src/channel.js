@@ -37,9 +37,9 @@
 
 /* eslint-disable no-unmodified-loop-condition -- the counters move through serve and sendQueued, which the rule cannot see */
 import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
-    publish as publishWord, serveHere, servedHere, timerAt, waitFor as waitWord,
+    publish as publishWord, serveHere, servedHere, serverLook, timerAt, waitFor as waitWord,
     waitForAsync as waitWordAsync } from './bell.js';
-import { bytesOf, placeIn } from './bytes.js';
+import { WrongLayout, bytesOf, drawNumber, numberOf, placeIn } from './bytes.js';
 import { openEnd } from './identity.js';
 import { createQueue } from './queue.js';
 import { readText, writeText } from './text.js';
@@ -81,8 +81,29 @@ const LAYOUT = 11;
 const CLIENT_OWNER = 12;
 const SERVER_OWNER = 14;
 const OPENINGS = 16;
+/** The channel's number, two words (`drawNumber`): a server of it found in place by it. */
+const NUMBER = 17;
+/** Negative client id, last store (1), or the server cancelled its wait (2). */
+const FINISHED = 19;
+// Both a client takeover and cancellation can race the other end's
+// last open step. Neither may replace cancellation or a final ack.
+/** @param {Int32Array} words @param {number} next */
+const publishUntilClosed = (words, next)=>{
+    let seen = Atomics.load(words, FINISHED);
+    while (seen <= 0)
+    {
+        const was = Atomics.compareExchange(words, FINISHED, seen, next);
+        if (was === seen)
+        {
+            Atomics.notify(words, FINISHED);
+            return;
+        }
+        seen = was;
+    }
+};
 /** A word no zeroed or foreign memory holds: "CHN" and the layout's version. */
-const CHANNEL_LAYOUT = 0x43484e03;
+const CHANNEL_LAYOUT = 0x43484e06;
+const RETIRED = -0x7fffffff;
 /** The four counts, for a test that starts them near their wrap. */
 export const COUNTS = Object.freeze([ASKED, TAKEN, ANSWERED, READ]);
 /** The two bells, for a test of the close. */
@@ -153,6 +174,7 @@ export function createChannel({ slots = 16, slotBytes = 4096, memory, at } = {})
         memory === undefined ? bytes : channelBytes({ slots, slotBytes }));
     const words = new Int32Array(place.buffer, place.at, HEADER_WORDS);
     words[LAYOUT] = CHANNEL_LAYOUT;
+    drawNumber(words, NUMBER);
     words[SLOTS] = slots;
     words[SLOT_BYTES] = slotBytes;
     return new Uint8Array(place.buffer, place.at, bytes);
@@ -239,13 +261,15 @@ function endOver(memory, { spinMs, identity }, owner){
         || (slots & (slots - 1)) !== 0 || !(slotBytes >= 0)
         || memory.byteLength < HEADER_WORDS * 4 + 2 * slots * stride)
     {
-        throw new Error('channel: the memory is not a channel of this layout');
+        throw new WrongLayout('channel');
     }
+    /** What a server of this channel in this thread is found by (`serveHere`). */
+    const number = String(numberOf(words, NUMBER));
     /** This opening's end, once it took it (`take`): its last step at open. */
     /** @type {ReturnType<typeof openEnd> | null} */
     let guard = null;
-    /** The spin of this end's waits: `spinMs` where asked, else one that learns. */
-    const spin = spinMs ?? createSpin();
+    /** The spin of this end's waits, one that learns: up to `spinMs` where asked. */
+    const spin = createSpin(spinMs);
     const bytes = memory;
     const requests = HEADER_WORDS * 4;
     const answers = requests + slots * stride;
@@ -349,12 +373,13 @@ function endOver(memory, { spinMs, identity }, owner){
     const waitForAsync = (counter, seen, sleeps, deadline)=>waitWordAsync(words, counter, seen,
         sleeps, deadline, CLOSED, bellOf(counter)).then(movedOrClosed);
 
+    let closedHere = false;
     return {
-        words, requests, answers, slots, slotBytes, slotAt, writeSlot, writeFailure, failureAt,
-        publish,
+        words, number, here: serverLook(number), requests, answers, slots, slotBytes, slotAt,
+        writeSlot, writeFailure, failureAt, publish,
         waitFor, waitForAsync,
-        /** What this end's blocking waits learnt of their spin; null for a `spinMs` of its own. */
-        spin: typeof spin === 'object' ? spin : null,
+        /** What this end's blocking waits learnt of their spin. */
+        spin,
         /** The end taken for this opening, its last step: a refused open holds nothing. */
         take(){
             guard = openEnd(words, owner, OPENINGS, identity,
@@ -372,6 +397,10 @@ function endOver(memory, { spinMs, identity }, owner){
         },
         /** A call's first look: a zombie's call is refused before anything of it is kept. */
         check(){
+            if (closedHere)
+            {
+                throw new ChannelClosed();
+            }
             guard?.check();
         },
         /**
@@ -382,19 +411,25 @@ function endOver(memory, { spinMs, identity }, owner){
          * opening closes nothing: the channel is the new opening's.
          */
         close(){
-            if (guard !== null && !guard.holds())
+            if (closedHere || guard !== null && !guard.holds())
             {
-                return;
+                return false;
             }
-            guard?.release();
+            closedHere = true;
+            if (owner === SERVER_OWNER)
+            {
+                guard?.release();
+            }
             Atomics.store(words, CLOSED, 1);
             for (const bell of BELLS)
             {
                 Atomics.add(words, bell, 1);
                 Atomics.notify(words, bell);
             }
+            return true;
         },
-        closed: ()=>Atomics.load(words, CLOSED) !== 0,
+        owns: ()=>guard?.holds(),
+        closed: ()=>closedHere || Atomics.load(words, CLOSED) !== 0,
     };
 }
 
@@ -437,7 +472,15 @@ export function openClient(memory, options = {}){
         return bytes;
     };
     checkBound('channel', 'unsentLimit', unsentLimit);
+    if (end.closed())
+    {
+        throw new ChannelClosed();
+    }
     end.take();
+    if (options.identity)
+    {
+        publishUntilClosed(words, -options.identity.id);
+    }
     /** Requests this side wrote, and answers it read. */
     let asked = Atomics.load(words, ASKED);
     let read = Atomics.load(words, READ);
@@ -461,6 +504,19 @@ export function openClient(memory, options = {}){
     let takers = 0;
     /** Whether the pump of answers runs (`pump`). */
     let pumping = false;
+    let retiring = false;
+    // The pump may still wake and decrement CLIENT_SLEEPS after CLOSED is visible.
+    const finish = ()=>{
+        if (retiring && !pumping && asking === 0)
+        {
+            retiring = false;
+            if (end.owns())
+            {
+                Atomics.store(words, FINISHED, 1);
+                Atomics.notify(words, FINISHED);
+            }
+        }
+    };
 
     /**
      * A taker for the request just sent, last in the ring: its slot.
@@ -647,6 +703,7 @@ export function openClient(memory, options = {}){
                 if (takers === 0)
                 {
                     pumping = false;
+                    finish();
                     return;
                 }
                 const sleep = lookAsync(words, ANSWERED, read, CLIENT_SLEEPS, Infinity, CLOSED,
@@ -683,6 +740,7 @@ export function openClient(memory, options = {}){
                 takers--;
                 reject(e);
             }
+            finish();
         }
     };
     const pumpWoke = ()=>{
@@ -765,6 +823,72 @@ export function openClient(memory, options = {}){
         }
     };
 
+    let asking = 0;
+    /** @template T @param {ArrayLike<number>} message @param {ReadAnswer<T>} readAnswer
+     * @param {number | undefined} timeoutMs @returns {T} */
+    const askNow = (message, readAnswer, timeoutMs)=>{
+        end.check();
+        notReading();
+        const deadline = deadlineOf(timeoutMs);
+        // Making room runs readers and a server of this thread, which may
+        // write the caller's bytes again (a client reusing one scratch):
+        // the request is the channel's own before it waits.
+        let request = sendable(message);
+        if (queued.length > 0 || (asked - read) >>> 0 >= slots)
+        {
+            request = Uint8Array.from(request);
+        }
+        for (sendQueued(); queued.length > 0 || (asked - read) >>> 0 >= slots; sendQueued())
+        {
+            // A server of this thread waiting in `serveAsync` makes room only here.
+            if (Atomics.load(words, ANSWERED) === read && servedHere(end.here) <= 0
+                && Atomics.load(words, ANSWERED) === read
+                && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
+            {
+                throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
+            }
+            takeAnswer();
+            // As a queued call's: the room is the wake-up, the time decides.
+            // Taking an answer runs its reader, which may outlast the ask's time.
+            if (performance.now() >= deadline)
+            {
+                throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
+            }
+        }
+        // Sent before it waits: a request refused leaves nothing behind.
+        send(request);
+        // A server of this thread waiting in `serveAsync` can answer only here.
+        servedHere(end.here);
+        try
+        {
+            // Calls out before it are answered first: hand them theirs.
+            while (takers > 0)
+            {
+                if (Atomics.load(words, ANSWERED) === read
+                    && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
+                {
+                    noAnswer(timeoutMs);
+                }
+                takeAnswer();
+            }
+            if (Atomics.load(words, ANSWERED) === read
+                && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
+            {
+                noAnswer(timeoutMs);
+            }
+        }
+        catch (e){
+            // Out of time, closed, or a wait this thread may not make (a
+            // page's own): the request is out, and its answer, if the
+            // serving side writes one (it answers what was asked before a
+            // close), goes to nobody. Every request out has a taker: one
+            // without would leave the next answer taken by nobody's reader.
+            addTaker(null, IGNORED, IGNORED);
+            throw e;
+        }
+        return readNext(readAnswer);
+    };
+
     return {
         /**
          * Asks and blocks for the answer, read in place by `readAnswer` (a
@@ -778,66 +902,19 @@ export function openClient(memory, options = {}){
          * @returns {T}
          */
         ask(message, { read: readAnswer = /** @type {any} */ (copy), timeoutMs } = {}){
-            end.check();
-            notReading();
-            const deadline = deadlineOf(timeoutMs);
-            // Making room runs readers and a server of this thread, which may
-            // write the caller's bytes again (a client reusing one scratch):
-            // the request is the channel's own before it waits.
-            let request = sendable(message);
-            if (queued.length > 0 || (asked - read) >>> 0 >= slots)
-            {
-                request = Uint8Array.from(request);
-            }
-            for (sendQueued(); queued.length > 0 || (asked - read) >>> 0 >= slots; sendQueued())
-            {
-                // A server of this thread waiting in `serveAsync` makes room only here.
-                if (Atomics.load(words, ANSWERED) === read && servedHere(memory) <= 0
-                    && Atomics.load(words, ANSWERED) === read
-                    && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
-                {
-                    throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
-                }
-                takeAnswer();
-                // As a queued call's: the room is the wake-up, the time decides.
-                // Taking an answer runs its reader, which may outlast the ask's time.
-                if (performance.now() >= deadline)
-                {
-                    throw new ChannelNotSent('ask', `no room in ${timeoutMs} ms`);
-                }
-            }
-            // Sent before it waits: a request refused leaves nothing behind.
-            send(request);
-            // A server of this thread waiting in `serveAsync` can answer only here.
-            servedHere(memory);
+            asking++;
             try
             {
-                // Calls out before it are answered first: hand them theirs.
-                while (takers > 0)
+                return askNow(message, readAnswer, timeoutMs);
+            }
+            finally
+            {
+                asking--;
+                if (retiring)
                 {
-                    if (Atomics.load(words, ANSWERED) === read
-                        && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
-                    {
-                        noAnswer(timeoutMs);
-                    }
-                    takeAnswer();
-                }
-                if (Atomics.load(words, ANSWERED) === read
-                    && !end.waitFor(ANSWERED, read, CLIENT_SLEEPS, deadline))
-                {
-                    noAnswer(timeoutMs);
+                    finish();
                 }
             }
-            catch (e){
-                // Out of time, closed, or a wait this thread may not make (a
-                // page's own): the request is out, and its answer, if the
-                // serving side writes one (it answers what was asked before a
-                // close), goes to nobody. Every request out has a taker: one
-                // without would leave the next answer taken by nobody's reader.
-                addTaker(null, IGNORED, IGNORED);
-                throw e;
-            }
-            return readNext(readAnswer);
         },
 
         /**
@@ -917,7 +994,14 @@ export function openClient(memory, options = {}){
         out: ()=>takers,
         /** What this side's blocking waits learnt of their spin, for diagnostics. */
         spin: end.spin,
-        close: end.close,
+        close(){
+            if (end.close())
+            {
+                retiring = true;
+                // A synchronous ask can close from its reader or a local server.
+                finish();
+            }
+        },
         closed: end.closed,
     };
 }
@@ -1026,6 +1110,9 @@ export function openServer(memory, options = {}){
     };
 
     return {
+        /** The bytes an answer holds at most: a slot's (`createChannel`'s `slotBytes`). */
+        slotBytes: end.slotBytes,
+
         /**
          * Answers every request waiting; with none, blocks for one first (up to
          * `timeoutMs`): for a thread that may block. How many it answered.
@@ -1060,7 +1147,7 @@ export function openServer(memory, options = {}){
                 // The deadline first: a time that is no time throws before a
                 // serve here is left waiting with no wait to end it.
                 const deadline = deadlineOf(serveOptions?.timeoutMs);
-                const waited = serveHere(memory, ()=>answerAll(handler));
+                const waited = serveHere(end.number, ()=>answerAll(handler));
                 return end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadline)
                     .finally(waited)
                     .then(moved=>(moved ? answerAll(handler) : 0));
@@ -1074,7 +1161,72 @@ export function openServer(memory, options = {}){
         waiting: ()=>(Atomics.load(words, ASKED) - taken) >>> 0,
         /** What this side's blocking waits learnt of their spin, for diagnostics. */
         spin: end.spin,
-        close: end.close,
+        close(){
+            if (end.close())
+            {
+                publishUntilClosed(words, 2);
+            }
+        },
+        /**
+         * After serving has stopped, wait for the client to finish closing before
+         * reusing the channel memory. False if this server cancelled the wait.
+         */
+        async clientFinished(){
+            for (;;)
+            {
+                const seen = Atomics.load(words, FINISHED);
+                if (seen === 1)
+                {
+                    return true;
+                }
+                if (seen === 2)
+                {
+                    // A server-first close cancelled the wait. The owner
+                    // word still names a client that may since have died.
+                    const owner = Atomics.load(words, CLIENT_OWNER);
+                    if (owner > 0 && options.identity?.identities.freed(owner)
+                        && Atomics.compareExchange(words, CLIENT_OWNER, owner, RETIRED) === owner)
+                    {
+                        Atomics.store(words, FINISHED, 1);
+                        Atomics.notify(words, FINISHED);
+                        return true;
+                    }
+                    return Atomics.load(words, FINISHED) === 1;
+                }
+                const gone = seen < 0 && options.identity?.identities.waitFreed(-seen);
+                if (!gone)
+                {
+                    await waitWordAsync(words, FINISHED, seen, SERVER_SLEEPS);
+                    continue;
+                }
+                const quit = { asleep: false, ended: false };
+                try
+                {
+                    const moved = waitWordAsync(words, FINISHED, seen, SERVER_SLEEPS,
+                        Infinity, -1, FINISHED, quit);
+                    if (await Promise.race([moved, gone.promise]) === true
+                        && Atomics.load(words, FINISHED) === seen
+                        && Atomics.compareExchange(words, CLIENT_OWNER, -seen, RETIRED) === -seen)
+                    {
+                        // This opening won against takeover. No other client
+                        // can enter while the closed range awaits reuse.
+                        end.close();
+                        Atomics.compareExchange(words, FINISHED, seen, 1);
+                        Atomics.notify(words, FINISHED);
+                    }
+                }
+                finally
+                {
+                    gone.cancel();
+                    if (quit.asleep && !quit.ended)
+                    {
+                        quit.ended = true;
+                        Atomics.notify(words, FINISHED);
+                        awake(words, SERVER_SLEEPS);
+                    }
+                }
+            }
+        },
         closed: end.closed,
     };
 }

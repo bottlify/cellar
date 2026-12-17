@@ -180,6 +180,11 @@ const WORKS = {
         dead.space.trim(64);
         dead.space.evictCold(64);
     } },
+    takeResident: { before: s=>{
+        assert.equal(s.space.map(3 * F, F), 'ok');
+    }, work: (s, dead)=>{
+        dead.space.takeResident(2 * F, 2 * F);
+    } },
     unmap: { work: (s, dead)=>{
         dead.space.unmap(F, F);
     } },

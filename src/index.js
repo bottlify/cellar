@@ -12,6 +12,8 @@
  * thread stores and any reads, and a cache of bodies in shared memory read
  * in place by name, under one budget, idle ones on the disk (OPFS), its
  * keeper reached from any thread by one binary protocol (remote keeper);
+ * words guest code and host threads share, a lock over them and a ring of
+ * many writers, by one contract for both;
  * and the account that budget is, which counts the memory others hold
  * beside it, any thread taking from it and giving back.
  */
@@ -19,34 +21,42 @@
 export { ACCOUNT_UNIT, RUN_HOLDER, accountBytes, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
-export { bufferReaching, reaches, viewReaching } from './bytes.js';
-export { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
+export { WrongLayout, bufferReaching, reaches, viewReaching } from './bytes.js';
+export { PAGE_BYTES, RoomRefused, openPages, pageArena, pagesAccountBytes } from './pages.js';
 export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
     FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
     mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
-export { MOST_PINS, framesBytes, openFrames } from './frames.js';
+export { DETACHED_MOST, MOST_PINS, framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
-export { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, openIdentities } from './identity.js';
+export { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openIdentities,
+    unlockOwned } from './identity.js';
 export { openKeeper } from './keeper.js';
 export { grainsOf } from './buddy.js';
-export { createReader } from './reader.js';
-export { memoryBytes, reserveFlags } from './shared.js';
+export { NoRoom, createReader } from './reader.js';
+export { reserveFlags } from './shared.js';
 export { RunBroken, createMemory, joined, openMemory } from './memory.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,
     createChannel, openClient, openServer } from './channel.js';
-export { SPIN_MS, createDoorbell, createSpin, deadlineOf, doorbellBytes, mayWait, openDoorbell,
-    publish, ring, wake, waitFor, waitForAsync, whileWaiting } from './bell.js';
-export { RingClosed, createRingMemory, openByteRing, openRing, ringBytes, ringMemoryAt }
-    from './ring.js';
-export { LinkClosed, LinkNotAnswered, LinkNotSent, createLinkMemory, linkBytes,
-    openLink } from './link.js';
+export { CannotWait, SPIN_MS, createDoorbell, deadlineOf, doorbellBytes, mayWait, openDoorbell,
+    serveWhileWaiting } from './bell.js';
+export { GatherRefused, RingClosed, createRingMemory, openByteRing, openRing, ringBytes,
+    ringMemoryAt } from './ring.js';
+export { LinkAnswersNotSent, LinkClosed, LinkFailureCut, LinkNotAnswered, LinkNotSent,
+    LinkRecordRefused, createLinkMemory, linkBytes, linkMemoryAt, openLink } from './link.js';
 export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
     serveKeeperChannel } from './remote.js';
 export { createJournalMemory, journalBytes, openJournal } from './journal.js';
+export { createDictionaryMemory, dictionaryBytes, openDictionary } from './dictionary.js';
+export { createSpansMemory, openSpans, spansBytes } from './spans.js';
 export { createTableMemory, openTable, tableBytes } from './table.js';
-export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBorrower,
-    openLender } from './lending.js';
+export { WriteUnderWay, createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
+export { LOCK_FREE, LOCK_HELD, LOCK_SLEEPERS, openWords, openWritersRing, wordsBytes }
+    from './words.js';
+export { IN_PIECES, IN_PLACE, LendTimedOut, MOST_PIECES, createLendingMemory,
+    lendingBytes, openBorrower, openLender } from './lending.js';
 
+/** @typedef {import('./dictionary.js').Dictionary} Dictionary */
+/** @typedef {import('./spans.js').Spans} Spans */
 /** @typedef {import('./account.js').Account} Account */
 /** @typedef {import('./account.js').AccountMemory} AccountMemory */
 /** @typedef {import('./account.js').AccountReport} AccountReport */
@@ -88,5 +98,10 @@ export { IN_PLACE, LEND, LendTimedOut, createLendingMemory, lendingBytes, openBo
 /** @typedef {import('./remote.js').KeeperServed} KeeperServed */
 /** @typedef {import('./remote.js').Carrier} KeeperCarrier */
 /** @typedef {import('./remote.js').KeeperClient} KeeperClient */
+/** @typedef {import('./seqlock.js').SeqlockLayout} SeqlockLayout */
 /** @typedef {import('./table.js').TableMemory} TableMemory */
 /** @typedef {import('./table.js').Table} Table */
+/** @typedef {import('./words.js').Words} Words */
+/** @typedef {import('./words.js').WordLock} WordLock */
+/** @typedef {import('./words.js').WritersRing} WritersRing */
+/** @typedef {import('./words.js').WritersLayout} WritersLayout */

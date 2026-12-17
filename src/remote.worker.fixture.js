@@ -19,7 +19,7 @@ import { createReader } from './reader.js';
 import { linkCarrier, openKeeperClient } from './remote.js';
 import { PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, reserveFlags } from './shared.js';
 
-const { carrier, memory, shared, account, unsentLimit } = workerData;
+const { carrier, memory, askedEnd, shared, account, unsentLimit } = workerData;
 const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPort);
 /** @type {import('./link.js').Link} */
 let link;
@@ -36,6 +36,8 @@ if (carrier === 'link')
 else
 {
     client = openKeeperClient(openClient(memory, { unsentLimit }));
+    // The keeper's thread asks this one over a link of its own.
+    openLink(askedEnd, handlers).serve();
 }
 const reader = createReader({ shared, keeper: client.keeper });
 
@@ -63,10 +65,18 @@ const parts = {
     // Reserved, written and committed here, then read back here.
     put: ({ name, length, seed })=>({ put: reader.put(name, bodyOf(length, seed)),
         sum: reader.with(name, sumOf) ?? null, expected: sumOf(bodyOf(length, seed)) }),
-    // Read with a wait: a cold body raised by the keeper for this thread.
-    read: ({ name })=>({ look: reader.look(name), sum: reader.with(name, sumOf,
-        { wait: true }) ?? null,
-    figures: reader.figures() }),
+    // Read with a wait: a cold body raised by the keeper for this thread, or why not.
+    read: ({ name })=>{
+        const look = reader.look(name);
+        try
+        {
+            return { look, sum: reader.with(name, sumOf, { wait: true }) ?? null,
+                figures: reader.figures() };
+        }
+        catch (e){
+            return { look, reason: /** @type {any} */ (e).reason, figures: reader.figures() };
+        }
+    },
     // An owner's names: given, filled, let go of.
     owner: ({ kind, count })=>{
         const prefix = /** @type {string} */ (client.own(kind));
@@ -94,6 +104,44 @@ const parts = {
         const guest = openAccount(account, { room: client.room });
         return { taken: guest.take(bytes, 'guest'), report: guest.figures() };
     },
+    // A blocking wait for a name another thread commits: whether it came, and when.
+    waitFor: ({ name, timeoutMs })=>({ found: reader.waitFor(name, timeoutMs),
+        at: performance.timeOrigin + performance.now() }),
+    // An urgent reserve: granted, or refused and why, and how long it took.
+    urgent: ({ name, length })=>{
+        const started = performance.now();
+        try
+        {
+            const view = reader.reserve(name, length, 0, { urgent: true });
+            return { granted: view !== null && reader.commit(name),
+                ms: performance.now() - started };
+        }
+        catch (e){
+            return { reason: /** @type {any} */ (e).reason, ms: performance.now() - started };
+        }
+    },
+    // Two readers of one keeper on this thread, the second over a copy of `shared` posted
+    // apart (another memory object), each keeping a body: a read that waits for room only
+    // their keeps hold, refused or read, and how long it took.
+    copies: ({ shared: copy, cold, kept })=>{
+        const second = createReader({ shared: copy, keeper: client.keeper });
+        const keeps = [reader.keep(kept[0]), second.keep(kept[1])];
+        const started = performance.now();
+        try
+        {
+            return { apart: copy.memory !== shared.memory, keeps,
+                length: reader.with(cold, body=>body.length, { wait: true }) ?? null,
+                ms: performance.now() - started };
+        }
+        catch (e){
+            return { apart: copy.memory !== shared.memory, keeps,
+                reason: /** @type {any} */ (e).reason, ms: performance.now() - started };
+        }
+        finally {
+            reader.unkeep(kept[0]);
+            second.close();
+        }
+    },
     // A blocking call after the keeper's side went.
     after: ()=>{
         try
@@ -115,6 +163,8 @@ handlers.worker = {
         return client.keeper.reserve(name, 64, 0, place)
             ? { segment: place[P_SEGMENT], offset: place[P_OFFSET] } : null;
     },
+    // A cold body raised for this thread: its length as read here.
+    readNow: (/** @type {string} */ name)=>reader.with(name, body=>body.length, { wait: true }) ?? null,
 };
 
 port.on('message', async message=>{

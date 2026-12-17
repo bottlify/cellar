@@ -177,6 +177,33 @@ export function createBuddy(bytes, store){
         addFree(order, start);
     };
 
+    /**
+     * The block of `order` at `start`, off every list, made a body of `count` grains
+     * asked for `length` bytes: the end it leaves free as the blocks that make it up,
+     * largest first - no twin of them is free, the body lying in each. `place` writes
+     * these steps again for now, a temporary exception measured there; `placeAt`
+     * calls this.
+     *
+     * @param {number} start @param {number} order @param {number} count
+     * @param {number} length @param {number} owner
+     */
+    const body = (start, order, count, length, owner)=>{
+        for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
+        {
+            if (end - (1 << piece) >= count)
+            {
+                end -= 1 << piece;
+                addFree(piece, start + end);
+            }
+        }
+        owners[start] = owner;
+        lengths[start] = count;
+        orders[start] = BODY;
+        counts[GIVEN]++;
+        counts[USED] += count * GRAIN;
+        counts[ASKED] += length;
+    };
+
     if (fresh)
     {
         heads.fill(-1);
@@ -236,8 +263,13 @@ export function createBuddy(bytes, store){
                 at--;
                 addFree(at, start + (1 << at));
             }
-            // The end the body leaves, free as the blocks that make it up,
-            // largest first: no twin of them is free, the body lying in each.
+            // A temporary exception: `body`'s steps written here again, not called.
+            // `body` has no cold part to move out (no throw, message or figure), yet
+            // inlined into the keeper's loop over its segments its call made a put of
+            // new names slower (each tree alone, 12 runs in rotation, medians: 3306 ns
+            // shared, 3217 copied, 1.4.2 3090; placeIn 31.5% of the run shared, 25.6%
+            // copied, 24.0% in 1.4.2; Node 24). Removed - `place` calling `body` again -
+            // once an engine inlines it as it inlines these lines (measure put new).
             for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
             {
                 if (end - (1 << piece) >= count)
@@ -253,6 +285,102 @@ export function createBuddy(bytes, store){
             counts[USED] += count * GRAIN;
             counts[ASKED] += length;
             return start * GRAIN;
+        },
+        /**
+         * Room for `length` bytes placed at `offset`, where `place` could have put it:
+         * a multiple of the block it takes, inside a block free now. Whether it was.
+         * What a store whose lists are made again from its own records places by.
+         *
+         * @param {number} offset @param {number} length @param {number} [owner]
+         */
+        placeAt(offset, length, owner = -1){
+            const count = Math.ceil(length / GRAIN);
+            const order = orderOf(count);
+            const start = offset / GRAIN;
+            if (!(length > 0) || !Number.isInteger(start) || start < 0
+                || start + (1 << order) > grains || (start & ((1 << order) - 1)) !== 0)
+            {
+                return false;
+            }
+            // The free block that holds it, of its order or larger.
+            let at = order;
+            while (at <= top && orders[start & -(1 << at)] !== (FREE | at))
+            {
+                at++;
+            }
+            if (at > top)
+            {
+                return false;
+            }
+            let block = start & -(1 << at);
+            takeFree(block);
+            // Split down, the half that does not hold it left free each time.
+            while (at > order)
+            {
+                at--;
+                const upper = block + (1 << at);
+                addFree(at, start >= upper ? block : upper);
+                block = start >= upper ? upper : block;
+            }
+            body(start, order, count, length, owner);
+            return true;
+        },
+        /**
+         * The body at `offset` made `length` bytes long in place, where the grains
+         * after it are free inside the block it was placed in and below `below`: a
+         * body lies in its block, from its start, so it grows no further than that
+         * block. Whether it did; false changes nothing. The grains it leaves free past
+         * its new end are blocks of a power of two again, joined as far as they go.
+         *
+         * @param {number} offset @param {number} length @param {number} [below]
+         */
+        grow(offset, length, below = bytes){
+            const start = offset / GRAIN;
+            if (orders[start] !== BODY)
+            {
+                throw new Error(`cache: no body at ${offset} to grow`);
+            }
+            const count = lengths[start];
+            const wanted = Math.ceil(length / GRAIN);
+            if (wanted <= count)
+            {
+                return true;
+            }
+            if (wanted > 1 << orderOf(count) || (start + wanted) * GRAIN > below)
+            {
+                return false;
+            }
+            // The grains after it: free blocks, each starting where the one before ends
+            // (its tail was left so, and given back so).
+            let end = start + count;
+            for (; end < start + wanted; end += 1 << (orders[end] & ~FREE))
+            {
+                if (orders[end] === -1 || orders[end] === BODY)
+                {
+                    return false;
+                }
+            }
+            for (let at = start + count; at < end;)
+            {
+                const step = 1 << (orders[at] & ~FREE);
+                takeFree(at);
+                at += step;
+            }
+            lengths[start] = wanted;
+            counts[USED] += (wanted - count) * GRAIN;
+            counts[ASKED] += (wanted - count) * GRAIN;
+            // What it took past its new end, free again as the largest aligned blocks.
+            for (let at = start + wanted; at < end;)
+            {
+                let piece = 0;
+                while (at % (2 << piece) === 0 && at + (2 << piece) <= end)
+                {
+                    piece++;
+                }
+                join(piece, at);
+                at += 1 << piece;
+            }
+            return true;
         },
         /**
          * Gives back the body at `offset`, which held `length` bytes.
@@ -367,6 +495,8 @@ export function createBuddy(bytes, store){
                 }
             }
         },
+        /** Whose the body at `offset` is (`own`). @param {number} offset */
+        ownerOf: (/** @type {number} */ offset)=>owners[offset / GRAIN],
         /** Whether a body starts at `offset`. @param {number} offset */
         holds: (/** @type {number} */ offset)=>offset >= 0 && offset < bytes
             && offset % GRAIN === 0 && orders[offset / GRAIN] === BODY,
@@ -380,16 +510,35 @@ export function createBuddy(bytes, store){
         used: ()=>counts[USED],
         /** Bytes of those the bodies do not fill. */
         wasted: ()=>counts[USED] - counts[ASKED],
-        /** The largest block free now. */
-        largest(){
+        /**
+         * The largest body a `place` ending at `below` would find room for now: the
+         * largest block free, where `below` is the segment's end. A segment that holds
+         * memory only up to `below` (spans whose room is not a power of two) counts each
+         * free block to there - one past it holds nothing - walking every free block,
+         * for a figure or a refusal's words, not a place.
+         *
+         * @param {number} [below]
+         */
+        largest(below = bytes){
+            let most = 0;
             for (let order = top; order >= 0; order--)
             {
-                if (heads[order] >= 0)
+                for (let start = heads[order]; start >= 0; start = next[start])
                 {
-                    return GRAIN << order;
+                    const room = Math.min(below, (start + (1 << order)) * GRAIN) - start * GRAIN;
+                    most = Math.max(most, room);
+                    if (room === GRAIN << order)
+                    {
+                        // No block of this order or below holds more.
+                        return most;
+                    }
+                }
+                if (most >= GRAIN << order)
+                {
+                    return most;
                 }
             }
-            return 0;
+            return most;
         },
     };
     return self;

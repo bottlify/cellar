@@ -11,7 +11,7 @@
  */
 
 import { parentPort, workerData } from 'node:worker_threads';
-import { whileWaiting } from './bell.js';
+import { serveWhileWaiting } from './bell.js';
 import { openClient, openServer } from './channel.js';
 import { openLink } from './link.js';
 
@@ -24,7 +24,7 @@ if (role === 'a')
     if (hook)
     {
         // What A's thread serves whatever it waits on.
-        whileWaiting(()=>{
+        serveWhileWaiting(()=>{
             server.serve(request=>Uint8Array.of(request[0] + 1), { timeoutMs: 0 });
         });
     }

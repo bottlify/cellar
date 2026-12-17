@@ -231,3 +231,26 @@ test('a zeroing makes nothing: a small one, of a buffer or a view, and a page ta
     assert.ok(taken - bare < 16, `${taken.toFixed(1)} bytes a page taken and given back, `
         + `${bare.toFixed(1)} without its zeroing: ${where}`);
 });
+
+test('a view made again is whole elements reaching end, or a RangeError: never one short of'
+    + ' it', ()=>{
+    assert.throws(()=>viewReaching(new Int32Array(0), { buffer: new SharedArrayBuffer(7) }, 7),
+        RangeError);
+    assert.equal(viewReaching(new Int32Array(0), { buffer: new SharedArrayBuffer(7) }, 4).length,
+        1);
+});
+
+test('a view made again reads the memory\'s buffer once: one grown between two reads makes no'
+    + ' view of the old buffer past its length', ()=>{
+    const old = new SharedArrayBuffer(64);
+    const grown = new SharedArrayBuffer(128);
+    let reads = 0;
+    // The first two reads (reaches) see the memory grown; a third sees the buffer a thread
+    // still held, as one read before the grow.
+    const memory = { get buffer(){
+        return ++reads <= 2 ? grown : old;
+    } };
+    const view = viewReaching(new Int32Array(0), memory, 100);
+    assert.equal(view.buffer, grown);
+    assert.equal(view.length, 32);
+});

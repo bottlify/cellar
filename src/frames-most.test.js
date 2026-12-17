@@ -1,0 +1,107 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { FRAME_BYTES as F } from './frame-table.js';
+import { closeTable, memoryFor, openSpace, readByte, writeByte } from './frames.fixture.js';
+
+test('a concurrent fill cannot publish past the space ceiling', ()=>{
+    const memory = memoryFor(8, 8);
+    const { space, pages, table } = openSpace(memory, 8, 8, null, { most: 1 });
+    closeTable(table);
+    const other = openSpace(memory, 8, 8, null).space;
+    const source = { writable: ()=>false, fill: ()=>true };
+    assert.equal(other.source(F, F, source), 'ok');
+    let race = true;
+    let won;
+    assert.equal(space.source(0, F, { ...source, fill: ()=>{
+        if (race)
+        {
+            won = other.fault(1) === 'ok';
+        }
+        return true;
+    } }), 'ok');
+    const free = pages.free();
+    for (let i = 0; i < 128; i++)
+    {
+        race = true;
+        won = false;
+        const answer = space.fault(0);
+        assert.ok(won);
+        const f = space.figures();
+        assert.deepEqual([f.resident, f.held, f.restoring, pages.free()], [1, 1, 0, free - 1]);
+        assert.equal(answer, 'later');
+        other.discard(F, F);
+        race = false;
+        assert.equal(space.fault(0), 'ok');
+        space.discard(0, F);
+        space.settle();
+        assert.equal(pages.free(), free);
+    }
+    other.close();
+    assert.equal(space.close({ end: true }), true);
+    assert.equal(pages.free(), pages.count);
+});
+
+test('a map rechecks its ceiling after taking a private page', ()=>{
+    const memory = memoryFor(8, 8);
+    const { space, pages, table } = openSpace(memory, 8, 8, null, { most: 1 });
+    closeTable(table);
+    assert.equal(space.source(F, F, { writable: ()=>false, fill: ()=>true }), 'ok');
+    const free = pages.free();
+    const other = openSpace(memory, 8, 8, null, { after: { at: 'pages.take', run: ()=>{
+        assert.equal(space.fault(1), 'ok');
+    } } });
+    assert.equal(other.space.map(0, F), 'later');
+    assert.equal(space.figures().held, 1);
+    assert.equal(pages.free(), free - 1);
+    other.space.close();
+    assert.equal(space.close({ end: true }), true);
+    assert.equal(pages.free(), pages.count);
+});
+
+test('a disk read that loses the last slot keeps its copy for retry', ()=>{
+    const memory = memoryFor(8, 8);
+    const copy = new Uint8Array(F);
+    let race = true;
+    let drops = 0;
+    const other = openSpace(memory, 8, 8, null, { most: 1 }).space;
+    const { space, pages, table } = openSpace(memory, 8, 8, {
+        evict: (_, view)=>{
+            copy.set(view);
+            return true;
+        },
+        restore: (_, view)=>{
+            view.set(copy);
+            if (race)
+            {
+                other.fault(1);
+            }
+            return true;
+        },
+        drop: ()=>{
+            drops++;
+        },
+    }, { most: 1 });
+    closeTable(table);
+    assert.equal(other.source(F, F, { writable: ()=>false, fill: ()=>true }), 'ok');
+    assert.equal(space.map(0, F), 'ok');
+    writeByte(memory, table, space, 7, 42);
+    assert.equal(space.evictNow(0, F), 1);
+    space.settle();
+    assert.equal(space.fault(0), 'later');
+    assert.equal(space.figures().onDisk, 1);
+    assert.equal(drops, 0);
+    other.discard(F, F);
+    race = false;
+    assert.equal(space.fault(0), 'ok');
+    assert.equal(readByte(memory, table, space, 7), 42);
+    assert.equal(drops, 1);
+    other.close();
+    assert.equal(space.close({ end: true }), true);
+    assert.equal(pages.free(), pages.count);
+});

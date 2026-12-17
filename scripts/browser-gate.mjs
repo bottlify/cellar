@@ -31,8 +31,8 @@ import os from 'node:os';
 import { dirname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostCases } from '../src/hosts.cases.fixture.js';
-import { RACE_MS, cutSource, cutSources, fileOf, judgeMutant, mutantCases, mutants,
-    orderingCases } from '../src/ordering.cases.fixture.js';
+import { MUTANT_RACES, RACE_MS, cutSource, cutSources, fileOf, judgeMutant, mutantCases,
+    mutants, orderingCases, raceAgain } from '../src/ordering.cases.fixture.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Whether Chrome and its helpers are a process group the gate ends whole. */
@@ -299,18 +299,29 @@ try
     const ask = async(task, inWorker)=>{
         for (let tries = 0; ; tries++)
         {
+            // The page not ready yet is asked again, in its two forms: Chrome opened
+            // it from its command line, and the target is listed before its
+            // navigation commits, so an evaluate then finds no execution context at
+            // all (a protocol error, not an exception of the page); or the context
+            // is there and the page's module has not run: window.gate is not there.
             const got = await cdp('Runtime.evaluate',
                 { expression: `window.gate(${JSON.stringify(task)}, ${inWorker})`,
-                    awaitPromise: true, returnByValue: true });
-            if (!got.exceptionDetails)
+                    awaitPromise: true, returnByValue: true })
+                .catch(e=>(/Cannot find default execution context/.test(String(e)) ? null
+                    : Promise.reject(e)));
+            if (got !== null && !got.exceptionDetails)
             {
                 return got.result.value;
             }
-            // The page's module may not have run yet: window.gate is not there.
-            if (tries < 50 && /window\.gate is not a function/.test(got.exceptionDetails.exception?.description ?? ''))
+            if (tries < 50 && (got === null || /window\.gate is not a function/
+                .test(got.exceptionDetails.exception?.description ?? '')))
             {
                 await new Promise(resolve=>setTimeout(resolve, 100));
                 continue;
+            }
+            if (got === null)
+            {
+                throw new Error('browser gate: the page has no execution context after 5 s');
             }
             return { said: [],
                 fail: `threw: ${got.exceptionDetails.exception?.description
@@ -392,13 +403,22 @@ try
             {
                 continue;
             }
-            const verdict = await gate({ module: `/mutant/${n}/ordering.cases.fixture.js`,
-                cases: 'orderingCases', name: mutant.case, arg: mutantCases[mutant.case].ms },
-            false);
+            let races = 0;
+            let verdict;
+            for (;;)
+            {
+                verdict = await gate({ module: `/mutant/${n}/ordering.cases.fixture.js`,
+                    cases: 'orderingCases', name: mutant.case, arg: mutantCases[mutant.case].ms },
+                false);
+                if (++races >= MUTANT_RACES || !raceAgain(mutant, verdict, controls[mutant.case]))
+                {
+                    break;
+                }
+            }
             const { fails, line } = judgeMutant(mutant, verdict, controls[mutant.case]);
             failures += fails ? 1 : 0;
             measured += (controls[mutant.case].torn ?? 0) > 0 ? 1 : 0;
-            console.log(`  ${line}`);
+            console.log(`  ${line}${races > 1 ? `, race ${races}` : ''}`);
         }
         // A machine said to move plain accesses that measures no case's
         // mutants is a gate failing to see what it is for.

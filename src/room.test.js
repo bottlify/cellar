@@ -603,7 +603,7 @@ test('a body written anew while read, or a writer overtaken, lets its room go on
         {
             // Another thread's reader writes the name anew while this one writes it.
             const other = createReader({ shared: keeper.shared,
-                keeper: { reserve: keeper.reserve,
+                keeper: { ownThread: true, reserve: keeper.reserve,
                     raise: name=>keeper.raise(name), raiseLater: ()=>{},
                     drop: ()=>{} } });
             const first = /** @type {Uint8Array} */ (other.reserve('x', 2 * MIB));

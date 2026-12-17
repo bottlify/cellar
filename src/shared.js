@@ -42,7 +42,7 @@
  */
 
 import { GRAIN } from './buddy.js';
-import { reaches } from './bytes.js';
+import { WrongLayout, numberOf, reaches } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /** Records a run holds at most: an id fits in 20 bits. */
@@ -53,7 +53,13 @@ export const RECORD_CHUNK = 1 << 12;
 export const MAX_NAME_UNITS = 1 << 25;
 
 /** The records' header, in 32-bit words. */
-export const HEADER_WORDS = 16;
+export const HEADER_WORDS = 18;
+// A stripe belongs to one frame space while it changes a record's reader count.
+// Other readers need no stripe. A competing space can fill or settle later.
+const TRANSFERS = 64;
+const TRANSFER_AT = HEADER_WORDS;
+/** The high bit travels with the count, even when the keeper retires the body. */
+export const TRANSFER = 1 << 31;
 /** Records made, the ones gone back to the keeper for another name included. */
 export const H_COUNT = 0;
 /** The keeper's clock, in ms since the store opened: a reader's use is stamped with it. */
@@ -79,28 +85,49 @@ export const H_LET_GO = 4;
  * a reader remembers from before may be another name's after.
  */
 export const H_NAMES_EPOCH = 5;
-/** Where the table lies: the memory's word it begins at, its slots, its generation. */
+/** Where the table lies: its place (`placeWord`), its slots, its generation. */
 export const H_TABLE = 6;
 export const H_TABLE_SLOTS = 7;
 export const H_TABLE_GENERATION = 8;
 /**
- * Where the readers' entries lie (`entered.js`): the memory's word they begin
- * at, 0 for none; how many identities' places and how many entries a place.
+ * Where the readers' entries lie (`entered.js`): their place (`placeWord`), 0 for
+ * none; how many identities' places and how many entries a place.
  */
 export const H_ENTRIES = 9;
 export const H_ENTRY_PLACES = 10;
 export const H_ENTRY_SLOTS = 11;
 /**
- * Where the names lie: the memory's word their range begins at. A record's
- * name (`R_NAME`) is its place in units from there, so it reaches the whole
- * of a memory64, as every word of the memory these words name is read
- * unsigned (`wordAt`).
+ * Where the names lie: their range's place (`placeWord`). A record's name
+ * (`R_NAME`) is its place in units from there, so it reaches as far as a place
+ * word does, as every range these words name (`wordAt`).
  */
 export const H_NAMES_AT = 12;
+/**
+ * Counted up at a body a name is given (a writer's commit, a page the keeper put
+ * out) while a wait for a name is counted beside it, and those waits: a thread that
+ * waits for a name not there yet (`Reader.waitFor`) counts itself before it looks,
+ * and sleeps on the word; a commit that finds none counted moves nothing, as the
+ * look of a wait counted after it sees the body.
+ */
+export const H_COMMITS = 13;
+export const H_COMMIT_SLEEPS = 14;
+/**
+ * Claims and reservations of threads said gone taken back by another thread -
+ * the repair of a gone (`viewIndex().takeBackOf`), or a claim that found its
+ * claimer gone - counted where it happened, so the keeper's figures say it.
+ */
+export const H_TAKEN_BACK = 15;
+/**
+ * The keeper's number, two words drawn at random as it made the index
+ * (`drawNumber`): what tells this keeper from any other whatever object a
+ * thread reaches its memory through - two copies of `shared` posted apart are
+ * two memory objects over one keeper (`numberOf`).
+ */
+export const H_KEEPER = 16;
 /** The layout these words are in: changed with any word's meaning. */
-export const CACHE_LAYOUT = 0x43430d03;
-/** After the header, the memory's word each chunk of records begins at, 0 for none yet. */
-export const ROOT_RECORDS = HEADER_WORDS;
+export const CACHE_LAYOUT = 0x43430d08;
+/** After the header, each chunk of records' place (`placeWord`), 0 for none yet. */
+export const ROOT_RECORDS = HEADER_WORDS + TRANSFERS;
 /** The root's words, and its bytes. */
 export const ROOT_WORDS = ROOT_RECORDS + MAX_RECORDS / RECORD_CHUNK;
 export const ROOT_BYTES = ROOT_WORDS * 4;
@@ -117,18 +144,26 @@ export const TABLE_LEFT = -1;
  */
 export const PLACE_GRAIN = GRAIN;
 /**
- * A body's place as a word holds it (`R_OFFSET`, `P_OFFSET`, the remote wire): in
- * grains, so a word reaches 2 TiB. One off the grain or past that is refused: it
- * would be read back elsewhere.
+ * The most bytes a place word names (`placeWord`): 2^32 grains, 2 TiB. The
+ * farthest any of Cellar's words reaches into a memory - a page's number, an
+ * account's units and a frame's page reach further - so it is the most a run's
+ * memory may be (`createMemory`).
+ */
+export const PLACE_REACH = 2 ** 32 * PLACE_GRAIN;
+/**
+ * A place as a word holds it - a body's (`R_OFFSET`, `P_OFFSET`, the remote wire)
+ * and each range of the index the root names (`H_TABLE`, `H_NAMES_AT`, `H_ENTRIES`,
+ * the chunks of records): in grains, so a word reaches `PLACE_REACH`. One off the
+ * grain or past that is refused: it would be read back elsewhere.
  *
  * @param {number} place
  */
 export const placeWord = place=>{
     if (!(Number.isInteger(place) && place >= 0 && place % PLACE_GRAIN === 0
-        && place < 2 ** 32 * PLACE_GRAIN))
+        && place < PLACE_REACH))
     {
-        throw new RangeError(`cache: a body placed at ${place}: a word holds a place on a grain`
-            + ` of ${PLACE_GRAIN} below ${2 ** 32 * PLACE_GRAIN}`);
+        throw new RangeError(`cache: a place at ${place}: a word holds a place on a grain`
+            + ` of ${PLACE_GRAIN} below ${PLACE_REACH}`);
     }
     return place / PLACE_GRAIN;
 };
@@ -136,13 +171,13 @@ export const placeWord = place=>{
 export const wordPlace = word=>(word >>> 0) * PLACE_GRAIN;
 
 /**
- * The memory's word a word of the index names (a chunk of records, the table,
- * the names, the readers' entries): read unsigned, so it reaches 2^32 words,
- * the whole of a memory of 16 GiB.
+ * The memory's word a range of the index begins at, from the place word the root
+ * names it by (`placeWord`): the whole of what a place word reaches, where a word
+ * index in a word would stop at 2^32 words, 16 GiB.
  *
  * @param {number} word
  */
-export const wordAt = word=>word >>> 0;
+export const wordAt = word=>(word >>> 0) * (PLACE_GRAIN / 4);
 
 /** One record, in 32-bit words. */
 export const RECORD_WORDS = 12;
@@ -169,6 +204,15 @@ export const R_NAME_LENGTH = 8;
 export const R_PACK = 9;
 export const R_PACK_OFFSET = 10;
 export const R_FLAGS = 11;
+/**
+ * The identity whose claim or reservation the record is (`Reader.claim`, a
+ * reserve of a reader opened with one), 0 for none: what the repair of that
+ * identity's gone looks for. The word of `R_PACK_OFFSET`, read as this only
+ * while the state is a claim or a reservation (`CLAIMED`, `WRITING`,
+ * `RETIRED_WRITING`) and its flags say `F_OWNED`: one has no copy on the disk
+ * (`R_PACK` -1), and a record keeps its 48 bytes.
+ */
+export const R_OWNER = R_PACK_OFFSET;
 /** A chunk of records: their words, then their let-go bits, a bit a record. */
 export const RECORD_CHUNK_WORDS = RECORD_CHUNK * RECORD_WORDS + RECORD_CHUNK / 32;
 
@@ -194,6 +238,12 @@ export const F_FOR_ROOM = 32;
  * run's alone, as every reservation is.
  */
 export const F_HELD = 64;
+/**
+ * A claim or a reservation of an identity's, whose `R_OWNER` names it: the
+ * keeper's, never asked for. A reservation of none leaves the word as it was (a
+ * copy's place once), so a writer of no identity writes nothing more for it.
+ */
+export const F_OWNED = 128;
 
 /**
  * What a reservation may ask for, as a word (`reserveFlags`): its record's own
@@ -290,56 +340,45 @@ export const P_MARK = 3;
 export const PLACE_WORDS = 4;
 
 /**
- * The exact bytes a primitive's memory holds, once: every buffer reachable
- * from a `create*Memory` answer, a channel's `SharedArrayBuffer`, counted by
- * identity so a link's two sides and a shared doorbell are not counted twice.
- * Every field the object reaches is walked, not a list of known names, and a
- * growable or resizable buffer counts the bytes it has now. A maker charges
- * this once, under the kind it names in the Account.
- *
- * @param {any} memory
- * @param {Set<ArrayBufferLike>} [seen]
- * @param {Set<object>} [objects]
- * @returns {number}
+ * Why room was refused, written negated into `P_ID` of the asker's place (a
+ * record is never negative), so a refusal makes no object either: the body is
+ * larger than the budget ever holds; the index has no record for its name; the
+ * bodies that would make room are busy now (read, being written or moved, let
+ * go of and not taken back yet, or able to leave from the keeper's next tick),
+ * so asking again later may find it; the disk refused a body that could leave
+ * only through it; nothing that could ever leave by itself makes room (held
+ * memory, only copies with no disk, the budget others' takes hold). 0 is a
+ * keeper that says nothing (a reader's own calls).
  */
-export function memoryBytes(memory, seen = new Set(), objects = new Set()){
-    if (memory === null || memory === undefined)
-    {
-        return 0;
-    }
-    if (memory instanceof ArrayBuffer
-        || isShared(memory))
-    {
-        if (seen.has(memory))
-        {
-            return 0;
-        }
-        seen.add(memory);
-        return memory.byteLength;
-    }
-    if (typeof memory !== 'object')
-    {
-        return 0;
-    }
-    // A view is its buffer; its indices are not memory of their own.
-    if (ArrayBuffer.isView(memory))
-    {
-        return memoryBytes(memory.buffer, seen, objects);
-    }
-    // A buffer may sit under a field not known by name: walk what the object
-    // reaches, once each, so a new field is counted and a cycle is not.
-    if (objects.has(memory))
-    {
-        return 0;
-    }
-    objects.add(memory);
-    let bytes = 0;
-    for (const key of Object.keys(memory))
-    {
-        bytes += memoryBytes(memory[key], seen, objects);
-    }
-    return bytes;
-}
+export const REFUSED_LARGE = 1;
+export const REFUSED_RECORD = 2;
+export const REFUSED_BUSY = 3;
+export const REFUSED_DISK = 4;
+export const REFUSED_NOTHING = 5;
+/**
+ * No pack is open to take a body that could leave only through the disk (the
+ * first still opening, or the open one past its reach while the next opens):
+ * the open ends on a turn of the keeper's thread's loop.
+ */
+export const REFUSED_NOT_READY = 6;
+/**
+ * Why a claim was refused, as a reserve says why (`Keeper.claim`): the name is
+ * being made - another's claim, or a reservation not committed yet - or it has
+ * a body, hot, cold or being moved.
+ */
+export const REFUSED_MAKING = 7;
+export const REFUSED_THERE = 8;
+/**
+ * The identity a claim or a reservation was asked for was said gone by the
+ * time the keeper granted it (its request answered after its thread ended):
+ * taken back at once (`openKeeper({ identities })`).
+ */
+export const REFUSED_GONE = 9;
+/**
+ * The memory refused the range a body needs though the budget has room (its arena
+ * had no free pages): the room is held by others' takes, given back as they give it.
+ */
+export const REFUSED_HELD = 10;
 
 /** No body: never had one, or dropped; or a record no name leads to any more. */
 export const GONE = 0;
@@ -373,11 +412,21 @@ export const RETIRED = 5;
  * writer commits or abandons, or the keeper takes it back.
  */
 export const RETIRED_WRITING = 6;
+/**
+ * Claimed: being made by the identity its record names (`R_OWNER`), with no
+ * room yet, as the body's length is not known until it is made. The low bits
+ * are the claim's mark, as a reservation's are; the claimer's reserve of the
+ * name places the body in this record, which goes on `WRITING`. Lifted, to
+ * `GONE`, by the claimer giving up, a keeper taking it back as it takes back a
+ * reservation, or the repair of the claimer's gone; retired, as a reservation
+ * is, when a write that claimed nothing overtakes it.
+ */
+export const CLAIMED = 7;
 
 const READERS = 0xffffff;
 
 /** @param {number} word */
-export const stateOf = word=>word >>> 24;
+export const stateOf = word=>(word >>> 24) & 127;
 /** @param {number} word */
 export const readersOf = word=>word & READERS;
 /** @param {number} state @param {number} [readers] */
@@ -468,7 +517,7 @@ export function viewIndex(place){
     if (!(memory instanceof WebAssembly.Memory) || !Number.isInteger(root) || root < 0
         || root % 4 !== 0 || !reaches(memory, root + ROOT_BYTES))
     {
-        throw new Error('cache: the memory is not a cache of this layout');
+        throw new WrongLayout('cache');
     }
     /** The words of the whole memory, as long as it was when last made. */
     let words = new Int32Array(memory.buffer);
@@ -482,7 +531,7 @@ export function viewIndex(place){
     let header = new Int32Array(memory.buffer, root, ROOT_WORDS);
     if (header[H_LAYOUT] !== CACHE_LAYOUT)
     {
-        throw new Error('cache: the memory is not a cache of this layout');
+        throw new WrongLayout('cache');
     }
     /** The table as this thread last read where it lies, and its generation. */
     let table = new Int32Array(0);
@@ -561,6 +610,33 @@ export function viewIndex(place){
         }
         Atomics.or(words, word, 1 << (id & 31));
         Atomics.add(header, H_LET_GO, 1);
+    };
+    /** The commit word moved and its waits woken where one is counted (`committed` below). */
+    const committed = ()=>{
+        if (Atomics.load(header, H_COMMIT_SLEEPS) !== 0)
+        {
+            Atomics.add(header, H_COMMITS, 1);
+            Atomics.notify(header, H_COMMITS);
+        }
+    };
+    /**
+     * Record `id`'s claim or reservation, its state `word` as the caller loaded
+     * it, taken back for a thread said gone: a claim or a reservation gone, its
+     * room the keeper's again as an abandon's is; one retired, left by its
+     * writer. False where the word moved since. Counted (`H_TAKEN_BACK`); the
+     * waits are the caller's to wake.
+     *
+     * @param {number} id @param {number} word
+     */
+    const takeBack = (id, word)=>{
+        const to = stateOf(word) === RETIRED_WRITING ? stateWord(RETIRED) : stateWord(GONE);
+        if (Atomics.compareExchange(cover(id), at(id) + R_STATE, word, to) !== word)
+        {
+            return false;
+        }
+        letGoOf(id);
+        Atomics.add(header, H_TAKEN_BACK, 1);
+        return true;
     };
     /** The table where the root says it lies now. */
     const tableNow = ()=>{
@@ -669,6 +745,8 @@ export function viewIndex(place){
 
     return {
         place,
+        /** The keeper's number (`H_KEEPER`), the same through every copy of `shared`. */
+        keeper: numberOf(header, H_KEEPER),
         /** The root's words: the header, then the chunks' places. */
         get header(){
             return header;
@@ -690,13 +768,45 @@ export function viewIndex(place){
         /** Where the name the last `find` found lies in `names`. */
         matched: ()=>matched,
         table: tableNow,
+        /** @param {number} id @param {number} owner */
+        claimTransfer(id, owner){
+            const slot = TRANSFER_AT + id % TRANSFERS;
+            return Atomics.compareExchange(header, slot, 0, owner) === 0;
+        },
+        /**
+         * Finish or undo the marked change. After a stop the mark itself says whether
+         * the count still needs changing. A reused record has no mark of this stripe.
+         * @param {number} id @param {number} owner @param {boolean} keep
+         */
+        finishTransfer(id, owner, keep){
+            const slot = TRANSFER_AT + id % TRANSFERS;
+            if (Atomics.load(header, slot) !== owner)
+            {
+                return;
+            }
+            const view = cover(id);
+            const state = at(id) + R_STATE;
+            let word = Atomics.load(view, state);
+            if ((word & TRANSFER) !== 0)
+            {
+                const delta = TRANSFER + (keep ? 0 : 1);
+                word = Atomics.sub(view, state, delta) - delta;
+            }
+            // Also replay a notification interrupted after the decrement or
+            // after setting the bit. The keeper rechecks the record.
+            if (word === stateWord(RETIRED))
+            {
+                letGoOf(id);
+            }
+            Atomics.store(header, slot, 0);
+        },
         /**
          * Enters a hot record to read its body: true where it is hot and now
          * counts this reader, false where it is not hot.
          *
-         * @param {number} id
+         * @param {number} id @param {number} [mark]
          */
-        enter(id){
+        enter(id, mark = 0){
             const view = cover(id);
             const index = at(id) + R_STATE;
             for (;;)
@@ -706,7 +816,7 @@ export function viewIndex(place){
                 {
                     return false;
                 }
-                if (Atomics.compareExchange(view, index, word, word + 1) === word)
+                if (Atomics.compareExchange(view, index, word, (word + 1) | mark) === word)
                 {
                     return true;
                 }
@@ -724,7 +834,82 @@ export function viewIndex(place){
                 letGoOf(id);
             }
         },
+        /**
+         * A numeric lend identifies only a record. Refuse an empty count in
+         * the same step as the decrement so concurrent returns cannot borrow
+         * from the state bits. Ordinary reads keep the single subtraction.
+         *
+         * @param {number} id
+         */
+        tryUnlend(id){
+            if (header.length === 0)
+            {
+                grown();
+            }
+            if (!Number.isInteger(id) || id < 0 || id >= Atomics.load(header, H_COUNT))
+            {
+                return false;
+            }
+            const view = cover(id);
+            const index = at(id) + R_STATE;
+            let word = Atomics.load(view, index);
+            // A reused record may carry a writer's mark in the count bits.
+            while ((stateOf(word) === HOT || stateOf(word) === RETIRED) && readersOf(word) !== 0)
+            {
+                const seen = Atomics.compareExchange(view, index, word, word - 1);
+                if (seen === word)
+                {
+                    if (word === RETIRED_LAST)
+                    {
+                        letGoOf(id);
+                    }
+                    return true;
+                }
+                word = seen;
+            }
+            return false;
+        },
         letGoOf,
+        /**
+         * A name was given a body, or its making ended without one (a claim or a
+         * reservation let go of or taken back), its state stored: the commit word
+         * moved and its waits woken, where one is counted - one load where none is.
+         */
+        committed,
+        /**
+         * Every claim and reservation of `owner`, a thread said gone, taken back -
+         * the repair of its gone, which any thread's reader of an identity runs
+         * (`entered.js`) - and the waits woken where one was. A walk of the records
+         * the index counts: a gone is rare, and a claim held by a thread that died
+         * mid-call names it only in its record.
+         *
+         * @param {number} owner
+         */
+        takeBackOf(owner){
+            let any = false;
+            const count = Atomics.load(header, H_COUNT);
+            for (let id = 0; id < count; id++)
+            {
+                const view = cover(id);
+                const base = at(id);
+                // The state first, then whose it is: the keeper writes the owner
+                // before it stores the state, and only the state's own exchange
+                // takes it back.
+                const word = Atomics.load(view, base + R_STATE);
+                const state = stateOf(word);
+                if ((state === CLAIMED || state === WRITING || state === RETIRED_WRITING)
+                    && (view[base + R_FLAGS] & F_OWNED) !== 0 && view[base + R_OWNER] === owner
+                    && takeBack(id, word))
+                {
+                    any = true;
+                }
+            }
+            if (any)
+            {
+                committed();
+            }
+        },
+        takeBack,
         /** @param {number} id */
         state: id=>stateOf(Atomics.load(cover(id), at(id) + R_STATE)),
         /** The names' epoch now (`H_NAMES_EPOCH`): odd while the keeper packs them. */
@@ -763,10 +948,15 @@ export function viewIndex(place){
             const from = cover(id)[at(id) + R_NAME];
             return from < 0 ? -1 : wordAt(Atomics.load(header, H_NAMES_AT)) * 2 + from;
         },
-        /** @param {number} id */
+        /**
+         * Record `id`'s use stamped with the keeper's clock, read plain: a stamp is an
+         * age, which a tick stored a moment ago or now leaves the same.
+         *
+         * @param {number} id
+         */
         stamp(id){
             const view = cover(id);
-            view[at(id) + R_TICK] = Atomics.load(header, H_TICK);
+            view[at(id) + R_TICK] = header[H_TICK];
         },
     };
 }

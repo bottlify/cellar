@@ -324,6 +324,210 @@ const noBitAlign = context=>{
     };
 };
 
+/**
+ * A word of shared memory is an int32: a count kept in one - a clock's hand, a
+ * pass, a sequence, a generation - reads negative once it passes 2^31, however
+ * long the run takes to get there. Refused, for a value read straight from a word
+ * (`Atomics.load`, `add`, `sub`, `exchange`, `compareExchange`, alone or in a sum):
+ * `%` on it - a remainder of a negative number is negative, an index before what
+ * it indexes - where `(word >>> 0) % n` is meant; and its bare difference compared
+ * with 0 (`word - pass >= 0`), where `((word - pass) | 0) >= 0` orders two counts
+ * across the wrap; and its difference made unsigned and compared with anything
+ * (`((now - was) >>> 0) > window`), which turns a count a step past the other one
+ * into a huge distance behind it: stamps' window lowered a mark newer than its own
+ * clock so. A value read from a word counts so kept in a `const` first, plainly or
+ * through `>>> 0` or `| 0`. A word that cannot reach 2^31, or a difference known
+ * never negative, says why in a comment that says `bounded word` on its line or the
+ * line before. Not caught, so said here: a value that went through a function or a
+ * field first, or a variable assigned more than once.
+ */
+const wordWrap = context=>{
+    const src = context.sourceCode;
+    const ATOMICS = new Set(['load', 'add', 'sub', 'exchange', 'compareExchange']);
+    /**
+     * The one definition of `node`'s variable where it is a `const` given a value.
+     *
+     * @param {any} node
+     */
+    const constInit = node=>{
+        const variable = src.getScope(node).references.find(/** @param {any} r */ r=>
+            r.identifier === node)?.resolved;
+        const def = variable?.defs.length === 1 ? variable.defs[0] : null;
+        return def?.type === 'Variable' && def.parent.kind === 'const' ? def.node.init : null;
+    };
+    /** @param {any} node @returns {boolean} */
+    const fromWord = node=>{
+        if (node.type === 'CallExpression' && node.callee.type === 'MemberExpression'
+            && node.callee.object.type === 'Identifier' && node.callee.object.name === 'Atomics'
+            && ATOMICS.has(node.callee.property.name))
+        {
+            return true;
+        }
+        return node.type === 'BinaryExpression' && (node.operator === '+' || node.operator === '-')
+            && (fromWord(node.left) || fromWord(node.right));
+    };
+    /**
+     * A value read from a word: as `fromWord`, or a `const` given one, plainly or made
+     * unsigned or signed (`>>> 0`, `| 0`).
+     *
+     * @param {any} node @returns {boolean}
+     */
+    const keptFromWord = node=>{
+        if (fromWord(node))
+        {
+            return true;
+        }
+        if (node.type === 'BinaryExpression' && ['>>>', '|'].includes(node.operator)
+            && zero(node.right))
+        {
+            return keptFromWord(node.left);
+        }
+        if (node.type !== 'Identifier')
+        {
+            return false;
+        }
+        const init = constInit(node);
+        return init !== null && init.type !== 'Identifier' && keptFromWord(init);
+    };
+    /**
+     * A difference of two values one of which is read from a word, made unsigned.
+     *
+     * @param {any} node
+     */
+    const unsignedDifference = node=>node.type === 'BinaryExpression' && node.operator === '>>>'
+        && zero(node.right) && node.left.type === 'BinaryExpression' && node.left.operator === '-'
+        && (keptFromWord(node.left.left) || keptFromWord(node.left.right));
+    /** @param {any} node */
+    const bounded = node=>src.getAllComments().some(comment=>/bounded word/.test(comment.value)
+        && comment.loc.end.line >= node.loc.start.line - 1
+        && comment.loc.start.line <= node.loc.end.line);
+    /** @param {any} node */
+    const zero = node=>node.type === 'Literal' && node.value === 0;
+    /** @param {any} node */
+    const minusOne = node=>node.type === 'UnaryExpression' && node.operator === '-'
+        && node.argument.type === 'Literal' && node.argument.value === 1;
+    /**
+     * A count read: a doorbell's count (`seen()`), or a constant of one - any word,
+     * negative past 2^31, so no value of it can stand for something else. A word read
+     * by `Atomics` is not taken for one: many words hold a sign on purpose (an owner, -1
+     * for none), and only their declaration says which.
+     *
+     * @param {any} node
+     */
+    const countRead = node=>{
+        if (node.type === 'CallExpression' && node.arguments.length === 0
+            && node.callee.type === 'MemberExpression' && node.callee.property.name === 'seen')
+        {
+            return true;
+        }
+        if (node.type !== 'Identifier')
+        {
+            return false;
+        }
+        const init = constInit(node);
+        return init !== null && init.type !== 'Identifier' && countRead(init);
+    };
+    const SENTINEL = 'A count read is any word - negative past 2^31 - so -1 or a sign cannot'
+        + ' also say something of it: a flag of its own, or say `bounded word` and why';
+    return {
+        ConditionalExpression: node=>{
+            if ([[node.consequent, node.alternate], [node.alternate, node.consequent]].some(
+                ([one, other])=>minusOne(one) && countRead(other)) && !bounded(node))
+            {
+                context.report({ node, message: SENTINEL });
+            }
+        },
+        BinaryExpression: node=>{
+            if ([[node.left, node.right], [node.right, node.left]].some(([count, other])=>
+                ((['===', '!=='].includes(node.operator) && minusOne(other))
+                || (['<', '>='].includes(node.operator) && zero(other) && count === node.left)
+                || (['>', '<='].includes(node.operator) && zero(other) && count === node.right))
+                && countRead(count)) && !bounded(node))
+            {
+                context.report({ node, message: SENTINEL });
+            }
+            if (node.operator === '%' && fromWord(node.left) && !bounded(node))
+            {
+                context.report({ node, message: 'A word read as an int32 is negative past'
+                    + ' 2^31, and so is its remainder: `(word >>> 0) % n`, or say `bounded word`'
+                    + ' and why' });
+            }
+            if (['<', '<=', '>', '>='].includes(node.operator)
+                && [[node.left, node.right], [node.right, node.left]].some(([difference, other])=>
+                    zero(other) && difference.type === 'BinaryExpression'
+                    && difference.operator === '-'
+                    && (fromWord(difference.left) || fromWord(difference.right)))
+                && !bounded(node))
+            {
+                context.report({ node, message: 'Two counts of a word compared by a bare'
+                    + ' difference misorder across 2^31: `((a - b) | 0)`, or say `bounded word`'
+                    + ' and why' });
+            }
+            if (['<', '<=', '>', '>='].includes(node.operator)
+                && (unsignedDifference(node.left) || unsignedDifference(node.right))
+                && !bounded(node))
+            {
+                context.report({ node, message: 'An unsigned difference of two counts of a word'
+                    + ' reads one a step past the other as far behind it: `((a - b) | 0)`, or'
+                    + ' say `bounded word` and why it is never negative' });
+            }
+        },
+    };
+};
+
+/**
+ * A function made inside a loop makes a closure each turn, and one that captures a
+ * binding of the loop's body makes V8 keep that binding in a context made each turn
+ * on entry to the body - the branch that makes the closure taken or not: a reach of
+ * a page reached paid 20 ns a call (36 to 57) for a closure in a branch it never took.
+ * Refused in the library's source, a function - declared, an expression or an
+ * arrow - inside a loop's body, test or update (the loop's own function, not one
+ * nested in it): the work goes into a function made once that takes its values as
+ * arguments (`chargeReached` in src/memory.js, `placeTaken` in src/frames.js). A
+ * loop that is measured cold - a wait, a repair, figures - says why in a comment
+ * that says `cold loop` on the closure's line or the line before.
+ */
+const noLoopClosure = context=>{
+    const src = context.sourceCode;
+    const LOOPS = new Set(['ForStatement', 'ForInStatement', 'ForOfStatement', 'WhileStatement',
+        'DoWhileStatement']);
+    const FUNCTIONS = new Set(['FunctionExpression', 'ArrowFunctionExpression',
+        'FunctionDeclaration']);
+    /** Whether `node` runs each turn of a loop of its own function. @param {any} node */
+    const inLoop = node=>{
+        let child = node;
+        for (let parent = node.parent; parent; parent = parent.parent)
+        {
+            if (FUNCTIONS.has(parent.type))
+            {
+                return false;
+            }
+            // A for's init and a for-of's or for-in's iterable run once.
+            if (LOOPS.has(parent.type) && child !== parent.init && child !== parent.right)
+            {
+                return true;
+            }
+            child = parent;
+        }
+        return false;
+    };
+    /** @param {any} node */
+    const cold = node=>src.getAllComments().some(comment=>/cold loop/.test(comment.value)
+        && comment.loc.end.line >= node.loc.start.line - 1
+        && comment.loc.start.line <= node.loc.start.line);
+    /** @param {any} node */
+    const check = node=>{
+        if (inLoop(node) && !cold(node))
+        {
+            context.report({ node, message: 'A closure inside a loop is made, and the loop\'s'
+                + ' bindings it captures kept in a context, each turn: a function made once'
+                + ' taking its values as arguments, or say `cold loop` and why' });
+        }
+    };
+    return { FunctionExpression: check, ArrowFunctionExpression: check,
+        FunctionDeclaration: check };
+};
+
 export const houseStyle = {
     meta: { name: 'bottlify-style', version: '1.0.0' },
     rules: {
@@ -334,5 +538,7 @@ export const houseStyle = {
         'non-ascii': { create: nonAscii },
         'spaces-around-assignment': { create: spacesAroundAssignment },
         'no-bit-align': { create: noBitAlign },
+        'word-wrap': { create: wordWrap },
+        'no-loop-closure': { create: noLoopClosure },
     },
 };

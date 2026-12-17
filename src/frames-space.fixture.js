@@ -34,11 +34,11 @@ export const accountOf = (frames, ram)=>ram + Math.ceil(frames / 4096);
 
 /** Where each part lies in the first page, for a space of `frames` and `ram` pages. */
 export const layoutOf = (/** @type {number} */ frames, /** @type {number} */ ram)=>{
-    const identitiesAt = Math.ceil(pagesAccountBytes(accountOf(frames, ram)) / 64) * 64;
-    const quietAt = identitiesAt + Math.ceil(identitiesBytes(SLOTS) / 64) * 64;
-    const tableAt = quietAt + Math.ceil(quietBytes(SLOTS) / 64) * 64;
+    const identitiesAt = Math.ceil(pagesAccountBytes({ count: accountOf(frames, ram) }) / 64) * 64;
+    const quietAt = identitiesAt + Math.ceil(identitiesBytes({ count: SLOTS }) / 64) * 64;
+    const tableAt = quietAt + Math.ceil(quietBytes({ slots: SLOTS }) / 64) * 64;
     const stateAt = tableAt + frames * 4;
-    if (stateAt + framesBytes(frames, accountOf(frames, ram)) > FRAME_BYTES)
+    if (stateAt + framesBytes({ count: frames, pageCount: accountOf(frames, ram) }) > FRAME_BYTES)
     {
         throw new RangeError('frames fixture: the first page does not hold the space');
     }
@@ -60,7 +60,13 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
  * @param {{ debug?: boolean, stop?: { at: string, nth?: number }, boundMs?: number,
- *     limit?: number }} [options]  `limit`: the account's commit limit, in frames
+ *     limit?: number, most?: number, before?: { at: string, run: () => void },
+ *     after?: { at: string, run: () => void },
+ *     cache?: import('./frames.js').Cache }} [options]  `cache`: the frames' reader of
+ *     the cache (`openFrames`'s); `limit`: the
+ *     account's commit limit, in frames; `before`: run at the entry of every call `at`
+ *     names, as another thread would act there (a race made exact); `after`: at its
+ *     return
  *     `boundMs`: the repairs' wait (5 ms: a test's openings stop for good); `stop`: the
  *     call (`pages.placed`, `quiet.ticket`, `file.evict`...) at whose `nth` time (1st by
  *     default) the opening stops for good, as a thread terminated at that call's entry
@@ -83,6 +89,8 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
     const stop = options.stop;
+    const before = options.before;
+    const after = options.after;
     let calls = 0;
     /**
      * `object` with each of its functions stopping where `stop` says; itself where
@@ -91,20 +99,71 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
      *
      * @template {object} T @param {T} object @param {string} name @returns {T}
      */
-    const stopping = (object, name)=>(stop === undefined ? object : /** @type {T} */ (Object.fromEntries(
-        Object.entries(object).map(([key, value])=>[key, typeof value !== 'function' ? value
-            : (/** @type {unknown[]} */ ...args)=>{
+    const stopping = (object, name)=>(stop === undefined && before === undefined
+        && after === undefined ? object
+        : /** @type {T} */ (Object.fromEntries(Object.entries(object).map(([key, value])=>[key,
+            typeof value !== 'function' ? value : (/** @type {unknown[]} */ ...args)=>{
+                if (before?.at === `${name}.${key}`)
+                {
+                    before.run();
+                }
                 if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
                 {
+                    terminated = terminate();
                     throw STOPPED;
                 }
-                return value(...args);
+                const answer = value(...args);
+                if (after?.at === `${name}.${key}`)
+                {
+                    after.run();
+                }
+                return answer;
             }]))));
-    const space = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
+    /** Atomics as they were, while a stop unwinds: nothing it runs on the way changes the memory. */
+    let terminated = /** @type {(() => void) | null} */ (null);
+    const opened = openFrames({ memory, table, at: stateAt, nullFrame: NULL_FRAME,
         pages: stopping(pages, 'pages'), quiet: stopping(quiet, 'quiet'),
-        pageFile: pageFile && stopping(pageFile, 'file'), debug: options.debug });
+        pageFile: pageFile && stopping(pageFile, 'file'),
+        cache: options.cache && stopping(options.cache, 'cache'),
+        debug: options.debug, most: options.most });
+    // The call that stopped unwound, its `finally` blocks changing nothing: Atomics back.
+    const space = stop === undefined ? opened : /** @type {typeof opened} */ (
+        Object.fromEntries(Object.entries(opened).map(([key, value])=>[key,
+            typeof value !== 'function' ? value : (/** @type {any[]} */ ...args)=>{
+                try
+                {
+                    return value(...args);
+                }
+                finally
+                {
+                    terminated?.();
+                    terminated = null;
+                }
+            }])));
     return { identities, identity, pages, quiet, table, space };
 }
+
+/**
+ * Every change by Atomics throwing `STOPPED` from now on, as a thread terminated
+ * makes none (a view of the memory before it grew is of another buffer: all are
+ * refused), until the answer is called: Atomics as they were.
+ *
+ * @returns {() => void}
+ */
+const terminate = ()=>{
+    const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
+        'compareExchange']);
+    const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
+    for (const name of names)
+    {
+        /** @type {any} */ (Atomics)[name] = ()=>{
+            throw STOPPED;
+        };
+    }
+    return ()=>{
+        Object.assign(Atomics, real);
+    };
+};
 
 /** What an opening told to stop throws where it stops (`openSpace`'s `stop`). */
 export const STOPPED = new Error('frames fixture: stopped here, as a thread terminated');
@@ -243,10 +302,12 @@ export const problemsOf = s=>{
     {
         problems.push(`${s.taken()} pages taken, ${held.size} held by resident frames`);
     }
-    // The space alone on its account: the commit charge is its frames backed.
-    if (figures.pages.committed !== figures.backed)
+    // The space alone on its account: the commit charge is its frames backed but those
+    // its sources make again.
+    if (figures.pages.committed !== figures.backed - figures.uncharged)
     {
-        problems.push(`${figures.pages.committed} frames charged, ${figures.backed} backed`);
+        problems.push(`${figures.pages.committed} frames charged, ${figures.backed} backed,`
+            + ` ${figures.uncharged} of them not charged`);
     }
     return problems;
 };
@@ -296,10 +357,10 @@ export const fileSource = (writable = ()=>false)=>{
  */
 export const farSpaceOf = ({ frames, hot, pageFile, limit = 0 })=>{
     const account = accountOf(frames, hot);
-    const identitiesAt = Math.ceil(pagesAccountBytes(account) / 64) * 64;
-    const quietAt = identitiesAt + Math.ceil(identitiesBytes(SLOTS) / 64) * 64;
-    const headAt = quietAt + Math.ceil(quietBytes(SLOTS) / 64) * 64;
-    if (headAt + framesBytes(frames, account) > FRAME_BYTES)
+    const identitiesAt = Math.ceil(pagesAccountBytes({ count: account }) / 64) * 64;
+    const quietAt = identitiesAt + Math.ceil(identitiesBytes({ count: SLOTS }) / 64) * 64;
+    const headAt = quietAt + Math.ceil(quietBytes({ slots: SLOTS }) / 64) * 64;
+    if (headAt + framesBytes({ count: frames, pageCount: account }) > FRAME_BYTES)
     {
         throw new RangeError('frames fixture: the first page does not hold the head');
     }

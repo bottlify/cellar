@@ -28,7 +28,8 @@
  *
  *     op | a | b | c | name bytes | name...
  *
- *     RESERVE  a: length, c: flags (`reserveFlags`, the record's own; `F_HELD` for `hold`)
+ *     RESERVE  a: length, b: the identity it is made for (0 for none: `R_OWNER`),
+ *              c: flags (`reserveFlags`, the record's own; `F_HELD` for `hold`)
  *     RAISE
  *     DROP
  *     OWN      name: the kind of names an owner is given
@@ -40,16 +41,18 @@
  *     RESTORE  a: the place where the body is read to, in grains, b: its length
  *     COOL     the body cold now (`Keeper.coolNow`)
  *     DROP_UNDER name: a prefix; every body under it goes, whoever put it (`Keeper.release`)
+ *     CLAIM    a: the identity claiming (`Keeper.claim`)
  *
  * An answer: five words, the first its status, or a failure.
  *
- *     OK    RESERVE: id, segment, place (the memory's, in grains: `P_OFFSET`), mark;
+ *     OK    RESERVE, CLAIM: id, segment (-1 for a claim), place (the memory's, in grains:
+ *           `P_OFFSET`), mark;
  *           RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
  *           EVICT, RESTORE, COOL: -
- *     NONE  RESERVE refused, RAISE false, OWN or RELEASE nothing to give,
- *           ROOM none made, EVICT not out, RESTORE no body, COOL refused
+ *     NONE  RESERVE or CLAIM refused (why, negated: `REFUSED_*`), RAISE false, OWN or RELEASE
+ *           nothing to give, ROOM none made, EVICT not out, RESTORE no body, COOL refused
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -58,13 +61,13 @@
  */
 
 import { ACCOUNT_UNIT } from './account.js';
-import { SPIN_MS, mayWait } from './bell.js';
+import { SPIN_MS, mayBlock, serveWhileWaiting } from './bell.js';
 import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { LinkClosed } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
-import { readText, writeText } from './text.js';
+import { readText, readUnits, writeText, writeUnits } from './text.js';
 
 /** The ops. */
 export const RESERVE = 1;
@@ -77,6 +80,7 @@ export const EVICT = 7;
 export const RESTORE = 8;
 export const COOL = 9;
 export const DROP_UNDER = 10;
+export const CLAIM = 11;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -85,9 +89,20 @@ const UNKNOWN = -1;
 const MALFORMED = -2;
 const FAILED = -3;
 
-/** The words before a request's name, and of an answer before its text. */
+/**
+ * The words before a request's name, and of an answer before its text. A name -
+ * a request's, an owner's prefix answered - goes as its UTF-16 units, two bytes
+ * each, as the cache's index keeps it: a lone surrogate, which UTF-8 cannot
+ * carry, names the same body on both sides. A message goes as UTF-8.
+ */
 const HEAD_WORDS = 5;
 const HEAD = HEAD_WORDS * 4;
+
+/** What ends a text cut to the answer's room. */
+const CUT = ' [cut]';
+const CUT_BYTES = CUT.length;
+/** A surrogate with no other half beside it. */
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /** @typedef {{ words: Int32Array, bytes: Uint8Array }} Lying */
 
@@ -126,9 +141,11 @@ const lyingOf = view=>{
  *
  * @typedef {Object} KeeperServed
  * @property {Pick<import('./keeper.js').Keeper, 'reserve' | 'raise' | 'drop' | 'makeRoom'>
- *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow' | 'release'>>}
+ *     & Partial<Pick<import('./keeper.js').Keeper, 'evict' | 'restore' | 'coolNow' | 'release'
+ *     | 'claim'>>}
  *     keeper  `evict` and `restore` where `pages` are shared; `coolNow` where bodies may be
- *     cooled from the other side, `release` where they may be dropped by a prefix
+ *     cooled from the other side, `release` where they may be dropped by a prefix, `claim`
+ *     where names may be claimed
  * @property {number} [writer]  whose the reservations made here are (`Keeper.newWriter`): the
  *     host says it gone (`Keeper.writerGone`) once the thread on the other side has stopped
  * @property {{ own: (kind: string) => string | null,
@@ -163,10 +180,39 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         return HEAD;
     };
     let room = 0;
-    /** The fixed words and `text` after them. @param {number} status @param {string} text */
+    /**
+     * The fixed words and `text` after them; a text past the answer's room cut there,
+     * its start kept and said cut (`CUT`): a failure always reaches the asker, its
+     * outcome whole, only what is said of it shortened.
+     *
+     * @param {number} status @param {string} text
+     */
     const sayText = (status, text)=>{
-        const length = writeText(out.bytes, HEAD, text, room);
+        let well = text;
+        let length = writeText(out.bytes, HEAD, well, room, true);
+        if (length === -1)
+        {
+            // A lone surrogate, said as UTF-8 says it: no cut for it.
+            well = text.replace(LONE, '\uFFFD');
+            length = writeText(out.bytes, HEAD, well, room, true);
+        }
+        if (length < 0)
+        {
+            length = writeText(out.bytes, HEAD, well, Math.max(HEAD, room - CUT_BYTES));
+            length += writeText(out.bytes, HEAD + length, CUT, room);
+        }
         say(status, length);
+        return HEAD + length;
+    };
+    /** The fixed words and the name `name` after them, its units. @param {string} name */
+    const sayName = name=>{
+        const length = writeUnits(out.bytes, HEAD, name, room);
+        if (length < 0)
+        {
+            // Short: said in the room the name did not fit in.
+            return sayText(FAILED, 'remote keeper: a name too long to answer');
+        }
+        say(OK, length);
         return HEAD + length;
     };
     /**
@@ -198,7 +244,9 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         out = answer;
         room = answerRoom;
         const words = request.words;
-        if (length < HEAD || length > request.bytes.length || length !== HEAD + (words[4] >>> 0))
+        // A name is whole units: an odd count of its bytes is no name.
+        if (length < HEAD || length > request.bytes.length || length !== HEAD + (words[4] >>> 0)
+            || (length - HEAD) % 2 !== 0)
         {
             return sayText(MALFORMED,
                 `remote keeper: a request of ${length} bytes is not of its layout`);
@@ -207,7 +255,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > DROP_UNDER)
+        if (op < RESERVE || op > CLAIM)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -217,16 +265,24 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         }
         try
         {
-            const name = readText(request.bytes, HEAD, length - HEAD);
-            if (op === RESERVE)
+            const name = readUnits(request.bytes, HEAD, (length - HEAD) / 2, true);
+            if (op === RESERVE || op === CLAIM)
             {
-                return keeper.reserve(name, a >>> 0, c, place, writer)
+                if (op === CLAIM && !keeper.claim)
+                {
+                    return sayText(FAILED, 'remote keeper: no names are claimed from here');
+                }
+                return (op === RESERVE ? keeper.reserve(name, a >>> 0, c, place, b, writer)
+                    : /** @type {NonNullable<typeof keeper.claim>} */ (keeper.claim)(name, a,
+                        place, writer))
                     ? say(OK, place[P_ID], place[P_SEGMENT], place[P_OFFSET], place[P_MARK])
-                    : say(NONE);
+                    : say(NONE, place[P_ID], place[P_SEGMENT]);
             }
             if (op === RAISE)
             {
-                return say(keeper.raise(name) ? OK : NONE);
+                // Refused for room, why said as a reserve's refusal says it.
+                return keeper.raise(name, place) ? say(OK)
+                    : say(NONE, place[P_ID], place[P_SEGMENT]);
             }
             if (op === DROP)
             {
@@ -279,12 +335,14 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             if (op === OWN)
             {
                 const prefix = owners.own(name);
-                return prefix === null ? say(NONE) : sayText(OK, prefix);
+                return prefix === null ? say(NONE) : sayName(prefix);
             }
             return sayLeft(owners.release(name, a >>> 0));
         }
         catch (e){
-            return sayText(FAILED, String(/** @type {any} */ (e)?.message ?? e));
+            // Its name kept: a cut keeps the start, and the asker knows what failed.
+            return sayText(FAILED, e instanceof Error && e.name !== 'Error'
+                ? `${e.name}: ${e.message}` : String(/** @type {any} */ (e)?.message ?? e));
         }
     };
 }
@@ -294,16 +352,24 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
 /**
  * Serves a remote keeper's channel on this thread's event loop, one wait at a
  * time, until either side closes it: `ended` once it is, every request sent
- * before the close answered. Its answers are written in memory of its own,
- * which the channel copies into its slot.
+ * before the close answered. Every blocking wait of this thread answers it too
+ * (`serveWhileWaiting`): a worker this thread asks, which needs the keeper to
+ * answer, is answered inside that wait. Its answers are written in memory of its own, as
+ * long as the channel's slot, which the channel copies into it: an answer is
+ * bounded by the slot, as over a link.
  *
  * @param {import('./channel.js').ChannelMemory} memory @param {KeeperAnswer} answer
  * @returns {{ close: () => void, ended: Promise<void> }}
  */
 export function serveKeeperChannel(memory, answer){
     const server = openServer(memory);
-    const canBlock = mayWait();
-    const room = 4096;
+    const room = server.slotBytes;
+    if (room < HEAD)
+    {
+        server.close();
+        throw new RangeError(`remote keeper: a channel's slot of ${room} bytes holds no answer`
+            + ` (${HEAD} at least)`);
+    }
     const out = /** @type {Lying} */ (lyingOf(new Uint8Array(room)));
     /** The answers' views, by length. @type {Uint8Array[]} */
     const answers = [];
@@ -314,6 +380,18 @@ export function serveKeeperChannel(memory, answer){
         const length = answer(lying, request.length, out, room);
         return answers[length] ??= out.bytes.subarray(0, length);
     };
+    const servedWhileWaiting = serveWhileWaiting(()=>{
+        try
+        {
+            server.serve(handle, { timeoutMs: 0 });
+        }
+        catch (e){
+            if (!(e instanceof ChannelClosed))
+            {
+                throw e;
+            }
+        }
+    });
     const ended = (async()=>{
         while (!server.closed())
         {
@@ -322,7 +400,7 @@ export function serveKeeperChannel(memory, answer){
                 // A reader that asked one thing asks the next straight after:
                 // looked for briefly, as a link's serving does, where this
                 // thread may block; then waited for on the event loop.
-                if (await server.serveAsync(handle) > 0 && canBlock)
+                if (await server.serveAsync(handle) > 0 && mayBlock())
                 {
                     while (server.serve(handle, { timeoutMs: SPIN_MS }) > 0)
                     {
@@ -342,7 +420,7 @@ export function serveKeeperChannel(memory, answer){
         {
             server.serve(handle);
         }
-    })();
+    })().finally(servedWhileWaiting);
     return { close: server.close, ended };
 }
 
@@ -373,6 +451,7 @@ export const linkCarrier = link=>({
  * (`openClient`) or a link (`linkCarrier`). `ask` blocks for the answer;
  * `call` does not. Both are done with the request before they return, and
  * keep the calls in the order they were made.
+ * The host implements it: a minor version adds to it only members that are optional.
  *
  * @typedef {{ ask: <T>(request: Uint8Array, options: { read: (answer: Uint8Array) => T }) => T,
  *     call: <T>(request: Uint8Array,
@@ -405,12 +484,14 @@ const answered = answer=>{
  */
 const placeInto = (answer, place)=>{
     const words = answered(answer);
+    // Refused, why said negated in the record's word (`REFUSED_*`), as the keeper says it,
+    // and for busy, the holds that keep it so.
+    place[P_ID] = words[1];
+    place[P_SEGMENT] = words[2];
     if (words[0] === NONE)
     {
         return false;
     }
-    place[P_ID] = words[1];
-    place[P_SEGMENT] = words[2];
     place[P_OFFSET] = words[3];
     place[P_MARK] = words[4];
     return true;
@@ -422,10 +503,22 @@ const placeLater = answer=>{
 };
 /** @param {Uint8Array} answer */
 const readYes = answer=>answered(answer)[0] === OK;
+/**
+ * A raise's answer read into `place`: true where the body is hot, else why it
+ * was refused for room in `P_ID` (negated), 0 where it says nothing.
+ *
+ * @param {Int32Array | undefined} place
+ */
+const raiseInto = place=>place === undefined ? readYes : (/** @type {Uint8Array} */ answer)=>{
+    const words = answered(answer);
+    place[P_ID] = words[0] === OK ? 0 : words[1];
+    place[P_SEGMENT] = words[2];
+    return words[0] === OK;
+};
 /** @param {Uint8Array} answer */
 const readPrefix = answer=>{
     const words = answered(answer);
-    return words[0] === NONE ? null : readText(answer, HEAD, words[1]);
+    return words[0] === NONE ? null : readUnits(answer, HEAD, words[1] / 2, true);
 };
 /** @param {Uint8Array} answer */
 const readLeft = answer=>{
@@ -469,13 +562,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             throw new TypeError(`remote keeper: a name is a string, not`
                 + ` ${name === null ? 'null' : typeof name}`);
         }
-        if (room < HEAD + name.length * 3)
+        if (room < HEAD + name.length * 2)
         {
-            room = HEAD + name.length * 3;
+            room = HEAD + name.length * 2;
             request = /** @type {Lying} */ (lyingOf(new Uint8Array(room)));
             views = [];
         }
-        const length = writeText(request.bytes, HEAD, name);
+        const length = writeUnits(request.bytes, HEAD, name);
         const words = request.words;
         words[0] = op;
         words[1] = a;
@@ -500,13 +593,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         }
         return write(op, name, placeWord(offset), length | 0, flags);
     };
-    /** @param {string} name @param {number} length @param {number} flags */
-    const reserveOf = (name, length, flags)=>{
+    /** @param {string} name @param {number} length @param {number} flags @param {number} owner */
+    const reserveOf = (name, length, flags, owner)=>{
         checkReserve(length, flags);
         // The wire carries a length in a word, and no segment holds even half
         // of one: a longer one goes as the longest, refused as too large there
         // as it would be here.
-        return write(RESERVE, name, Math.min(length, 0xffff_ffff), 0, flags);
+        return write(RESERVE, name, Math.min(length, 0xffff_ffff), owner, flags);
     };
     /**
      * The place a blocking reserve's answer goes to: its asker's, set at each
@@ -515,6 +608,25 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      */
     let into = /** @type {Int32Array} */ (new Int32Array(PLACE_WORDS));
     const intoPlace = { read: (/** @type {Uint8Array} */ answer)=>placeInto(answer, into) };
+    /**
+     * A blocking request whose answer is a place (a reserve's, a claim's), read
+     * into `place`: the asker's, set at each and put back after, as a call a link
+     * serves while one waits may reserve too.
+     *
+     * @param {Uint8Array} sent @param {Int32Array} place
+     */
+    const askPlace = (sent, place)=>{
+        const waiting = into;
+        into = place;
+        try
+        {
+            return carrier.ask(sent, intoPlace);
+        }
+        finally
+        {
+            into = waiting;
+        }
+    };
     const later = { read: placeLater };
     /** Sent and not waited on. @param {Uint8Array} sent */
     const unwaited = sent=>carrier.call(sent, { read: answered }).catch(e=>{
@@ -534,20 +646,13 @@ export function openKeeperClient(carrier, { onFailure = e=>{
     return {
         /** @type {import('./reader.js').KeeperCalls} */
         keeper: {
-            reserve: (name, length, flags, place)=>{
-                const placement = reserveOf(name, length, flags);
-                const waiting = into;
-                into = place;
-                try
-                {
-                    return carrier.ask(placement, intoPlace);
-                }
-                finally
-                {
-                    into = waiting;
-                }
-            },
-            raise: name=>carrier.ask(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            // The keeper's thread is the other side's.
+            ownThread: false,
+            reserve: (name, length, flags, place, owner = 0)=>askPlace(reserveOf(name, length,
+                flags, owner), place),
+            claim: (name, owner, place)=>askPlace(write(CLAIM, name, owner, 0, 0), place),
+            raise: (name, place)=>carrier.ask(write(RAISE, name, 0, 0, 0),
+                { read: raiseInto(place) }),
             raiseLater: name=>{
                 if (raising.has(name))
                 {
@@ -561,7 +666,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
             drop: name=>{
                 carrier.ask(write(DROP, name, 0, 0, 0), { read: answered });
             },
-            raiseAsync: name=>carrier.call(write(RAISE, name, 0, 0, 0), { read: readYes }),
+            raiseAsync: (name, place)=>carrier.call(write(RAISE, name, 0, 0, 0),
+                { read: raiseInto(place) }),
             coolNow: name=>carrier.ask(write(COOL, name, 0, 0, 0), { read: readYes }),
             release: prefix=>/** @type {Released} */ (carrier.ask(write(DROP_UNDER, prefix, 0, 0,
                 0), { read: readLeft })),
@@ -612,7 +718,8 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          * @param {string} name @param {number} length @param {number} flags
          * @returns {Promise<Int32Array | null>}
          */
-        reserveLater: (name, length, flags)=>carrier.call(reserveOf(name, length, flags), later),
+        reserveLater: (name, length, flags)=>carrier.call(reserveOf(name, length, flags, 0),
+            later),
 
         /**
          * Room in the keeper's account for `bytes` more (`Keeper.makeRoom`):

@@ -4,12 +4,13 @@
  * See LICENSE for details
  */
 
-import { test } from './test.fixture.js';
+import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait, nextLooks,
-    openDoorbell, publish,
-    waitFor, waitForAsync, wake, whileWaiting } from './bell.js';
+import { CannotWait, createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait,
+    nextLooks, openDoorbell, ownSpin, publish, serveWhileWaiting, spinUpTo,
+    waitFor, waitForAsync, wake } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 
 const WORD = 0;
@@ -115,7 +116,8 @@ test('a wait whose sleep throws (a thread that may not block) takes itself off t
     };
     try
     {
-        assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), TypeError);
+        assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), CannotWait,
+            'Cellar\'s error, not the engine\'s');
     }
     finally
     {
@@ -250,7 +252,57 @@ test('a side whose waits always end asleep learns to look little, the one in six
     assert.equal(spin.waits, 40);
 });
 
-test('a doorbell\'s waits learn their spin, unless a wait names its own', { timeout: 40_000 },
+test('a spin named longer or shorter keeps what it learnt: one at its whole looks its new whole,'
+    + ' one that learnt less looks no more than named and learns from what it looks', ()=>{
+    const spin = createSpin(0.05);
+    assert.equal(spinUpTo(spin, 1), spin);
+    assert.deepEqual([spin.most, spin.looks], [100_000, 100_000], 'its whole, named longer');
+    spinUpTo(spin, 0.05);
+    assert.deepEqual([spin.most, spin.looks], [5000, 5000], 'and shorter');
+    spin.looks = learnt(spin, 5000, true);
+    spinUpTo(spin, 1);
+    assert.deepEqual([spin.most, spin.looks], [100_000, 4375], 'what it learnt kept');
+    spin.looks = 50_000;
+    spinUpTo(spin, 0.05);
+    assert.equal(nextLooks({ ...spin, waits: 0 }), 5000, 'no more than named');
+    assert.equal(learnt(spin, 5000, true), 4375, 'an eighth less than it looked');
+    assert.equal(learnt(spin, 100, false), 5000, 'up to its most');
+    spinUpTo(spin, 0);
+    assert.equal(nextLooks({ ...spin, waits: 0 }), 0, 'none named is none');
+    assert.throws(()=>spinUpTo(spin, NaN), RangeError);
+    assert.throws(()=>spinUpTo(spin, 1001), RangeError);
+});
+
+test('a wait that names no spin learns the thread\'s own: waits that end asleep teach it to look'
+    + ' little', { timeout: 40_000 }, async()=>{
+    // The other side moves the word only once the wait counted itself asleep,
+    // and the wait before it said it ended (the third word).
+    const words = new Int32Array(new SharedArrayBuffer(12));
+    const mover = new Worker(`
+        const { workerData } = require('node:worker_threads');
+        const words = new Int32Array(workerData);
+        const nap = new Int32Array(new SharedArrayBuffer(4));
+        for (let n = 1; n <= 30; n++)
+        {
+            while (Atomics.load(words, 2) !== n - 1 || Atomics.load(words, 1) === 0)
+                Atomics.wait(nap, 0, 0, 1);
+            Atomics.store(words, 0, n);
+            Atomics.notify(words, 0);
+        }`, { eval: true, workerData: words.buffer });
+    const spin = ownSpin();
+    const waits = spin.waits;
+    for (let n = 0; n < 30; n++)
+    {
+        assert.equal(waitFor(words, WORD, n, SLEEPS), 'woke');
+        Atomics.store(words, 2, n + 1);
+    }
+    await mover.terminate();
+    assert.equal(ownSpin(), spin, 'one spin a thread');
+    assert.equal(spin.waits - waits, 30);
+    assert.equal(spin.looks, 256, 'down to a few hundred');
+});
+
+test('a doorbell\'s waits learn their spin, up to what a wait names', { timeout: 40_000 },
     async()=>{
         const memory = createDoorbell();
         const bell = openDoorbell(memory);
@@ -276,8 +328,11 @@ test('a doorbell\'s waits learn their spin, unless a wait names its own', { time
         }
         await ringer.terminate();
         assert.equal(bell.spin.looks, 3351, 'an eighth less for each of three waits that slept');
-        assert.equal(bell.wait(bell.seen(), 0, 0.05), 'timed-out', 'a spin of its own');
-        assert.equal(bell.spin.waits, 3, 'is not the learning one');
+        assert.equal(bell.wait(bell.seen(), 0, 0.01), 'timed-out', 'a spin named');
+        assert.equal(bell.spin.waits, 4, 'is the learning one');
+        assert.equal(bell.spin.most, 1000, 'up to what the wait named');
+        assert.equal(bell.spin.looks, 3351, 'what it learnt kept above it');
+        assert.equal(nextLooks({ ...bell.spin, waits: 0 }), 1000, 'looking no longer than named');
         assert.throws(()=>bell.wait(bell.seen(), undefined, NaN), RangeError);
     });
 
@@ -369,6 +424,36 @@ test('a deadline shorter than the spin ends the spin early, the spin learning no
         'a spin cut short by its deadline is no sleep to learn from');
 });
 
+test('a deadline of about the spin\'s length - one taken a few microseconds before the spin began'
+    + ' - is the whole spin: a sleep after it is learnt from', ()=>{
+    const words = new Int32Array(new SharedArrayBuffer(12));
+    /** @type {[number, boolean][]} */
+    const cases = [[0.9, true], [0.4, false]];
+    for (const [cut, learns] of cases)
+    {
+        const spin = createSpin(0.05);
+        // The clock read once by the wait, at its start: the deadline leaves it `cut` of its
+        // spin, as if read before the wait began.
+        const now = performance.now;
+        const start = now.call(performance);
+        let first = true;
+        performance.now = ()=>{
+            const at = first ? start : now.call(performance);
+            first = false;
+            return at;
+        };
+        try
+        {
+            waitFor(words, WORD, 0, SLEEPS, start + 0.05 * cut, spin);
+        }
+        finally
+        {
+            performance.now = now;
+        }
+        assert.equal(spin.looks, learns ? 4375 : 5000, `a deadline of ${cut} of the spin`);
+    }
+});
+
 test('a wait on the event loop that ends without sleeping makes no promise of its own', async()=>{
     // A word already moved, a deadline passed, a channel closed: answered by a
     // promise made once, where an async function made one a wait (393 bytes,
@@ -422,18 +507,8 @@ test('a thread says whether it may block: a worker may, one whose Atomics.wait t
             worker.once('error', reject);
         });
         assert.equal(there, true);
-        const wait = Atomics.wait;
-        Atomics.wait = ()=>{
-            throw new TypeError('Atomics.wait cannot be called in this context');
-        };
-        try
-        {
-            assert.equal(mayWait(), false, 'a page\'s own thread, cross-origin isolated');
-        }
-        finally
-        {
-            Atomics.wait = wait;
-        }
+        assert.equal(asOnAPage(mayWait), false, 'a page\'s own thread, cross-origin isolated');
+        assert.equal(mayWait(), true, 'put back');
         const shared = globalThis.SharedArrayBuffer;
         // @ts-ignore - removed for the test, put back below
         delete globalThis.SharedArrayBuffer;
@@ -466,39 +541,268 @@ async()=>{
     timers.clear(1);
 });
 
-test('a blocking wait runs the thread\'s hook between its sleeps, never inside itself', ()=>{
+test('a blocking wait runs the thread\'s server between its sleeps, never inside itself', ()=>{
     const words = new Int32Array(new SharedArrayBuffer(8));
     let turns = 0;
     let depth = 0;
     let deepest = 0;
-    whileWaiting(()=>{
+    let unserve = serveWhileWaiting(()=>{
         turns++;
         depth++;
         deepest = Math.max(deepest, depth);
-        // A wait inside the hook does not run it again.
+        // A wait inside the server does not run it again.
         waitFor(words, 1, 0, 1, deadlineOf(2), 0);
         depth--;
         if (turns === 5)
         {
             Atomics.store(words, 0, 1);
         }
-    }, 0.5);
+    }, { sliceMs: 0.5 });
     try
     {
         assert.equal(waitFor(words, 0, 0, 1, deadlineOf(5000), 0), 'woke',
-            'what the hook served was what the wait waited for');
+            'what the server served was what the wait waited for');
         assert.equal(turns, 5);
         assert.equal(deepest, 1, 'not run inside itself');
         assert.equal(waitFor(words, 0, 1, 1, deadlineOf(20), 0), 'timed-out');
-        whileWaiting(()=>{
-            throw new Error('the hook failed');
+        unserve();
+        unserve = serveWhileWaiting(()=>{
+            throw new Error('the server failed');
         });
-        assert.throws(()=>waitFor(words, 0, 1, 1, deadlineOf(1000), 0), /the hook failed/);
-        assert.throws(()=>whileWaiting(()=>{}, 0), RangeError);
-        assert.throws(()=>whileWaiting(/** @type {any} */ (1)), TypeError);
+        assert.throws(()=>waitFor(words, 0, 1, 1, deadlineOf(1000), 0), /the server failed/);
+        assert.throws(()=>serveWhileWaiting(()=>{}, { sliceMs: 0 }), RangeError);
     }
     finally
     {
-        whileWaiting(null);
+        unserve();
     }
+});
+
+test('a thread\'s servers run in every blocking wait in the order given: added or taken away'
+    + ' inside a turn safely, a throw kept until the rest ran, and a turn makes nothing', async()=>{
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    /** @type {string[]} */
+    const ran = [];
+    /**
+     * One blocking wait whose word the turn moves: one turn of the servers. With no
+     * deadline (a turn the last server ends), whose clock reading is a number made.
+     */
+    const turn = (deadline = deadlineOf(2000))=>{
+        Atomics.store(words, 0, 0);
+        return waitFor(words, 0, 0, 1, deadline, 0);
+    };
+    /** @type {() => void} */
+    let removeSecond = ()=>{};
+    /** @type {() => void} */
+    let removeThird = ()=>{};
+    const removeFirst = serveWhileWaiting(()=>{
+        ran.push('first');
+        // Taken away and added inside the turn: the second not run, the third from the next.
+        removeSecond();
+        removeThird = serveWhileWaiting(()=>ran.push('third'));
+    });
+    removeSecond = serveWhileWaiting(()=>ran.push('second'));
+    let removeLast = serveWhileWaiting(()=>{
+        ran.push('last');
+        Atomics.store(words, 0, 1);
+    });
+    try
+    {
+        assert.equal(turn(), 'moved');
+        assert.deepEqual(ran, ['first', 'last']);
+        removeFirst();
+        removeFirst();
+        ran.length = 0;
+        assert.equal(turn(), 'moved');
+        assert.deepEqual(ran, ['last', 'third']);
+        removeThird();
+        // A server that throws: the next still runs, the error ends the wait after.
+        const removeFailing = serveWhileWaiting(()=>{
+            throw new Error('a server failed');
+        });
+        const removeAfter = serveWhileWaiting(()=>ran.push('after'));
+        ran.length = 0;
+        assert.throws(turn, /a server failed/);
+        assert.deepEqual(ran, ['last', 'after'], 'the next served all the same');
+        removeAfter();
+        removeLast();
+        removeLast = serveWhileWaiting(()=>{
+            throw new Error('the last failed');
+        });
+        assert.throws(turn, e=>e instanceof AggregateError && e.errors.length === 2
+            && /a server failed/.test(e.errors[0].message) && /the last failed/.test(e.errors[1].message));
+        removeFailing();
+        assert.throws(()=>serveWhileWaiting(/** @type {any} */ (1)), TypeError);
+        // A turn of servers makes nothing of its own.
+        removeLast();
+        removeLast = serveWhileWaiting(()=>Atomics.store(words, 0, 1));
+        const quiet = [serveWhileWaiting(()=>{}), serveWhileWaiting(()=>{})];
+        const bytes = await bytesPerCall(()=>{
+            turn(Infinity);
+            return undefined;
+        }, { calls: 2000, empty: ()=>undefined });
+        quiet.forEach(remove=>remove());
+        assert.ok(bytes < 1, `${bytes.toFixed(1)} bytes a turn: ${allocatedWhere()}`);
+    }
+    finally
+    {
+        removeFirst();
+        removeSecond();
+        removeThird();
+        removeLast();
+    }
+});
+
+test('a wait on a word of memory not shared: a blocking one is Cellar\'s CannotWait, counting no'
+    + ' sleeper; one on the event loop answers what this thread moves', async()=>{
+    const words = new Int32Array(new ArrayBuffer(12));
+    assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, Infinity, 0), (/** @type {any} */ e)=>
+        e instanceof CannotWait && /its memory is not shared/.test(e.message));
+    assert.throws(()=>waitFor(words, WORD, 0, SLEEPS, deadlineOf(1000)), CannotWait,
+        'after its spin too');
+    assert.equal(Atomics.load(words, SLEEPS), 0);
+    assert.equal(await waitForAsync(words, WORD, 0, SLEEPS, deadlineOf(20)), 'timed-out');
+    setTimeout(()=>publish(words, WORD, 1, SLEEPS), 5);
+    assert.equal(await waitForAsync(words, WORD, 0, SLEEPS, deadlineOf(5000)), 'woke');
+    assert.equal(Atomics.load(words, SLEEPS), 0);
+});
+
+test('a wait on the event loop ended by its owner answers closed, off the count of sleepers at'
+    + ' once, and touches the doorbell no more', async()=>{
+    const memory = createDoorbell();
+    const bell = openDoorbell(memory);
+    const words = new Int32Array(memory.buffer);
+    const quit = { asleep: false, ended: false };
+    const waiting = bell.waitAsync(bell.seen(), undefined, quit);
+    assert.deepEqual([quit.asleep, words[memory.index + 1]], [true, 1], 'asleep, counted');
+    bell.quit(quit);
+    assert.equal(words[memory.index + 1], 0, 'off the count before the close returns');
+    // Its memory used again at once: what the wait sees after is not its.
+    words.fill(0);
+    words[memory.index + 1] = 5;
+    assert.equal(await waiting, 'closed');
+    assert.equal(words[memory.index + 1], 5, 'nothing written after the end');
+    bell.quit(quit);
+    assert.equal(words[memory.index + 1], 5, 'a second end does nothing');
+});
+
+/**
+ * A thread handed only a doorbell's memory - the plain `{ buffer, index }` a
+ * placed doorbell answers, posted - opens it and rings it with nothing of its
+ * layout: a translator's worker rings its engine's doorbell so. The rings made
+ * while nobody sleeps notify nobody; one made while the owner is counted asleep
+ * notifies it, and that wait ends `woke`. Neither side is owed more: a wait
+ * ends `woke` with no ring notifying it where the count moved after it counted
+ * itself and before its sleep (`WaitEnd`), and a ring notifies a wait whose
+ * count read already held that ring, which sleeps on. So the owner waits until
+ * the ringer says it notified, and the ringer rings once after saying it.
+ */
+test('a worker handed only a doorbell\'s memory rings it, notifying only a wait asleep',
+    async()=>{
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true });
+        const placed = createDoorbell({ memory, at: 128 });
+        const bell = openDoorbell(placed);
+        // Word 0: go; word 1: the ringer notified.
+        const words = new Int32Array(new SharedArrayBuffer(8));
+        const ringer = new Worker(`
+            const { workerData, parentPort } = require('node:worker_threads');
+            import(workerData.url).then(({ openDoorbell })=>{
+                const bell = openDoorbell(workerData.bell);
+                const words = new Int32Array(workerData.words);
+                let notified = 0;
+                for (let i = 0; i < 100; i++) notified += bell.ring() ? 1 : 0;
+                parentPort.postMessage(notified);
+                Atomics.wait(words, 0, 0);
+                // The owner waits: rung until a ring notifies it, then said and rung
+                // once more, so a wait begun before the word said it ends.
+                let rings = 0;
+                while (!bell.ring()) rings++;
+                Atomics.store(words, 1, 1);
+                bell.ring();
+                parentPort.postMessage(rings);
+            });`, { eval: true, workerData: { url: new URL('./bell.js', import.meta.url).href,
+            bell: placed, words: words.buffer } });
+        const [quiet] = await once(ringer, 'message');
+        assert.equal(quiet, 0, 'nobody slept: no notify');
+        assert.equal(bell.seen(), 100, 'every ring counted');
+        const rang = once(ringer, 'message');
+        Atomics.store(words, 0, 1);
+        Atomics.notify(words, 0);
+        // Asleep at once (no spin), on this thread, until the ringer says it notified:
+        // the count read before the word, so a count that holds the last ring finds
+        // the word said.
+        const ends = new Set();
+        for (;;)
+        {
+            const seen = bell.seen();
+            if (Atomics.load(words, 1) !== 0)
+            {
+                break;
+            }
+            ends.add(bell.wait(seen, 10_000, 0));
+        }
+        assert.ok(ends.has('woke'), 'the wait a ring notified ends woke');
+        assert.deepEqual([...ends].filter(end=>end !== 'woke' && end !== 'moved'), [],
+            'no wait ran out');
+        await rang;
+        await ringer.terminate();
+    });
+
+test('a wait counted nowhere (sleeps -1) sleeps once, counts nothing, and ends at its deadline',
+    ()=>{
+        const words = new Int32Array(new SharedArrayBuffer(12));
+        assert.equal(waitFor(words, WORD, 1, -1, Infinity, 0), 'moved', 'not the value: no sleep');
+        const deadline = deadlineOf(20);
+        assert.equal(waitFor(words, WORD, 0, -1, deadline, 0), 'woke',
+            'one sleep, answered for its caller to look again');
+        assert.equal(Atomics.load(words, SLEEPS), 0, 'no count moved');
+        for (let end = waitFor(words, WORD, 0, -1, deadline, 0); end !== 'timed-out';
+            end = waitFor(words, WORD, 0, -1, deadline, 0))
+        {
+            assert.equal(end, 'woke');
+        }
+        assert.throws(()=>asOnAPage(()=>waitFor(words, WORD, 0, -1, Infinity, 0)), CannotWait);
+        assert.throws(()=>waitFor(new Int32Array(4), WORD, 0, -1, Infinity, 0),
+            (/** @type {any} */ e)=>e instanceof CannotWait && /not shared/.test(e.message),
+            'a word of memory not shared');
+        assert.throws(()=>waitFor(words, 99, 0, -1, Infinity, 0), RangeError,
+            'what else the engine refuses is its own');
+        let served = 0;
+        const unserve = serveWhileWaiting(()=>{
+            served++;
+        });
+        try
+        {
+            assert.equal(waitFor(words, WORD, 0, -1, deadlineOf(5), 0), 'woke');
+            assert.ok(served > 0, 'the thread\'s server served before the sleep');
+            const from = performance.now();
+            assert.equal(waitFor(words, WORD, 0, -1, deadlineOf(5000), 0), 'woke',
+                'a sleep of a slice, the caller looking again');
+            assert.ok(performance.now() - from < 1000, 'not the whole deadline');
+            assert.equal(waitFor(words, WORD, 1, -1, Infinity, 0), 'moved',
+                'not the value, with a server: no sleep');
+            assert.throws(()=>asOnAPage(()=>waitFor(words, WORD, 0, -1, Infinity, 0)), CannotWait,
+                'refused with a server too');
+        }
+        finally
+        {
+            unserve();
+        }
+    });
+
+test('a doorbell in a buffer that ends mid-word opens and rings', ()=>{
+    const memory = createDoorbell({ memory: new SharedArrayBuffer(64 + 64 + 3), at: 64 });
+    const bell = openDoorbell(memory);
+    const seen = bell.seen();
+    bell.ring();
+    assert.notEqual(bell.seen(), seen);
+});
+
+test('a doorbell past 4 GiB of a shared buffer opens and rings', ()=>{
+    const at = 2 ** 32 + 64;
+    const memory = createDoorbell({ memory: new SharedArrayBuffer(at + 64), at });
+    const bell = openDoorbell(memory);
+    const seen = bell.seen();
+    bell.ring();
+    assert.notEqual(bell.seen(), seen);
 });

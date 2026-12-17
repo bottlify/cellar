@@ -39,9 +39,22 @@ try
         [npmCli, 'install', '--ignore-scripts', '--no-audit', '--no-fund', tarball],
         { cwd: work, stdio: 'inherit' });
     writeFileSync(join(work, 'check.mjs'), `
-        import { createAccountMemory, createChannel, openAccount, openClient, openServer, reaches,
-            viewReaching } from '@bottlify/cellar';
-        import { decodeValue, encodeValue } from '@bottlify/cellar/advanced';
+        import { createAccountMemory, createChannel, deadlineOf, openAccount, openClient,
+            openServer, reaches, serveWhileWaiting, viewReaching } from '@bottlify/cellar';
+        import { decodeValue, encodeValue, waitFor } from '@bottlify/cellar/advanced';
+        // One thread's servers, whichever entry: a wait of the advanced entry serves them.
+        const words = new Int32Array(new SharedArrayBuffer(8));
+        let served = 0;
+        const stop = serveWhileWaiting(()=>{
+            served++;
+            Atomics.store(words, 0, 1);
+        });
+        const end = waitFor(words, 0, 0, 1, deadlineOf(2000), 0);
+        stop();
+        if (served === 0 || end === 'timed-out')
+        {
+            throw new Error('a server given through the root did not serve a wait of /advanced');
+        }
         const memory = createChannel({ slots: 2, slotBytes: 32 });
         const client = openClient(memory);
         const server = openServer(memory);

@@ -252,3 +252,90 @@ test('a body placed with its owner names it from the store that makes it a body:
     assert.deepEqual(createBuddy(UNIT, { buffer, at: 0, fresh: false }).ownersWithin(offset, 256),
         [7], 'another opening of the store sees it');
 });
+
+test('lists made again from the bodies placed: placed where they lay, the free blocks are the'
+    + ' same, and a place where no free block holds a body is refused', ()=>{
+    let seed = 7;
+    const random = (/** @type {number} */ below)=>{
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed % below;
+    };
+    for (let round = 0; round < 50; round++)
+    {
+        const bytes = 1 << 16;
+        const first = createBuddy(bytes);
+        /** @type {[number, number][]} */
+        let placed = [];
+        for (let k = 0; k < 40; k++)
+        {
+            const length = 1 + random(4096);
+            const at = first.place(length);
+            if (at >= 0)
+            {
+                placed.push([at, length]);
+            }
+        }
+        placed = placed.filter(([at, length])=>{
+            const keep = random(2) === 0;
+            if (!keep)
+            {
+                first.give(at, length);
+            }
+            return keep;
+        });
+        const again = createBuddy(bytes);
+        for (const [at, length] of placed)
+        {
+            assert.equal(again.placeAt(at, length), true, `round ${round}: ${length} at ${at}`);
+            assert.equal(again.placeAt(at, length), false, 'taken already');
+        }
+        assert.deepEqual([again.used(), again.wasted(), again.largest()],
+            [first.used(), first.wasted(), first.largest()]);
+        // The rest filled grain by grain: the same grains free in both.
+        const grainsOf = (/** @type {ReturnType<typeof createBuddy>} */ buddy)=>{
+            const free = [];
+            for (let at = buddy.place(GRAIN); at >= 0; at = buddy.place(GRAIN))
+            {
+                free.push(at);
+            }
+            return free.sort((a, b)=>a - b);
+        };
+        assert.deepEqual(grainsOf(again), grainsOf(first), `round ${round}: the free grains`);
+    }
+    const buddy = createBuddy(1 << 16);
+    assert.equal(buddy.placeAt(512, 1024), false, 'not at a multiple of its block');
+    assert.equal(buddy.placeAt(1 << 16, 512), false, 'past the end');
+    assert.equal(buddy.placeAt(0, 0), false);
+});
+
+test('a body grows in place inside its block over free grains, never past it or over another,'
+    + ' and every grain comes back joined', ()=>{
+    const buddy = createBuddy(64 * 1024);
+    // 3 grains, in a block of 4: its fourth grain free.
+    const a = buddy.place(3 * GRAIN);
+    assert.equal(buddy.grow(a, 4 * GRAIN), true);
+    assert.equal(buddy.lengthOf(a), 4 * GRAIN);
+    assert.equal(buddy.grow(a, 5 * GRAIN), false, 'past its block');
+    assert.equal(buddy.grow(a, 2 * GRAIN), true, 'shorter: nothing to do');
+    assert.equal(buddy.lengthOf(a), 4 * GRAIN);
+    // 5 grains in a block of 8: a body placed in its tail stops it at that body.
+    const b = buddy.place(5 * GRAIN);
+    const c = buddy.place(GRAIN);
+    assert.equal(c, b + 5 * GRAIN, 'the tail\'s first grain');
+    assert.equal(buddy.grow(b, 6 * GRAIN), false, 'over another body');
+    buddy.give(c, buddy.lengthOf(c));
+    assert.equal(buddy.grow(b, 7 * GRAIN), true);
+    assert.equal(buddy.place(GRAIN), b + 7 * GRAIN, 'what is left of its block free again');
+    assert.equal(buddy.grow(b, 8 * GRAIN), false, 'that grain held now');
+    // A bound: a body grows no further than `below`.
+    const d = buddy.place(9 * GRAIN);
+    assert.equal(buddy.grow(d, 16 * GRAIN, d + 12 * GRAIN), false);
+    assert.equal(buddy.grow(d, 12 * GRAIN, d + 12 * GRAIN), true);
+    for (const [at] of [[a], [b], [b + 7 * GRAIN], [d]])
+    {
+        buddy.give(at, buddy.lengthOf(at));
+    }
+    assert.equal(buddy.empty(), true);
+    assert.equal(buddy.used(), 0);
+    assert.equal(buddy.largest(), 64 * 1024, 'one free block again');
+});

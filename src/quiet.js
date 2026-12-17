@@ -26,6 +26,7 @@
  */
 
 import { sharedOnly } from './bell.js';
+import { bytesOptions } from './bytes.js';
 import { placeOfId } from './identity.js';
 
 /** The era's word, the slots' count, then a word a thread: `era << 1 | inside`, 0 free. */
@@ -38,16 +39,17 @@ const ERA_MASK = 0x3fffffff;
 /**
  * The bytes the words of `slots` threads take.
  *
- * @param {number} slots
+ * @param {{ slots: number }} options
  */
-export const quietBytes = slots=>(HEAD_WORDS + slots) * 4;
+export const quietBytes = options=>(HEAD_WORDS
+    + bytesOptions('quietBytes', '{ slots }', options).slots) * 4;
 
 /** Whether era `a` comes before era `b`, in a window that wraps. @param {number} a @param {number} b */
 const before = (a, b)=>((a - b) & ERA_MASK) > ERA_MASK >>> 1;
 
 /**
  * Opens the words of up to `slots` threads at byte `at` of `memory`
- * (`quietBytes(slots)`, zero when first opened). Every thread opens it the same
+ * (`quietBytes({ slots })`, zero when first opened). Every thread opens it the same
  * way; one that reads mappings and keeps them joins it (`join`).
  *
  * A thread's slot is its identity's place less one (`identity.js`): the
@@ -56,10 +58,15 @@ const before = (a, b)=>((a - b) & ERA_MASK) > ERA_MASK >>> 1;
  * (`gone`, or the identity's `gone`, which runs this) is waited for, a
  * bounded time, to leave its section, and its slot is parted.
  *
+ * Opened with `joins: false`, the opening only takes tickets and asks whether they
+ * passed: it has no slot (its thread's place may be past the slots), never enters, and
+ * its close parts no slot - what a thread that puts out another's frames opens, beside
+ * an opening of its own of the same words it may be inside a section with.
+ *
  * @param {{ memory: WebAssembly.Memory | ArrayBufferLike, at: number, slots: number,
- *     identity: import('./identity.js').Identity }} where
+ *     identity: import('./identity.js').Identity, joins?: boolean }} where
  */
-export function openQuiet({ memory, at, slots, identity }){
+export function openQuiet({ memory, at, slots, identity, joins = true }){
     if (typeof identity?.check !== 'function')
     {
         throw new TypeError('quiet: opened with no identity (identity.js\'s join)');
@@ -67,7 +74,7 @@ export function openQuiet({ memory, at, slots, identity }){
     const buffer = sharedOnly(memory instanceof WebAssembly.Memory ? memory.buffer : memory,
         'quiet');
     if (!(Number.isInteger(slots) && slots > 0 && Number.isInteger(at) && at >= 0 && at % 4 === 0
-        && at + quietBytes(slots) <= buffer.byteLength))
+        && at + quietBytes({ slots }) <= buffer.byteLength))
     {
         throw new RangeError(`quiet: ${slots} threads at ${at}`);
     }
@@ -88,7 +95,7 @@ export function openQuiet({ memory, at, slots, identity }){
             throw new Error('quiet: this opening is closed');
         }
     };
-    const own = identity.place - 1;
+    const own = joins ? identity.place - 1 : -1;
     if (own >= slots)
     {
         throw new RangeError(`quiet: ${slots} slots, and an identity of place ${identity.place}`);
@@ -103,6 +110,10 @@ export function openQuiet({ memory, at, slots, identity }){
     };
     /** A slot this thread names must be its own. @param {number} slot */
     const ownWord = slot=>{
+        if (own < 0)
+        {
+            throw new RangeError('quiet: an opening for tickets alone has no slot');
+        }
         if (slot !== own)
         {
             throw new RangeError(`quiet: slot ${slot} is not this thread's (${own})`);
@@ -113,11 +124,11 @@ export function openQuiet({ memory, at, slots, identity }){
         /** Where its words lie: the memory it was opened over, their byte and their length. */
         memory,
         at,
-        bytes: quietBytes(slots),
+        bytes: quietBytes({ slots }),
         /** This thread's slot, taken: its identity's place less one. */
         join(){
             check();
-            Atomics.compareExchange(words, HEAD_WORDS + own, 0, Atomics.load(words, H_ERA) << 1);
+            Atomics.compareExchange(words, ownWord(own), 0, Atomics.load(words, H_ERA) << 1);
             return own;
         },
         /**
@@ -128,7 +139,10 @@ export function openQuiet({ memory, at, slots, identity }){
          */
         close(){
             check();
-            Atomics.store(words, wordOf(own), 0);
+            if (own >= 0)
+            {
+                Atomics.store(words, wordOf(own), 0);
+            }
             unrepair();
             closed = true;
         },
@@ -183,7 +197,7 @@ export function openQuiet({ memory, at, slots, identity }){
             // One step: a repair that parted the slot meanwhile is not undone.
             Atomics.compareExchange(words, word, now, now & ~1);
         },
-        /** Whether `slot` is inside a section now. @param {number} slot */
+        /** Whether `slot` is inside a section now. @internal @param {number} slot */
         inside: slot=>(Atomics.load(words, wordOf(slot)) & 1) !== 0,
         /**
          * A ticket for a change just stored: the era moved on. Kept in the shared
@@ -225,6 +239,7 @@ export function openQuiet({ memory, at, slots, identity }){
         /**
          * Of two tickets, the older: in a window that wraps.
          *
+         * @internal
          * @param {number} a @param {number} b
          */
         older: (a, b)=>(before(a, b) ? a : b),

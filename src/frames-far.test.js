@@ -131,14 +131,51 @@ test('a 12 GiB space with a commit limit of 8 GiB backs 8 GiB of it and no more'
     const far = await farSpace(2 * 65536);
     const { space, read, pages } = far.open();
     const { source } = fileSource();
-    assert.equal(space.source(0, 2 * G4, source), 'ok', '8 GiB backed by a file, no page yet');
+    assert.equal(space.map(0, 2 * G4, { deferred: true }), 'ok', '8 GiB backed, no page yet');
     assert.equal(pages.figures().committed, 2 * 65536);
     assert.equal(space.map(2 * G4, F), 'failed');
     assert.equal(space.figures().overCommit, 1);
-    assert.equal(read(G4 + 3), fileByte(65536, 3), 'filled from the file past 4 GiB');
+    assert.equal(space.source(2 * G4, F, source), 'ok', 'a clean file\'s frame charges nothing');
+    assert.equal(read(2 * G4 + 3), fileByte(2 * 65536, 3));
+    assert.equal(space.unmap(2 * G4, F), true);
+    assert.equal(read(G4 + 3), 0, 'a zeroed page past 4 GiB');
     assert.equal(space.unmap(G4, F), true);
     assert.equal(space.map(2 * G4, F), 'ok', 'one given back, one backed');
     assert.equal(pages.figures().committed, 2 * 65536);
     assert.equal(space.unmap(0, FRAMES * F), true);
     assert.equal(pages.figures().committed, 0);
+});
+
+test('releaseAll in a 64 GiB space over 16 hot pages looks at the RAM\'s pages, never the space\'s'
+    + ' frames: pins on frames far apart let go of, the frames and charge kept', async()=>{
+    const keeper = await openKeeper({ budget: 1 << 20, segmentBytes: 1 << 16,
+        disk: memoryDisk() });
+    await keeper.ready();
+    const frames = 2 ** 20;
+    const far = farSpaceOf({ frames, hot: HOT, pageFile: keeperFile(keeper) });
+    const { space, read, write, pages } = far.open();
+    const pinned = [0, 4095, 4096, 300_000, 700_001, frames - 1];
+    for (const frame of pinned)
+    {
+        assert.equal(space.map(frame * F, F), 'ok');
+        write(frame * F + 1, frame & 255);
+        assert.equal(space.pin(frame * F, F), 'ok');
+    }
+    assert.equal(space.pin(frames * F - 1, 1), 'ok', 'the last frame pinned twice');
+    const committed = pages.figures().committed;
+    const looked = space.figures().looked;
+    const taken = far.account - pages.free();
+    assert.equal(space.releaseAll(), pinned.length + 1);
+    // The pages are handed out from the first: the walk ends at the last one pinned.
+    const seen = space.figures().looked - looked;
+    assert.ok(seen <= taken, `looked at ${seen} pages, ${taken} taken of ${far.account}`);
+    assert.deepEqual([space.figures().pinsNow, pages.figures().committed], [0, committed]);
+    for (const frame of pinned)
+    {
+        assert.equal(read(frame * F + 1), frame & 255);
+    }
+    assert.equal(space.unmap(0, frames * F), true, 'nothing pinned holds a frame');
+    assert.equal(space.close({ end: true }), true);
+    assert.equal(pages.free(), far.account, 'every page back as the space ends');
+    keeper.close();
 });
