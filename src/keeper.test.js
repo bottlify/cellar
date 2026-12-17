@@ -4,9 +4,9 @@
  * See LICENSE for details
  */
 
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { createBuddy, grainsOf, UNIT } from './buddy.js';
+import { buddyBytes, createBuddy, GRAIN, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
 import { serveWhileWaiting } from './bell.js';
 import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
@@ -48,6 +48,152 @@ const json = saved=>new TextEncoder().encode(JSON.stringify(saved));
 
 /** Lets the promises of the disk settle: a pack opened ahead, a pack removed. */
 const settle = ()=>new Promise(resolve=>setTimeout(resolve, 0));
+
+test('shared segments keep their buddy lists in the keeper memory', async t=>{
+    const segmentBytes = 16 * MIB;
+    const segments = 3;
+    const { keeper, reader } = await cacheOf({ budget: segments * segmentBytes, segmentBytes });
+    const grains = segmentBytes / GRAIN;
+    const made = { words: 0, marks: 0, bytes: 0 };
+    /** @param {'words' | 'marks'} kind @param {number} size */
+    const count = (kind, size)=>({
+        /** @param {any} target @param {any[]} args */
+        construct(target, args){
+            if (typeof args[0] === 'number' && args[0] * target.BYTES_PER_ELEMENT === size)
+            {
+                made[kind]++;
+                made.bytes += size;
+            }
+            return Reflect.construct(target, args);
+        },
+    });
+    const words = new Proxy(Int32Array, count('words', buddyBytes(segmentBytes) - grains));
+    const marks = new Proxy(Int8Array, count('marks', grains));
+    replacing(globalThis, 'Int32Array', words, ()=>replacing(globalThis, 'Int8Array', marks, ()=>{
+        for (let i = 0; i < segments * 4; i++)
+        {
+            assert.ok(reader.reserve(String(i), segmentBytes / 4));
+        }
+    }));
+    assert.equal(keeper.figures().segmentsMade, segments);
+    assert.equal(keeper.figures().metadataBytes, segments * buddyBytes(segmentBytes));
+    t.diagnostic(`${segments} segments, private buddy buffers ${JSON.stringify(made)}`);
+    assert.deepEqual(made, { words: 0, marks: 0, bytes: 0 });
+});
+
+test('a keeper places and returns the same bodies as a buddy with private lists', async()=>{
+    const segmentBytes = 64 * KIB;
+    // Hold the entire segment so both allocators search the same free blocks.
+    const memory = { ...createArena({ most: 4 * MIB }), holds: UNIT };
+    const { reader, keeper } = await cacheOf({ memory, segmentBytes, budget: segmentBytes });
+    const buddy = createBuddy(segmentBytes);
+    const next = random(73);
+    /** @type {{ name: string, offset: number, body: Uint8Array }[]} */
+    const live = [];
+    let base = -1;
+    let refused = 0;
+    for (let i = 0; i < 1000; i++)
+    {
+        if (live.length && next() < 0.4)
+        {
+            const [one] = live.splice(Math.floor(next() * live.length), 1);
+            reader.drop(one.name);
+            buddy.give(one.offset, one.body.length);
+        }
+        else
+        {
+            const name = String(i);
+            const body = bodyOf(1 + Math.floor(next() ** 2 * segmentBytes / 4), i);
+            const offset = buddy.place(body.length);
+            assert.equal(reader.put(name, body, F_ONLY_COPY), offset >= 0, name);
+            if (offset >= 0)
+            {
+                if (base < 0)
+                {
+                    base = /** @type {number} */ (reader.with(name, bytes=>bytes.byteOffset));
+                }
+                live.push({ name, offset, body });
+            }
+            else
+            {
+                refused++;
+            }
+        }
+        for (const one of live)
+        {
+            assert.equal(reader.with(one.name, bytes=>{
+                assert.equal(bytes.byteOffset - base, one.offset);
+                assert.deepEqual(bytes, one.body);
+                return true;
+            }), true);
+        }
+    }
+    assert.ok(refused > 0);
+    assert.equal(keeper.figures().segmentsMade, 1);
+});
+
+test('a refused segment leaves neither lists nor a charge, and a sweep returns both', async()=>{
+    const segmentBytes = 64 * KIB;
+    const arena = createArena({ most: 4 * MIB });
+    let refuse = 0;
+    const ranges = new Map();
+    const memory = { ...arena, holds: UNIT,
+        /** @param {number} bytes @param {number} [align] */
+        take(bytes, align){
+            if (bytes === refuse)
+            {
+                return -1;
+            }
+            const at = arena.take(bytes, align);
+            assert.ok(at >= 0);
+            ranges.set(at, bytes);
+            return at;
+        },
+        /** @param {number} at @param {number} bytes */
+        give(at, bytes){
+            assert.equal(ranges.get(at), bytes);
+            ranges.delete(at);
+            arena.give(at, bytes);
+        },
+    };
+    const { keeper, reader, step } = await cacheOf({ memory, segmentBytes });
+    const initial = new Map(ranges);
+    const opened = keeper.figures();
+    for (refuse of [buddyBytes(segmentBytes), segmentBytes])
+    {
+        assert.equal(reader.put('a', bodyOf(512, 1)), false);
+        assert.deepEqual(ranges, initial);
+        assert.equal(keeper.figures().account.kinds.cache.bytes, 0);
+        assert.equal(keeper.figures().indexBytes, opened.indexBytes);
+    }
+    refuse = 0;
+    const before = keeper.figures();
+    assert.equal(reader.put('a', bodyOf(512, 2)), true);
+    assert.equal(ranges.size, initial.size + 2);
+    assert.equal(keeper.figures().controlBytes - before.controlBytes, UNIT);
+    reader.drop('a');
+    step(100);
+    assert.deepEqual(ranges, initial);
+    assert.equal(keeper.figures().controlBytes, before.controlBytes);
+});
+
+test('a keeper offers and returns the pages of the lists with the segment', async()=>{
+    let wanted = 0;
+    let given = 0;
+    let spare = 0;
+    const memory = { ...createArena({ most: 4 * MIB }), holds: UNIT,
+        wanted: ()=>wanted,
+        gave: (/** @type {number} */ pages)=>{ given += pages; },
+        spare: (/** @type {number} */ pages)=>{ spare = pages; } };
+    const { reader, step } = await cacheOf({ memory, segmentBytes: 16 * UNIT });
+    assert.ok(reader.put('a', bodyOf(512, 1)));
+    step(1);
+    assert.equal(spare, 17);
+    wanted = spare;
+    step(1);
+    assert.equal(given, 17);
+    assert.equal(spare, 0);
+});
 
 test('a buddy block given back joins its twin, and a segment emptied is one block again', ()=>{
     const buddy = createBuddy(64 * KIB);

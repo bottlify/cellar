@@ -15,9 +15,9 @@
  * again and can be let go whole. `wasted` counts what the rounding to a grain
  * costs.
  *
- * A keeper's lists are its own; a memory's small ranges (`memory.js`) keep
- * theirs in the shared memory (`buddyBytes`, `createBuddy`'s `store`), every
- * thread placing and giving under the memory's lock. Each body placed says
+ * Only the keeper touches its lists in the arena. Threads sharing the lists
+ * of a memory's small ranges place and give under the memory's lock.
+ * Each body placed says
  * whose it is, so the keeper can tell what would have to leave for a larger
  * block to form (`ownersWithin`), and a memory gives back a thread's bodies
  * when it is said gone (`bodies`).

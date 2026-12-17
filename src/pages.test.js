@@ -18,6 +18,7 @@ import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { FRAMED, PAGE_BYTES, framedBy, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { openKeeper } from './keeper.js';
+import { buddyBytes } from './buddy.js';
 import { Fenced, LockHeld, identitiesBytes, openIdentities } from './identity.js';
 import { createReader } from './reader.js';
 import { identity, idsWhere, tableOf } from './identity.fixture.js';
@@ -942,7 +943,10 @@ test('a keeper on the pages holds the pages its bodies reach, not a whole segmen
     const machine = /** @type {any} */ (pages.take()).page;
     const before = pages.free();
     assert.equal(reader.put('large', new Uint8Array(3 << 20)), true, 'placed all the same');
-    assert.ok(before - pages.free() <= 49, `pages it reaches only: ${before - pages.free()}`);
+    // 48 pages of the body, and the new segment's room lists beside it.
+    const lists = Math.ceil(buddyBytes(16 << 20) / PAGE_BYTES);
+    assert.ok(before - pages.free() <= 48 + lists,
+        `pages it reaches only: ${before - pages.free()}`);
     for (let k = 0; k < 40; k++)
     {
         assert.equal(reader.put(`more/${k}`, new Uint8Array(60_000)), true);

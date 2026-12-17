@@ -407,7 +407,8 @@ test('the keeper\'s own memory beside its segments is in the account, as its con
         const { keeper, reader, step } = await cacheOf({ budget: 256 * KIB });
         const opened = keeper.figures();
         /** @param {any} f */
-        const ownBytes = f=>f.indexBytes + f.metadataBytes + f.ioScratchBytes + f.listBytes;
+        // The room lists lie in the memory, counted in its index's ranges.
+        const ownBytes = f=>f.indexBytes + f.ioScratchBytes + f.listBytes;
         assert.equal(opened.controlBytes, ownBytes(opened), 'all of it, from the start');
         assert.ok(opened.account.kinds.control.bytes >= opened.controlBytes);
         for (let n = 0; n < 16; n++)

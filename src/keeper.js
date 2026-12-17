@@ -49,7 +49,7 @@
  */
 
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
-import { UNIT, blockOf, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
+import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
 import { drawNumber, viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
@@ -611,7 +611,7 @@ async function keeperOf(options, taking){
      * (`grow`).
      *
      * @type {({ base: number, size: number,
-     *     buddy: import('./buddy.js').Buddy | null,
+     *     lists: number, buddy: import('./buddy.js').Buddy | null,
      *     emptySince: number, length: number, reach: number, owner: number } | null)[]}
      */
     const segments = [];
@@ -1272,12 +1272,8 @@ async function keeperOf(options, taking){
      */
     let oldestKeys = new Float64Array(0);
     let oldestTicks = new Int32Array(0);
-    /**
-     * The room lists of the shared segments held, kept as segments are made
-     * and let go (a segment's are fixed for its life): not summed over every
-     * segment ever made at each change, which grew with the run.
-     */
-    let roomListBytes = 0;
+    const listSize = buddyBytes(segmentBytes);
+    const listHeld = heldOf(listSize);
     /**
      * The segments of their own held now: as many as the budget holds, not
      * as many as were ever made.
@@ -1286,7 +1282,7 @@ async function keeperOf(options, taking){
      */
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
-        + oldestKeys.byteLength + oldestTicks.byteLength + roomListBytes;
+        + oldestKeys.byteLength + oldestTicks.byteLength;
     /**
      * The control kind made to hold the keeper's own memory: run where that
      * memory changes (the index, the names, the room lists, the disk's piece,
@@ -1304,23 +1300,41 @@ async function keeperOf(options, taking){
             control.give(held - controlNow);
         }
     };
+    /** @param {number} at @param {boolean} fresh */
+    const openLists = (at, fresh)=>{
+        memoryBytes = viewReaching(memoryBytes, arena.memory, at + listSize);
+        return createBuddy(segmentBytes, { buffer: memoryBytes.buffer, at, fresh });
+    };
     /** The room of shared segment `at`. @param {number} at */
-    const buddyOf = at=>/** @type {import('./buddy.js').Buddy} */ (segmentAt(at).buddy);
+    const buddyOf = at=>{
+        const one = segmentAt(at);
+        // Growing an unshared wasm memory detaches every view of its old buffer.
+        if (one.buddy?.metadataBytes() === 0)
+        {
+            one.buddy = openLists(one.lists, false);
+        }
+        return /** @type {import('./buddy.js').Buddy} */ (one.buddy);
+    };
 
     /**
      * A segment over the `size` bytes of the memory at `base`: its number,
      * never given twice. Its room list (`buddy`), none for a body's own.
      *
      * @param {number} base @param {number} size
-     * @param {import('./buddy.js').Buddy | null} buddy
+     * @param {number} [lists]  the room lists' range, absent for an own segment
      */
-    const addSegment = (base, size, buddy)=>{
+    const addSegment = (base, size, lists = -1)=>{
+        const buddy = lists < 0 ? null : openLists(lists, true);
         const at = segments.length;
-        segments.push({ base, size, buddy, emptySince: tick(), length: 0, reach: 0, owner: -1 });
-        roomListBytes += buddy?.metadataBytes() ?? 0;
+        segments.push({ base, size, lists, buddy, emptySince: tick(), length: 0,
+            reach: 0, owner: -1 });
         if (buddy === null)
         {
             ownHeld.add(at);
+        }
+        else
+        {
+            controlTaken += listHeld;
         }
         counts.segmentsMade++;
         settleControl();
@@ -1363,10 +1377,10 @@ async function keeperOf(options, taking){
      * A range of `size` bytes of the memory for a segment: its offset, or -1
      * where the memory has none (counted).
      *
-     * @param {number} size
+     * @param {number} size @param {number} [align]
      */
-    const takeSegment = size=>{
-        const base = arena.take(size, segmentAlign);
+    const takeSegment = (size, align = segmentAlign)=>{
+        const base = arena.take(size, align);
         if (base < 0)
         {
             counts.segmentFailures++;
@@ -1384,7 +1398,10 @@ async function keeperOf(options, taking){
     const letGoSegment = at=>{
         const one = segmentAt(at);
         const bytes = one.reach;
-        roomListBytes -= one.buddy?.metadataBytes() ?? 0;
+        if (one.lists >= 0)
+        {
+            giveRange(one.lists, listSize);
+        }
         ownHeld.delete(at);
         segments[at] = null;
         // A shared segment that reached its pages holds no more than its reach.
@@ -1422,14 +1439,20 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
-        const base = takeSegment(reaching ? whole : segmentBytes);
+        // Take the lists first so they leave the pages after the body free for growth.
+        const lists = takeSegment(listSize, RANGE_UNIT);
+        const base = lists < 0 ? -1 : takeSegment(reaching ? whole : segmentBytes);
         if (base < 0)
         {
+            if (lists >= 0)
+            {
+                arena.give(lists, listSize);
+            }
             heldBytes -= whole;
             account.give(whole, kind);
             return -1;
         }
-        const at = addSegment(base, segmentBytes, createBuddy(segmentBytes));
+        const at = addSegment(base, segmentBytes, lists);
         segmentAt(at).reach = whole;
         list.push(at);
         return at;
@@ -1617,7 +1640,7 @@ async function keeperOf(options, taking){
             account.give(need, kind);
             return -1;
         }
-        const at = addSegment(base, bytes, null);
+        const at = addSegment(base, bytes);
         segmentAt(at).reach = need;
         segmentAt(at).length = length;
         return at * segmentBytes;
@@ -1927,8 +1950,9 @@ async function keeperOf(options, taking){
      * nothing back: the segment's reach does not come down while it is held.
      *
      * @param {number} spare
+     * @param {boolean} [withLists]  lists count toward the total, not the segment ceiling
      */
-    const freeable = spare=>{
+    const freeable = (spare, withLists = false)=>{
         let bytes = 0;
         const owners = freeableOwners;
         // The segments of their own held, through their owners: not every record.
@@ -1947,7 +1971,7 @@ async function keeperOf(options, taking){
             if (segmentAt(at).reach > 0
                 && allCanLeave(owners, buddyOf(at).ownersInto(0, segmentBytes, owners), spare))
             {
-                bytes += segmentAt(at).reach;
+                bytes += segmentAt(at).reach + (withLists ? listHeld : 0);
             }
         }
         return bytes;
@@ -2300,7 +2324,7 @@ async function keeperOf(options, taking){
         // What the account could not hold were every body that can leave
         // gone moves none: what is held over the limit (the keeper's own
         // memory) is paid from their going before the take is.
-        if (!account.fits(bytes, undefined, freeable(-1)))
+        if (!account.fits(bytes, undefined, freeable(-1, true)))
         {
             counts.roomRefused++;
             return false;
@@ -2358,11 +2382,13 @@ async function keeperOf(options, taking){
         return freed;
     };
 
-    /** The budget held when the run's memory last found the keeper could give less than it said. */
+    /** The arena takes the lists back with their segments, including their last page. */
+    const segmentStorage = ()=>heldBytes + (liveSegments.length + heldSegments.length) * listHeld;
+    /** The storage held when the run's memory last found the keeper could give less than it said. */
     let spareRefusedAt = -1;
     /** Whether the keeper gave back `bytes` since `answerDemand` began: its end. @param {number} bytes */
-    const gaveBack = bytes=>heldAt - heldBytes >= bytes;
-    /** The budget held as `answerDemand` began. */
+    const gaveBack = bytes=>heldAt - segmentStorage() >= bytes;
+    /** The storage held as `answerDemand` began. */
     let heldAt = 0;
     /**
      * The run's memory's demand answered from the cold bodies, a giver beside the spaces
@@ -2378,28 +2404,28 @@ async function keeperOf(options, taking){
         const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
         if (wanted > 0)
         {
-            heldAt = heldBytes;
+            heldAt = segmentStorage();
             takeLetGo();
             letGoEmpty(0);
             prepareRoom();
             vacateUntil(gaveBack, wanted * unit);
-            const given = Math.floor((heldAt - heldBytes) / unit);
+            const given = Math.floor((heldAt - segmentStorage()) / unit);
             if (given > 0)
             {
                 counts.gaveForDemand += given;
                 arena.gave?.(given);
             }
-            spareRefusedAt = given < wanted ? heldBytes : -1;
+            spareRefusedAt = given < wanted ? segmentStorage() : -1;
         }
         if (unit > 0 && arena.spare !== undefined)
         {
-            let heldMemory = 0;
+            let heldMemory = heldSegments.length * listHeld;
             for (let i = 0; i < heldSegments.length; i++)
             {
                 heldMemory += segmentAt(heldSegments[i]).reach;
             }
-            arena.spare(heldBytes === spareRefusedAt ? 0
-                : Math.floor((heldBytes - heldMemory) / unit));
+            arena.spare(segmentStorage() === spareRefusedAt ? 0
+                : Math.floor((segmentStorage() - heldMemory) / unit));
         }
     };
 
@@ -2419,7 +2445,7 @@ async function keeperOf(options, taking){
         }
         else
         {
-            one.buddy.own(offset, id);
+            buddyOf(segment).own(offset, id);
         }
     };
 
@@ -2437,8 +2463,9 @@ async function keeperOf(options, taking){
             letGoSegment(segment);
             return;
         }
-        one.buddy.give(offset, length);
-        if (one.buddy.empty())
+        const buddy = buddyOf(segment);
+        buddy.give(offset, length);
+        if (buddy.empty())
         {
             one.emptySince = tick();
         }
@@ -5112,7 +5139,7 @@ async function keeperOf(options, taking){
                 roundingBytes: shares.reduce((sum, one)=>sum + one.wasted(),
                     ownSegments.reduce((sum, one)=>sum + one.size - one.length, 0)),
                 // The root, the chunks of records and of names, the table, the disk's
-                // piece and the keeper's own account: its ranges, as the memory holds them.
+                // piece, the room lists and the account, as the memory holds them.
                 indexBytes: controlTaken,
                 indexRefused,
                 // The piece of the memory the disk's pieces go through.
@@ -5125,7 +5152,7 @@ async function keeperOf(options, taking){
                 // Claims and reservations of threads said gone, taken back by another
                 // thread (the repair of a gone, or a claim that found its claimer gone).
                 takenBackGone: Atomics.load(header, H_TAKEN_BACK),
-                // The shared segments' room lists, beside their memory: 9 bytes a grain.
+                // The shared segments' room lists, 9 bytes a grain: within `indexBytes`.
                 metadataBytes: shares.reduce((sum, one)=>sum + one.metadataBytes(), 0),
                 // The list of the oldest bodies: 12 bytes a record it has room for.
                 listBytes: oldestKeys.byteLength + oldestTicks.byteLength,

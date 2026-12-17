@@ -2,6 +2,10 @@
 
 The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advanced` ([API](docs/api.md)): their names, what each call takes and answers, and the members a page names of what a call answers. From 2.0.0 a name is removed, renamed or changed in meaning only in a major version, and added in a minor one; a fix of behaviour under its contract is a patch. A set of named answers or reasons (`WaitEnd`, `FrameAnswer`, `RoomRefused.why`, `NoRoom.reason`, `WrongLayout.kind`) is open: a minor version may add a value, so code that branches on one keeps a default branch. An interface the host implements (`KeeperCalls`, `Disk`, `DiskFile`, `PageFile`, `FrameSource`, `KeeperCarrier`, `LendSource`, `LinkHandlers`, `WordsHandler`) grows in a minor version only by optional members. A shared layout (the memory's head, a primitive's words) may change in any version: every thread of a run uses one version (the [README](README.md#install)). Before 2.0.0 the owner changed names in 1.1.0, 1.2.0, 1.4.0 and the patch 1.4.2, each said under its version.
 
+## Unreleased
+
+- **A segment's room lists in the run's memory.** The Keeper kept each shared segment's room lists (295 KB for one of 16 MiB) in arrays of its own, outside the memory it holds bodies in: on one game's run, about 26 MB of the heap beside a 512 MB machine. They are now a range of the same arena, taken before the segment so it can grow, given back with it, and counted in `indexBytes` under `controlKind`; `metadataBytes` still says their size. A segment now asks the arena for five pages more than its bodies reach ([Cache](docs/cache.md)).
+
 ## 2.0.0 - 2026-12-17
 
 What is new, in short:
