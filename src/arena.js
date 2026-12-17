@@ -34,7 +34,9 @@ export const RANGE_UNIT = 4096;
  * A memory with what places ranges in it: `take(bytes, align)` answers where
  * a range of `bytes` lies (a multiple of `align`), or -1 where there is no
  * room; `give(offset, bytes)` takes back a range `take` answered, or, where it
- * has `extend`, the end of one (a keeper's segment held to fewer pages). `holds`: the
+ * has `extend`, the end of one (a keeper's segment held to fewer pages); `room`, where
+ * larger than `bytes`, what the range may grow to by `extend`, which an arena that can
+ * places it where that much is free after it, as far as it can. `holds`: the
  * unit a range holds memory in from its take, whole (a machine's 64 KiB pages: a
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
  * as a fresh memory's do. `extend(offset, from, to)`, where an arena that holds ranges
@@ -49,7 +51,7 @@ export const RANGE_UNIT = 4096;
  * that many given for it; `spare(pages)` how many its user may give the next time.
  *
  * @typedef {{ memory: WebAssembly.Memory,
- *     take: (bytes: number, align?: number) => number,
+ *     take: (bytes: number, align?: number, room?: number) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
  *     extend?: (offset: number, from: number, to: number) => boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,

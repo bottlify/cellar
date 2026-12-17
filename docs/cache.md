@@ -20,8 +20,11 @@ Each shared segment has a separate range in the same arena for its room lists. O
 uses them. It asks for the lists first to leave room for the segment to grow, and gives them back
 with the segment. `figures().metadataBytes` counts the lists themselves (9 bytes a grain plus
 heads, tails and counters). `indexBytes` includes their ranges rounded to the arena's unit,
-charged once as `controlKind` ([Account](account.md)). For a 16 MiB segment the lists occupy
-295,052 bytes, or five 64 KiB pages.
+charged once as `controlKind` ([Account](account.md)). Lists for a whole 16 MiB segment occupy
+295,052 bytes, or five 64 KiB pages. Where a segment holds pages as its bodies reach them (below),
+its lists cover at first only as much of it as one unit of the arena holds lists for (2 MiB on
+64 KiB pages), and are moved to a range twice as large each time the segment reaches past what
+they cover: they cost what is placed, not the whole segment.
 
 ## Page and worker
 
@@ -123,7 +126,7 @@ Choose a prefix with a delimiter for an owner's resources, for example `texels/r
 - `reader.countNames(prefix, suffix = '')` counts committed names matching both literal UTF-16 strings. They may overlap. It scans the hash table in place without building names or a set. As with `names`, concurrent changes can be observed or missed. It retries on a table rebuild or name compaction.
 - `keeper.release(prefix)` drops those bodies together, whoever put them, in memory and on the disk, including only copies, and reports what was there (`bodies`, `bytes`) and how many are still read (`waiting`): `bodies - waiting` went at once. A reader drops by a prefix with `reader.dropPrefix(prefix)` (its Keeper calls' `release`, which the remote keeper's have), the same answer. A body read when it is dropped, by `drop` or by a prefix, is found by no reader from then on - its name leads to no body, its copy on the disk is dead and the next save says the name gone - and its room goes when its last reader leaves, a read holding it until its promise settles included (`figures().droppedRead`). Where the index has no record left to lead the name to, the body is only marked, found until its readers leave, and goes at the sweep after (`dropMarked`). A reservation under the prefix never committed, and memory held there (`reader.hold`), are taken back at once, their room given back and a late `commit` failing: the owner going is their writer going, and the sweep never takes held memory itself.
 
-Prefixes are literal string prefixes, not path or glob expressions. `figures()` includes release counters. Its `segments` and `segmentBytes` are the segments holding memory now, `segmentBytesPeak` the most they held at once; `segmentsMade` and `segmentsLetGo` count every segment taken and given back, `segmentFailures` the ranges the memory refused. `roomAsked` counts takes of the account that asked for room, `roomMade` those it was made for, `roomRefused` those it was not; `roomFreedBytes` is the budget `makeRoom` gave back. `sweepRecords` counts the records sweeps have looked at.
+Prefixes are literal string prefixes, not path or glob expressions. `figures()` includes release counters. Its `segments` and `segmentBytes` are the segments holding memory now, `segmentBytesPeak` the most they held at once; `segmentsMade` and `segmentsLetGo` count every segment taken and given back, `segmentFailures` the ranges the memory refused (`rangesRefused` with the index's too, and `refusedBytes` the last one's size): a refusal there with the budget's room is no contiguous pages, not no budget (`roomRefused`). `roomAsked` counts takes of the account that asked for room, `roomMade` those it was made for, `roomRefused` those it was not; `roomFreedBytes` is the budget `makeRoom` gave back. `sweepRecords` counts the records sweeps have looked at.
 
 ## Persistence and recovery
 
@@ -187,7 +190,9 @@ memory (`pagesAccountBytes({ count, spaces })` long, outside those pages, in wha
 Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
 page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
 `length` pages free, `takeAt(page, length)` the run from `page` where all of it is free (a
-machine's range grown goes on in the pages after its own), `give(page)` gives one back, and
+machine's range grown goes on in the pages after its own), `highestRun(length)` the first page
+of the highest run of `length` free, taking none (where a range that grows lies),
+`give(page)` gives one back, and
 `taken(page)` says whether a page of the account or its room is not free. A page past the memory's length grows the memory
 to it first, under the account's lock, so the memory holds what was given and no more: the system
 counts what was given, never the most the memory may hold. A thread's views made before the memory
@@ -230,6 +235,9 @@ its figures count (`segmentBytes` and `indexBytes`) is the pages it holds, and a
 room is pages that have it. A shared segment holds only the pages its bodies reach: it takes what
 its first body needs, and grows a page at a time in place as bodies reach further
 (`extend(offset, from, to)`, an `Arena` method: more pages right after a range taken, where they
-are free). Where a machine took the next page, the segment grows no more and a body goes to
-another, so a body of 512 bytes holds one page of the machine's memory, not a whole segment. An
+are free). A shared segment is taken where a whole segment's pages are free after it, the
+highest such run (or of half of it, and so on), above the lowest pages a machine takes its frames
+from, so it grows into them; only where no run longer than its own is free is it the lowest run. Where a
+machine took the next page, the segment grows no more and a body goes to another, so a body of
+512 bytes holds one page of the machine's memory, not a whole segment. An
 arena with no `extend` that holds ranges from their take has its shared segments counted whole.

@@ -84,9 +84,10 @@ export const buddyBytes = bytes=>{
 
 /**
  * @param {number} bytes  the segment's size (`checkSegmentBytes`)
- * @param {{ buffer: ArrayBufferLike, at: number, fresh: boolean }} [store]  where its lists
- *     lie (`buddyBytes` long, `at` a multiple of 4), made there where `fresh`, else read as
- *     another thread left them; none, arrays of its own
+ * @param {{ buffer: ArrayBufferLike, at: number, fresh: boolean, from?: number }} [store]  where
+ *     its lists lie (`buddyBytes` long, `at` a multiple of 4), made there where `fresh`, else
+ *     read as another thread left them, or as `grown` copied them from a buddy of `from` bytes,
+ *     the room past those made free; none, arrays of its own
  */
 export function createBuddy(bytes, store){
     checkSegmentBytes(bytes);
@@ -211,6 +212,13 @@ export function createBuddy(bytes, store){
         orders.fill(-1);
         counts.fill(0);
         addFree(top, 0);
+    }
+    else if (store?.from !== undefined)
+    {
+        for (let at = store.from / GRAIN; at < grains; at *= 2)
+        {
+            join(log2(at), at);
+        }
     }
 
     const self = {
@@ -494,6 +502,34 @@ export function createBuddy(bytes, store){
                     at += orders[at] === -1 ? 1 : 1 << (orders[at] & ~FREE);
                 }
             }
+        },
+        /**
+         * A buddy of `size` bytes, a larger power of two, its lists at `into`
+         * (`buddyBytes(size)` long, apart from these): its bodies and free blocks these,
+         * copied, and the room past `bytes` free. Lists made so as a segment fills cost
+         * what is placed, not the whole segment from its take.
+         *
+         * @param {number} size @param {{ buffer: ArrayBufferLike, at: number }} into
+         */
+        grown(size, into){
+            checkSegmentBytes(size);
+            if (!(size > bytes))
+            {
+                throw new RangeError(`cache: room lists of ${bytes} bytes grown to ${size}`);
+            }
+            const wide = log2(size / GRAIN) + 1;
+            const lists = new Int32Array(into.buffer, into.at, wordsOf(size));
+            lists.fill(-1, 0, 2 * wide);
+            lists.set(heads, 0);
+            lists.set(tails, wide);
+            lists.set(next, 2 * wide);
+            lists.set(previous, 2 * wide + size / GRAIN);
+            lists.set(counts, 2 * wide + 2 * (size / GRAIN));
+            const marks = new Int8Array(into.buffer, into.at + lists.byteLength, size / GRAIN);
+            marks.set(orders);
+            marks.fill(-1, grains);
+            return createBuddy(size,
+                { buffer: into.buffer, at: into.at, fresh: false, from: bytes });
         },
         /** Whose the body at `offset` is (`own`). @param {number} offset */
         ownerOf: (/** @type {number} */ offset)=>owners[offset / GRAIN],

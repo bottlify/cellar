@@ -549,9 +549,10 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
     assert.ok(taken.length > program.length, 'the keeper\'s pages in the same account');
     assert.equal(memory.buffer.byteLength, (Math.max(...taken) + 1) * PAGE_BYTES,
         'the memory as long as the highest page either took');
-    // The machine takes more past the keeper's: the memory grows, the body still reads.
+    // The machine takes more, below the keeper's segment, which lies high to grow
+    // into the pages above it: the body still reads.
     const later = /** @type {any} */ (pages.takeRun(8)).page;
-    assert.ok(later > Math.max(...taken));
+    assert.ok(later < Math.max(...taken) && !taken.includes(later));
     assert.deepEqual(reader.with('blocks/1', view=>view.slice()), body);
     keeper.close();
 });
@@ -939,12 +940,15 @@ test('a keeper on the pages holds the pages its bodies reach, not a whole segmen
         'one page of a segment for a body of 512 bytes, not 16 MiB');
     // Beside it, what the keeper keeps of the segment (its room lists): a few pages.
     assert.ok(free - pages.free() <= 6, `pages held: ${free - pages.free()}`);
-    // A machine takes the page right after it: the segment cannot grow in place.
-    const machine = /** @type {any} */ (pages.take()).page;
+    // A machine takes the page right after it: the segment cannot grow in place. Its
+    // segment lies high, above the lowest pages a machine takes first.
+    const top = Array.from({ length: count }, (_, k)=>k + 1).filter(page=>pages.taken(page)).pop();
+    const machine = /** @type {any} */ (pages.takeAt(/** @type {number} */ (top) + 1, 1)).page;
     const before = pages.free();
     assert.equal(reader.put('large', new Uint8Array(3 << 20)), true, 'placed all the same');
-    // 48 pages of the body, and the new segment's room lists beside it.
-    const lists = Math.ceil(buddyBytes(16 << 20) / PAGE_BYTES);
+    // 48 pages of the body, and the new segment's room lists beside it: those of its
+    // first 4 MiB, its block.
+    const lists = Math.ceil(buddyBytes(4 << 20) / PAGE_BYTES);
     assert.ok(before - pages.free() <= 48 + lists,
         `pages it reaches only: ${before - pages.free()}`);
     for (let k = 0; k < 40; k++)
@@ -1461,4 +1465,30 @@ test('an account without the shared bindings protocol cannot be opened', ()=>{
     openPages(where);
     assert.ok(head[2] < 0, 'old readers reject the tagged space count');
     assert.throws(()=>openPages({ ...where, spaces: 3 }), /words for 4 spaces/);
+});
+
+test('the highest free run is found and not taken; an arena\'s range that will grow is placed at'
+    + ' its bottom, the lowest run where none is longer than the range', ()=>{
+    const memory = memoryOf(16);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 16 });
+    pages.takeAt(6, 1);
+    pages.takeAt(15, 1);
+    // Free: 1 to 5, 7 to 14, 16.
+    assert.equal(pages.highestRun(1), 16);
+    assert.equal(pages.highestRun(3), 12);
+    assert.equal(pages.highestRun(8), 7);
+    assert.equal(pages.highestRun(9), null);
+    assert.equal(pages.highestRun(3, 4), 12);
+    assert.equal(pages.highestRun(2, 8), 8);
+    assert.equal(pages.taken(12), false, 'a run found is not taken');
+    const arena = pageArena(memory, pages);
+    assert.equal(arena.take(PAGE_BYTES, PAGE_BYTES, 4 * PAGE_BYTES), 11 * PAGE_BYTES);
+    assert.equal(arena.take(PAGE_BYTES), PAGE_BYTES, 'a range that will not grow: the lowest');
+    pages.takeAt(8, 1);
+    pages.takeAt(10, 1);
+    pages.takeAt(13, 1);
+    // Free: 2 to 5, 7, 9, 12, 14, 16 - no run of two but the first.
+    assert.equal(arena.take(PAGE_BYTES, PAGE_BYTES, 2 * PAGE_BYTES), 4 * PAGE_BYTES);
+    assert.equal(arena.take(2 * PAGE_BYTES, PAGE_BYTES, 8 * PAGE_BYTES), 2 * PAGE_BYTES,
+        'none longer than it: the lowest');
 });

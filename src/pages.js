@@ -254,6 +254,10 @@ export class RoomRefused extends RangeError {
  *     takeRun  `length` pages one after another from a page whose number is a multiple of
  *     `unit` (1 by default), the lowest such run free: its first page and those of it given
  *     before; null where none is, or the memory would not grow to it
+ * @property {(length: number, unit?: number) => (number | null)} highestRun  the first page of
+ *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
+ *     a range that grows in place (`takeAt` after it) meets the lowest pages others take last;
+ *     null where none is
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
@@ -1092,6 +1096,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return lowestRun(0, count, length, unit);
         },
+        highestRun(length, unit = 1){
+            check();
+            whole('pages', 'a run of', length, 1);
+            readKept();
+            // `[index, end)` free so far, walked down from the top.
+            let end = count;
+            for (let index = count - 1; index >= 0; index--)
+            {
+                if ((Atomics.load(used, index >>> 5) & 1 << (index & 31)) !== 0
+                    || (index >= keptFrom && index < keptTo))
+                {
+                    end = index;
+                    continue;
+                }
+                const start = Math.floor((first + end - length) / unit) * unit - first;
+                if (start >= index)
+                {
+                    return first + start;
+                }
+            }
+            return null;
+        },
         reserveRun(length){
             check();
             return lowestRun(count, total, length, 1)?.page ?? null;
@@ -1869,14 +1895,24 @@ export function pageArena(memory, pages, mark = PLACED){
         memory,
         // Its pages are the account's from the take: a range holds them all.
         holds: PAGE_BYTES,
-        take(bytes, align = PAGE_BYTES){
+        take(bytes, align = PAGE_BYTES, room = bytes){
             if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
             {
                 return -1;
             }
             const length = Math.ceil(bytes / PAGE_BYTES);
             // A coarser alignment than a page: a run that starts on one.
-            const run = pages.takeRun(length, Math.max(align, PAGE_BYTES) / PAGE_BYTES);
+            const unit = Math.max(align, PAGE_BYTES) / PAGE_BYTES;
+            // A range that will grow: at the bottom of the highest free run of its room, or
+            // of half of it and so on, above the lowest pages frames take first.
+            let run = null;
+            for (let free = Math.ceil(room / PAGE_BYTES); run === null && free > length;
+                free = Math.floor(free / 2))
+            {
+                const page = pages.highestRun(free, unit);
+                run = page === null ? null : pages.takeAt(page, length);
+            }
+            run ??= pages.takeRun(length, unit);
             if (run === null)
             {
                 return -1;

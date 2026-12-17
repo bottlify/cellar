@@ -339,3 +339,41 @@ test('a body grows in place inside its block over free grains, never past it or 
     assert.equal(buddy.used(), 0);
     assert.equal(buddy.largest(), 64 * 1024, 'one free block again');
 });
+
+test('lists grown to a larger segment keep every body and free block, the room past them free',
+    ()=>{
+        const small = 64 * 1024;
+        const size = 4 * small;
+        const memory = new ArrayBuffer(buddyBytes(small) + buddyBytes(size) + 8);
+        const at = Math.ceil(buddyBytes(small) / 8) * 8;
+        const buddy = createBuddy(small, { buffer: memory, at: 0, fresh: true });
+        /** The same bodies in a buddy of `size` from its making: the grown one must place as it does. */
+        const plain = createBuddy(size);
+        const bodies = [3, 700, 20000, 9000, 512].map((length, owner)=>{
+            const offset = buddy.place(length, small, owner);
+            assert.equal(plain.place(length, small, owner), offset);
+            return { offset, length, owner };
+        });
+        buddy.give(bodies[1].offset, bodies[1].length);
+        plain.give(bodies[1].offset, bodies[1].length);
+        const grown = buddy.grown(size, { buffer: memory, at });
+        assert.equal(grown.bytes, size);
+        assert.equal(grown.metadataBytes(), buddyBytes(size));
+        assert.deepEqual([grown.used(), grown.wasted()], [plain.used(), plain.wasted()]);
+        for (const { offset, owner } of [bodies[0], ...bodies.slice(2)])
+        {
+            assert.equal(grown.holds(offset), true);
+            assert.equal(grown.ownerOf(offset), owner);
+        }
+        assert.deepEqual(grown.ownersWithin(0, size), plain.ownersWithin(0, size));
+        assert.equal(grown.largest(), plain.largest());
+        for (const length of [GRAIN, 3000, small, 2 * small, 600])
+        {
+            assert.equal(grown.place(length), plain.place(length), `${length} placed alike`);
+        }
+        // Every body gone, one free block of the whole segment: the grown room joined in.
+        const empty = createBuddy(small, { buffer: memory, at: 0, fresh: true });
+        const whole = empty.grown(size, { buffer: memory, at });
+        assert.equal(whole.largest(), size);
+        assert.throws(()=>whole.grown(size, { buffer: memory, at: 0 }), RangeError);
+    });
