@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **Room for another kind from every body that can leave.** A take of another kind (`makeRoom`) had a shared segment give back budget only once every body in it went, so one body that could not leave - a reservation not committed, a body being read - held its whole segment: on a 512 MB machine one take of the guest's was refused with about 100 MB of bodies that could leave. Where the memory holds pages as they are reached (`Arena.extend`, the run's pages), the bodies above the last that stays now go and the segment is held only to the page past it, the rest given back to the memory and the account, and such a take is no longer refused before anything moves ([Account](docs/account.md)).
 - **A segment's room lists in the run's memory.** The Keeper kept each shared segment's room lists (295 KB for one of 16 MiB) in arrays of its own, outside the memory it holds bodies in: on one game's run, about 26 MB of the heap beside a 512 MB machine. They are now a range of the same arena, taken before the segment so it can grow, given back with it, and counted in `indexBytes` under `controlKind`; `metadataBytes` still says their size. A segment now asks the arena for five pages more than its bodies reach ([Cache](docs/cache.md)).
 
 ## 2.0.0 - 2026-12-17

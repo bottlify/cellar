@@ -1463,8 +1463,9 @@ async function keeperOf(options, taking){
      * room: false where it has none, or where a segment that reaches the
      * arena's pages finds the next ones taken. A page of a shared segment is
      * the budget's only once written: it counts the segment to the page past
-     * its last block, which never comes back down while it is held. An own
-     * segment is its body's pages from the start.
+     * its last block, which comes back down only where a take of the account
+     * lets the bodies past one that stays go (`trimTo`). An own segment is its
+     * body's pages from the start.
      *
      * @param {number} at @param {number} wanted
      */
@@ -1917,6 +1918,57 @@ async function keeperOf(options, taking){
     };
 
 
+    /**
+     * The last of `ids` that cannot leave for the record `spare`'s room (`canLeave`),
+     * -1 where every one can: the bodies of a segment in order, those past it all able
+     * to go.
+     *
+     * @param {number[]} ids @param {number} count  the first `count` of them @param {number} spare
+     */
+    const lastStaying = (ids, count, spare)=>{
+        let i = count - 1;
+        while (i >= 0 && canLeave(ids[i], spare))
+        {
+            i--;
+        }
+        return i;
+    };
+
+    /**
+     * The reach shared segment `at` keeps with every body past record `id`'s gone:
+     * the arena's page past it.
+     *
+     * @param {number} at @param {number} id
+     */
+    const reachTo = (at, id)=>{
+        const offset = offsetIn(id);
+        return heldOf(offset + buddyOf(at).lengthOf(offset));
+    };
+
+    /**
+     * Shared segment `at` held only to the page past record `id`'s body, its last:
+     * the pages past it given back to the memory and the budget, where the segment
+     * holds its pages as its bodies reach them. A body that stays low in a segment
+     * then keeps only its own pages, not the whole segment's. The budget given.
+     *
+     * @param {number} at @param {number} id
+     */
+    const trimTo = (at, id)=>{
+        const one = segmentAt(at);
+        const kept = reachTo(at, id);
+        const fewer = reaching ? one.reach - kept : 0;
+        if (fewer <= 0)
+        {
+            return 0;
+        }
+        arena.give(one.base + kept, fewer);
+        one.reach = kept;
+        heldBytes -= fewer;
+        account.give(fewer, kind);
+        counts.letGoBytes += fewer;
+        return fewer;
+    };
+
     /** What `room` knows of the budget the bodies that can leave give back. */
     const BUDGET_UNASKED = 0;
     const BUDGET_YES = 1;
@@ -1943,16 +1995,18 @@ async function keeperOf(options, taking){
     };
 
     /**
-     * The budget the bodies below segment `limit` that can leave would give
-     * back by leaving (`canLeave`), `spare` kept: an own segment's whole,
-     * and a shared segment's reach where every body in it can go (an empty
-     * one's too). A body that leaves a shared segment others stay in gives
-     * nothing back: the segment's reach does not come down while it is held.
+     * The budget the bodies that can leave would give back by leaving
+     * (`canLeave`), `spare` kept: an own segment's whole, and a shared
+     * segment's reach where every body in it can go (an empty one's too).
+     * For a take of the account (`forTake`, `vacateUntil`'s), a shared
+     * segment a body stays in gives back its pages past the last such body
+     * as well (`trimTo`) and an empty one its lists; a reserve's room (`room`)
+     * makes its blocks and lets segments go whole, and counts on no more.
      *
      * @param {number} spare
-     * @param {boolean} [withLists]  lists count toward the total, not the segment ceiling
+     * @param {boolean} [forTake]  lists count toward the total, not the segment ceiling
      */
-    const freeable = (spare, withLists = false)=>{
+    const freeable = (spare, forTake = false)=>{
         let bytes = 0;
         const owners = freeableOwners;
         // The segments of their own held, through their owners: not every record.
@@ -1968,10 +2022,21 @@ async function keeperOf(options, taking){
         for (let i = 0; i < liveSegments.length; i++)
         {
             const at = liveSegments[i];
-            if (segmentAt(at).reach > 0
-                && allCanLeave(owners, buddyOf(at).ownersInto(0, segmentBytes, owners), spare))
+            if (segmentAt(at).reach === 0)
             {
-                bytes += segmentAt(at).reach + (withLists ? listHeld : 0);
+                continue;
+            }
+            const inside = buddyOf(at).ownersInto(0, segmentBytes, owners);
+            // A reserve's weighing stops at the first body that stays, as it asks no more.
+            const stays = forTake && reaching ? lastStaying(owners, inside, spare)
+                : allCanLeave(owners, inside, spare) ? -1 : inside;
+            if (stays < 0)
+            {
+                bytes += segmentAt(at).reach + (forTake ? listHeld : 0);
+            }
+            else if (stays < inside)
+            {
+                bytes += segmentAt(at).reach - reachTo(at, owners[stays]);
             }
         }
         return bytes;
@@ -2298,7 +2363,8 @@ async function keeperOf(options, taking){
      * segments: empty segments let go, then the bodies no one reads, the least
      * recently read first, cooled with every other of their segment, so that
      * the segment goes (a body in a segment of its own goes with it); one
-     * that cannot leave keeps its segment. It makes all the room the take
+     * that cannot leave keeps its segment to its own page, those past it gone
+     * with their pages (`trimTo`). It makes all the room the take
      * needs, past a sweep's bound: a take refused with the room there to be
      * had is an allocation failed that its program does not ask for again.
      * True where the account has the room now.
@@ -2340,14 +2406,15 @@ async function keeperOf(options, taking){
     /**
      * Bodies that can leave cooled, the least recently read first, each with every other
      * of its segment so that the segment goes (a body in a segment of its own goes with
-     * it); one that cannot leave keeps its segment - until `done(arg)`: the one way bodies
+     * it); one that cannot leave keeps its segment to the page past the last such body,
+     * those past it gone with their pages (`trimTo`) - until `done(arg)`: the one way bodies
      * leave for room, the budget's (`makeRoom`) and the run's memory's (`answerDemand`).
      * The budget it gave back.
      *
      * @param {(arg: number) => boolean} done @param {number} arg
      */
     const vacateUntil = (done, arg)=>{
-        /** Shared segments found holding a body that cannot leave. @type {Set<number>} */
+        /** Shared segments found holding a body that cannot leave, trimmed once. @type {Set<number>} */
         const held = new Set();
         /** The budget this pass has given back. */
         let freed = 0;
@@ -2370,13 +2437,24 @@ async function keeperOf(options, taking){
                 continue;
             }
             const inside = buddyOf(segment).ownersInto(0, segmentBytes, roomOwners);
-            if (!allCanLeave(roomOwners, inside, -1) || !vacate(roomOwners, inside))
+            const stays = lastStaying(roomOwners, inside, -1);
+            if (stays < 0 && vacate(roomOwners, inside))
             {
-                held.add(segment);
+                freed += reach;
+                letGoEmpty(0);
                 continue;
             }
-            freed += reach;
-            letGoEmpty(0);
+            held.add(segment);
+            // A body stays: those past it go, and the pages they reach with them.
+            if (stays >= 0 && reaching)
+            {
+                const stay = roomOwners[stays];
+                roomOwners.copyWithin(0, stays + 1, inside);
+                if (vacate(roomOwners, inside - stays - 1))
+                {
+                    freed += trimTo(segment, stay);
+                }
+            }
         }
         counts.roomFreedBytes += freed;
         return freed;

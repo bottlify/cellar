@@ -14,12 +14,14 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { cacheOf, controlOf } from './cache.fixture.js';
+import { cacheOf, controlOf, readElsewhere } from './cache.fixture.js';
 import { fixedViewsDisk, memoryDisk } from './disk.fixture.js';
 import { ACCOUNT_UNIT, createAccountMemory, openAccount } from './account.js';
 import { reserveFlags } from './shared.js';
 import { createArena } from './arena.js';
 import { createReader } from './reader.js';
+import { PAGE_BYTES, openPages, pageArena } from './pages.js';
+import { identity } from './identity.fixture.js';
 
 const ONLY = reserveFlags({ onlyCopy: true });
 const KIB = 1024;
@@ -787,4 +789,61 @@ test('a body of its own segment written anew smaller, the budget full, is writte
     assert.equal(keeper.figures().segmentBytes, 100 * KIB);
     assert.equal(reader.put('y', bytes(300 * KIB, 4), ONLY), true, 'the room given back is had');
     assert.equal(keeper.figures().refusedRoom, 0);
+});
+
+test('a take of the account is made from the bodies above the one each shared segment cannot'
+    + ' let go: the segment\'s pages past the body that stays given back', async()=>{
+    // Four segments of 1 MiB on a machine's pages, each opened by a body that cannot
+    // leave - a reservation not committed (a bundle's block waiting on the network) or
+    // a body another thread reads - then 15 bodies of 64 KiB above it that may. A guest
+    // grow past what the account has left asks room that only those bodies make:
+    // refused, it is a program's malloc failed.
+    const segmentBytes = MIB;
+    const block = 64 * KIB;
+    const pagesMemory = new WebAssembly.Memory({ initial: 1, maximum: 257, shared: true });
+    const pages = openPages({ identity: identity(), memory: pagesMemory, at: 0, first: 1,
+        count: 256 });
+    const memory = createAccountMemory({ limit: 32 * MIB,
+        kinds: { cache: 4 * MIB, guest: Infinity, control: Infinity } });
+    const { keeper, reader } = await cacheOf({ account: memory, segmentBytes, disk: null,
+        memory: pageArena(pagesMemory, pages) });
+    /** @type {(() => void)[]} */
+    const reads = [];
+    for (let s = 0; s < 4; s++)
+    {
+        if (s % 2 === 0)
+        {
+            assert.ok(reader.reserve(`pin/${s}`, block), `pin/${s}`);
+        }
+        else
+        {
+            assert.equal(reader.put(`pin/${s}`, bytes(block, 200 + s)), true);
+            reads.push(readElsewhere(keeper, `pin/${s}`));
+        }
+        for (let n = 1; n < segmentBytes / block; n++)
+        {
+            assert.equal(reader.put(`b/${s}/${n}`, bytes(block, n)), true, `b/${s}/${n}`);
+        }
+    }
+    assert.equal(keeper.figures().segments, 4);
+    assert.equal(keeper.figures().placedBytes, 4 * MIB);
+    const guest = openAccount(memory, { room: wanted=>keeper.makeRoom(wanted) });
+    const figures = guest.figures();
+    assert.equal(guest.take(/** @type {number} */ (figures.limit) - figures.used, 'guest'), true);
+    const free = pages.free();
+    assert.equal(guest.take(2 * MIB, 'guest'), true, 'the bodies above the pins make it');
+    assert.deepEqual([keeper.figures().roomMade, keeper.figures().roomRefused], [1, 0]);
+    assert.ok(pages.free() - free >= 2 * MIB / PAGE_BYTES, 'their pages back in the memory');
+    for (let s = 0; s < 4; s += 2)
+    {
+        assert.ok(reader.commit(`pin/${s}`), `pin/${s} written where it was reserved`);
+        assert.equal(reader.with(`pin/${s + 1}`, body=>body[0]), 201 + s, 'read where it lies');
+    }
+    reads.forEach(leave=>leave());
+    // A segment trimmed grows again into the pages it gave back.
+    guest.give(4 * MIB, 'guest');
+    for (let n = 1; n < segmentBytes / block; n++)
+    {
+        assert.equal(reader.put(`again/${n}`, bytes(block, n)), true, `again/${n}`);
+    }
 });

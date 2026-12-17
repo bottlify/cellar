@@ -33,7 +33,8 @@ export const RANGE_UNIT = 4096;
 /**
  * A memory with what places ranges in it: `take(bytes, align)` answers where
  * a range of `bytes` lies (a multiple of `align`), or -1 where there is no
- * room; `give(offset, bytes)` takes back a range `take` answered. `holds`: the
+ * room; `give(offset, bytes)` takes back a range `take` answered, or, where it
+ * has `extend`, the end of one (a keeper's segment held to fewer pages). `holds`: the
  * unit a range holds memory in from its take, whole (a machine's 64 KiB pages: a
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
  * as a fresh memory's do. `extend(offset, from, to)`, where an arena that holds ranges
