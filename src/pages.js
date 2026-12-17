@@ -1409,8 +1409,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                         ? Math.min(deadline, deadlineOf(Math.max(1, ROOM_MS + 1
                             - ((Date.now() | 0) - Atomics.load(head, H_RUN_SINCE) | 0))))
                         : deadline;
-                    late = waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, until) === 'timed-out'
-                        && until === deadline;
+                    // The deadline read as well: a take that rings the bell as it fails (a
+                    // range of it given back) would wake every wait, and none would time out.
+                    late = (waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, until) === 'timed-out'
+                        && until === deadline) || performance.now() >= deadline;
                 }
             }
             finally

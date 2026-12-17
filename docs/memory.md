@@ -145,7 +145,8 @@ back are as many as wanted: the vacating its own budget's room makes (`vacateUnt
 both). Those it gave are taken off the demand and the room bell rung (`Arena.gave`, the keeper's
 `figures().gaveForDemand`); its bodies read back from the disk at their next read. After each sweep
 it says what it may give the next time (`Arena.spare`, `pages.spare()`): its segments' pages, held
-memory's not - none where it was asked and gave less, until what it holds changes. The number is
+memory's not - none where it was asked and gave less, until what it holds changes - and between
+sweeps adds every page it takes, so bodies put since the last sweep are said too. The number is
 advisory, not a promise: what the next sweep gives may be less. A space short of
 pages whose run's clock found nothing to put out, or a taker that is no space, wants of it while
 that word says it may give - answered at the keeper's next sweep, `later` meanwhile - and is
@@ -174,7 +175,8 @@ run, as the clock would, counted as `gaveForRun`, and the run is made once all i
 back - none is put out for a run another space's pin then refuses. Once chosen, the run's pages are
 kept for it: given back they are free, but no take takes them - not a single page (a fault's), not
 an adjacent take, not a run of another length - but a run of exactly them, which lets the ask go;
-`free()` does not count them. An ask is let go of by that take, by its asker (`dropRun`, as
+`free()` does not count them. So a taker asks for what it takes in one range: a keeper's shared
+segment whose first body is past a page is one, its room lists then its pages. An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask,
 by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
 on the one clock every thread reads (`Date.now()`), so an asker that does not take its run (an index

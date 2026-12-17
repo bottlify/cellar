@@ -415,7 +415,8 @@ test('releaseAll lets go of the pins on lent frames, two of them on one page amo
 });
 
 test('a lent frame let go of on an opening given no cache waits for one to leave the body, and'
-    + ' is no room on its way: a map with none to have fails, not later', async()=>{
+    + ' is no room on its way: a map with none to have fails once the keeper said it gives none',
+async()=>{
     const r = await lentRun({ frames: 64, ram: 48 });
     const [s] = r.spaces;
     r.putFile('file', F);
@@ -433,6 +434,10 @@ test('a lent frame let go of on an opening given no cache waits for one to leave
     assert.equal(bare.space.unmap(0, F), true);
     assert.deepEqual([bare.space.figures().giving, bare.space.figures().leaving], [0, 1],
         'a body\'s leave is no page given back');
+    // The keeper's word says its segment may give; asked, the body entered gives none.
+    assert.equal(bare.space.map(at, F), 'later');
+    r.keeper.sweep();
+    assert.equal(r.pages.spare(), 0, 'the keeper said it gave less');
     assert.equal(bare.space.map(at, F), 'failed');
     assert.equal(r.keeper.figures().entered, 1, 'left to an opening with the cache');
     s.space.settle();

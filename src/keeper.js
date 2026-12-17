@@ -412,6 +412,11 @@ async function keeperOf(options, taking){
      * page of it holds that page from its take, as any range does.
      */
     const reaching = holds > 0 && typeof arena.extend === 'function' && segmentBytes > holds;
+    if (reaching && segmentAlign > holdUnit)
+    {
+        throw new RangeError(`cache: segments aligned to ${segmentAlign} bytes on pages of`
+            + ` ${holdUnit}: a shared segment's room lists lie in the page before it`);
+    }
     /** What a range of `bytes` holds of the memory from its take. @param {number} bytes */
     const heldOf = bytes=>Math.ceil(bytes / holdUnit) * holdUnit;
     /** Bytes of the memory the keeper's own ranges take: charged as its control kind. */
@@ -637,6 +642,11 @@ async function keeperOf(options, taking){
     const heldSegments = [];
     /** Bytes of every segment holding memory, as the account holds them of `kind`. */
     let heldBytes = 0;
+    /**
+     * The pages the keeper last said it may give (`Arena.spare`), grown by every page
+     * taken since: a word a sweep alone said would read none for bodies put after it.
+     */
+    let spareSaid = 0;
     /**
      * The packs on the disk by number, `pack-<number>`. A number is not given
      * twice in a run, nor one either index file names: a run after a torn
@@ -1398,6 +1408,21 @@ async function keeperOf(options, taking){
         counts.segmentBytesPeak = Math.max(counts.segmentBytesPeak, heldBytes);
         return true;
     };
+    /**
+     * The pages a take of `bytes` the arena gave a segment added to what the keeper says it may
+     * give (taken off, `bytes` negative, where given back): advisory, as a sweep's is,
+     * weighed again where it is asked.
+     *
+     * @param {number} bytes
+     */
+    const sayTaken = bytes=>{
+        if (arena.spare !== undefined && (arena.holds ?? 0) > 0)
+        {
+            spareSaid += Math.sign(bytes) * Math.ceil(Math.abs(bytes)
+                / /** @type {number} */ (arena.holds));
+            arena.spare(spareSaid);
+        }
+    };
 
     /**
      * A range of `size` bytes of the memory for a segment: its offset, or -1
@@ -1412,6 +1437,10 @@ async function keeperOf(options, taking){
         {
             counts.segmentFailures++;
             memoryRefused(size);
+        }
+        else
+        {
+            sayTaken(size);
         }
         grownViews();
         return base;
@@ -1466,15 +1495,24 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
-        // Take the lists first so they leave the pages after the body free for growth.
-        const lists = takeSegment(buddyBytes(firstCover), RANGE_UNIT);
-        const base = lists < 0 ? -1 : reaching ? takeSegment(whole, segmentAlign, segmentBytes)
-            : takeSegment(segmentBytes);
+        // Its first body past a page of the arena's: one range, its lists then its pages,
+        // so a run the spaces make for its refusal is taken whole (a run kept is taken by
+        // no other take). Else the lists first, so they leave the pages after the body
+        // free for growth: two pages apart, which the spaces' demand gives as any.
+        const together = reaching && whole > holdUnit;
+        const listsRoom = listsOf(firstCover);
+        const lists = together
+            ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes)
+            : takeSegment(buddyBytes(firstCover), RANGE_UNIT);
+        const base = lists < 0 ? -1 : together ? lists + listsRoom
+            : reaching ? takeSegment(whole, segmentAlign, segmentBytes)
+                : takeSegment(segmentBytes);
         if (base < 0)
         {
-            if (lists >= 0)
+            if (!together && lists >= 0)
             {
                 arena.give(lists, buddyBytes(firstCover));
+                sayTaken(-buddyBytes(firstCover));
             }
             heldBytes -= whole;
             account.give(whole, kind);
@@ -1530,6 +1568,10 @@ async function keeperOf(options, taking){
         if (!extended)
         {
             return false;
+        }
+        if (reaching)
+        {
+            sayTaken(bytes - one.reach);
         }
         one.reach = bytes;
         return true;
@@ -2576,8 +2618,9 @@ async function keeperOf(options, taking){
             {
                 heldMemory += segmentAt(heldSegments[i]).reach;
             }
-            arena.spare(segmentStorage() === spareRefusedAt ? 0
-                : Math.floor((segmentStorage() - heldMemory) / unit));
+            spareSaid = segmentStorage() === spareRefusedAt ? 0
+                : Math.floor((segmentStorage() - heldMemory) / unit);
+            arena.spare(spareSaid);
         }
     };
 

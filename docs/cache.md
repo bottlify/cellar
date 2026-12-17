@@ -18,7 +18,10 @@ Every segment starts on a multiple of `segmentAlign` in the memory (4 KiB by def
 
 Each shared segment has a separate range in the same arena for its room lists. Only the Keeper
 uses them. It asks for the lists first to leave room for the segment to grow, and gives them back
-with the segment. `figures().metadataBytes` counts the lists themselves (9 bytes a grain plus
+with the segment. On a machine's pages a segment whose first body is past a page takes its lists
+and its pages as one range, the lists in the page before it, so room refused for it is one run the
+spaces of frames make ([A run of pages](memory.md#a-run-of-pages)); `segmentAlign` is then a page
+at most. `figures().metadataBytes` counts the lists themselves (9 bytes a grain plus
 heads, tails and counters). `indexBytes` includes their ranges rounded to the arena's unit,
 charged once as `controlKind` ([Account](account.md)). Lists for a whole 16 MiB segment occupy
 295,052 bytes, or five 64 KiB pages. Where a segment holds pages as its bodies reach them (below),

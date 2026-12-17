@@ -1080,6 +1080,27 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     assert.deepEqual([pages.demand(), pages.takersDemand()], [0, 0]);
 });
 
+test('a take that rings the room bell at every refusal (a range given back as it fails) still'
+    + ' ends at its deadline: the ring is no room, never a loop with no end', ()=>{
+    const memory = memoryOf(8);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
+    while (pages.take() !== null)
+    {
+        // Every page taken.
+    }
+    const space = pages.joinSpace();
+    pages.joined(space);
+    pages.hold(space, 4);
+    const started = performance.now();
+    assert.throws(()=>pages.withRoom(1, ()=>{
+        // Past its deadline and still asking: the loop with no end.
+        assert.ok(performance.now() - started < 3000, 'looped');
+        pages.ringRoom();
+        return null;
+    }, ()=>'no page'), (/** @type {any} */ e)=>e.why === 'timed-out');
+    assert.deepEqual([pages.demand(), pages.takersDemand()], [0, 0]);
+});
+
 test('a run not found among the pages free is asked of the spaces as a run, not as pages, and let'
     + ' go of after; one longer than the pages free and the frames\' together is refused at once',
 ()=>{

@@ -44,11 +44,11 @@ const FRAMES = 1024;
  * the keeper's, thread, which put `names` small bodies first. Not `withFile`, the space
  * is given no page file on this thread: nothing here can put a frame out.
  */
-const fullOfFrames = async(names = 0, withFile = true)=>{
+const fullOfFrames = async(names = 0, withFile = true, segmentBytes = 64 * KIB)=>{
     // Small ranges of 256 KiB: a place past 64 KiB is a run of the RAM's pages.
     const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
         small: 256 * KIB });
-    const keeper = await run.openKeeper({ segmentBytes: 64 * KIB, disk: memoryDisk() });
+    const keeper = await run.openKeeper({ segmentBytes, disk: memoryDisk() });
     await keeper.ready();
     const reader = run.reader({ ownThread: true, reserve: keeper.reserve,
         raise: (/** @type {string} */ name)=>keeper.raise(name), raiseLater: ()=>{},
@@ -127,6 +127,39 @@ test('the RAM held by a space\'s cold frames: an urgent reserve is granted by th
         assert.ok(figures.pagesOut >= 1, `put out through the keeper: ${figures.pagesOut}`);
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0],
             'no demand left');
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('the RAM held by a space\'s cold frames, the keeper\'s segments of 16 MiB: an urgent hold and'
+    + ' an urgent put of many pages are granted, the room lists and the segment asked of the'
+    + ' spaces as one run', async()=>{
+    const { run, reader, space } = await fullOfFrames(0, true, 16 * MIB);
+    try
+    {
+        assert.equal(run.pages.free(), 0);
+        for (const [name, length] of /** @type {[string, number][]} */ ([['held', MIB],
+            ['put', 200 * KIB], ['small', 4096]]))
+        {
+            const started = performance.now();
+            if (name === 'put')
+            {
+                assert.equal(reader.put(name, bodyOf(length, 5), 0, URGENT), true);
+            }
+            else
+            {
+                assert.equal(reader.hold(name, length, URGENT)?.length, length, name);
+            }
+            // A run another asked (the index's growth ahead) holds the one slot for its
+            // bound at most: one wait for it, never a refusal.
+            const ms = performance.now() - started;
+            assert.ok(ms < 1500, `${name}: ${ms} ms`);
+        }
+        assert.ok(space.figures().pagesOut >= 1);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
     }
     finally
     {
@@ -557,6 +590,54 @@ test('a space\'s want of others\' pages ends with its wait: none given in its ti
         {
             spaces[1].release(frame.at, 65536);
         }
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a frame put out, then the RAM filled with bodies that can leave and frames, the index'
+    + ' unable to grow: the frame faulted back comes back, never a final refusal', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * KIB });
+    const keeper = await run.openKeeper({ segmentBytes: 64 * KIB, disk: memoryDisk() });
+    await keeper.ready();
+    const reader = run.reader({ ownThread: true, reserve: keeper.reserve,
+        raise: (/** @type {string} */ name)=>keeper.raise(name), raiseLater: ()=>{},
+        drop: (/** @type {string} */ name)=>{
+            keeper.drop(name);
+        } });
+    try
+    {
+        assert.equal(run.place(65536), NULL_FRAME);
+        const { space } = spaceIn(run, keeper);
+        for (let f = 0; f < 8; f++)
+        {
+            assert.equal(space.map(f * 65536, 65536), 'ok');
+        }
+        space.evictNow(3 * 65536, 65536);
+        space.settle();
+        assert.equal(space.figures().pagesOut, 1);
+        // Hot bodies, written to the disk on the way, until the RAM has no page free;
+        // then frames, put out among them, until none maps.
+        let bodies = 0;
+        while (reader.put(`b/${bodies}`, bodyOf(60 * KIB, bodies & 0xff)))
+        {
+            bodies++;
+        }
+        assert.ok(bodies > 50, `${bodies} bodies`);
+        for (let f = 8; f < FRAMES && space.map(f * 65536, 65536) === 'ok'; f++)
+        {
+            // Mapped while the space puts its own frames out for them.
+        }
+        let answer = space.fault(3);
+        for (let sweeps = 0; answer === 'later' && sweeps < 4; sweeps++)
+        {
+            keeper.sweep();
+            answer = space.fault(3);
+        }
+        assert.equal(answer, 'ok', JSON.stringify(space.figures()));
     }
     finally
     {
