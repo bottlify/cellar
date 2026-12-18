@@ -13,16 +13,17 @@ import { lentRun } from '../src/frames-lent.fixture.js';
 const tight = process.argv.includes('--tight');
 const r = await lentRun({ frames: 1024, ram: tight ? 560 : 768, spaces: 2, most: 384,
     budget: 16 << 20 });
-const [{ space, table, write, read }, other] = r.spaces;
+const [{ space, write, read }, other] = r.spaces;
 
-/** @param {string} stage */
-function measure(stage){
+/** @param {string} stage @param {typeof r} [run] */
+function measure(stage, run = r){
+    const entries = run.spaces[0].table;
     const deltas = new Set();
     let mapped = 0, out = 0, runs = 0, longest = 0, length = 0;
     let checks = 0, seams = 0;
-    for (const [i, entry] of table.entries())
+    for (const [i, entry] of entries.entries())
     {
-        if (entry & FRAME_OUT || isUnmapped(table, i, NULL_FRAME))
+        if (entry & FRAME_OUT || isUnmapped(entries, i, NULL_FRAME))
         {
             out += entry & FRAME_OUT ? 1 : 0;
             length = 0;
@@ -33,7 +34,7 @@ function measure(stage){
         seams += entry & FRAME_SEAM ? 1 : 0;
         const delta = deltaOf(entry);
         deltas.add(delta);
-        if (!length || delta !== deltaOf(table[i - 1]))
+        if (!length || delta !== deltaOf(entries[i - 1]))
         {
             runs++;
             length = 0;
@@ -41,7 +42,7 @@ function measure(stage){
         longest = Math.max(longest, ++length);
     }
     console.log(stage, mapped, out, runs, deltas.size, longest, checks, seams,
-        r.pages.free(), r.memory.buffer.byteLength / F);
+        run.pages.free(), run.memory.buffer.byteLength / F);
     return runs;
 }
 
@@ -139,4 +140,60 @@ if (process.argv.includes('--check'))
 {
     assert.equal(restored, 1);
     assert.ok(faults < (tight ? 140 : 10));
+}
+
+// A peer reuses pages while the process is out. Faults return out of order.
+const busy = await lentRun({ frames: 1024, ram: 768, spaces: 2, budget: 16 << 20 });
+const [processSpace, competitor] = busy.spaces;
+assert.equal(processSpace.space.map(0, 192 * F), 'ok');
+for (let i = 0; i < 192; i++)
+{
+    processSpace.write(i * F, i);
+}
+processSpace.space.evictNow(0, 192 * F);
+processSpace.space.settle();
+assert.equal(competitor.space.map(0, 352 * F), 'ok');
+/** @param {typeof processSpace} target */
+function readScattered(target){
+    for (let i = 0; i < 192; i++)
+    {
+        const frame = i * 37 % 192;
+        assert.equal(target.read(frame * F), frame);
+    }
+}
+readScattered(processSpace);
+const displaced = measure('displaced', busy);
+const { pagesIn, alternatePages, fallbackPages } = processSpace.space.figures();
+console.log('restored', pagesIn, 'alternate', alternatePages, 'single takes', fallbackPages);
+assert.equal(pagesIn, 192);
+if (process.argv.includes('--check'))
+{
+    assert.ok(displaced < 12);
+    assert.ok(alternatePages > 0);
+    assert.equal(fallbackPages, 0);
+}
+
+// Clean pages can be filled again after cache growth covers only part of their extent.
+const cached = await lentRun({ frames: 1024, ram: 768, budget: 40 << 20 });
+const [image] = cached.spaces;
+assert.equal(image.space.source(0, 192 * F, {
+    fill(frame, bytes){
+        bytes[0] = frame;
+        return true;
+    },
+    writable: ()=>false,
+}), 'ok');
+assert.equal(image.space.pageIn(0, 192 * F), 'ok');
+image.space.evictNow(0, 192 * F);
+image.space.settle();
+for (let i = 0; i < 20; i++)
+{
+    cached.putFile('asset' + i, 16 * F);
+}
+readScattered(image);
+const refilled = measure('refilled', cached);
+assert.equal(image.space.figures().filled, 384);
+if (process.argv.includes('--check'))
+{
+    assert.ok(refilled < 12);
 }

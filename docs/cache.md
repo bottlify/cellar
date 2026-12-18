@@ -239,8 +239,10 @@ room is pages that have it. A shared segment holds only the pages its bodies rea
 its first body needs, and grows a page at a time in place as bodies reach further
 (`extend(offset, from, to)`, an `Arena` method: more pages right after a range taken, where they
 are free). A shared segment is taken where a whole segment's pages are free after it, the
-highest such run (or of half of it, and so on), above the lowest pages a machine takes its frames
-from, so it grows into them; only where no run longer than its own is free is it the lowest run. Where a
+highest such run (or of half of it, and so on) within the pages already reached
+plus twice the run length, searching at least the first 64 pages where available.
+This leaves the low pages for other takes without growing a sparse memory to its limit.
+If no longer run fits there, the lowest run that fits the request is used. Where a
 machine took the next page, the segment grows no more and a body goes to another, so a body of
 512 bytes holds one page of the machine's memory, not a whole segment. An
 arena with no `extend` that holds ranges from their take has its shared segments counted whole.

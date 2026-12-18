@@ -1514,3 +1514,13 @@ test('the highest free run is found and not taken; an arena\'s range that will g
     assert.equal(arena.take(2 * PAGE_BYTES, PAGE_BYTES, 8 * PAGE_BYTES), 2 * PAGE_BYTES,
         'none longer than it: the lowest');
 });
+
+test('room for a growing segment does not grow a sparse memory to its limit', ()=>{
+    const memory = memoryOf(1024);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 1024 });
+    const arena = pageArena(memory, pages);
+    const at = arena.take(PAGE_BYTES, PAGE_BYTES, 64 * PAGE_BYTES);
+    assert.ok(at >= PAGE_BYTES);
+    assert.ok(memory.buffer.byteLength < 128 * PAGE_BYTES);
+    assert.ok(arena.extend?.(at, PAGE_BYTES, 64 * PAGE_BYTES));
+});

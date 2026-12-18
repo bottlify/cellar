@@ -260,13 +260,17 @@ export class RoomRefused extends RangeError {
  *     takeRun  `length` pages one after another from a page whose number is a multiple of
  *     `unit` (1 by default), the lowest such run free: its first page and those of it given
  *     before; null where none is, or the memory would not grow to it
- * @property {(length: number, unit?: number) => (number | null)} highestRun  the first page of
+ * @property {(length: number, unit?: number, limit?: number) => (number | null)}
+ *     highestRun  within the first `limit` pages (default all), the first page of
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
  *     a range that grows in place (`takeAt` after it) meets the lowest pages others take last;
  *     null where none is
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
+ * @property {(offset: number, avoid: number, length: number) =>
+ *     ({ page: number, given: number[] } | null)}
+ *     takeInWord  {@internal} take just one page at offset 0..31 in a free bitmap word
  * @property {(length: number) => (number | null)} reserveRun  {@internal} `length` pages of the
  *     room one after another, the lowest such run free, taken as `takeRun` takes (to be `placed`)
  *     and charged nothing: its first page, its pages zeros; null where none is, or the memory would
@@ -1116,13 +1120,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return lowestRun(0, count, length, unit);
         },
-        highestRun(length, unit = 1){
+        highestRun(length, unit = 1, limit = count){
             check();
             whole('pages', 'a run of', length, 1);
             readKept();
             // `[index, end)` free so far, walked down from the top.
-            let end = count;
-            for (let index = count - 1; index >= 0; index--)
+            let end = Math.min(count, whole('pages', 'a search limit', limit));
+            for (let index = end - 1; index >= 0; index--)
             {
                 if ((Atomics.load(used, index >>> 5) & 1 << (index & 31)) !== 0
                     || (index >= keptFrom && index < keptTo))
@@ -1137,6 +1141,27 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
             }
             return null;
+        },
+        takeInWord(offset, avoid, length){
+            check();
+            if (!(Number.isInteger(offset) && offset >= 0 && offset < 32))
+            {
+                throw new RangeError(`pages: offset ${offset} in a word`);
+            }
+            readKept();
+            let spare = -1;
+            for (let start = 0; start + 32 <= count; start += 32)
+            {
+                if (Atomics.load(used, start >>> 5) === 0 && !intoKept(start, 32))
+                {
+                    if (first + start >= avoid + length || first + start + 32 <= avoid)
+                    {
+                        return claimRun(start + offset, 1) || null;
+                    }
+                    spare = start;
+                }
+            }
+            return spare < 0 ? null : claimRun(spare + offset, 1) || null;
         },
         reserveRun(length){
             check();
@@ -1995,7 +2020,9 @@ export function pageArena(memory, pages, mark = PLACED){
             for (let free = Math.ceil(room / PAGE_BYTES); run === null && free > length;
                 free = Math.floor(free / 2))
             {
-                const page = pages.highestRun(free, unit);
+                // Keep room for growth without reaching the far end of a sparse memory.
+                const held = lengthOf(memory) / PAGE_BYTES - pages.first;
+                const page = pages.highestRun(free, unit, Math.max(64, held + 2 * free));
                 run = page === null ? null : pages.takeAt(page, length);
             }
             run ??= pages.takeRun(length, unit);

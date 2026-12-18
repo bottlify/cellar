@@ -92,15 +92,40 @@ also invalidate the word, even if they make no change. Make **all** host
 table writes, including `markFrameClosed`, inside that call. Check any
 permissions outside the table separately. The word grants no pin.
 
+## Reading placement
+
+`frames.kindOf(frame)` takes a frame index. It reads the current state without
+locking, pinning or faulting. It returns `own` for a resident page held by the
+space, `lent` for a cache loan, `shared` for an alias and `unknown` otherwise.
+A concurrent change can separate this sample from a table read. Never use
+the result to decide whether an access is safe.
+
+In `figures()`, `mapped` includes `zeroFaults`, the pages actually placed for
+faults on zero frames. Subtract them to count pages placed by map. `filled`,
+`pagesIn` and `lent` count source fills, disk reads and loans. `alternatePages`
+counts successful alternate takes and `fallbackPages` counts pages taken one
+at a time after the placement search failed. Takes include pages later
+returned unused. These are cumulative 32-bit counters across openings of a
+space. Current loans and aliases are `lentNow` and `shared`.
+
 ## Placement
 
 A space remembers a preferred page delta per 256 virtual frames. In accounts
 of at least 512 pages it first tries the saved place for a whole request,
 then the page after its resident neighbour. A new extent can start past the
-last extent, initially a third of the account from the bottom (at most 1024
+last extent, initially a third of the account from the bottom (at most 512
 pages, divided by the space slot plus one). This leaves low pages for the
 keeper and staggers spaces. Smaller accounts keep the low pages packed so
-the walk to the last pin stays short. Both paths fall back to any free run,
+the walk to the last pin stays short.
+
+In accounts of at least 512 pages a single page that missed these choices
+can still follow its group of 32 virtual frames. Try its saved alternate
+base plus its offset in the group. If that fails, take just that offset
+in a free word of the account bitmap and remember the base. Prefer a word
+outside the old extent so this fault does not displace another. This leaves
+room for faults in any order even if a peer occupied the old extent.
+The other 31 pages remain free. The search can read one word per 32 pages
+of the account. Both paths fall back to any free run,
 then single pages. Mapping, re-backing and reading back use the same search.
 
 Hints reserve no pages. The account can give a hole to any taker and the
@@ -108,7 +133,8 @@ space never evicts to get a particular delta. Growth can reach a higher
 page sooner. A loan uses the body's actual page, a shared binding uses the
 original pages and detach leaves pinned bytes where they were. A trim can
 set checks and seams without moving any page. The head adds one word per
-extent, one for the next extent and one for the layout epoch. Size it with
+extent, one for the next extent, one for the layout epoch and one per
+group of 32 frames where alternate placement is enabled. Size it with
 `framesBytes` and use the same layout on every thread.
 
 ## The frames
@@ -324,7 +350,7 @@ space.source(viewAt, viewBytes, {
 - **Interrupted holds.** Before lookup, the space checks that the cache uses the same memory and matches any committed index root. The reader looks up the body and raises it outside the frames lock. The space checks compatibility again under the lock because a concurrent first lend can commit a root during lookup. Under the lock, the space records the transfer and claims one of 64 words in the cache root by record number. Contention falls back to a fill for a lend and leaves a release pending for another settle. Even on a blocking thread, `close({ end: true })` returns `false` with the end under way if another space holds the transfer word. Retry after that transfer finishes or its space repairs it. Before starting the end, close takes the frames lock and repairs a stopped holder. If that leaves a body mapped or a release pending, close requires a matching reader and throws without starting the end when none is available. If the reader becomes unavailable while releases are pending during the end, close returns `false`. Retry on an opening with a matching reader. The reader marks the count as it enters, or marks an existing hold before leaving. The page's lend word commits the change. Until the first such store the index root is provisional (negative high word), available to repair even without a reader. A refused transfer leaves the next lend free to choose its index. A repair checks that word and the mark, so it can clear the mark and return any extra reader in one atomic step, even if another repair stopped. Repair repeats the keeper notification if the last reader already left a retired record. Pending pages keep their tickets through repair. Only a newly orphaned page joins the leave queue. A cache with only `lend` and `unlend` cannot recover a hold interrupted between those calls. Such openings use `fill` and leave pending releases to an opening with a matching reader.
 - **Reads in progress.** The account keeps each page on the reader's identity until the frames lock protects publication. Before mapping a body, publishing a fill or releasing a claim, the reader checks the frame's state, generation and reader ticket under the lock. A replacement can stop after releasing the old claim but before advancing the generation. The ticket protects a new reader even then. If a wait hook throws, the reader only rolls back unfinished reads and calls no more source callbacks. A failed or stale fill returns a private take. Publication checks `most` again under the lock before charging the frame. If another opening used the last slot during the read, the reader returns the page, keeps the source or disk copy and answers `later`. If publication meets a live lock holder, a nonblocking reader can answer `later` immediately. A failed read of a current frame still returns `failed` and counts once, even if rollback must wait. A worker adds up only time spent waiting for the frames lock to publish or roll back, including sleep and service turns inside the wait. Reads, fills and work to make room do not count. All publications and retries of a restore share this total, as do all restore runs in one `pin`, even across resident frames. If the lock is still busy after a wait brings the total to at least `GONE_BOUND_MS`, the worker throws `LockHeld` with the accumulated wait time. Retry on the same opening. It keeps the unpublished pages private and rolls back the unfinished reads under the lock before retrying, settling or closing. A stopped reader leaves those takes to `gone`. A frame returning a published page takes it back from its exact space, clears the frame or quiet ticket and only then makes the page available again.
 - **Waiting to finish a read.** Once a frame is marked restoring, its reader must publish or roll back under the frames lock. The reader checks its fence on each attempt and serves the thread's wait hooks. Where blocking is allowed, it sleeps in slices bounded by the remaining time. A stopped holder that still appears live can delay subsequent retries until the host fences it. A stopped reader is repaired by `gone`. No queue limits the number of frames in a read.
-- **What it costs.** A transfer uses two words per space and 256 bytes per cache. The page records take 16 bytes each. The complete head takes 1 064 760 bytes for 65 536 frames over 4 GiB of RAM.
+- **What it costs.** A transfer uses two words per space and 256 bytes per cache. The page records take 16 bytes each. The complete head takes 1 072 964 bytes for 65 536 frames over 4 GiB of RAM.
 
 ## Use without an accessed bit
 

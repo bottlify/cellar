@@ -93,3 +93,32 @@ test('detach and a shared destination change the word a guest loads', async()=>{
     assert.notEqual(Atomics.load(word, 0), released);
     assert.equal(Atomics.load(word, 0), b.space.layoutEpoch());
 });
+
+test('frame kinds describe current pages and backing counts survive eviction', async()=>{
+    const r = await lentRun({ spaces: 2 });
+    const [{ space, read }, peer] = r.spaces;
+    assert.equal(space.map(0, 2 * F), 'ok');
+    assert.equal(space.map(2 * F, F, { deferred: true }), 'ok');
+    assert.equal(space.figures().fallbackPages, 0);
+    assert.equal(space.kindOf(2), 'unknown');
+    assert.equal(read(2 * F), 0);
+    r.putFile('data', F);
+    assert.equal(space.source(3 * F, F, r.fileOf('data', 3).source), 'ok');
+    assert.equal(space.source(4 * F, F, { fill: ()=>true, writable: ()=>false }), 'ok');
+    assert.equal(space.pageIn(3 * F, 2 * F), 'ok');
+    assert.equal(peer.space.map(0, F), 'ok');
+    assert.equal(peer.space.figures().fallbackPages, 1);
+    const binding = peer.space.share(0, F);
+    assert.ok(binding);
+    assert.equal(space.map(5 * F, F), 'ok');
+    assert.ok(space.share(5 * F, F, binding));
+    assert.deepEqual([0, 1, 2, 3, 4, 5].map(space.kindOf),
+        ['own', 'own', 'own', 'lent', 'own', 'shared']);
+    space.evictNow(0, F);
+    space.settle();
+    assert.equal(space.kindOf(0), 'unknown');
+    assert.equal(read(0), 0);
+    const { mapped, zeroFaults, filled, pagesIn, lent, lentNow, shared } = space.figures();
+    assert.deepEqual([mapped, zeroFaults, filled, pagesIn, lent, lentNow, shared],
+        [4, 1, 1, 1, 1, 1, 1]);
+});

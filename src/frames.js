@@ -132,7 +132,7 @@ export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
 // mistake the negative tagged value for a count, even by account place.
-const FRAME_LAYOUT = -0x4b000000;
+const FRAME_LAYOUT = -0x4a000000;
 /** @param {Int32Array} words */
 function frameCount(words){
     const tag = Atomics.load(words, H_COUNT);
@@ -237,6 +237,7 @@ const COUNTERS = /** @type {const} */ ([
     'ceilingRefused', 'pinsRefused', 'putOutRefused', 'wantsWithdrawn',
     'overCommit', 'detached', 'detachRefused', 'movedLooks', 'aliasesLost',
     'lent', 'copiedOnWrite', 'lendNoRoom', 'lentEvicted',
+    'zeroFaults', 'fallbackPages', 'alternatePages',
 ]);
 const C_AT = K_AT + LENT + 1;
 /** The directory: for each chunk the page its frames' words lie in, 0 for none. */
@@ -329,7 +330,8 @@ const BUSY_WAIT_MS = 30_000;
 export const framesBytes = options=>{
     const { count, pageCount } = bytesOptions('framesBytes', '{ count, pageCount }', options);
     return (D_AT + chunksOf(count) + pageCount * PAGE_WORDS + waitingWords(pageCount)
-        + DETACHED_WORDS + 2 + Math.ceil(count / EXTENT)) * 4;
+        + DETACHED_WORDS + 2 + Math.ceil(count / EXTENT)
+        + (pageCount >= 2 * EXTENT ? Math.ceil(count / 32) : 0)) * 4;
 };
 
 /**
@@ -737,6 +739,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const LAYOUT = EPOCH_AT + DETACHED_WORDS;
     const NEXT_EXTENT = LAYOUT + 1;
     const HOMES = NEXT_EXTENT + 1;
+    const ALTERNATES = HOMES + Math.ceil(count / EXTENT);
     /**
      * Page `page` waits for quiet: its bit set, then its word's. Set where it
      * starts to (given back, its frame put out), taken off by the walk that finds
@@ -1478,10 +1481,32 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // Leave the bottom for the keeper. Bound the initial growth on large accounts.
         if (!run && !home && ram >= 2 * EXTENT)
         {
-            const gap = Math.min(1024, Math.floor(ram / 3));
+            const gap = Math.min(2 * EXTENT, Math.floor(ram / 3));
             const start = pages.first + Math.floor(gap / (place + 1));
             const next = Atomics.load(words, NEXT_EXTENT) || start;
             run = pages.takeAt(next, length);
+        }
+        // A peer can occupy the old extent while scattered faults bring it back.
+        if (!run && length === 1 && ram >= 2 * EXTENT)
+        {
+            const slot = ALTERNATES + Math.floor(first / 32);
+            const saved = Atomics.load(words, slot);
+            const offset = first % 32;
+            run = saved ? pages.takeAt(saved - 1 + offset, 1) : null;
+            if (!run)
+            {
+                // Filling holes in our own extent can displace the next fault.
+                const avoid = home ? preferred - first % EXTENT : -EXTENT;
+                run = pages.takeInWord(offset, avoid, EXTENT);
+                if (run)
+                {
+                    Atomics.compareExchange(words, slot, saved, run.page - offset + 1);
+                }
+            }
+            if (run)
+            {
+                count1('alternatePages');
+            }
         }
         run ??= length > 1 ? pages.takeRun(length) : null;
         if (run && ram >= 2 * EXTENT)
@@ -1522,6 +1547,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             giveUnplaced(got);
             throw e;
         }
+        count1('fallbackPages', got.length);
         return got;
     };
     /**
@@ -4684,6 +4710,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const state = stateOf(frame);
         return backableIn(state) || backing && state === FREE;
     };
+    const faultPage = -2;
     /**
      * `mapRange`'s run under the lock: the pages `got` placed in the frames from `frame`
      * on, each still backable; first, where `first` is not negative, frames
@@ -4727,6 +4754,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             mapTo(placed, page, 0);
             kindTo(placed, RESIDENT);
             count1('mapped');
+            if (first === faultPage)
+            {
+                count1('zeroFaults');
+            }
         }
         return 'ok';
     };
@@ -4742,6 +4773,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @returns {FrameAnswer}
      */
     const mapRange = (first, end, backing = true)=>{
+        const placed = backing ? -1 : faultPage;
         for (let frame = first; frame < end;)
         {
             if (!toPlace(frame, backing))
@@ -4761,7 +4793,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // the section ends: a charge refused, or a lock of the account held.
             try
             {
-                backed = locked(placeTaken, frame, got, backing ? first : -1, end);
+                backed = locked(placeTaken, frame, got, backing ? first : placed, end);
                 backing = false;
             }
             finally
@@ -5314,6 +5346,21 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     const frames = {
+        /**
+         * A diagnostic sample only. The page can move before the next read.
+         * @param {number} frame
+         * @returns {'own' | 'shared' | 'lent' | 'unknown'}
+         */
+        kindOf(frame){
+            validate();
+            if (!(Number.isInteger(frame) && frame >= 0 && frame < count))
+            {
+                throw new RangeError(`frames: frame ${frame}`);
+            }
+            const kind = stateOf(frame) & KIND;
+            return kind === RESIDENT ? 'own' : kind === ALIAS ? 'shared'
+                : kind === LENT ? 'lent' : 'unknown';
+        },
         /**
          * Borrow a complete live binding through another opening. The
          * source grants no control over the original mapping. Revalidate
