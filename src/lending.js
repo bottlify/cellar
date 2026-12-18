@@ -101,6 +101,7 @@ import { WrongLayout, alignUp, placeIn, viewReaching } from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
+import { copyWithinRun } from './same-memory.js';
 
 /** A slot's states: the low three bits of its state word. */
 export const LEND = Object.freeze({ FREE: 0, LENT: 1, READING: 2, DONE: 3, STASHED: 4,
@@ -272,6 +273,8 @@ const addressOf = (words, s)=>(words[s + ADDRESS] >>> 0) + words[s + ADDRESS_HIG
 
 /** No bytes: where a borrower's copy target rests between copies. @type {Uint8Array} */
 const NO_BYTES = new Uint8Array(0);
+/** The longest copy a reader makes byte by byte: past it, one copy of the run. */
+const SHORT_COPY = 64;
 /** No array: where the lender's `found` rests between its `outOver`s, holding no caller's. @type {number[]} */
 const NO_FOUND = [];
 
@@ -761,6 +764,27 @@ function openSides(lending, source, identity, side){
      * @param {number} end
      */
     const bytesNow = end=>(bytes = viewReaching(bytes, memory, end));
+    /**
+     * `length` bytes of the memory from `from` copied into `target` at `to`: a short run
+     * byte by byte, a run within the memory `target` lies in by one `copyWithin`, else
+     * through a view of the run (`copyWithinRun`): a reader's copy makes no view of its own.
+     *
+     * @param {number} from @param {number} length @param {Uint8Array} target @param {number} to
+     */
+    const copyOut = (from, length, target, to)=>{
+        const all = bytesNow(from + length);
+        if (length <= SHORT_COPY)
+        {
+            for (let k = 0; k < length; k++)
+            {
+                target[to + k] = all[from + k];
+            }
+        }
+        else if (!copyWithinRun(target, to, all, from, length))
+        {
+            target.set(all.subarray(from, from + length), to);
+        }
+    };
     /** Slot `slot`'s first word. @param {number} slot */
     const slotOf = slot=>HEAD_WORDS + slot * SLOT_WORDS;
     /**
@@ -926,7 +950,8 @@ function openSides(lending, source, identity, side){
             fresh: true }),
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
         slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, moveFrom, finish, bytesNow, pieceOf, check, live, eachPiece,
+        slotOf, slotOfLend, numberOf, moveFrom, finish, bytesNow, copyOut, pieceOf, check, live,
+        eachPiece,
         stashWords, roomInUse, lastPiece,
         /** @type {() => void} */
         end: ()=>{},
@@ -2105,7 +2130,7 @@ export function openBorrower(lending, source, { identity }){
     // number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
     const { words, stashAt, space, base, slotOf, slotOfLend, numberOf, moveFrom, pieceOf,
-        bytesNow, check, eachPiece, lastPiece } = sides;
+        bytesNow, copyOut, check, eachPiece, lastPiece } = sides;
     /**
      * A borrow's pieces of the stash handed on: `use` set before each walk, so a
      * borrow makes no closure; and `copyInto`'s `use`, its target and offset set
@@ -2122,7 +2147,7 @@ export function openBorrower(lending, source, { identity }){
         to: 0,
         /** @param {Uint8Array} bytes @param {number} offset @param {number} length @param {number} at */
         copy: (bytes, offset, length, at)=>{
-            walk.target.set(bytes.subarray(offset, offset + length), walk.to + at);
+            copyOut(offset, length, walk.target, walk.to + at);
         },
     };
     /**
@@ -2286,7 +2311,7 @@ export function openBorrower(lending, source, { identity }){
         {
             const from = pieceOf(address + at, address + length, epoch);
             const run = lastPiece.length;
-            target.set(bytesNow(from + run).subarray(from, from + run), to + at);
+            copyOut(from, run, target, to + at);
             at += run;
         }
     };
@@ -2308,8 +2333,7 @@ export function openBorrower(lending, source, { identity }){
         if (from < to)
         {
             const start = stashAt + offset + from - at;
-            part.target.set(bytesNow(start + to - from).subarray(start, start + to - from),
-                part.to + from - part.from);
+            copyOut(start, to - from, part.target, part.to + from - part.from);
         }
     };
     /**
@@ -2323,7 +2347,7 @@ export function openBorrower(lending, source, { identity }){
         if (entry.where >= 0)
         {
             const start = entry.where + from;
-            target.set(bytesNow(start + length).subarray(start, start + length), to);
+            copyOut(start, length, target, to);
         }
         else if (entry.where === IN_PLACE)
         {
