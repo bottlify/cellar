@@ -21,7 +21,7 @@
 export { ACCOUNT_UNIT, RUN_HOLDER, accountBytes, createAccountMemory, openAccount,
     openCharge } from './account.js';
 export { createArena } from './arena.js';
-export { WrongLayout, bufferReaching, reaches, viewReaching } from './bytes.js';
+export { WrongLayout, bufferReaching, reaches, viewReaching, zero } from './bytes.js';
 export { PAGE_BYTES, RoomRefused, openPages, pageArena, pagesAccountBytes } from './pages.js';
 export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
     FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
