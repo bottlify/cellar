@@ -48,14 +48,18 @@ export const RANGE_UNIT = 4096;
  * not waited for, so a take after finds it made: null while asked, the refusal in words
  * once those it asked refused it. `wanted()`, where those others may want pages back of
  * it (the run's memory's demand and run asked: `pages.js`), how many; `gave(pages)` says
- * that many given for it; `spare(pages)` how many its user may give the next time.
+ * that many given for it; `spare(pages)` how many its user may give the next time;
+ * `onWanted(answer)` runs `answer` on its user's thread's event loop each time that want
+ * rises, and `wantsAt()` is the word that moves then, for a wait of that thread to watch.
  *
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
  *     extend?: (offset: number, from: number, to: number) => boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,
- *     gave?: (pages: number) => void, spare?: (pages: number) => void }} Arena
+ *     gave?: (pages: number) => void, spare?: (pages: number) => void,
+ *     onWanted?: (answer: () => void) => () => void,
+ *     wantsAt?: () => import('./bell.js').DoorbellMemory }} Arena
  */
 
 /** @param {number} bytes @param {number} unit */

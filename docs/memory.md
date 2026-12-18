@@ -108,7 +108,7 @@ thread's opening of the account), the taker does not wait for any space: it puts
 frames out itself by the run's clock (below), and where no frame of any space can go and no giver
 that is no space said it may give, it is refused at once (`'pinned'`). On a thread with none, the
 pages come at a space's own next slow path, as a space's giving for the demand does, or from the
-keeper's sweep (below). Refused - no space holds a page, the thread may not wait, nothing can go, or
+keeper (below). Refused - no space holds a page and the keeper says none, the thread may not wait, nothing can go, or
 the second ran out - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
 which: `'none'`, `'cannot-wait'`, `'pinned'`, `'timed-out'`), and leaves no demand behind.
 
@@ -149,8 +149,13 @@ memory's not - none where it was asked and gave less, until what it holds change
 sweeps adds every page it takes, so bodies put since the last sweep are said too. The number is
 advisory, not a promise: what the next sweep gives may be less. A space short of
 pages whose run's clock found nothing to put out, or a taker that is no space, wants of it while
-that word says it may give - answered at the keeper's next sweep, `later` meanwhile - and is
-refused at once where it says none.
+that word says it may give - `later` meanwhile - and is refused at once where it says none.
+Each rise of the want - a space's demand, a taker's, a run asked - moves a word of the account and
+wakes the keeper (`Arena.onWanted`): it answers on its thread's event loop the turn after, and inside
+any blocking wait of its thread (a server of its waits, `serveWhileWaiting`, watching that word),
+whatever thread wants. So a thread short of pages is answered in the turn of the keeper's thread,
+not at its next sweep, a second apart, which the taker's own second would lose to. Where the platform
+has no `Atomics.waitAsync`, only the sweep and the waits answer.
 
 ### A run of pages
 
@@ -188,7 +193,9 @@ every run crosses a frame pinned there (its own, or a page another space's pin r
 past); `RUN_APART`, every one crosses a page that cannot leave (a page placed by another than the
 frames - a place, the keeper's index, a space's state page - or a dirty frame with no page file).
 Once every space that holds a page refused it, `withRoom` throws at once (`'pinned'` or `'apart'`,
-the causes in its words); where the pages free and the frames' together are fewer than the run, at
+the causes in its words) - unless the keeper says it may give as many pages (`pages.spare()`): a
+segment it lets go is pages in a row, the spaces count its pages as ones that cannot leave, and it
+answers a run no space chose as it answers the demand, so the taker waits for it; where the pages free, the frames' and the keeper's together are fewer than the run, at
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
 run is made, or refused, once every space that holds a page answers: a space whose threads all sleep
 answers nothing, and the run ends at its bound. A run asked while another's is waits for that one to

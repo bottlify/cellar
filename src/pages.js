@@ -49,7 +49,7 @@
 
 import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
-import { growMemory } from './memory64.js';
+import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
@@ -65,7 +65,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Older users of the account left word 9 unused and could return
 // pages without observing a binding change in another space.
-const PAGES_LAYOUT = -0x504b0000;
+const PAGES_LAYOUT = -0x504a0000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -147,10 +147,16 @@ const H_CLOCK = 21;
  */
 const H_SPARE = 22;
 /**
+ * Moved on, and its sleepers woken, each time the want rises - a space's demand, a
+ * taker's, a run asked: the word a giver that is no space (the keeper) sleeps on
+ * (`onWanted`), so it answers at once, not at its next sweep.
+ */
+const H_WANTS = 23;
+/**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 23;
+const H_SPACE_AT = 24;
 /** Binding journal in the account. A positive entry names a page
  * being returned. A negative one names a wait being published, with
  * its space and operation in the next word. @param {number} spaces */
@@ -308,6 +314,15 @@ export class RoomRefused extends RangeError {
  * @property {() => number} demand  the pages spaces of frames want and did not find: one
  *     load, every space's slow path reads it
  * @property {(pages: number) => void} want  {@internal} a space adds the pages it did not find
+ * @property {() => number} wants  {@internal} the count the want moved on by: a word a server of
+ *     this thread's waits watches (`serveWhileWaiting`'s `bell`, at `wantsAt()`)
+ * @property {() => import('./bell.js').DoorbellMemory} wantsAt  {@internal} that word's
+ *     place
+ * @property {(answer: () => void) => () => void} onWanted  {@internal} `answer` run on this
+ *     thread's event loop each time the want rises (a space's demand, a taker's, a run asked),
+ *     the turn after; the function that stops it. The keeper's answer to the run's memory
+ *     (`Arena.onWanted`); nothing where the memory is not shared or the platform has no
+ *     `Atomics.waitAsync`, the keeper's sweep answering then
  * @property {(pages: number) => number} met  {@internal} pages taken off the demand, never past 0:
  *     how many
  * @property {() => number} takersDemand  {@internal} of the demand, what takers that are no space
@@ -716,6 +731,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             letGoRun(Atomics.load(head, H_RUN_GEN));
             keptTo = keptFrom;
         }
+    };
+    /** The want rose: the giver that is no space woken to answer it (`onWanted`). */
+    const wanting = ()=>{
+        Atomics.add(head, H_WANTS, 1);
+        Atomics.notify(head, H_WANTS);
     };
     /** Whether the run asked is older than `ROOM_MS`, on the one clock of every thread. */
     const overdue = ()=>((Date.now() | 0) - Atomics.load(head, H_RUN_SINCE) | 0) > ROOM_MS;
@@ -1325,6 +1345,59 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         demand: ()=>Atomics.load(head, H_DEMAND),
         want: wanted=>{
             Atomics.add(head, H_DEMAND, wanted);
+            wanting();
+        },
+        wants: ()=>Atomics.load(head, H_WANTS),
+        wantsAt: ()=>({ buffer: /** @type {SharedArrayBuffer} */ (/** @type {unknown} */ (head.buffer)),
+            index: head.byteOffset / 4 + H_WANTS }),
+        onWanted(answer){
+            let live = true;
+            // A memory not shared has no other thread to want, and no wait on its words.
+            const waitAsync = /** @type {any} */ (Atomics).waitAsync;
+            if (!isShared(head.buffer) || typeof waitAsync !== 'function')
+            {
+                return ()=>{};
+            }
+            let seen = Atomics.load(head, H_WANTS);
+            const sleep = ()=>{
+                for (;;)
+                {
+                    if (!live)
+                    {
+                        return;
+                    }
+                    const waited = waitAsync(head, H_WANTS, seen);
+                    if (waited.async)
+                    {
+                        waited.value.then(woken);
+                        return;
+                    }
+                    // Moved before the sleep: answered now.
+                    seen = Atomics.load(head, H_WANTS);
+                    answer();
+                }
+            };
+            // Read before the answer: a want risen while it answers is answered next.
+            const woken = ()=>{
+                if (!live)
+                {
+                    return;
+                }
+                seen = Atomics.load(head, H_WANTS);
+                try
+                {
+                    answer();
+                }
+                finally
+                {
+                    sleep();
+                }
+            };
+            sleep();
+            return ()=>{
+                live = false;
+                Atomics.notify(head, H_WANTS);
+            };
         },
         met: given=>{
             const taken = lower(H_DEMAND, given);
@@ -1339,10 +1412,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return got;
             }
-            // Asked only where a space could give and this thread waits for it: a demand
-            // nobody takes would have the spaces evict for nothing.
+            // Asked only where a space or the keeper could give and this thread waits for
+            // it: a demand nobody takes would have the spaces evict for nothing. The keeper's
+            // pages (`spare`) count as the frames do: its bodies leave for the want too.
             const frames = self.heldByOthers(-1);
-            if (frames === 0)
+            const spare = Atomics.load(head, H_SPARE);
+            if (frames === 0 && spare === 0)
             {
                 throw new RoomRefused(`${refused(a, b)}; no space of frames holds a page to`
                     + ' give', 'none');
@@ -1355,14 +1430,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const free = self.free();
             // A run: pages given apart do not make one, so it is the run that is asked of
             // the spaces (`askRun`), which they make where they can or refuse saying why.
-            if (wanted > 1 && free + frames < wanted)
+            if (wanted > 1 && free + frames + spare < wanted)
             {
-                throw new RoomRefused(`${refused(a, b)}; ${free} pages free and ${frames} in`
-                    + ` the spaces' frames, fewer than the run of ${wanted}`, 'short');
+                throw new RoomRefused(`${refused(a, b)}; ${free} pages free, ${frames} in`
+                    + ` the spaces' frames and ${spare} the keeper may give, fewer than the run`
+                    + ` of ${wanted}`, 'short');
             }
             const asked = wanted > 1 ? 0 : 1;
             Atomics.add(head, H_DEMAND, asked);
             Atomics.add(head, H_TAKERS, asked);
+            if (asked > 0)
+            {
+                wanting();
+            }
             let generation = 0;
             const deadline = deadlineOf(ROOM_MS);
             try
@@ -1390,7 +1470,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                         return again;
                     }
                     const why = generation === 0 ? 0 : self.runRefused(generation);
-                    if (why !== 0)
+                    // Refused by the spaces, a run is still the keeper's to make where it
+                    // says it may give that many: a segment it lets go is pages in a row.
+                    if (why !== 0 && Atomics.load(head, H_SPARE) < wanted)
                     {
                         throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, why)}`,
                             (why & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
@@ -1464,6 +1546,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             Atomics.store(head, H_RUN, length);
             // The spaces answer it at their next slow path: one asleep is woken to.
             self.ringRoom();
+            wanting();
             return generation;
         },
         runRefused: generation=>runRefusal(generation),
@@ -1878,7 +1961,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
  *     ask let go of. `wanted()`: the pages the account's demand and a run no space chose
  *     yet want, which its user (a keeper) gives as the spaces do, `gave(pages)` taking
  *     those off the demand and ringing the room bell, `spare(pages)` saying what it may
- *     give (`setSpare`)
+ *     give (`setSpare`); `onWanted(answer)`, `answer` run on its user's thread each time
+ *     the want rises, and `wantsAt()`, the word that moves then (`Pages.onWanted`)
  */
 // ponytail: a range smaller than a page takes a whole one; a placer inside pages if a
 // keeper's small ranges are found to weigh.
@@ -2016,6 +2100,8 @@ export function pageArena(memory, pages, mark = PLACED){
         spare(spareNow){
             pages.setSpare(spareNow);
         },
+        onWanted: answer=>pages.onWanted(answer),
+        wantsAt: ()=>pages.wantsAt(),
         /**
          * Gives back every page placed with this arena's mark: what its user held,
          * once it is closed and nothing reaches its memory any more (a keeper's

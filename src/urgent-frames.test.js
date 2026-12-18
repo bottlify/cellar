@@ -386,8 +386,8 @@ test('a run the frames cannot make is refused at once, saying why: pinned in the
         // More than the free pages and the frames' together.
         const short = roomRefused(()=>run.place(16 * MIB));
         assert.equal(short.error.why, 'short');
-        assert.match(short.error.message, new RegExp('4 pages free and \\d+ in the spaces\''
-            + ' frames, fewer than the run of 256$'));
+        assert.match(short.error.message, new RegExp('4 pages free, \\d+ in the spaces\''
+            + ' frames and \\d+ the keeper may give, fewer than the run of 256$'));
         assert.ok(short.ms < 500, `at once: ${short.ms} ms`);
         // Free to leave, but a place of the memory's own lies in the frames' pages: no run of
         // 80 lies among them.

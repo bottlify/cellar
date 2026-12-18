@@ -54,6 +54,7 @@ import { RANGE_UNIT, createArena } from './arena.js';
 import { drawNumber, viewReaching, zero } from './bytes.js';
 import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
+import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
 import { placeOfId } from './identity.js';
 import {
@@ -4176,6 +4177,21 @@ async function keeperOf(options, taking){
         throw e;
     }
 
+    // The run's memory's want answered as it rises, not at the next sweep: a thread short
+    // of pages waits a second at most (`withRoom`), as long as a sweep is apart. Answered
+    // on this thread's event loop the turn after, and inside its waits, which that loop
+    // cannot reach - whatever thread wants.
+    const answerWant = ()=>{
+        if (!closed)
+        {
+            answerDemand();
+        }
+    };
+    const unwanted = arena.onWanted?.(answerWant) ?? (()=>{});
+    const wantsAt = arena.wantsAt?.();
+    const unserved = wantsAt === undefined ? ()=>{}
+        : serveWhileWaiting(answerWant, { bell: wantsAt });
+
     /**
      * Reservation `id`, placed at `found` and stored writing with `mark`, answered:
      * its writer kept (`newWriter`), its place written into `place`.
@@ -5201,6 +5217,8 @@ async function keeperOf(options, taking){
             const whole = keeper.save();
             closed = true;
             closedWhole = whole;
+            unwanted();
+            unserved();
             disk = null;
             // Memory's only from here: a hot body the disk held stays until it
             // can be made again or is let go, an only copy for good; a cold one
