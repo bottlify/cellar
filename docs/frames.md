@@ -110,8 +110,13 @@ space. Current loans and aliases are `lentNow` and `shared`.
 
 ## Placement
 
+When a request starts on a free frame, placement first tries the whole
+run at that frame's last page. Unmapping leaves the page number in the
+frame record. It reserves no memory. The usual page claim and clearing
+rules still apply.
+
 A space remembers a preferred page delta per 256 virtual frames. In accounts
-of at least 512 pages it first tries the saved place for a whole request,
+of at least 512 pages it next tries this place for the whole request,
 then the page after its resident neighbour. A new extent can start past the
 last extent, initially a third of the account from the bottom (at most 512
 pages, divided by the space slot plus one). This leaves low pages for the

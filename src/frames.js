@@ -1452,7 +1452,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /**
      * Pages for the `wanted` frames from `first`, one run where possible:
-     * its saved delta first, then its neighbour, any run or single pages. As many as were
+     * its last page, saved delta, neighbour, any run or single pages. As many as were
      * there and the space's ceiling lets it hold, with whether each was given before.
      *
      * @param {number} first @param {number} wanted
@@ -1473,7 +1473,21 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const index = HOMES + Math.floor(first / EXTENT);
         const home = Atomics.load(words, index);
         const preferred = first + home - FRAMES_MOST - 1;
-        let run = home && preferred >= pages.first ? pages.takeAt(preferred, length) : null;
+        let run = null;
+        // A free frame remembers its page even outside the extent's preferred run.
+        // Claim it normally so reuse never holds RAM or trusts old contents.
+        if (stateOf(first) === FREE)
+        {
+            const last = pageOf(first);
+            if (last && last !== preferred && last !== NO_PAGE)
+            {
+                run = pages.takeAt(last, length);
+            }
+        }
+        if (!run && home && preferred >= pages.first)
+        {
+            run = pages.takeAt(preferred, length);
+        }
         if (!run && before >= 0 && before + 1 !== preferred)
         {
             run = pages.takeAt(before + 1, length);

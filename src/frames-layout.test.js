@@ -122,3 +122,32 @@ test('frame kinds describe current pages and backing counts survive eviction', a
     assert.deepEqual([mapped, zeroFaults, filled, pagesIn, lent, lentNow, shared],
         [4, 1, 1, 1, 1, 1, 1]);
 });
+
+test('a growing heap keeps its runs across scattered decommits under pressure', async()=>{
+    const r = await lentRun({ frames: 512, ram: 512 });
+    const [{ space, table, write, read }] = r.spaces;
+    assert.equal(space.map(0, 320 * F), 'ok');
+    assert.equal(space.map(320 * F, 160 * F), 'ok');
+    const runs = ()=>table.subarray(1, 480).reduce((n, entry, i)=>
+        n + Number(deltaOf(entry) !== deltaOf(table[i])), 1);
+    const before = runs();
+    const held = space.figures().held;
+    for (let pass = 0; pass < 12; pass++)
+    {
+        for (let i = 320; i < 480; i += 4)
+        {
+            write(i * F, 42);
+            assert.ok(space.unmap(i * F, 2 * F));
+        }
+        assert.equal(space.figures().held, held - 80);
+        for (let i = 477; i >= 320; i -= 4)
+        {
+            assert.equal(space.map(i * F, F), 'ok');
+            assert.equal(space.map((i - 1) * F, F), 'ok');
+            assert.equal(read((i - 1) * F), 0);
+        }
+        assert.equal(space.figures().held, held);
+    }
+    assert.equal(space.figures().fallbackPages, 0);
+    assert.equal(runs(), before);
+});
