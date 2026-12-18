@@ -57,8 +57,9 @@ import { readText, writeText } from './text.js';
 import { doorbellBytes, openDoorbell, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
+import { RUN_MAGIC, markRun } from './same-memory.js';
 
-const MAGIC = 0x4d4c4543;
+const MAGIC = RUN_MAGIC;
 const LAYOUT = 4;
 const H_MAGIC = 0;
 const H_LAYOUT = 1;
@@ -86,6 +87,7 @@ const H_KEEPER_OPENER = 10;
 const H_KEEPER_MARK = 11;
 /** The keepers opened so far: each opening's mark is made from it. */
 const H_KEEPER_SERIAL = 13;
+/** Words 14 and 15 are the run's mark (`same-memory.js`). */
 const DIRECTORY_AT = 64;
 /** The head's first page holds its words and the directory; the parts follow. */
 const PARTS_AT = 4096;
@@ -297,6 +299,7 @@ export async function createMemory(options){
     head[H_HOT] = hotPages;
     head[H_LIMIT] = limit / PAGE_BYTES;
     head[H_LAYOUT] = LAYOUT;
+    markRun(head);
     // Last: a head with its magic is whole.
     Atomics.store(head, H_MAGIC, MAGIC);
     return handleOf(memory, directory, identities, identity, pages);

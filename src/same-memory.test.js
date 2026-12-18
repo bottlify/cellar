@@ -1,0 +1,124 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * A copy between two views of one run's memory made over buffers before and after it
+ * grew (`copyWithinRun`): within the memory, nothing made a copy; refused, nothing
+ * copied, for views of another memory or a range past a view.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { createMemory } from './memory.js';
+import { copyWithinRun } from './same-memory.js';
+import { bytesPerCall } from './allocation.fixture.js';
+import { createLendingMemory, lendingBytes, openBorrower } from './lending.js';
+
+const MIB = 1 << 20;
+
+/**
+ * A run with a view placed before its memory grew and one placed after, past the end of
+ * the buffer the first was made over.
+ */
+const grownRun = async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB, reserve: 64 * MIB } });
+    const before = run.memory.buffer;
+    const ring = new Uint8Array(before, run.place(65536), 65536);
+    const reaching = run.place(32 * MIB, { reaching: true });
+    const at = reaching + 32 * MIB - 65536;
+    run.reach(reaching, at - reaching, at - reaching + 65536);
+    const after = run.memory.buffer;
+    assert.ok(after !== before && at >= before.byteLength, 'the memory grew past the first');
+    const room = new Uint8Array(after, at, 65536);
+    return { run, ring, room };
+};
+
+test('a view of the memory before it grew and one after copy within it, both ways', async()=>{
+    const { run, ring, room } = await grownRun();
+    ring.set(Uint8Array.from({ length: 4096 }, (_, i)=>i * 7), 100);
+    assert.equal(copyWithinRun(room, 9, ring, 100, 4000), true);
+    assert.deepEqual(room.subarray(9, 4009), ring.subarray(100, 4100));
+    room.fill(5, 0, 300);
+    assert.equal(copyWithinRun(ring, 0, room, 0, 300), true, 'into the older view');
+    assert.ok(ring.subarray(0, 300).every(byte=>byte === 5));
+    // Overlapping, within one view: as copyWithin moves bytes.
+    room.set([1, 2, 3, 4], 1000);
+    assert.equal(copyWithinRun(room, 1002, room, 1000, 4), true);
+    assert.deepEqual([...room.subarray(1000, 1006)], [1, 2, 1, 2, 3, 4]);
+    run.close();
+});
+
+test('views of another memory, of a plain buffer, or a range past a view are refused, nothing'
+    + ' copied', async()=>{
+    const { run, ring, room } = await grownRun();
+    const other = await createMemory({ memory: { hot: 16 * MIB } });
+    const foreign = new Uint8Array(other.memory.buffer, other.place(65536), 65536);
+    foreign.fill(3);
+    room.fill(0);
+    assert.equal(copyWithinRun(room, 0, foreign, 0, 100), false, 'another run');
+    assert.equal(copyWithinRun(foreign, 0, room, 0, 100), false, 'into another run');
+    assert.equal(copyWithinRun(room, 0, new Uint8Array(100).fill(3), 0, 100), false, 'own bytes');
+    const plain = new Uint8Array(new SharedArrayBuffer(1 << 16)).fill(3);
+    assert.equal(copyWithinRun(room, 0, plain, 0, 100), false, 'a plain shared buffer');
+    assert.equal(copyWithinRun(room, 65500, ring, 0, 100), false, 'past the target');
+    assert.equal(copyWithinRun(room, 0, ring, 65500, 100), false, 'past the source');
+    assert.equal(copyWithinRun(room, -1, ring, 0, 100), false, 'before the target');
+    assert.ok(room.every(byte=>byte === 0), 'nothing copied');
+    other.close();
+    run.close();
+});
+
+test('a copy across the grow makes nothing', async()=>{
+    const { run, ring, room } = await grownRun();
+    let n = 0;
+    const bytes = await bytesPerCall(()=>{
+        const at = (n++ & 31) * 1024;
+        copyWithinRun(room, at, ring, at, 1024);
+        return undefined;
+    }, { calls: 4000, empty: ()=>{
+        n++;
+        return undefined;
+    } });
+    assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a copy`);
+    run.close();
+});
+
+test('a borrower\'s read of the memory into a view of it made after a grow makes nothing',
+    async()=>{
+        const { run, ring, room } = await grownRun();
+        const slots = 8;
+        const stash = 4096;
+        const at = run.place(lendingBytes({ slots, stash }));
+        const lending = createLendingMemory({ memory: run.memory, at, slots, stash });
+        const borrower = openBorrower(lending, {}, { identity: run.identity });
+        ring.set(Uint8Array.from({ length: 2048 }, (_, i)=>i * 3));
+        borrower.readInto(ring.byteOffset, 2048, room, 10);
+        assert.deepEqual(room.subarray(10, 2058), ring.subarray(0, 2048));
+        let n = 0;
+        const bytes = await bytesPerCall(()=>{
+            const from = (n++ & 31) * 1024;
+            borrower.readInto(ring.byteOffset + from, 1024, room, from);
+            return undefined;
+        }, { calls: 4000, empty: ()=>{
+            n++;
+            return undefined;
+        } });
+        assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a read`);
+        // A scalar read into the reader's own bytes, outside the memory: byte by byte.
+        const word = new Uint8Array(4);
+        borrower.readInto(ring.byteOffset + 3, 4, word, 0);
+        assert.deepEqual([...word], [9, 12, 15, 18]);
+        const short = await bytesPerCall(()=>{
+            borrower.readInto(ring.byteOffset + (n++ & 1023), 4, word, 0);
+            return undefined;
+        }, { calls: 4000, empty: ()=>{
+            n++;
+            return undefined;
+        } });
+        assert.ok(short < 1, `${short.toFixed(2)} bytes a scalar read`);
+        borrower.close();
+        run.close();
+    });

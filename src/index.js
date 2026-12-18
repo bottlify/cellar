@@ -35,6 +35,7 @@ export { grainsOf } from './buddy.js';
 export { NoRoom, createReader } from './reader.js';
 export { reserveFlags } from './shared.js';
 export { RunBroken, createMemory, joined, openMemory } from './memory.js';
+export { copyWithinRun } from './same-memory.js';
 export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,
     createChannel, openClient, openServer } from './channel.js';
 export { CannotWait, SPIN_MS, createDoorbell, deadlineOf, doorbellBytes, mayWait, openDoorbell,

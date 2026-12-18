@@ -261,6 +261,23 @@ Without an end the call returns the cached view, which may be short on those
 engines. An end past the memory throws `RangeError`. A view keeps no range
 alive. Observe the holder's pin or quiet rule before accessing its bytes.
 
+## A copy across growth
+
+A shared memory answers a new `SharedArrayBuffer` after each grow, so views made
+before and after a grow (a ring placed early, a room held later) lie in two buffers,
+and a copy between them used to need a view of the part. `copyWithinRun(into, at,
+source, from, length)` copies within the run's memory where both views lie in it,
+whichever of its buffers each was made over: one `copyWithin` over the longer buffer,
+which holds both, and no view made after a buffer's first sight. It answers false and
+copies nothing where either view is of another memory or the range passes a view; the
+caller copies then. A run's head carries a random 53-bit mark, written as the run is
+made, that says which buffers are one memory's: a memory made before it reads as none.
+A borrower's copies (`readInto`, `copyInto`) are made the same way, and a run of
+64 bytes or fewer byte by byte, so a reader's copy makes no view.
+
+The opt-in above joins the buffers in one, but a WebGPU queue refuses views of a
+growable buffer; this copy needs neither.
+
 ## The object
 
 `createMemory(options)` on the run's thread and `openMemory(memory)` on every other answer the same
