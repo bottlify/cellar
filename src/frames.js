@@ -132,7 +132,7 @@ export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
 // mistake the negative tagged value for a count, even by account place.
-const FRAME_LAYOUT = -0x4a000000;
+const FRAME_LAYOUT = -0x4b000000;
 /** @param {Int32Array} words */
 function frameCount(words){
     const tag = Atomics.load(words, H_COUNT);
@@ -241,6 +241,7 @@ const COUNTERS = /** @type {const} */ ([
 const C_AT = K_AT + LENT + 1;
 /** The directory: for each chunk the page its frames' words lie in, 0 for none. */
 const D_AT = C_AT + COUNTERS.length;
+const EXTENT = 256;
 const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>counterAt[name];
@@ -328,7 +329,7 @@ const BUSY_WAIT_MS = 30_000;
 export const framesBytes = options=>{
     const { count, pageCount } = bytesOptions('framesBytes', '{ count, pageCount }', options);
     return (D_AT + chunksOf(count) + pageCount * PAGE_WORDS + waitingWords(pageCount)
-        + DETACHED_WORDS) * 4;
+        + DETACHED_WORDS + 2 + Math.ceil(count / EXTENT)) * 4;
 };
 
 /**
@@ -733,6 +734,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const EPOCH_AT = WAITING_AT + waitingWords(ram);
     const DETACHED_IN_USE = EPOCH_AT + 1;
     const DETACHED_AT = EPOCH_AT + 2;
+    const LAYOUT = EPOCH_AT + DETACHED_WORDS;
+    const NEXT_EXTENT = LAYOUT + 1;
+    const HOMES = NEXT_EXTENT + 1;
     /**
      * Page `page` waits for quiet: its bit set, then its word's. Set where it
      * starts to (given back, its frame put out), taken off by the walk that finds
@@ -1119,7 +1123,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         validate();
         lockOwned(words, H_LOCK, identity, goneOf, 'frames');
     };
+    // Mark the whole edit, including the seam on the frame before it.
+    const changing = ()=>{
+        if (!(Atomics.load(words, LAYOUT) & 1))
+        {
+            Atomics.add(words, LAYOUT, 1);
+        }
+    };
     const unlock = ()=>{
+        if (Atomics.load(words, LAYOUT) & 1)
+        {
+            Atomics.add(words, LAYOUT, 1);
+        }
         unlockOwned(words, H_LOCK, identity);
     };
     /**
@@ -1142,9 +1157,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {T} [busy] where supplied, return this on contention without waiting
      * @param {number} [holder] a thread fenced or gone this takes the lock for a repair
      *     of (`lockForRepair`), counted as a lock broken where it held it
+     * @param {boolean} [editing] the caller may write the table directly
      * @returns {T}
      */
-    const locked = (work, a, b, c, d, busy, holder)=>{
+    const locked = (work, a, b, c, d, busy, holder, editing = false)=>{
         if (holder !== undefined)
         {
             validate();
@@ -1171,6 +1187,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 rollback();
                 rollback = null;
+            }
+            if (editing)
+            {
+                changing();
             }
             return work(a, b, c, d);
         }
@@ -1238,9 +1258,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
 
+    /** @param {number} frame @param {number} page @param {number} [bits] */
+    const writeEntry = (frame, page, bits = 0)=>{
+        changing();
+        mapFrame(table, nullFrame, frame, page, bits);
+    };
     /** @param {number} frame @param {number} page @param {number} bits */
     const mapTo = (frame, page, bits)=>{
-        mapFrame(table, nullFrame, frame, physicalOf(page), bits);
+        writeEntry(frame, physicalOf(page), bits);
     };
     /**
      * Frame `frame` mapped to its own page again, as it was, trimmed or not.
@@ -1423,8 +1448,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
-     * Pages for the `wanted` frames from `first`, one run where it can be: after the
-     * page of the frame before it, else any run, else page by page. As many as were
+     * Pages for the `wanted` frames from `first`, one run where possible:
+     * its saved delta first, then its neighbour, any run or single pages. As many as were
      * there and the space's ceiling lets it hold, with whether each was given before.
      *
      * @param {number} first @param {number} wanted
@@ -1441,8 +1466,38 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
             ? pageOf(first - 1) : -1;
-        const run = (before >= 0 ? pages.takeAt(before + 1, length) : null)
-            ?? (length > 1 ? pages.takeRun(length) : null);
+        // Keep a delta through holes. A hint owns no pages and can lose any race.
+        const index = HOMES + Math.floor(first / EXTENT);
+        const home = Atomics.load(words, index);
+        const preferred = first + home - FRAMES_MOST - 1;
+        let run = home && preferred >= pages.first ? pages.takeAt(preferred, length) : null;
+        if (!run && before >= 0 && before + 1 !== preferred)
+        {
+            run = pages.takeAt(before + 1, length);
+        }
+        // Leave the bottom for the keeper. Bound the initial growth on large accounts.
+        if (!run && !home && ram >= 2 * EXTENT)
+        {
+            const gap = Math.min(1024, Math.floor(ram / 3));
+            const start = pages.first + Math.floor(gap / (place + 1));
+            const next = Atomics.load(words, NEXT_EXTENT) || start;
+            run = pages.takeAt(next, length);
+        }
+        run ??= length > 1 ? pages.takeRun(length) : null;
+        if (run && ram >= 2 * EXTENT)
+        {
+            const span = Math.ceil((first % EXTENT + length) / EXTENT);
+            for (let k = 0; k < span; k++)
+            {
+                // Bias the delta so zero always means no hint.
+                if (Atomics.compareExchange(words, index + k, 0, run.page - first + FRAMES_MOST + 1)
+                    === 0)
+                {
+                    const next = run.page + (k + 1) * EXTENT - first % EXTENT;
+                    Atomics.store(words, NEXT_EXTENT, next < pages.first + ram ? next : 0);
+                }
+            }
+        }
         if (run !== null)
         {
             return Array.from({ length }, (_, k)=>({ page: run.page + k,
@@ -1500,7 +1555,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return false;
         }
-        mapFrame(table, nullFrame, frame, -1,
+        writeEntry(frame, -1,
             FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
         if (!write)
         {
@@ -1540,7 +1595,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (kind === LENT && state < PIN)
         {
             // Clean: let go of with nothing written, lent or filled again on its next access.
-            mapFrame(table, nullFrame, frame, -1,
+            writeEntry(frame, -1,
                 FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
             unlendFrame(frame);
             setZero(frame, write ? 'lentEvicted' : 'discarded');
@@ -2190,7 +2245,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             count1('trimmed');
             return;
         }
-        mapFrame(table, nullFrame, frame, -1, FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
+        writeEntry(frame, -1, FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
         unlendFrame(frame);
         setZero(frame, 'lentEvicted');
     };
@@ -2694,7 +2749,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 continue;
             }
             const generation = advanceGeneration(frame);
-            mapFrame(table, nullFrame, frame, -1);
+            writeEntry(frame, -1);
             if (kind === RESIDENT || kind === EVICTING)
             {
                 giveWhenQuiet(pageOf(frame));
@@ -2772,7 +2827,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 // A copy of its own on its next access, filled from its source: the
                 // body of the cache is never written.
-                mapFrame(table, nullFrame, frame, -1,
+                writeEntry(frame, -1,
                     FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
                 unlendFrame(frame);
                 setState(frame, zeroOf(state) | OWN);
@@ -3674,7 +3729,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 // first: a thread that ends between leaves entries that lead to a
                 // frame with no pins, which `repair` frees.
                 advanceGeneration(to);
-                mapFrame(table, nullFrame, to, -1);
+                writeEntry(to, -1);
                 giveWhenQuiet(pageOf(to));
                 setState(to, FREE);
                 for (let k = hopCount - 1; k >= 0; k--)
@@ -3741,7 +3796,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             if ((stateOf(to) & KIND) === RESIDENT && owns(pageOf(to), to))
             {
                 advanceGeneration(to);
-                mapFrame(table, nullFrame, to, -1);
+                writeEntry(to, -1);
                 giveWhenQuiet(pageOf(to));
                 setState(to, FREE);
                 movedFreed++;
@@ -3864,7 +3919,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             Atomics.add(words, DETACHED_IN_USE, 1);
             // Marked before it is given another page, which keeps the mark.
             markMoved(frame, true);
-            mapFrame(table, nullFrame, frame, -1, FRAME_OUT | (frameBits(table, frame)
+            writeEntry(frame, -1, FRAME_OUT | (frameBits(table, frame)
                 & FRAME_CLOSED));
             advanceGeneration(frame);
             own(page, there);
@@ -4140,6 +4195,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} dead
      */
     const repair = dead=>{
+        changing();
         repairTransfer();
         repairJoin(dead);
         // P_OWNER can be newer than the account's held count. Clear owners
@@ -4222,7 +4278,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     // its place. Any surviving mappings keep the bytes.
                     const size = groupSize(page);
                     Atomics.store(words, pw(page, P_OWNER), GROUP - LOST_GROUP - size);
-                    mapFrame(table, nullFrame, frame, -1);
+                    writeEntry(frame, -1);
                     advanceGeneration(frame);
                     put(frame, F_STATE, FREE);
                     count1('aliasesLost');
@@ -4268,7 +4324,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else if (kind === EVICTING && (entry & FRAME_OUT) === 0)
                 {
-                    mapFrame(table, nullFrame, frame, -1, FRAME_OUT | (entry & FRAME_CLOSED));
+                    writeEntry(frame, -1, FRAME_OUT | (entry & FRAME_CLOSED));
                 }
             }
             else if (deads && kind === WRITING)
@@ -4303,12 +4359,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const outBits = FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED);
             if ((now & KIND) === FREE && !isUnmapped(table, frame, nullFrame))
             {
-                mapFrame(table, nullFrame, frame, -1);
+                writeEntry(frame, -1);
             }
             else if (((now & KIND) === ON_DISK || (now & KIND) === RESTORING
                 || (now & KIND) === ZERO) && (frameBits(table, frame) & FRAME_OUT) === 0)
             {
-                mapFrame(table, nullFrame, frame, -1, outBits);
+                writeEntry(frame, -1, outBits);
             }
             wake(all, fw(frame, F_STATE), HEAD + H_SLEEPS);
         });
@@ -4556,7 +4612,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             if (stateOf(frame) === FREE)
             {
-                mapFrame(table, nullFrame, frame, -1, FRAME_OUT);
+                writeEntry(frame, -1, FRAME_OUT);
                 setState(frame, state);
             }
         }
@@ -5161,7 +5217,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             else
             {
-                mapFrame(table, nullFrame, frame, -1,
+                writeEntry(frame, -1,
                     FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
                 setState(frame, ZERO);
                 setPage(frame, 0);
@@ -5590,7 +5646,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 for (let frame = first; frame < first + size; frame++)
                 {
-                    mapFrame(table, nullFrame, frame, -1,
+                    writeEntry(frame, -1,
                         FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
                 }
                 if (!quiet.passed(quiet.ticket()))
@@ -5878,6 +5934,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         runEnd: (address, end, epoch)=>runEnd(address, end, epoch !== undefined),
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),
+        /** Odd while editing the table. Compare even values inside quiet. */
+        layoutEpoch: ()=>Atomics.load(words, LAYOUT),
+        /** Byte address of the shared layout word for generated readers. */
+        layoutEpochAt: at + LAYOUT * 4,
         /**
          * The guest's range `[from, from + length)` given fresh frames where a pin holds
          * one - a buffer renamed while its old bytes are read in place: each pinned
@@ -6349,9 +6409,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * (`mapFrame`, a body of the cache mapped into the space) writes the table
          * under it, as these frames do.
          *
-         * @template T @param {() => T} work @returns {T}
+         * @template T @param {(a: any, b: any, c: any, d: any) => T} work
+         * @param {any} [a] @param {any} [b] @param {any} [c] @param {any} [d]
+         * @returns {T}
          */
-        locked,
+        locked: (work, a, b, c, d)=>locked(work, a, b, c, d, undefined, undefined, true),
 
         /**
          * What the frames are now and what was done, read from counters in the

@@ -483,6 +483,8 @@ function handleOf(memory, directory, identities, identity, pages){
     let closed = false;
     /** The memory's bytes as far as a place last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(memory.buffer);
+    /** @type {Uint8Array | undefined} */
+    let readerBytes;
     /**
      * The range at `at` of `bytes` made zeros, and this thread's view of the memory -
      * and its `memory.buffer` - made to reach it: a range given back keeps the bytes
@@ -1023,6 +1025,21 @@ function handleOf(memory, directory, identities, identity, pages){
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
         memory,
+        /**
+         * A view from byte zero, tracking growth where the engine supports it.
+         * @param {number} [end] the first byte past what the reader needs
+         */
+        bytes(end = 0){
+            if (!readerBytes)
+            {
+                // Opt in once. Changing the buffer affects other users of this handle.
+                const handle = /** @type {WebAssembly.Memory & {
+                 *     toResizableBuffer?: () => SharedArrayBuffer }} */ (memory);
+                readerBytes = new Uint8Array(handle.toResizableBuffer?.() ?? memory.buffer);
+            }
+            readerBytes = viewReaching(readerBytes, memory, end);
+            return readerBytes;
+        },
         /** This thread's identity: what every primitive opened here is opened with. */
         identity,
         /**

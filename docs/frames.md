@@ -64,6 +64,53 @@ The reasons stay in the entry so a slow path tells them apart where it is, with 
 
 `mapFrame(table, nullFrame, frame, physical, bits)` maps a frame (or unmaps it, `physical` -1) in the order readers rely on: the frame before it and the entry itself carry `FRAME_SEAM` while it changes, and the entry is stored last. `markSeams`, `markFrameClosed`, `deltaOf` (a 4-byte entry's, or an 8-byte one's low half), `frameBits`, `frameDelta`, `frameAt`, `isUnmapped(table, frame, nullFrame)`, `readPlace` and `placeOf` (where an address lies, or -1 where its entry has `FRAME_CHECK`) complete the format, at either width. Writers of one table are serialized: `openFrames` writes under its lock, and a caller mapping a frame itself (a cached body mapped into the space) does so inside `frames.locked(work, a, b, c)` (`work(a, b, c)` under the lock, let go of however it ends; a hot caller passes its values as arguments to a function made once, and makes no closure). Every section of the frames goes through it, so a throw inside - the account's lock held by a live thread, `LockHeld` - never leaves the frames' lock held; a test refuses a bare `lock()` past it.
 
+## Reading a run with one delta
+
+`space.layoutEpoch()` loads a signed 32-bit word at byte `space.layoutEpochAt`
+in the shared memory. Generated code can use an aligned `i32.atomic.load`.
+This word belongs to one space. The separate `epoch()` follows pins across detach.
+
+1. Enter quiet before reading the word. An odd value means a writer is editing
+   the table. Use the ordinary table path or retry later.
+2. For an even value, check the whole range once. Require every frame to have
+   `FRAME_CHECK` clear and the same full delta. Check `FRAME_SEAM` on each
+   boundary an access can cross. Keep the range and the delta only if a second
+   load of the word gives the same even value.
+3. Within those bounds use address plus delta at the table's width. A writer
+   may start immediately after the check. Quiet keeps the old pages valid
+   until the reader leaves. Never extend an access past the checked end.
+4. Drop the right to use the delta at every quiet point. After entering again,
+   revalidate the cached range by comparing its even word before use. Rebuild
+   on a mismatch. Discard the cache on space replacement or if 2^31 edits
+   could have passed since validation, as the word wraps.
+
+A table edit turns the word odd before its first store and even again under
+the lock after its last store. This covers mapping, unmapping, page-out,
+restore, trimming and touching, loans, detach and changes to shared mappings.
+A batch under one lock can count once. Repair and a host's `space.locked`
+also invalidate the word, even if they make no change. Make **all** host
+table writes, including `markFrameClosed`, inside that call. Check any
+permissions outside the table separately. The word grants no pin.
+
+## Placement
+
+A space remembers a preferred page delta per 256 virtual frames. In accounts
+of at least 512 pages it first tries the saved place for a whole request,
+then the page after its resident neighbour. A new extent can start past the
+last extent, initially a third of the account from the bottom (at most 1024
+pages, divided by the space slot plus one). This leaves low pages for the
+keeper and staggers spaces. Smaller accounts keep the low pages packed so
+the walk to the last pin stays short. Both paths fall back to any free run,
+then single pages. Mapping, re-backing and reading back use the same search.
+
+Hints reserve no pages. The account can give a hole to any taker and the
+space never evicts to get a particular delta. Growth can reach a higher
+page sooner. A loan uses the body's actual page, a shared binding uses the
+original pages and detach leaves pinned bytes where they were. A trim can
+set checks and seams without moving any page. The head adds one word per
+extent, one for the next extent and one for the layout epoch. Size it with
+`framesBytes` and use the same layout on every thread.
+
 ## The frames
 
 ```js
@@ -81,7 +128,7 @@ Every thread that maps, reads or faults opens the frames the same way over the s
 
 | Call | Behaviour |
 | --- | --- |
-| `map(from, length, { deferred })` | Backs the frames of the range not backed yet with pages, zeroed; a range lies in one run of pages where it can (after the page of the frame before it, else any run). Charged on the account first, all its frames at once: `failed`, nothing backed, past the commit limit (`overCommit`, [Commit](#commit)). With `deferred: true` the frames are backed and charged as before and given no page: each gets its zeroed page at its first access, the fault a frame backed with no page takes - the one a discarded frame takes - as Windows charges `MEM_COMMIT` at once and gives a page at its first touch. A thread's stack, committed whole and touched at its top, holds the pages it touched ([Commit](#commit)). |
+| `map(from, length, { deferred })` | Backs the frames of the range not backed yet with pages, zeroed; a range lies in one run of pages where it can ([Placement](#placement)). Charged on the account first, all its frames at once: `failed`, nothing backed, past the commit limit (`overCommit`, [Commit](#commit)). With `deferred: true` the frames are backed and charged as before and given no page: each gets its zeroed page at its first access, the fault a frame backed with no page takes - the one a discarded frame takes - as Windows charges `MEM_COMMIT` at once and gives a page at its first touch. A thread's stack, committed whole and touched at its top, holds the pages it touched ([Commit](#commit)). |
 | `source(from, length, source)` | Backs the frames of the range with a source (`FrameSource`: `fill`, `writable`, and `body` where its bytes lie in the cache), mapped with no page, each filled by it on its first access ([Sources](#sources)) or mapped onto the body it lies in ([Frames on bodies of the cache](#frames-on-bodies-of-the-cache)). Every opening gives the range its own source: where the range is not mapped the call maps it, where it is backed by a source already it gives this opening its source there; else `failed`, nothing changed (`refused`). A clean frame charges nothing; one the program may write is charged at its fill ([Commit](#commit)); `later` or `failed` where no state page could be had. |
 | `own(from, length)` | The frames of a source's range made their program's own, as a write makes a page of an image a private copy (the program made it writable, `VirtualProtect`): each one filled and clean is put out to the page file from now on, never let go of with nothing written, and each one not filled yet, being filled now, or filled again after a `discard`, is filled as its own, whatever `writable` says - until it is unmapped. A frame its program's alone already, or no source's, is left as it is. Answers how many were made so (`owned`). Each frame is looked at first with no lock (its state word, one load), and the frames' lock is taken only where one is to change, looked at again under it: a host makes its own every range it writes, nearly always one owned already or no source's, at the cost of a load a frame. |
 | `sourceOf(address)` | The source the frame at `address` is backed by, with the range this opening was given it for, in bytes - `{ source, from, length }`, what its fills read from - or `null` where the frame is no source's (its state word says so, whatever this opening was given before) or this opening was given none for it. A look with no lock: a frame unmapped meanwhile may be answered as it was. A host keeps no record of its own of which ranges are sourced. |
@@ -237,7 +284,7 @@ A frame charged and given no page - mapped `deferred`, discarded, offered and ta
 
 ## Sources
 
-A file mapped as it lies - a program's image mapped as a system maps an executable, a media file a video editor reads - is a range of frames backed by a source: `frames.source(from, length, source)`. The frames count as mapped from then on, with no page; the first access to one faults, and `fault` fills it the way a frame on the disk is read back - a page taken (one run with the frame before it where it can), the frame busy (`restoring`) while the source fills it outside the lock, then mapped - the source being where its bytes are kept, as the page file is a paged-out frame's. A source is the host's:
+A file mapped as it lies - a program's image mapped as a system maps an executable, a media file a video editor reads - is a range of frames backed by a source: `frames.source(from, length, source)`. The frames count as mapped from then on, with no page; the first access to one faults, and `fault` fills it the way a frame on the disk is read back - a page taken ([Placement](#placement)), the frame busy (`restoring`) while the source fills it outside the lock, then mapped - the source being where its bytes are kept, as the page file is a paged-out frame's. A source is the host's:
 
 ```js
 space.source(imageAt, imageBytes, {
@@ -277,7 +324,7 @@ space.source(viewAt, viewBytes, {
 - **Interrupted holds.** Before lookup, the space checks that the cache uses the same memory and matches any committed index root. The reader looks up the body and raises it outside the frames lock. The space checks compatibility again under the lock because a concurrent first lend can commit a root during lookup. Under the lock, the space records the transfer and claims one of 64 words in the cache root by record number. Contention falls back to a fill for a lend and leaves a release pending for another settle. Even on a blocking thread, `close({ end: true })` returns `false` with the end under way if another space holds the transfer word. Retry after that transfer finishes or its space repairs it. Before starting the end, close takes the frames lock and repairs a stopped holder. If that leaves a body mapped or a release pending, close requires a matching reader and throws without starting the end when none is available. If the reader becomes unavailable while releases are pending during the end, close returns `false`. Retry on an opening with a matching reader. The reader marks the count as it enters, or marks an existing hold before leaving. The page's lend word commits the change. Until the first such store the index root is provisional (negative high word), available to repair even without a reader. A refused transfer leaves the next lend free to choose its index. A repair checks that word and the mark, so it can clear the mark and return any extra reader in one atomic step, even if another repair stopped. Repair repeats the keeper notification if the last reader already left a retired record. Pending pages keep their tickets through repair. Only a newly orphaned page joins the leave queue. A cache with only `lend` and `unlend` cannot recover a hold interrupted between those calls. Such openings use `fill` and leave pending releases to an opening with a matching reader.
 - **Reads in progress.** The account keeps each page on the reader's identity until the frames lock protects publication. Before mapping a body, publishing a fill or releasing a claim, the reader checks the frame's state, generation and reader ticket under the lock. A replacement can stop after releasing the old claim but before advancing the generation. The ticket protects a new reader even then. If a wait hook throws, the reader only rolls back unfinished reads and calls no more source callbacks. A failed or stale fill returns a private take. Publication checks `most` again under the lock before charging the frame. If another opening used the last slot during the read, the reader returns the page, keeps the source or disk copy and answers `later`. If publication meets a live lock holder, a nonblocking reader can answer `later` immediately. A failed read of a current frame still returns `failed` and counts once, even if rollback must wait. A worker adds up only time spent waiting for the frames lock to publish or roll back, including sleep and service turns inside the wait. Reads, fills and work to make room do not count. All publications and retries of a restore share this total, as do all restore runs in one `pin`, even across resident frames. If the lock is still busy after a wait brings the total to at least `GONE_BOUND_MS`, the worker throws `LockHeld` with the accumulated wait time. Retry on the same opening. It keeps the unpublished pages private and rolls back the unfinished reads under the lock before retrying, settling or closing. A stopped reader leaves those takes to `gone`. A frame returning a published page takes it back from its exact space, clears the frame or quiet ticket and only then makes the page available again.
 - **Waiting to finish a read.** Once a frame is marked restoring, its reader must publish or roll back under the frames lock. The reader checks its fence on each attempt and serves the thread's wait hooks. Where blocking is allowed, it sleeps in slices bounded by the remaining time. A stopped holder that still appears live can delay subsequent retries until the host fences it. A stopped reader is repaired by `gone`. No queue limits the number of frames in a read.
-- **What it costs.** A transfer uses two words per space and 256 bytes per cache. The page records take 16 bytes each. The complete head takes 1 063 728 bytes for 65 536 frames over 4 GiB of RAM.
+- **What it costs.** A transfer uses two words per space and 256 bytes per cache. The page records take 16 bytes each. The complete head takes 1 064 760 bytes for 65 536 frames over 4 GiB of RAM.
 
 ## Use without an accessed bit
 

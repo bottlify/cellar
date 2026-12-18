@@ -1598,3 +1598,33 @@ test('an open of the memory that fails after its pages\' opening gives back its 
     openMemory(run.memory).close();
     run.close();
 });
+
+test('a run view follows growth through another memory handle where supported', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB } });
+    const view = run.bytes();
+    const before = view.byteLength;
+    const peer = structuredClone(run.memory);
+    peer.grow(1);
+    new Uint8Array(peer.buffer)[before] = 42;
+    const now = run.bytes(before + 1);
+    assert.equal(now[before], 42);
+    if ('toResizableBuffer' in run.memory)
+    {
+        assert.equal(view.byteLength, before + 65536);
+        assert.equal(now, view);
+    }
+    assert.throws(()=>run.bytes(now.byteLength + 1), RangeError);
+    await run.close();
+});
+
+test('a run without a growable buffer renews its view only when short', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB } });
+    Object.defineProperty(run.memory, 'toResizableBuffer', { value: undefined });
+    const view = run.bytes();
+    run.memory.grow(1);
+    assert.equal(run.bytes(view.length), view);
+    const grown = run.bytes(view.length + 1);
+    assert.notEqual(grown, view);
+    assert.equal(run.bytes(grown.length), grown);
+    await run.close();
+});

@@ -243,6 +243,24 @@ where it says how far the charge makes that page's room and where it cannot).
 `figures()` reports committed against the limit: `commit.committed` is the pages' account's
 charge, in bytes.
 
+## A view across growth
+
+Call `run.bytes(end)` to read from byte zero through byte `end - 1`.
+Keep the returned `Uint8Array`. The first call opts this memory handle into
+`toResizableBuffer()` where available. Its shared buffer grows with the
+memory and views made without a length track growth, including growth by
+another handle. Earlier fixed views keep their old length. The change to
+`memory.buffer` is visible to other users of this handle. Grow memory through
+the account as usual.
+
+[MDN compatibility data](https://github.com/mdn/browser-compat-data/blob/main/webassembly/api/Memory.json)
+lists Node 26 and Chrome 144 as the first versions with this method.
+On older engines keep the result of `run.bytes(end)` each time the required
+end grows. It uses `viewReaching` and replaces a short view only when needed.
+Without an end the call returns the cached view, which may be short on those
+engines. An end past the memory throws `RangeError`. A view keeps no range
+alive. Observe the holder's pin or quiet rule before accessing its bytes.
+
 ## The object
 
 `createMemory(options)` on the run's thread and `openMemory(memory)` on every other answer the same
@@ -251,6 +269,7 @@ object:
 | Name | What it is |
 | --- | --- |
 | `memory` | The shared `WebAssembly.Memory`, to hand to other threads and to wasm that imports it. |
+| `bytes(end)` | A cached view of the shared memory [across growth](#a-view-across-growth). |
 | `identity` | This thread's identity; every primitive opened through the object is opened with it, and a primitive opened by hand takes it (`{ identity: run.identity }`), so fence, `gone` and `close` need no wiring. |
 | `identities` | The threads' identities: `identities.gone(id)` says a thread gone where no `attach` watches it. |
 | `pages` | The pages' account. |
