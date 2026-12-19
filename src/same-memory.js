@@ -65,6 +65,23 @@ const seenOf = buffer=>{
 };
 
 /**
+ * Whether two buffers are one run's memory: the same object, or two of the buffers the
+ * memory answered (a grow's, or a structured clone's - JavaScriptCore gives a memory
+ * and its buffer posted in one message as objects of their own), both carrying its mark.
+ *
+ * @param {ArrayBufferLike} a @param {ArrayBufferLike} b
+ * @returns {boolean}
+ */
+export function sameRun(a, b){
+    if (a === b)
+    {
+        return true;
+    }
+    const mark = seenOf(a).mark;
+    return mark !== 0 && mark === seenOf(b).mark;
+}
+
+/**
  * `length` bytes of `source` from `from` copied into `into` at `at`, within the run's
  * memory both lie in, where they do: one `copyWithin` over the longer of their buffers,
  * no view made after the first sight of a buffer. False, nothing copied, where they are

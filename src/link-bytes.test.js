@@ -15,7 +15,8 @@ import { afterEach } from 'node:test';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
-import { LinkRecordRefused, createLinkMemory, openLink } from './link.js';
+import { LinkRecordRefused, createLinkMemory, linkBytes, openLink } from './link.js';
+import { createMemory } from './memory.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { ringBytes } from './ring.js';
 
@@ -122,6 +123,37 @@ test('a view of shared memory the link cannot name is refused, never copied', as
         /cannot name/);
     assert.equal(await callNow(side, other, 'm', [new Uint8Array(/** @type {SharedArrayBuffer} */ (a.memory), 0, 8)]), 1,
         'its own memory crosses');
+});
+
+test('a view of the run\'s memory made over another of its buffers crosses as its range: here one'
+    + ' from before it grew; in JavaScriptCore, one a structured clone made apart', async()=>{
+    const MIB = 1 << 20;
+    const run = await createMemory({ memory: { hot: 16 * MIB, reserve: 64 * MIB } });
+    const options = { capacity: 1 << 16 };
+    const { a, b } = createLinkMemory({ ...options, memory: run.memory,
+        at: run.place(linkBytes(options)) });
+    /** @type {ArrayBufferView[]} */
+    const seen = [];
+    const other = open(b, { t: { m: (/** @type {ArrayBufferView} */ view)=>{
+        seen.push(view);
+        return view.byteLength;
+    } } });
+    const side = open(a, {});
+    const before = run.memory.buffer;
+    const at = run.place(65536);
+    const older = new Uint8Array(before, at, 4096);
+    const reaching = run.place(32 * MIB, { reaching: true });
+    run.reach(reaching, 32 * MIB - 65536, 32 * MIB);
+    assert.ok(run.memory.buffer !== before, 'the memory grew: a buffer of its own');
+    assert.equal(await callNow(side, other, 'm', [older]), 4096);
+    assert.equal(/** @type {ArrayBufferView} */ (seen.at(-1)).byteOffset, at, 'its range');
+    assert.equal(side.figures().copiedBytes, 0, 'nothing copied');
+    // Another run's memory is still not this one's.
+    const foreign = await createMemory({ memory: { hot: 16 * MIB } });
+    await assert.rejects(callNow(side, other, 'm', [new Uint8Array(foreign.memory.buffer,
+        foreign.place(65536), 64)]), /cannot name/);
+    foreign.close();
+    run.close();
 });
 
 test('private bytes past the threshold are lent: written once, read in the stash, counted as'

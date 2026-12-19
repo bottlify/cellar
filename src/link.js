@@ -57,6 +57,7 @@ import { createLendingMemory, lendingBytes, lendingMemoryAt, openBorrower, openL
     from './lending.js';
 import { decodeValue, encodeInto, encodeValue, setOwn, unlend } from './codec.js';
 import { isShared, newBuffer } from './memory64.js';
+import { sameRun } from './same-memory.js';
 import { Fenced, openEnd } from './identity.js';
 import { HEAD_BYTES, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
     from './ring.js';
@@ -1305,7 +1306,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         /** @param {ArrayBufferView} view */
         ranged: view=>{
             if (view.buffer !== memory.buffer && view.buffer !== bufferReaching(memory,
-                view.byteOffset + view.byteLength))
+                view.byteOffset + view.byteLength) && !sameRun(view.buffer, memory.buffer))
             {
                 throw new Error('link: a view of shared memory the link cannot name: only one of'
                     + ' the memory both sides share crosses, as its range, never as a copy');
