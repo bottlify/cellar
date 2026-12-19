@@ -21,6 +21,7 @@ stamps.close();                            // every region's table given back
 - `mark(address, length)`: stamps every page the bytes touch (none for a length of 0); a byte address is any safe integer. A region marked for the first time places its table (`run.place`), and a place refused is thrown as the place throws it (a `RangeError`), nothing marked: a mark across regions places every table it needs first and gives back the ones it placed where one is refused.
 - `watch(address, length)`: a watcher of those bytes, which places nothing. Its last look is a cursor a range of its own, so watchers cost nothing in the memory.
 - `watcher.take(from, bytes)`: the numbers of the pages in that part of the watched range written since this watcher's last take of them, ascending, absolute (`address / 4096`). Only the pages it covers move on, so a range can be taken in parts. A watcher's first take lists what was marked before it was made too. A watcher that has not looked for 2^29 takes of a region's clock may list the whole range again ([The clock's wrap](#the-clocks-wrap)).
+- `watcher.changed(from, bytes)`: what `take` does, answering only how many pages it listed - for a caller that asks whether the bytes were written, which then makes nothing a call.
 - `close()`: every region's table given back; a call after it throws.
 
 ## A region's table

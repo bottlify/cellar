@@ -512,8 +512,14 @@ class PartialWatch {
         this.parts = [{ first: 0, last: pages - 1, since: 1, windows: 0 }];
     }
 
-    /** @param {number} first @param {number} last @param {number[]} into */
-    take(first, last, into){
+    /**
+     * Writes the pages of `[first, last]` marked since this part's last look into `into`
+     * from `n` on, and answers the count then.
+     *
+     * @param {number} first @param {number} last @param {number[]} into @param {number} n
+     * @returns {number}
+     */
+    take(first, last, into, n){
         const { parts, levels } = this;
         const windows = Atomics.load(levels.words, WINDOWS);
         const was = tick(levels);
@@ -526,7 +532,6 @@ class PartialWatch {
             start++;
         }
         let end = start;
-        let n = into.length;
         while (end < parts.length && parts[end].first <= last)
         {
             const part = parts[end++];
@@ -551,7 +556,7 @@ class PartialWatch {
         {
             left.since = since;
             left.windows = windows;
-            return;
+            return n;
         }
         parts.splice(start, end - start, { first, last, since, windows });
         if (right.last > last)
@@ -562,6 +567,7 @@ class PartialWatch {
         {
             parts.splice(start, 0, { ...left, last: first - 1 });
         }
+        return n;
     }
 }
 
@@ -666,9 +672,9 @@ export function createStamps(run){
             const high = Math.floor((address + Math.max(length, 1) - 1) / 4096);
             /** @type {Map<number, PartialWatch>} */
             const watches = new Map();
-            /** @param {number} key @param {Opening} region
-             * @param {number} first @param {number} last @param {number[]} out */
-            const visit = (key, region, first, last, out)=>{
+            /** @param {number} key @param {Opening} region @param {number} first
+             * @param {number} last @param {number[]} out @param {number} n @returns {number} */
+            const visit = (key, region, first, last, out, n)=>{
                 let watch = watches.get(key);
                 if (!watch)
                 {
@@ -676,48 +682,73 @@ export function createStamps(run){
                     watches.set(key, watch);
                 }
                 const base = key * REGION_PAGES;
-                const before = out.length;
-                watch.take(Math.max(0, first - base), Math.min(REGION_PAGES - 1,
-                    last - base), out);
-                for (let i = before; i < out.length; i++)
+                const end = watch.take(Math.max(0, first - base), Math.min(REGION_PAGES - 1,
+                    last - base), out, n);
+                for (let i = n; i < end; i++)
                 {
                     out[i] += base;
                 }
+                return end;
             };
+            /**
+             * The pages of `[from, from + bytes)` marked since their last take, written
+             * into `out` from 0: the count. Walked by the regions held where fewer than the
+             * range spans, so out of order then (`unordered`).
+             * @param {number} from @param {number} bytes @param {number[]} out
+             * @returns {number}
+             */
+            const takeInto = (from, bytes, out)=>{
+                check(from, bytes);
+                const first = Math.max(low, Math.floor(from / 4096));
+                const last = Math.min(high, Math.floor((from + Math.max(bytes, 1) - 1) / 4096));
+                if (last < first)
+                {
+                    return 0;
+                }
+                const begin = Math.floor(first / REGION_PAGES);
+                const end = Math.floor(last / REGION_PAGES);
+                let n = 0;
+                if (end - begin > regions.size)
+                {
+                    for (const [key, region] of regions)
+                    {
+                        if (key >= begin && key <= end)
+                        {
+                            n = visit(key, region, first, last, out, n);
+                        }
+                    }
+                    unordered = true;
+                    return n;
+                }
+                for (let key = begin; key <= end; key++)
+                {
+                    const region = regions.get(key);
+                    if (region)
+                    {
+                        n = visit(key, region, first, last, out, n);
+                    }
+                }
+                return n;
+            };
+            /** The pages a `changed` lists, its own and written over each time. @type {number[]} */
+            const seen = [];
+            let unordered = false;
             return {
                 /** @param {number} from @param {number} bytes */
                 take(from, bytes){
-                    check(from, bytes);
-                    const first = Math.max(low, Math.floor(from / 4096));
-                    const last = Math.min(high, Math.floor((from + Math.max(bytes, 1) - 1) / 4096));
                     /** @type {number[]} */
                     const out = [];
-                    if (last < first)
-                    {
-                        return out;
-                    }
-                    const begin = Math.floor(first / REGION_PAGES);
-                    const end = Math.floor(last / REGION_PAGES);
-                    if (end - begin > regions.size)
-                    {
-                        for (const [key, region] of regions)
-                        {
-                            if (key >= begin && key <= end)
-                            {
-                                visit(key, region, first, last, out);
-                            }
-                        }
-                        return out.sort((a, b)=>a - b);
-                    }
-                    for (let key = begin; key <= end; key++)
-                    {
-                        const region = regions.get(key);
-                        if (region)
-                        {
-                            visit(key, region, first, last, out);
-                        }
-                    }
-                    return out;
+                    unordered = false;
+                    takeInto(from, bytes, out);
+                    return unordered ? out.sort((a, b)=>a - b) : out;
+                },
+                /**
+                 * What `take` does, answering only how many pages it listed: a caller that
+                 * asks whether the bytes were written makes nothing a call.
+                 * @param {number} from @param {number} bytes
+                 */
+                changed(from, bytes){
+                    return takeInto(from, bytes, seen);
                 },
             };
         },

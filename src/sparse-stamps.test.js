@@ -8,6 +8,7 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import * as advanced from './advanced.js';
 import { createMemory } from './memory.js';
+import { bytesPerCall } from './allocation.fixture.js';
 
 test('sparse stamps preserve pre-watch marks, partial takes and independent high addresses',
     async()=>{
@@ -63,6 +64,28 @@ test('a refused second table rolls back the first and marks neither region', asy
     stamps.mark(edge + 1, 2);
     stamps.mark(0, 1);
     assert.deepEqual(watch.take(0, edge * 8), [0, edge / 4096]);
+    stamps.close();
+    run.close();
+});
+
+test('changed takes as take does and answers the count, making nothing a call', async()=>{
+    const run = await createMemory({ memory: { hot: 8 << 20 } });
+    const stamps = advanced.createStamps(run);
+    const edge = 2 ** 20;
+    const counted = stamps.watch(edge - 8192, 16384);
+    const listed = stamps.watch(edge - 8192, 16384);
+    stamps.mark(edge - 1, 2);
+    assert.equal(counted.changed(edge, 1), 1);
+    assert.deepEqual(listed.take(edge, 1), [edge / 4096]);
+    assert.equal(counted.changed(edge - 8192, 16384), 1);
+    assert.equal(counted.changed(edge - 8192, 16384), 0, 'what changed took is taken');
+    // A caller asking whether a range was written each frame makes no list for it.
+    const made = await bytesPerCall(()=>{
+        stamps.mark(edge, 1);
+        counted.changed(edge - 8192, 16384);
+        return undefined;
+    }, { empty: ()=>undefined });
+    assert.ok(made < 16, `${made.toFixed(1)} bytes a changed`);
     stamps.close();
     run.close();
 });
