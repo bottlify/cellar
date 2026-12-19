@@ -5361,6 +5361,48 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     const frames = {
         /**
+         * The frames whose entry disagrees with their state, under the lock: a frame
+         * of its own mapped anywhere but its page, or on a page another owns; one
+         * away (evicting, written, on the disk, restoring, zero) mapped at all, or
+         * read with no check. Such an entry reads another frame's bytes, or a page
+         * given back. The first `named` of them, and how many in all.
+         *
+         * @param {number} [named]
+         * @returns {{ checked: number, wrong: number, first: { frame: number,
+         *     kind: number, bits: number, place: number, page: number, owner: number }[] }}
+         */
+        audit(named = 8){
+            validate();
+            return locked(()=>{
+                const found = { checked: 0, wrong: 0,
+                    first: /** @type {{ frame: number, kind: number, bits: number,
+                        place: number, page: number, owner: number }[]} */ ([]) };
+                for (let frame = 0; frame < count; frame++)
+                {
+                    const kind = flagless(frame) & KIND;
+                    if (kind === FREE || kind === ALIAS || kind === LENT)
+                    {
+                        continue;
+                    }
+                    found.checked++;
+                    const bits = frameBits(table, frame) & 0xffff;
+                    const unmapped = isUnmapped(table, frame, nullFrame);
+                    const page = pageOf(frame);
+                    const owner = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                    const right = kind === RESIDENT
+                        ? !unmapped && (bits & FRAME_OUT) === 0
+                            && frameAt(table, frame) === physicalOf(page) && owner === frame
+                        : unmapped || ((bits & FRAME_OUT) !== 0 && (bits & FRAME_CHECK) !== 0);
+                    if (!right && found.wrong++ < named)
+                    {
+                        found.first.push({ frame, kind, bits,
+                            place: unmapped ? -1 : frameAt(table, frame), page, owner });
+                    }
+                }
+                return found;
+            });
+        },
+        /**
          * A diagnostic sample only. The page can move before the next read.
          * @param {number} frame
          * @returns {'own' | 'shared' | 'lent' | 'unknown'}

@@ -151,3 +151,25 @@ test('a growing heap keeps its runs across scattered decommits under pressure', 
     assert.equal(space.figures().fallbackPages, 0);
     assert.equal(runs(), before);
 });
+
+test('an audit names a frame whose entry reads a page not its own, or one paged out', async()=>{
+    const r = await lentRun({ spaces: 1 });
+    const [{ space, table }] = r.spaces;
+    assert.equal(space.map(0, 3 * F), 'ok');
+    space.evictNow(2 * F, F);
+    space.settle();
+    assert.deepEqual({ ...space.audit(), first: [] }, { checked: 3, wrong: 0, first: [] });
+    // A stale store over frame 0: it maps frame 1's page, as a lost update would leave it.
+    const kept = table[0];
+    Atomics.store(table, 0, (deltaOf(table[1]) + F) >>> 0);
+    const wrong = space.audit();
+    assert.equal(wrong.wrong, 1);
+    assert.equal(wrong.first[0].frame, 0);
+    Atomics.store(table, 0, kept);
+    // Frame 2, written out, its old place mapped again with no check.
+    const out = table[2];
+    Atomics.store(table, 2, (deltaOf(table[1]) - F) >>> 0);
+    assert.deepEqual(space.audit().first.map(one=>one.frame), [2]);
+    Atomics.store(table, 2, out);
+    assert.equal(space.audit().wrong, 0);
+});

@@ -100,6 +100,13 @@ space, `lent` for a cache loan, `shared` for an alias and `unknown` otherwise.
 A concurrent change can separate this sample from a table read. Never use
 the result to decide whether an access is safe.
 
+`frames.audit(named)` checks the table against the frames' own state under the
+lock: a resident frame must map its page, unflagged out, on a page it owns; any
+frame away (evicting, written, on the disk, restoring, zero) must be unmapped or
+flagged out with a check. It returns how many it checked, how many disagree, and
+the first `named` of those (8 by default). Such an entry reads another frame's
+bytes or a page given back, so a sound table has none.
+
 In `figures()`, `mapped` includes `zeroFaults`, the pages actually placed for
 faults on zero frames. Subtract them to count pages placed by map. `filled`,
 `pagesIn` and `lent` count source fills, disk reads and loans. `alternatePages`
