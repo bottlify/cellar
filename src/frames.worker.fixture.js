@@ -6,7 +6,8 @@
 
 /**
  * A thread of the frames' gate (`frames.itest.js`): a seeded program of maps,
- * unmaps, writes, reads, views, pins, trims and evictions over one space it
+ * sources (an image's frames, filled from its file, some written), unmaps,
+ * writes, reads, views, pins, trims and evictions over one space it
  * shares with another thread, its page file the keeper on the main thread
  * reached over a channel. It owns the frames it writes, and checks every read
  * against a plain model of them (a Map of frame to bytes); trims and
@@ -110,7 +111,11 @@ else
     const model = new Map();
     /** @type {string[]} */
     const wrong = [];
-    const counts = { later: 0, views: 0, pieces: 0, peeks: 0, moved: 0 };
+    const counts = { later: 0, views: 0, pieces: 0, peeks: 0, moved: 0, sourced: 0 };
+    /** The frames of a source that may not be written. @type {Set<number>} */
+    const readOnly = new Set();
+    /** Each frame's source, both threads': 0 none, 1 written, 2 only read. */
+    const sourced = new Int32Array(workerData.sourced ?? new SharedArrayBuffer(frames * 4));
     /**
      * `work` with the place of `address` in the memory, inside a section: the
      * delta read, held a while, then used, as a translated region does. Out of
@@ -226,7 +231,37 @@ else
         {
             const frame = own[next(own.length)];
             const kind = next(100);
-            if (kind < 12)
+            if (kind < 12 && !model.has(frame) && next(3) === 0)
+            {
+                // A frame of an image: filled from its file at its first access, written
+                // where its source says so (.data), else only read (.rdata); a clean one
+                // let go of is filled again, a written one goes to the page file.
+                const writable = next(2) === 0;
+                // Said before it is given: the other thread may fault on it at once.
+                Atomics.store(sourced, frame, writable ? 1 : 2);
+                const got = untilDone(()=>space.source(frame * F, F, fileSource(()=>writable)
+                    .source));
+                if (got !== 'ok')
+                {
+                    Atomics.store(sourced, frame, 0);
+                    wrong.push(`source ${frame}: ${got}`);
+                }
+                else
+                {
+                    const bytes = new Uint8Array(F);
+                    for (let at = 0; at < F; at++)
+                    {
+                        bytes[at] = fileByte(frame, at);
+                    }
+                    model.set(frame, bytes);
+                    if (!writable)
+                    {
+                        readOnly.add(frame);
+                    }
+                    counts.sourced++;
+                }
+            }
+            else if (kind < 12)
             {
                 const got = untilDone(()=>space.map(frame * F, F));
                 if (got !== 'ok')
@@ -245,11 +280,13 @@ else
                     wrong.push(`unmap ${frame} refused`);
                 }
                 model.delete(frame);
+                readOnly.delete(frame);
+                Atomics.store(sourced, frame, 0);
             }
             else if (kind < 45)
             {
                 const bytes = model.get(frame);
-                if (bytes !== undefined)
+                if (bytes !== undefined && !readOnly.has(frame))
                 {
                     const offset = next(F);
                     const value = 1 + next(255);
@@ -312,11 +349,18 @@ else
             else if (kind < 92)
             {
                 // The other thread's frame faulted on: read back here, or by both at once.
-                const answer = untilDone(()=>space.fault(other[next(other.length)]));
+                // Not a frame of the other's source: its source is its opening's alone, and
+                // giving one here could make a frame it has let go of anew. The other
+                // thread's evictions and trims still reach its sourced frames.
+                const peeked = other[next(other.length)];
+                const answer = Atomics.load(sourced, peeked) !== 0 ? 'ok'
+                    : untilDone(()=>space.fault(peeked));
                 counts.peeks++;
-                if (answer !== 'ok' && answer !== 'real')
+                // Failed where the other gave it a source meanwhile: not this opening's.
+                if (answer !== 'ok' && answer !== 'real'
+                    && !(answer === 'failed' && Atomics.load(sourced, peeked) !== 0))
                 {
-                    wrong.push(`a fault on the other's frame: ${answer}`);
+                    wrong.push(`a fault on the other's frame ${peeked}: ${answer}`);
                 }
             }
             else if (kind < 96)

@@ -68,8 +68,8 @@ let evictedWhileHeld = 0;
 
 for (const seed of [1, 2, 3, 4, 5, 6])
 {
-    test(`seed ${seed}: two threads map, write, read, view, pin, trim, evict and restore one`
-        + ' space; every read is what was written, and nothing is left', async()=>{
+    test(`seed ${seed}: two threads map, source, write, read, view, pin, trim, evict and restore`
+        + ' one space; every read is what was written or filled, and nothing is left', async()=>{
         const frames = 24;
         const ram = 10;
         const s = await served(frames, ram, 2);
@@ -78,9 +78,10 @@ for (const seed of [1, 2, 3, 4, 5, 6])
             const a = Array.from({ length: 8 }, (_, k)=>k);
             const b = Array.from({ length: 8 }, (_, k)=>12 + k);
             const barrier = new SharedArrayBuffer(4);
+            const sourced = new SharedArrayBuffer(frames * 4);
             const results = await Promise.all([
-                s.run({ own: a, other: b, seed: seed * 7919, ops: 1500, barrier }, 0),
-                s.run({ own: b, other: a, seed: seed * 104729, ops: 1500, barrier }, 1),
+                s.run({ own: a, other: b, seed: seed * 7919, ops: 1500, barrier, sourced }, 0),
+                s.run({ own: b, other: a, seed: seed * 104729, ops: 1500, barrier, sourced }, 1),
             ]);
             for (const { wrong } of results)
             {
@@ -89,7 +90,10 @@ for (const seed of [1, 2, 3, 4, 5, 6])
             const figures = s.space.figures();
             assert.ok(figures.pagesOut > 0 && figures.pagesIn > 0 && figures.touched > 0,
                 `frames went out and came back: ${JSON.stringify(figures)}`);
-            assert.ok(results.every(({ counts })=>counts.views > 0 && counts.peeks > 0));
+            assert.ok(results.every(({ counts })=>counts.views > 0 && counts.peeks > 0
+                && counts.sourced > 0), 'views, peeks and frames of a source in each');
+            // The table as the frames' states say, mid-run as at the end.
+            assert.equal(s.space.audit().wrong, 0);
             for (const { counts } of results)
             {
                 evictedWhileHeld += counts.moved;
