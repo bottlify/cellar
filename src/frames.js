@@ -5388,9 +5388,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     const bits = frameBits(table, frame) & 0xffff;
                     const unmapped = isUnmapped(table, frame, nullFrame);
                     const page = pageOf(frame);
-                    const owner = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                    // Only a resident frame has a page (a ZERO one has none): its owner is
+                    // read where the page lies in the RAM, and one past it is wrong.
+                    const inRam = page >= pages.first && page < pages.first + ram;
+                    const owner = inRam ? Atomics.load(words, pw(page, P_OWNER)) - 1 : -1;
                     const right = kind === RESIDENT
-                        ? !unmapped && (bits & FRAME_OUT) === 0
+                        ? inRam && !unmapped && (bits & FRAME_OUT) === 0
                             && frameAt(table, frame) === physicalOf(page) && owner === frame
                         : unmapped || ((bits & FRAME_OUT) !== 0 && (bits & FRAME_CHECK) !== 0);
                     if (!right && found.wrong++ < named)

@@ -173,3 +173,19 @@ test('an audit names a frame whose entry reads a page not its own, or one paged 
     Atomics.store(table, 2, out);
     assert.equal(space.audit().wrong, 0);
 });
+
+test('an audit reads no page owner for a frame with no page', async()=>{
+    const r = await lentRun({ spaces: 1 });
+    const [{ space, table, write }] = r.spaces;
+    assert.equal(space.map(0, 2 * F), 'ok');
+    write(F, 7);
+    space.discard(F, F);
+    assert.equal(space.kindOf(1), 'unknown');
+    assert.equal(space.audit().wrong, 0);
+    // The page-less frame mapped again with no check: named, its owner none.
+    const kept = table[1];
+    Atomics.store(table, 1, (deltaOf(table[0]) - F) >>> 0);
+    const [wrong] = space.audit().first;
+    assert.deepEqual([wrong.frame, wrong.owner], [1, -1]);
+    Atomics.store(table, 1, kept);
+});
