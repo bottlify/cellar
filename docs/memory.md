@@ -96,10 +96,10 @@ reached), and `reservedBytes`, the room its places take.
 A place's run and a reach's page come from the account the frames' spaces take from too, and a
 RAM full of frames - cold ones included, that could go to the page file - would refuse them. So
 every taker of pages that is not a space takes through one path (`pages.withRoom`): where no page
-is free and a space's frames hold pages, it adds what the account lacks to the demand once, of
-which it is the takers' part, and on a thread that may wait (`mayWait()`) waits on the room bell,
-a second at most, serving meanwhile, taking again each time a space gives; then it takes its part
-off the demand, whether it got the pages or not. Its take and the message of its refusal are
+is free and a space's frames hold pages, a thread that may wait (`mayWait()`) wants a page in the
+demand, of which it is the takers' part, and waits on the room bell, serving meanwhile, taking
+again each time a page is given ([How a wait for room ends](#how-a-wait-for-room-ends)); then its
+part is off the demand, whether it got the page or not. Its take and the message of its refusal are
 functions made once and handed the taker's values (`withRoom(wanted, take, refused, a, b)` calls
 `take(a, b)`), so a reach or a place makes no closure for them. A space gives for the takers' part past its
 share: the run's own memory comes before a frame ([Frames](frames.md#the-frames), several spaces on one account).
@@ -109,8 +109,45 @@ frames out itself by the run's clock (below), and where no frame of any space ca
 that is no space said it may give, it is refused at once (`'pinned'`). On a thread with none, the
 pages come at a space's own next slow path, as a space's giving for the demand does, or from the
 keeper (below). Refused - no space holds a page and the keeper says none, the thread may not wait, nothing can go, or
-the second ran out - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
+no giver made a step in time - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
 which: `'none'`, `'cannot-wait'`, `'pinned'`, `'timed-out'`), and leaves no demand behind.
+
+### How a wait for room ends
+
+In one of two ways: a page comes, or those that could give say that none can. How long a giver
+takes is no reason: a disk that writes for three seconds gives all the same, where Windows has the
+thread wait for it.
+
+- **The want stands while its taker waits.** A giver takes a want off as it gives the page, not as
+  it begins to put one out, and the page may go to another; a taker that finds none wants it again.
+- **What is on its way is not put out twice.** `pages.coming()` counts the pages waiting for quiet or
+  being written in every space, read in the spaces' own words, so a put-out that fails or whose
+  thread's end is repaired is out of it at once and the want in force again. A giver puts out what
+  is wanted past that. Nobody holds a lock between the look and the put-out: threads that look in
+  the same instant may each put out for the same wants, so the most past them is the wants once
+  more for each such thread; a keeper gives by whole segments.
+- **The clock runs from a giver's last step**, not from the ask: a page given back, a frame or, by
+  a keeper that may give, a body written. With no giver known to be at it the taker waits a second
+  past the last step (a thread's end is one, as it gives back what it held), 30 s where one is: a
+  page on its way in any space, a keeper that says it may give (`pages.spare()`) and whose thread
+  lives. One long write makes no step it could write down, so it cannot be told
+  from a hung one: 30 s, as long as a fault waits for another thread's write of a frame, is its
+  bound. So the clock finds a giver that stopped. One said gone (`gone`) counts for
+  nothing from then on. The refusal is `'timed-out'`, and its words
+  say how long it waited, when a giver last made a step, and the pages wanted, on their way and that
+  the keeper may give at that moment.
+- **None is an answer.** A keeper that finds nothing to give says so and rings: the taker is refused
+  then (`'none'`, `'pinned'`), not when a time is over. One whose first pack is still opening has
+  not said it; it answers the want once the pack is open.
+- **A taker settles what it put out itself**, every 5 ms while it waits for quiet, as no other
+  thread may come by to, and what other spaces have on their way where it has a page file
+  (`frames.waitRoom` the same way); a put-out the page file refused is tried again, a second at most.
+- **The oldest goes first.** Each waiting taker has a ticket in the account (64 places; one past them
+  waits in no order). A page free while takers wait is theirs, the oldest's first: a take of another
+  thread finds it taken, and `pages.free()` does not count it to that thread. A run is asked for the
+  oldest taker that waits for one, and stays its asker's while it waits, however slowly it is made.
+
+A take where nobody waits pays one load for this.
 
 ### The run's clock
 
@@ -154,7 +191,7 @@ Each rise of the want - a space's demand, a taker's, a run asked - moves a word 
 wakes the keeper (`Arena.onWanted`): it answers on its thread's event loop the turn after, and inside
 any blocking wait of its thread (a server of its waits, `serveWhileWaiting`, watching that word),
 whatever thread wants. So a thread short of pages is answered in the turn of the keeper's thread,
-not at its next sweep, a second apart, which the taker's own second would lose to. Where the platform
+not at its next sweep, a second apart. Where the platform
 has no `Atomics.waitAsync`, only the sweep and the waits answer.
 
 ### A run of pages
@@ -182,8 +219,8 @@ kept for it: given back they are free, but no take takes them - not a single pag
 an adjacent take, not a run of another length - but a run of exactly them, which lets the ask go;
 `free()` does not count them. So a taker asks for what it takes in one range: a keeper's shared
 segment whose first body is past a page is one, its room lists then its pages. An ask is let go of by that take, by its asker (`dropRun`, as
-`withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask,
-by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
+`withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask
+where its asker does not wait for it, by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
 on the one clock every thread reads (`Date.now()`), so an asker that does not take its run (an index
 that asked and needs no more names) holds the slot and its pages no longer than a wait would, and a
 run asked meanwhile is made, not timed out. In the example, the frame at 47 goes.
@@ -199,7 +236,7 @@ answers a run no space chose as it answers the demand, so the taker waits for it
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
 run is made, or refused, once every space that holds a page answers: a space whose threads all sleep
 answers nothing, and the run ends at its bound. A run asked while another's is waits for that one to
-be let go of, at most until its bound, its refusal on a timeout saying so.
+be let go of, its refusal on a timeout saying so.
 
 The keeper is such a taker too, and its arena does not wait inside it: it makes room from its own
 bodies first, and its thread serves the page file the frames write out to, so a wait inside a
@@ -209,7 +246,7 @@ with the bytes refused). An urgent reserve's reader (`run.reader`, which hands i
 asks the spaces for those pages through `withRoom` outside the keeper, the keeper asked again at
 each ring of the room bell: the space puts its coldest frames out through the keeper, served by
 the wait's hook between the keeper's calls, and the reserve is granted. Where the spaces give
-none in the second, none holds a page, or the thread may not wait, it throws `NoRoom` (`'held'`,
+none in time, none holds a page, or the thread may not wait, it throws `NoRoom` (`'held'`,
 `'nothing'`, `'cannot-wait'`) with withRoom's words in its detail ([Urgent room](cache.md#urgent-room)).
 A segment is a run of pages, asked as one ([A run of pages](#a-run-of-pages)). The keeper's index
 grows in the same RAM, and ahead of need, as a page put out cannot wait for it inside a space's

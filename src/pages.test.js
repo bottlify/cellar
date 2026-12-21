@@ -432,7 +432,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes({ count: 12 }), (26 + 4 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes({ count: 12 }), (222 + 4 * 64 + 2 + 12) * 4,
         'head and binding journal, four words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -735,9 +735,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (26 + 4 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (222 + 4 * 2 + 2 * 1 + 8) * 4);
     assert.equal(pagesAccountBytes({ count: 8, spaces: 2, room: 40 }),
-        (26 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        (222 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
         'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });
@@ -817,7 +817,7 @@ test('a space ending and a commit to it, whatever the order and wherever the end
             ids.fence(ender.id);
             const charged = other.commit(space, 1);
             // The space's word, at its place among the spaces' words.
-            const ended = Atomics.load(words, 24 + space % 64) === 0;
+            const ended = Atomics.load(words, 28 + space % 64) === 0;
             if (ended)
             {
                 assert.deepEqual([charged, other.figures().committed], [false, 0],
@@ -1065,8 +1065,9 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     const started = performance.now();
     assert.throws(()=>pages.withRoom(1, ()=>pages.take(), refused),
         (/** @type {any} */ e)=>e.why === 'timed-out' && e instanceof RangeError
-            && String(e) === 'RoomRefused: no page; 1 page asked of the spaces of frames,'
-                + ' none given in 1000 ms');
+            && String(e).replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no page;'
+                + ' 1 page asked of the spaces of frames, none given in 1000 ms (waited N ms,'
+                + ' no step of a giver; 6 wanted, 0 on the way, 0 the keeper may give)');
     assert.ok(performance.now() - started >= 990, 'waited its second');
     assert.deepEqual([pages.demand(), pages.takersDemand()], [5, 0], 'the space\'s want stays');
     // A taker's part left behind, as its thread ended in the wait leaves it: the demand
@@ -1124,8 +1125,9 @@ test('a run not found among the pages free is asked of the spaces as a run, not 
         seen.push([pages.demand(), pages.run()?.length ?? 0]);
         return pages.takeRun(3);
     }, ()=>'no run'), (/** @type {any} */ e)=>e.why === 'timed-out' && String(e)
-        === 'RoomRefused: no run; a run of 3 pages asked of the spaces of frames, not made in'
-            + ' 1000 ms');
+        .replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no run; a run of 3 pages'
+            + ' asked of the spaces of frames, not made in 1000 ms (waited N ms, no step of a'
+            + ' giver; 0 wanted, 0 on the way, 0 the keeper may give)');
     assert.deepEqual(seen[0], [0, 0], 'nothing asked before the first take');
     assert.ok(seen.length > 1 && seen.slice(1).every(([demand, run])=>demand === 0 && run === 3),
         'the run asked, no page of the demand');
@@ -1288,8 +1290,8 @@ for (const race of ['an end of its space', 'a commit of another space'])
                 break;
             }
             const said = `${race} at step ${step}`;
-            const words = new Int32Array(memory.buffer, 0, 24 + 2 * 64);
-            const charge = (/** @type {number} */ space)=>words[24 + 64 + space % 64];
+            const words = new Int32Array(memory.buffer, 0, 28 + 2 * 64);
+            const charge = (/** @type {number} */ space)=>words[28 + 64 + space % 64];
             assert.ok(charge(mine) >= 0 && charge(theirs) >= 0, `${said}: no word below 0`);
             const figures = giving.figures();
             assert.ok(figures.committed <= 9 && peak <= 9, `${said}: the limit kept`);

@@ -1417,10 +1417,11 @@ async function keeperOf(options, taking){
      * @param {number} bytes
      */
     const sayTaken = bytes=>{
-        if (arena.spare !== undefined && (arena.holds ?? 0) > 0)
+        if (arena.spare !== undefined && (arena.holds ?? 0) > 0 && !closed)
         {
-            spareSaid += Math.sign(bytes) * Math.ceil(Math.abs(bytes)
-                / /** @type {number} */ (arena.holds));
+            // Never below none: said none while it still held what could not go.
+            spareSaid = Math.max(0, spareSaid + Math.sign(bytes) * Math.ceil(Math.abs(bytes)
+                / /** @type {number} */ (arena.holds)));
             arena.spare(spareSaid);
         }
     };
@@ -2585,6 +2586,15 @@ async function keeperOf(options, taking){
     const gaveBack = bytes=>heldAt - segmentStorage() >= bytes;
     /** The storage held as `answerDemand` began. */
     let heldAt = 0;
+    /** Whether the want was left for the pack now opening. */
+    let wantWaitsForPack = false;
+    /** A write done while the keeper may give: those that wait for its pages see it work. */
+    const stepped = ()=>{
+        if (spareSaid > 0)
+        {
+            arena.step?.();
+        }
+    };
     /**
      * The run's memory's demand answered from the cold bodies, a giver beside the spaces
      * of frames (`Arena.wanted`, the pages a space short of them or a taker that is no
@@ -2595,11 +2605,13 @@ async function keeperOf(options, taking){
      * what it holds changes.
      */
     const answerDemand = ()=>{
+        wantWaitsForPack = false;
         const unit = arena.holds ?? 0;
         const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
         if (wanted > 0)
         {
             heldAt = segmentStorage();
+            const notOpenWas = counts.packNotOpen;
             takeLetGo();
             letGoEmpty(0);
             prepareRoom();
@@ -2610,7 +2622,10 @@ async function keeperOf(options, taking){
                 counts.gaveForDemand += given;
                 arena.gave?.(given);
             }
-            spareRefusedAt = given < wanted ? segmentStorage() : -1;
+            // Short for want of a pack still opening is not none: asked again as it opens.
+            wantWaitsForPack = given < wanted && counts.packNotOpen !== notOpenWas
+                && nextPack !== null;
+            spareRefusedAt = given < wanted && !wantWaitsForPack ? segmentStorage() : -1;
         }
         if (unit > 0 && arena.spare !== undefined)
         {
@@ -2818,12 +2833,24 @@ async function keeperOf(options, taking){
                         counts.diskFailures++;
                     }
                     readyPack = { number, file };
+                    if (wantWaitsForPack)
+                    {
+                        answerDemand();
+                    }
                     return file;
                 }, e=>{
                     counts.diskFailures++;
                     nextPack = null;
                     opening = -1;
                     packsChanged = true;
+                    // No pack to give through: said, not left standing.
+                    if (wantWaitsForPack)
+                    {
+                        wantWaitsForPack = false;
+                        spareRefusedAt = segmentStorage();
+                        spareSaid = 0;
+                        arena.spare?.(0);
+                    }
                     throw e;
                 });
             nextPack.catch(()=>{});
@@ -2874,6 +2901,7 @@ async function keeperOf(options, taking){
         {
             /** @type {DiskFile} */ (packs.get(number)).flush();
             durable.set(number, filled.get(number) ?? 0);
+            stepped();
             return true;
         }
         catch {
@@ -2938,7 +2966,12 @@ async function keeperOf(options, taking){
     const writeTo = (file, at, view)=>{
         if (fixedMemory(view))
         {
-            return file.write(view, { at }) === view.length;
+            const whole = file.write(view, { at }) === view.length;
+            if (whole)
+            {
+                stepped();
+            }
+            return whole;
         }
         for (let done = 0; done < view.length;)
         {
@@ -2953,6 +2986,7 @@ async function keeperOf(options, taking){
                 return false;
             }
             done += piece.length;
+            stepped();
         }
         return true;
     };
@@ -4178,7 +4212,7 @@ async function keeperOf(options, taking){
     }
 
     // The run's memory's want answered as it rises, not at the next sweep: a thread short
-    // of pages waits a second at most (`withRoom`), as long as a sweep is apart. Answered
+    // of pages waits for it (`withRoom`). Answered
     // on this thread's event loop the turn after, and inside its waits, which that loop
     // cannot reach - whatever thread wants.
     const answerWant = ()=>{
@@ -4190,7 +4224,15 @@ async function keeperOf(options, taking){
     const unwanted = arena.onWanted?.(answerWant) ?? (()=>{});
     const wantsAt = arena.wantsAt?.();
     const unserved = wantsAt === undefined ? ()=>{}
-        : serveWhileWaiting(answerWant, { bell: wantsAt });
+        : serveWhileWaiting(()=>{
+            answerWant();
+            // This thread waits, so its event loop opens no pack: nothing to wait for here.
+            if (wantWaitsForPack && spareSaid > 0)
+            {
+                spareSaid = 0;
+                arena.spare?.(0);
+            }
+        }, { bell: wantsAt });
 
     /**
      * Reservation `id`, placed at `found` and stored writing with `mark`, answered:
@@ -5219,6 +5261,9 @@ async function keeperOf(options, taking){
             closedWhole = whole;
             unwanted();
             unserved();
+            // Closed, it answers no want any more.
+            spareSaid = 0;
+            arena.spare?.(0);
             disk = null;
             // Memory's only from here: a hot body the disk held stays until it
             // can be made again or is let go, an only copy for good; a cold one

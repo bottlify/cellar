@@ -937,6 +937,14 @@ const workloads = {
         run.close();
         return ns;
     },
+    // A page taken and given back where nobody waits for one: the path a wait for room
+    // (`withRoom`) must not slow.
+    'pages take and give': async()=>{
+        const run = await lib.createMemory({ memory: { hot: 64 << 20 }, threads: 4 });
+        const ns = timed(100_000, ()=>run.pages.give(run.pages.take().page));
+        run.close();
+        return ns;
+    },
     // Each page of a range reserved past the RAM reached once, charged as it is: ns a page,
     // the range given back and placed again between runs, out of the time (a give of a
     // range reached costs pages' worth of its own).

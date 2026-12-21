@@ -1,0 +1,520 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * How a taker's wait for room ends (`pages.withRoom`): a page comes, or those that could
+ * give say that none can. A giver that is slow is waited for; one that says it has none, or
+ * that is gone, is not. The other threads are played on this one, at a turn of the wait
+ * (`serveWhileWaiting`) or inside a write of the page file, so each race is exact;
+ * `room-wait.itest.js` has them on threads of their own.
+ */
+
+import { test } from './test.fixture.js';
+import assert from 'node:assert/strict';
+import { serveWhileWaiting } from './bell.js';
+import { bodyOf } from './cache.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
+import { framesBytes, openFrames } from './frames.js';
+import { closeTable } from './frames-space.fixture.js';
+import { identitiesBytes, openIdentities } from './identity.js';
+import { createMemory } from './memory.js';
+import { RoomRefused, openPages } from './pages.js';
+import { openQuiet, quietBytes } from './quiet.js';
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+const F = 65536;
+const FRAMES = 512;
+
+/** `work`'s answer or its `RoomRefused`, and the ms it took. @param {() => unknown} work */
+const ended = work=>{
+    const started = performance.now();
+    /** @type {{ got?: any, refused?: RoomRefused, ms: number }} */
+    const how = { ms: 0 };
+    try
+    {
+        how.got = work();
+    }
+    catch (e){
+        assert.ok(e instanceof RoomRefused, String(e));
+        how.refused = e;
+    }
+    how.ms = performance.now() - started;
+    return how;
+};
+
+/** This thread held `ms`. @param {number} ms */
+const held = ms=>{
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
+/** An account of 8 pages, all taken, opened by two threads: `mine` waits, `other` acts meanwhile. */
+const account = ()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 9, shared: true });
+    const ids = openIdentities({ memory: new SharedArrayBuffer(identitiesBytes({ count: 4 })),
+        at: 0,
+        count: 4,
+        boundMs: 5 });
+    const open = ()=>openPages({ identity: ids.join(), memory, at: 0, first: 1, count: 8 });
+    const mine = open();
+    const other = open();
+    /** @type {number[]} */
+    const pages = [];
+    for (let got = other.take(); got !== null; got = other.take())
+    {
+        pages.push(got.page);
+        other.placed(got.page);
+    }
+    const space = other.joinSpace();
+    other.joined(space);
+    other.hold(space, 8);
+    return { ids, mine, other, pages, space };
+};
+
+test('a page given for a taker\'s want and taken by another first: the want stands still, and the'
+    + ' giver gives again', ()=>{
+    const { mine, other, pages, space } = account();
+    let gave = 0;
+    let stolen = 0;
+    const unserve = serveWhileWaiting(()=>{
+        while (other.demand() > 0 && pages.length > 0)
+        {
+            const page = /** @type {number} */ (pages.pop());
+            other.give(page);
+            other.hold(space, -1);
+            other.met(1);
+            gave++;
+            // Taken before the taker wakes, as a take that found it free just then.
+            if (gave === 1 && mine.take() !== null)
+            {
+                stolen++;
+            }
+            other.ringRoom();
+        }
+    });
+    try
+    {
+        const { got, ms } = ended(()=>mine.withRoom(1, ()=>mine.take(), ()=>'no page'));
+        assert.equal(stolen, 1);
+        assert.ok(got?.page > 0, 'a page came');
+        assert.equal(gave, 2, 'given once more, no more than that');
+        assert.ok(ms < 500, `${ms} ms`);
+        assert.deepEqual([mine.demand(), mine.takersDemand()], [0, 0]);
+    }
+    finally
+    {
+        unserve();
+    }
+});
+
+test('a page that comes while a taker waits is that taker\'s: a later take of another thread is'
+    + ' refused it, and takes the next', ()=>{
+    const { mine, other, pages } = account();
+    /** @type {unknown[]} */
+    const later = [];
+    let turns = 0;
+    const unserve = serveWhileWaiting(()=>{
+        if (turns++ === 0)
+        {
+            other.give(/** @type {number} */ (pages.pop()));
+            later.push(other.take(), other.takeRun(1), other.free());
+        }
+    });
+    try
+    {
+        const { got } = ended(()=>mine.withRoom(1, ()=>mine.take(), ()=>'no page'));
+        assert.equal(got?.page, 8, 'the page given');
+        assert.deepEqual(later, [null, null, 0], 'none free to the later one');
+        other.give(/** @type {number} */ (pages.pop()));
+        assert.equal(other.take()?.page, 7, 'nobody waits: free to any');
+    }
+    finally
+    {
+        unserve();
+    }
+});
+
+test('a taker that waits and is said gone owes nobody a page: its want and its turn go with it',
+    ()=>{
+        const { ids, mine, other, pages } = account();
+        let turns = 0;
+        const unserve = serveWhileWaiting(()=>{
+            if (turns++ === 0)
+            {
+                ids.gone(mine.id);
+                other.give(/** @type {number} */ (pages.pop()));
+            }
+        });
+        try
+        {
+            const started = performance.now();
+            assert.throws(()=>mine.withRoom(1, ()=>mine.take(), ()=>'no page'), /said gone/);
+            assert.ok(performance.now() - started < 500, 'at its next look');
+            assert.deepEqual([other.demand(), other.takersDemand()], [0, 0]);
+            assert.equal(other.free(), 1);
+            assert.equal(other.take()?.page, 8);
+        }
+        finally
+        {
+            unserve();
+        }
+    });
+
+test('a give with no ring reaches a taker that waits', ()=>{
+    const { mine, other, pages } = account();
+    let turns = 0;
+    const unserve = serveWhileWaiting(()=>{
+        if (turns++ === 3)
+        {
+            other.give(/** @type {number} */ (pages.pop()));
+        }
+    });
+    try
+    {
+        const { got, ms } = ended(()=>mine.withRoom(1, ()=>mine.take(), ()=>'no page'));
+        assert.equal(got?.page, 8);
+        assert.ok(ms < 500, `${ms} ms`);
+    }
+    finally
+    {
+        unserve();
+    }
+});
+
+/**
+ * A run of 8 MiB whose RAM a space's frames fill, its page file `evict` over a map; the
+ * space's quiet joined by another thread's identity too.
+ *
+ * @param {(n: number) => boolean} evict  the `n`th put-out: whether the file takes it
+ */
+const framesOf = async evict=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * KIB });
+    const nullFrame = run.place(F);
+    const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+    assert.equal(nullFrame, F);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+        slots: 8, identity: run.identity });
+    /** @type {Map<string, Uint8Array>} */
+    const out = new Map();
+    let n = 0;
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+        pageFile: { evict(name, view){
+            if (!evict(n++))
+            {
+                return false;
+            }
+            out.set(name, view.slice());
+            return true;
+        }, restore(name, view){
+            view.set(/** @type {Uint8Array} */ (out.get(name)));
+            return true;
+        }, drop: name=>out.delete(name) } });
+    for (let frame = 0; run.pages.free() > 0; frame++)
+    {
+        assert.equal(space.map(frame * F, F), 'ok');
+    }
+    return { run, space, quiet };
+};
+
+for (const insideMs of [150, 1300])
+{
+    test(`a taker's own put-outs wait ${insideMs} ms for another thread's section: the page comes`
+        + ' as the section ends, no page more put out meanwhile', async()=>{
+        const { run, space, quiet } = await framesOf(()=>true);
+        // A reader of the space, inside its section as the taker asks.
+        const slot = quiet.join();
+        quiet.enter(slot);
+        const began = performance.now();
+        let left = 0;
+        const unserve = serveWhileWaiting(()=>{
+            if (left === 0 && performance.now() - began > insideMs)
+            {
+                left = performance.now();
+                quiet.leave(slot);
+            }
+        });
+        try
+        {
+            const { refused, ms } = ended(()=>run.pages.withRoom(1,
+                ()=>run.pages.take(), ()=>'no page'));
+            assert.equal(refused, undefined, `${refused?.message}`);
+            assert.ok(performance.now() - left < 300, `${ms} ms in all, the section ${insideMs}`);
+            assert.equal(space.figures().pagesOut, 1);
+            assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        }
+        finally
+        {
+            unserve();
+            run.close();
+        }
+    });
+}
+
+test('a page file that refuses a put-out for now is asked again; one that refuses every one ends'
+    + ' the wait', async()=>{
+    const passing = await framesOf(n=>n >= 3);
+    try
+    {
+        const { refused, ms } = ended(()=>passing.run.pages.withRoom(1,
+            ()=>passing.run.pages.take(), ()=>'no page'));
+        assert.equal(refused, undefined, `${refused?.message}`);
+        assert.ok(ms < 500, `${ms} ms`);
+        assert.equal(passing.space.figures().evictFailed, 3);
+    }
+    finally
+    {
+        passing.run.close();
+    }
+    const never = await framesOf(()=>false);
+    try
+    {
+        const { refused, ms } = ended(()=>never.run.pages.withRoom(1,
+            ()=>never.run.pages.take(), ()=>'no page'));
+        assert.equal(refused?.why, 'timed-out');
+        assert.match(refused?.message ?? '', new RegExp('none given in 1000 ms \\(waited 1\\d+ ms,'
+            + ' no step of a giver; 1 wanted, 0 on the way, 0 the keeper may give\\)$'));
+        assert.ok(ms < 1500, `${ms} ms`);
+    }
+    finally
+    {
+        never.run.close();
+    }
+});
+
+test('a run whose frames take longer to write than a run is kept stays its asker\'s: another\'s ask'
+    + ' waits its turn', async()=>{
+    /** @type {number[]} */
+    const asked = [];
+    /** @type {any} */
+    let other = null;
+    const { run } = await framesOf(()=>{
+        held(400);
+        asked.push(other.askRun(2));
+        return true;
+    });
+    const identities = run.identity.identities;
+    const id = identities.join();
+    other = openPages({ identity: id, memory: run.memory, at: run.pages.at,
+        first: run.pages.first, count: run.pages.count, spaces: run.pages.spaces,
+        room: run.pages.room });
+    try
+    {
+        const { refused } = ended(()=>run.place(4 * F));
+        assert.equal(refused, undefined, `${refused?.message}`);
+        assert.deepEqual(asked, [0, 0, 0, 0], 'four frames written, the slot never another\'s');
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a keeper whose every body is lent says it has none: the taker is refused then, not when a'
+    + ' second is over', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * KIB });
+    try
+    {
+        const keeper = await run.openKeeper({ segmentBytes: MIB, disk: memoryDisk() });
+        await keeper.ready();
+        const reader = run.reader(keeper.calls);
+        for (let n = 0; run.pages.free() > 18; n++)
+        {
+            assert.ok(reader.put(`b/${n}`, bodyOf(60 * KIB, n & 255)));
+            assert.ok(reader.lend(`b/${n}`) !== null);
+        }
+        for (let got = run.pages.take(); got !== null; got = run.pages.take())
+        {
+            run.pages.placed(got.page);
+        }
+        keeper.sweep();
+        assert.ok(run.pages.spare() > 0, 'it said it may give');
+        const { refused, ms } = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(),
+            ()=>'no page'));
+        assert.equal(refused?.why, 'none');
+        assert.equal(refused?.message, 'no page; no space of frames holds a page to give');
+        assert.ok(ms < 500, `${ms} ms`);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+/**
+ * `n` spaces over one run's pages, a process each, on this thread but each with an identity
+ * of its own; frames mapped in turn until no page is free. The run's own opening has no page file:
+ * it waits for the spaces.
+ *
+ * @param {number} n @param {(space: number, put: number) => boolean} evict
+ */
+const spacesOf = async(n, evict)=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 10,
+        small: 256 * KIB });
+    assert.equal(run.place(F), F);
+    const { identities } = run.identity;
+    const spaces = Array.from({ length: n }, (_, k)=>{
+        const identity = identities.join();
+        const pages = openPages({ identity, memory: run.memory, at: run.pages.at,
+            first: run.pages.first, count: run.pages.count, spaces: run.pages.spaces,
+            room: run.pages.room });
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+            slots: 8, identity });
+        let puts = 0;
+        const space = openFrames({ memory: run.memory, table, nullFrame: F, pages, quiet,
+            prefix: `s${k}/`,
+            at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+            pageFile: { evict: ()=>evict(k, puts++), restore: ()=>false, drop: ()=>true } });
+        // A reader of the space on another thread, whose section a put-out waits for.
+        const quiet2 = openQuiet({ memory: run.memory, at: quiet.at, slots: 8,
+            identity: identities.join() });
+        return { space, quiet: quiet2, slot: quiet2.join(), identity };
+    });
+    for (let frame = 0; run.pages.free() > 0; frame++)
+    {
+        assert.equal(spaces[frame % n].space.map(Math.floor(frame / n) * F, F), 'ok');
+    }
+    return { run, spaces };
+};
+
+test('one page wanted of three spaces is put out once: a space that looks sees what another has on'
+    + ' its way', async()=>{
+    const { run, spaces } = await spacesOf(3, ()=>true);
+    for (const { quiet, slot } of spaces)
+    {
+        quiet.enter(slot);
+    }
+    let turns = 0;
+    const unserve = serveWhileWaiting(()=>{
+        if (++turns === 20)
+        {
+            const figures = spaces.map(({ space })=>space.figures());
+            assert.equal(run.pages.coming(), 1, 'one on its way in all');
+            assert.equal(figures.reduce((sum, one)=>sum + one.evicting, 0), 1);
+            for (const { quiet, slot } of spaces)
+            {
+                quiet.leave(slot);
+            }
+        }
+        for (const { space } of spaces)
+        {
+            space.settle();
+        }
+    });
+    try
+    {
+        const { refused } = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        assert.equal(refused, undefined, refused?.message);
+        assert.equal(spaces.reduce((sum, { space })=>sum + space.figures().pagesOut, 0), 1);
+        assert.equal(run.pages.coming(), 0);
+    }
+    finally
+    {
+        unserve();
+        run.close();
+    }
+});
+
+for (const seed of [1, 2, 3, 4])
+{
+    test(`seed ${seed}: spaces that look in any order, sections that end when they do and a page`
+        + ' file that refuses at times: every want is met, a frame put out for each and none more',
+    async()=>{
+        let state = seed * 7919;
+        /** @param {number} n */
+        const next = n=>{
+            state = (state * 1103515245 + 12345) >>> 0;
+            return (state >>> 8) % n;
+        };
+        let refusals = 0;
+        const { run, spaces } = await spacesOf(3, ()=>{
+            const takes = next(5) !== 0;
+            refusals += takes ? 0 : 1;
+            return takes;
+        });
+        const inside = spaces.map(()=>false);
+        const unserve = serveWhileWaiting(()=>{
+            const k = next(3);
+            const { quiet, slot } = spaces[k];
+            if (next(3) === 0)
+            {
+                inside[k] = !inside[k];
+                quiet[inside[k] ? 'enter' : 'leave'](slot);
+            }
+            spaces[next(3)].space.settle();
+        });
+        try
+        {
+            const asks = 25;
+            for (let ask = 0; ask < asks; ask++)
+            {
+                const { got, refused } = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(),
+                    ()=>'no page'));
+                assert.equal(refused, undefined, refused?.message);
+                run.pages.placed(got.page);
+            }
+            const sum = (/** @type {(figures: any) => number} */ of)=>spaces.reduce(
+                (all, { space })=>all + of(space.figures()), 0);
+            // One thread looks at a time here, so no two put out for one want at once.
+            assert.equal(sum(one=>one.pagesOut), asks);
+            assert.equal(sum(one=>one.evictions), asks + refusals, 'and one for each refused');
+            assert.ok(refusals > 0);
+        }
+        finally
+        {
+            unserve();
+            run.close();
+        }
+    });
+}
+
+test('a giver whose put-out fails after a while and is then said gone is waited for no more: the'
+    + ' want is back in force, and the taker refused with the numbers of then', async()=>{
+    // One space, a reader of it inside its section.
+    const { run, spaces: [one] } = await spacesOf(1, ()=>false);
+    one.quiet.enter(one.slot);
+    const began = performance.now();
+    let gone = 0;
+    let coming = -1;
+    const unserve = serveWhileWaiting(()=>{
+        if (gone === 0)
+        {
+            one.space.settle();
+            coming = run.pages.coming();
+            if (performance.now() - began > 1200)
+            {
+                gone = performance.now();
+                // Quiet comes and the file refuses it, the thread's last call.
+                one.quiet.leave(one.slot);
+                one.space.settle();
+                run.identity.identities.gone(one.identity.id);
+            }
+        }
+    });
+    try
+    {
+        const { refused } = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        const ms = performance.now() - gone;
+        assert.equal(coming, 1, 'waited for while it was on its way');
+        assert.ok(gone > 0);
+        assert.equal(refused?.why, 'timed-out');
+        assert.match(refused?.message ?? '', new RegExp('^no page; 1 page asked of the spaces of'
+            + ' frames, none given in 1000 ms \\(waited 2\\d\\d\\d ms, .*; 1 wanted,'
+            + ' 0 on the way, 0 the keeper may give\\)$'));
+        assert.ok(ms > 900 && ms < 1500, `${ms} ms after its end`);
+    }
+    finally
+    {
+        unserve();
+        run.close();
+    }
+});

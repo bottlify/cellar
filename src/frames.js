@@ -46,8 +46,9 @@ import { CannotWait, deadlineOf, mayBlock, serveTurn, sharedOnly, waitFor, wake,
     whole } from './bell.js';
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
-import { BINDING_LOCK, PAGE_BYTES, RUN_APART, RUN_PINNED, bindingJournal, framedBy,
-    pagesAccountBytes } from './pages.js';
+import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
+    ROOM_COMING, RUN_APART, RUN_PINNED, SETTLE_MS, SPACE_GIVING, SPACE_KINDS, bindingJournal,
+    framedBy, pagesAccountBytes } from './pages.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { WrongLayout, bytesOptions, reaches, viewReaching, zero } from './bytes.js';
@@ -77,8 +78,8 @@ const handles = new WeakMap();
 const FREE = 0;
 const RESIDENT = 1;
 /** Unmapped for eviction, its page still its own, written out once quiet. */
-const EVICTING = 2;
-const WRITING = 3;
+const EVICTING = KIND_EVICTING;
+const WRITING = KIND_WRITING;
 const ON_DISK = 4;
 const RESTORING = 5;
 /**
@@ -154,7 +155,7 @@ const H_PASS = 3;
 /** The clock's hand, a page of the account. */
 const H_HAND = 4;
 /** Pages given back once quiet, not yet. */
-const H_GIVING = 5;
+const H_GIVING = SPACE_GIVING;
 const H_PINNED = 6;
 const H_PINS = 7;
 /** Frames offered now. */
@@ -225,8 +226,8 @@ const H_CACHE_HIGH = H_CACHE_LOW + 1;
 const H_TRANSFER = H_CACHE_HIGH + 1;
 const H_TRANSFER_PAGE = H_TRANSFER + 1;
 const H_UNCHARGED = H_TRANSFER_PAGE + 1;
-/** The frames in each state, `K_AT + state`. */
-const K_AT = H_UNCHARGED + 1;
+/** The frames in each state, `K_AT + state`: right after `H_UNCHARGED`, where the pages read it. */
+const K_AT = SPACE_KINDS;
 const COUNTERS = /** @type {const} */ ([
     'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
     'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
@@ -1717,6 +1718,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 retakeFrame(page);
                 own(page, -1);
                 pages.give(page);
+                gave++;
             }
             if (!stale && written)
             {
@@ -1756,8 +1758,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /**
      * The account's demand answered from this space, where any is and its frames
      * hold more than its share, or a taker that is no space waits: its own coldest
-     * frames evicted through its clock - the normal path - and what it began taken
-     * off the demand; and a run asked (`pages.run`), made of its frames where they
+     * frames evicted through its clock - the normal path - and taken off the demand as
+     * their pages are given; and a run asked (`pages.run`), made of its frames where they
      * can make it (`answerRun`). Two loads where neither is: every slow path of every
      * space reads them first. Never another space's words; a space whose threads all
      * sleep gives nothing.
@@ -1784,22 +1786,27 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // run's own pages come before a frame's.
             const held = pages.heldBy(space);
             const over = Math.max(held - pages.share(), Math.min(held, pages.takersDemand()));
-            if (pages.demand() > 0 && over > 0)
+            // The want stands until the pages are given (`settleOut`), as a put-out may
+            // fail: what any space has on its way already is not put out twice.
+            const onWay = pages.coming();
+            const due = Math.min(pages.demand() - onWay, over);
+            if (due <= 0 && onWay > 0)
             {
-                const forDemand = clock(Math.min(pages.demand(), over), 2 * ram, true);
+                settleFor();
+            }
+            if (due > 0)
+            {
+                const forDemand = clock(due, 2 * ram, true);
                 if (forDemand > 0)
                 {
-                    pages.met(forDemand);
                     count1('gaveForDemand', forDemand);
                     begun += forDemand;
                 }
             }
             if (begun > 0)
             {
+                // Those waiting for the pages are woken by the settle that gives them.
                 settle();
-                // A taker waiting for these pages is woken, not spun; one given once
-                // quiet rings it again from the settle that gives it.
-                pages.ringRoom();
             }
         }
         finally
@@ -2120,10 +2127,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             gave = 0;
             eachWaiting(settlePage);
-            // A space that waits for pages another gives is woken, not spun.
-            if (gave > 0 && pages.demand() > 0)
+            // Those that wait for pages, or a run, are woken, not spun. A page given is off
+            // the demand; a taker it did not reach wants it again.
+            if (gave > 0)
             {
-                pages.ringRoom();
+                pages.step();
+                if (pages.demand() > 0 || pages.run() !== null)
+                {
+                    pages.met(gave);
+                    pages.ringRoom();
+                }
             }
         }
         const left = pendingOut();
@@ -2540,33 +2553,76 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
     /**
+     * The other spaces with put-outs on their way settled from this thread too, where it has
+     * a page file: whoever began them may be asleep.
+     */
+    const settleFor = ()=>{
+        const places = pageFile === null ? 0 : pages.spaces;
+        for (let there = 0; there < places; there++)
+        {
+            const other = there !== place && pages.coming(there) > 0 ? otherAt(there) : null;
+            if (other !== null)
+            {
+                othersOut.add(other);
+            }
+        }
+    };
+    /**
+     * One look of a wait for room at what this thread is to settle, its own space's put-outs
+     * and those of others': whether any waits for quiet still, to be looked at again in
+     * `SETTLE_MS`. The one way of `waitRoom` and of a take that is no space's.
+     */
+    const settleMine = ()=>{
+        if (othersOut.size > 0)
+        {
+            settleOthers();
+        }
+        return (pendingOut() > 0 && settleOut() > 0) || othersOut.size > 0;
+    };
+    /**
      * This thread's way to put out frames for a take that is no space's (`Pages.giveBy`,
      * `withRoom`): the run asked made of every space's frames, or a page's worth put out
-     * by the run's clock, its own frames among them. Null while room is on its way; where
-     * nothing of any space can go and no giver that is no space said it may give (the
-     * keeper's spare), why, in words.
+     * by the run's clock, its own frames among them. Whether room is on its way by put-outs
+     * this thread settles (`ROOM_COMING`), was refused by the page file (`ROOM_AGAIN`), or
+     * neither (`ROOM_ASKED`); where nothing of any space can go and no giver that is no
+     * space said it may give (the keeper's spare), why, in words.
      *
      * @param {number} wanted @param {ReturnType<import('./pages.js').Pages['run']>} run
      */
     const giveForTake = (wanted, run)=>{
         if (run !== null)
         {
+            settleMine();
             answerRunAny(run);
-            return null;
+            return othersOut.size > 0 ? ROOM_COMING : ROOM_ASKED;
         }
-        // Put-outs of before still waiting for quiet are room on its way: none more for it.
-        if (othersOut.size > 0)
+        settleMine();
+        // Settled now, and there to take.
+        if (pages.free() >= wanted)
         {
-            settleOthers();
-            if (othersOut.size > 0)
-            {
-                return null;
-            }
+            return ROOM_ASKED;
         }
-        if (putOutAny(wanted, -1) > 0 || (anyFound & 1 << LOOK_ON_WAY) !== 0
-            || pages.spare() > 0)
+        // As many on their way, of any space, as are wanted: none more put out for it.
+        const onWay = pages.coming();
+        if (onWay > 0 && onWay >= pages.demand())
         {
-            return null;
+            settleFor();
+            return ROOM_COMING;
+        }
+        const begun = putOutAny(wanted, -1);
+        if (begun > 0)
+        {
+            return othersOut.size > 0 ? ROOM_COMING
+                : anyRefused >= begun && pages.spare() === 0 ? ROOM_AGAIN : ROOM_ASKED;
+        }
+        if ((anyFound & 1 << LOOK_ON_WAY) !== 0)
+        {
+            settleFor();
+            return ROOM_COMING;
+        }
+        if (pages.spare() > 0)
+        {
+            return ROOM_ASKED;
         }
         return 'no frame of any space can be put out (every one pinned or busy) and no giver'
             + ' that is no space said it may give';
@@ -2618,8 +2674,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             // Twice round the RAM at most, the first lap trimming what the second evicts;
             // a third takes any frame not pinned, where all were used again meanwhile.
-            const laps = clock(wanted - free, 2 * ram);
-            begun += laps < wanted - free ? laps + clock(wanted - free - laps, ram, true) : laps;
+            // What is on its way for this want or another's is not put out again: asked
+            // each time a wait looks, it would put the whole space out while one waits.
+            const onWay = Atomics.load(words, H_GIVING)
+                + (pageFile === null ? 0 : inState(EVICTING));
+            const due = Math.min(wanted - free, Math.max(wanted, pages.demand()) - free - onWay);
+            if (due > 0)
+            {
+                const laps = clock(due, 2 * ram);
+                begun += laps < due ? laps + clock(due - laps, ram, true) : laps;
+            }
             settle();
             free = roomNow();
         }
@@ -6390,11 +6454,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const until = performance.now() + timeoutMs;
             for (let left = timeoutMs; left >= 0; left = until - performance.now())
             {
-                if (othersOut.size > 0)
-                {
-                    settleOthers();
-                }
-                if (pages.waitRoom(roomSeen, othersOut.size > 0 ? Math.min(left, 5) : left))
+                if (pages.waitRoom(roomSeen, settleMine() ? Math.min(left, SETTLE_MS) : left))
                 {
                     return true;
                 }
