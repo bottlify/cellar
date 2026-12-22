@@ -723,3 +723,85 @@ test('memory held of a full run, the budget with room for it: the least read bod
     await keeper.close();
     run.close();
 });
+
+test('a place wanted by its address: the bodies there move, small ones, large ones and one of a'
+    + ' segment of its own, each whole where it lies next; what is read stays, none is cooled',
+async()=>{
+    const c = await cacheOver({}, 48 * MIB);
+    const { run, keeper, reader } = c;
+    let seed = 5;
+    const random = (/** @type {number} */ most)=>{
+        seed = Math.imul(seed, 1103515245) + 12345 & 0x7fffffff;
+        return (seed >>> 8) % most;
+    };
+    /** @type {number[]} */
+    const sizes = [];
+    for (let n = 0; n < 200; n++)
+    {
+        sizes.push(n === 90 ? 2 * MIB + 5 : n % 3 === 0 ? 100 + random(9000)
+            : n % 3 === 1 ? 20 * KIB + random(70 * KIB) : 65 * KIB + random(200 * KIB));
+        assert.equal(reader.put(`b/${n}`, bodyOf(sizes[n], n)), true);
+    }
+    const whole = ()=>sizes.forEach((size, n)=>assert.deepEqual(reader.with(`b/${n}`,
+        (/** @type {Uint8Array} */ b)=>b.slice()), bodyOf(size, n), `body ${n}`));
+    const placeOf = (/** @type {number} */ n)=>/** @type {number} */ (reader.with(`b/${n}`,
+        (/** @type {Uint8Array} */ b)=>b.byteOffset));
+    const { cooled, gone } = keeper.figures();
+    /** Whether a page of the run's memory is nobody's. @param {number} at */
+    const free = at=>!run.pages.taken(at / PAGE);
+    for (const n of [0, 1, 2, 90, 91, 150, 199])
+    {
+        const at = placeOf(n) & -PAGE;
+        const length = (1 + random(6)) * PAGE;
+        keeper.clearPlace(at, length);
+        for (let page = at; page < at + length; page += PAGE)
+        {
+            assert.ok(page >= 48 * MIB || free(page), `page ${page / PAGE} for body ${n}`);
+        }
+        assert.ok(placeOf(n) >= at + length || placeOf(n) + sizes[n] <= at);
+        splitAdds(keeper);
+        whole();
+    }
+    assert.ok(keeper.figures().moved > 10);
+    assert.deepEqual([keeper.figures().cooled, keeper.figures().gone], [cooled, gone]);
+    // One being read keeps its page; the next ask has it.
+    reader.with('b/5', (/** @type {Uint8Array} */ b)=>{
+        const at = b.byteOffset & -PAGE;
+        keeper.clearPlace(at, PAGE);
+        assert.equal(free(at), false);
+        assert.deepEqual(b.slice(), bodyOf(sizes[5], 5));
+    });
+    const at = placeOf(5) & -PAGE;
+    keeper.clearPlace(at, PAGE);
+    assert.equal(free(at), true);
+    whole();
+    await keeper.close();
+    run.close();
+});
+
+test('a place wanted in a full memory: the bodies there are cooled, as none is free to move to',
+    async()=>{
+        const c = await cacheOver();
+        const { run, keeper, reader } = c;
+        for (let n = 0; n < 100; n++)
+        {
+            assert.equal(reader.put(`b/${n}`, bodyOf(PAGE, n)), true);
+        }
+        /** @type {number[]} */
+        const others = [];
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            others.push(page.page);
+        }
+        const at = /** @type {number} */ (reader.with('b/40', b=>b.byteOffset));
+        const { moved } = keeper.figures();
+        keeper.clearPlace(at, 2 * PAGE);
+        assert.ok(run.pages.free() >= 2, `${run.pages.free()} free`);
+        assert.ok(run.pages.takeAt(at / PAGE, 2) !== null);
+        assert.ok(keeper.figures().moved - moved <= 1);
+        assert.deepEqual(reader.with('b/70', (/** @type {Uint8Array} */ b)=>b.slice()),
+            bodyOf(PAGE, 70));
+        others.forEach(page=>run.pages.give(page));
+        await keeper.close();
+        run.close();
+    });

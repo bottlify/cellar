@@ -698,7 +698,7 @@ async function keeperOf(options, taking){
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
-        gaveForDemand: 0, freeGivenBytes: 0,
+        gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
@@ -2181,6 +2181,18 @@ async function keeperOf(options, taking){
         return false;
     };
     /**
+     * Page `page` of shared segment `one`, withdrawn from its room, given back alone.
+     *
+     * @param {NonNullable<typeof segments[0]>} one @param {number} page
+     */
+    const gaveInside = (one, page)=>{
+        one.away++;
+        arena.give(one.base + page, holdUnit);
+        heldBytes -= holdUnit;
+        account.give(holdUnit, kind);
+        counts.letGoBytes += holdUnit;
+    };
+    /**
      * The free pages between the bodies of the segments of `list` given back, as `giveEnds`.
      *
      * @param {number[]} list @param {Enough} done @param {number} arg
@@ -2200,12 +2212,7 @@ async function keeperOf(options, taking){
                 {
                     return true;
                 }
-                const page = buddy.withdraw(holdUnit, one.reach);
-                one.away++;
-                arena.give(one.base + page, holdUnit);
-                heldBytes -= holdUnit;
-                account.give(holdUnit, kind);
-                counts.letGoBytes += holdUnit;
+                gaveInside(one, buddy.withdraw(holdUnit, one.reach));
             }
             one.weighed = true;
             buddy.weighed();
@@ -2796,6 +2803,182 @@ async function keeperOf(options, taking){
         const last = Math.floor((end - 1) / unit) * unit;
         leavers = one.buddy.ownersInto(last, unit, into);
         return Math.min(last + unit, one.reach) - Math.floor(from / unit) * unit;
+    };
+
+    /** The rooms `placeOutside` was given in the range it avoids, held till it has one outside. */
+    /** @type {number[]} */
+    const passedBy = [];
+    /**
+     * Room for `length` bytes that is there now, outside `[from, end)` of the memory: a place as
+     * `placeIn`'s, or -1.
+     *
+     * @param {number} length @param {number} from @param {number} end
+     */
+    const placeOutside = (length, from, end)=>{
+        const bytes = ownsSegment(length) ? pageOf(length) : grainsOf(length);
+        passedBy.length = 0;
+        let found;
+        for (;;)
+        {
+            found = placeNow(length, 0);
+            const at = found < 0 ? 0 : segmentAt(segmentOf(found)).base + offsetOf(found);
+            if (found < 0 || at >= end || at + bytes <= from)
+            {
+                break;
+            }
+            passedBy.push(found);
+        }
+        for (let i = 0; i < passedBy.length; i++)
+        {
+            giveRoom(segmentOf(passedBy[i]), offsetOf(passedBy[i]), length);
+        }
+        return found;
+    };
+    /**
+     * Record `id`'s body out of `[from, end)` of the memory: moved to a free place elsewhere, no
+     * disk and no reader the wiser, or cooled where there is none. Whether it went: not while it
+     * is read or written.
+     *
+     * @param {number} id @param {number} from @param {number} end
+     */
+    const moveBody = (id, from, end)=>{
+        const word = stateWordOf(id);
+        if (stateOf(word) === RETIRED)
+        {
+            return takeRetired(id);
+        }
+        if (stateOf(word) === GONE)
+        {
+            get(id, R_SEGMENT) >= 0 && giveBack(id);
+            return true;
+        }
+        if ((get(id, R_FLAGS) & F_DROP) !== 0)
+        {
+            return cool(id);
+        }
+        if (Atomics.compareExchange(words, recordAt(id) + R_STATE, stateWord(HOT),
+            stateWord(MOVING)) !== stateWord(HOT))
+        {
+            return false;
+        }
+        const length = get(id, R_LENGTH);
+        const found = placeOutside(length, from, end);
+        if (found < 0)
+        {
+            store(id, HOT);
+            return canLeave(id, -1) && cool(id);
+        }
+        const segment = segmentOf(found);
+        const to = segmentAt(segment).base + offsetOf(found);
+        const was = bodyAt(id);
+        memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(to, was) + length);
+        memoryBytes.copyWithin(to, was, was + length);
+        giveBack(id);
+        placeBody(id, segment, offsetOf(found));
+        store(id, HOT);
+        counts.moved++;
+        counts.movedBytes += length;
+        return true;
+    };
+    /**
+     * Shared segment `at`'s room lists out of `[from, end)`, to a range of their length elsewhere.
+     *
+     * @param {number} at @param {number} from @param {number} end
+     */
+    const moveLists = (at, from, end)=>{
+        const one = segmentAt(at);
+        const bytes = buddyBytes(one.cover);
+        /** @type {number[]} */
+        const inside = [];
+        let lists = takeSegment(bytes, RANGE_UNIT);
+        for (; lists >= 0 && lists < end && lists + bytes > from;
+            lists = takeSegment(bytes, RANGE_UNIT))
+        {
+            inside.push(lists);
+        }
+        for (const range of inside)
+        {
+            arena.give(range, bytes);
+            sayTaken(-bytes);
+        }
+        if (lists < 0)
+        {
+            return;
+        }
+        memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(lists, one.lists) + bytes);
+        memoryBytes.copyWithin(lists, one.lists, one.lists + bytes);
+        arena.give(one.lists, bytes);
+        sayTaken(-bytes);
+        one.lists = lists;
+        one.buddy = openLists(lists, one.cover, false);
+    };
+    /** The bodies of a page `clearPlace` moves, kept between them. @type {number[]} */
+    const clearing = [];
+    /**
+     * The bytes `[from, from + bytes)` of the arena's memory, whole pages of it, given back: every
+     * body there moved elsewhere (`moveBody`), a segment's lists too. What cannot go now - a body
+     * being read or written, the index's own ranges - keeps its page, and the others go.
+     *
+     * @param {number} from @param {number} bytes
+     */
+    const clearPlace = (from, bytes)=>{
+        const end = from + bytes;
+        for (let at = reaching ? 0 : segments.length; at < segments.length; at++)
+        {
+            const one = segments[at];
+            if (one === null || one === undefined)
+            {
+                continue;
+            }
+            if (one.lists >= 0 && one.lists < end && one.lists + buddyBytes(one.cover) > from)
+            {
+                moveLists(at, from, end);
+            }
+            if (one.base >= end || one.base + one.reach <= from)
+            {
+                continue;
+            }
+            if (one.buddy === null)
+            {
+                moveBody(one.owner, from, end);
+                continue;
+            }
+            for (let page = Math.max(0, from - one.base);
+                page < Math.min(one.reach, end - one.base); page += holdUnit)
+            {
+                const buddy = buddyOf(at);
+                // Free or given back, inside a larger free block maybe: no body to look for.
+                if (buddy.bare(page, holdUnit))
+                {
+                    continue;
+                }
+                const inside = buddy.ownersInto(page, holdUnit, clearing);
+                for (let i = 0; i < inside; i++)
+                {
+                    moveBody(clearing[i], from, end);
+                }
+            }
+        }
+        // Once all went: a move that found its room there first took a page given back again.
+        for (let at = 0; at < segments.length; at++)
+        {
+            const one = segments[at];
+            if (!one || one.buddy === null || one.base >= end)
+            {
+                continue;
+            }
+            for (let page = Math.max(0, from - one.base);
+                page < Math.min(one.reach, end - one.base); page += holdUnit)
+            {
+                const buddy = buddyOf(at);
+                if (!buddy.away(page) && buddy.withdrawAt(page, holdUnit))
+                {
+                    gaveInside(one, page);
+                    sayTaken(-holdUnit);
+                }
+            }
+        }
+        letGoEmpty(0);
     };
 
     /** The bodies a round of `coolFor` cools, kept between them. @type {number[]} */
@@ -5165,6 +5348,21 @@ async function keeperOf(options, taking){
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
             return raiseRecord(id, place);
+        },
+
+        /**
+         * {@internal} The bytes `[from, from + bytes)` of the arena's memory given back as far
+         * as they can be now, whole pages, the bodies there moved to free places elsewhere
+         * (`figures().moved`), cooled where there is none: what a place wanted by its address
+         * is made of.
+         *
+         * @param {number} from @param {number} bytes
+         */
+        clearPlace(from, bytes){
+            if (!closed)
+            {
+                clearPlace(from, bytes);
+            }
         },
 
         /**
