@@ -3216,7 +3216,7 @@ async function keeperOf(options, taking){
         const bytes = need + listsOf(firstCover);
         if (reaching && need > holdUnit)
         {
-            // Whole segments first, which lie together; else the bodies of a run of pages one by one.
+            // Whole segments first, which lie together; else a run's bodies one by one.
             if (chooseSegments(bytes / holdUnit, false, spare) >= 0 && emptyChosen())
             {
                 return;

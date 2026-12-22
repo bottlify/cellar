@@ -1867,7 +1867,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 homeward.add(frame);
             }
-            else if (pages.placedAs(home) !== 0)
+            else if (pages.movable(home))
             {
                 pages.clearHomes(home, 1, 0);
             }
@@ -1923,7 +1923,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const clearHomes = (start, length)=>{
         let from = start;
-        while (from < start + length && pages.placedAs(from) === 0)
+        while (from < start + length && !pages.movable(from))
         {
             from++;
         }

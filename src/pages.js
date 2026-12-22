@@ -67,7 +67,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50800000;
+const PAGES_LAYOUT = -0x50900000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -213,11 +213,13 @@ const H_EDGE = 38;
 const H_CLEARED = 39;
 /** Homes wanted now that the cache has a page of (`clearHomes`): a page, 1 more, and a length above it. */
 const H_PLACE = 40;
+/** The mark the keeper's pages are placed with, 0 while there is no keeper to move out of one. */
+const H_MOVES = 41;
 /**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 41;
+const H_SPACE_AT = 42;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -459,6 +461,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     (an urgent reserve's `'held'`): the pages free; those every space's frames hold; those
  *     placed with no mark (the frames' among them); by mark, those placed with one (a
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
+ * @property {(mark: number) => void} movedBy  {@internal} the keeper's pages are placed with
+ *     `mark`, and it moves out of them when asked (`clearHomes`); 0 as it closes
+ * @property {(page: number) => boolean} movable  {@internal} whether page `page` is placed as those
  * @property {(page: number) => number} placedAs  {@internal} the mark page `page` is placed with,
  *     -1 for none, by an owner that is no space's frames; 0 for any other page
  * @property {(page: number) => number} markOf  {@internal} the mark page `page` is placed with (-2
@@ -2685,6 +2690,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return { free, frames: self.heldByOthers(-1), placed, marks, taken };
         },
+        movedBy(mark){
+            Atomics.store(head, H_MOVES, mark);
+        },
+        movable: page=>{
+            const mark = Atomics.load(head, H_MOVES);
+            return mark !== 0 && self.placedAs(page) === mark;
+        },
         placedAs: page=>{
             const word = page >= first && page < first + total
                 ? Atomics.load(takers, page - first) : 0;
@@ -3733,7 +3745,14 @@ export function pageArena(memory, pages, mark = PLACED){
         step(){
             pages.step();
         },
-        onWanted: (answer, inWait)=>pages.onWanted(answer, inWait),
+        onWanted(answer, inWait){
+            const unwanted = pages.onWanted(answer, inWait);
+            pages.movedBy(mark);
+            return ()=>{
+                pages.movedBy(0);
+                unwanted();
+            };
+        },
         wantsAt: ()=>pages.wantsAt(),
         /**
          * Gives back every page placed with this arena's mark: what its user held,

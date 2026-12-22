@@ -54,11 +54,6 @@ test('threads that read a window by plain accesses, then by its flags, while its
             },
             drop: name=>disk.delete(name),
         } });
-    // The rest of the RAM another's, homes past the program's first among it.
-    for (let k = 0; k < 330; k++)
-    {
-        run.pages.placed(run.pages.take()?.page ?? 0);
-    }
     const window = /** @type {{ at: number, bytes: number }} */ (space.window);
     /** @param {number} frame */
     const mapped = async frame=>{
@@ -72,6 +67,11 @@ test('threads that read a window by plain accesses, then by its flags, while its
     for (let frame = 0; frame < FRAMES; frame++)
     {
         await mapped(frame);
+    }
+    // The rest of the RAM another's, homes past the program's first among it.
+    for (let k = 0; k < 330; k++)
+    {
+        run.pages.placed(run.pages.take()?.page ?? 0);
     }
     // A word of each frame its own, on another page of the frame.
     const workers = [4096 * 3, 4096 * 12].map(mine=>new Worker(new URL(
@@ -109,7 +109,8 @@ test('threads that read a window by plain accesses, then by its flags, while its
     {
         await Promise.all(workers.map(worker=>worker.terminate()));
     }
-    const { pagesOut, pagesIn } = space.figures();
+    const { pagesOut, pagesIn, homeWaits } = space.figures();
+    assert.equal(homeWaits, 0, 'no keeper to wait for');
     assert.ok(pagesOut > 500 && pagesIn > 100, `${pagesOut} out, ${pagesIn} in`);
     for (const one of said)
     {
