@@ -17,7 +17,7 @@ import { test } from './test.fixture.js';
 import { createMemory } from './memory.js';
 import { reserveFlags } from './shared.js';
 import { RoomRefused } from './pages.js';
-import { createBuddy } from './buddy.js';
+import { buddyBytes, createBuddy } from './buddy.js';
 import { bodyOf } from './cache.fixture.js';
 
 const KIB = 1024;
@@ -353,4 +353,47 @@ test('room lists: a span withdrawn is no room and joins nothing until restored; 
         assert.throws(()=>one.restore(PAGE), /no room withdrawn/);
         assert.equal(one.place(one.bytes), 0, 'one block again');
     }
+});
+
+test('bodies of a block as large as a segment\'s first lists cover fill segments one after'
+    + ' another: none is made for want of a list; lists are not grown where the segment cannot'
+    + ' be, its next page another\'s or the budget full', async()=>{
+    // Lists of 2 MiB at first, on pages of 64 KiB: a block for 1.4 MiB is all of them.
+    const length = 1_400_000;
+    // The budget counts a segment to its reach: 15.3 MiB of eight such bodies.
+    const c = await cacheOver({ segmentBytes: 16 * MIB, budget: 100 * MIB }, 200 * MIB);
+    for (let n = 0; n < 40; n++)
+    {
+        assert.equal(c.reader.put(`mip/${n}`, bodyOf(length, n), 0), true);
+    }
+    // Eight blocks of 2 MiB a segment.
+    assert.equal(c.keeper.figures().segments, 5);
+    for (let n = 0; n < 40; n++)
+    {
+        assert.deepEqual(c.reader.with(`mip/${n}`, b=>b.length), length);
+    }
+    c.run.close();
+
+    const stay = reserveFlags({ onlyCopy: true, disk: 'never' });
+    const d = await cacheOver({ segmentBytes: 16 * MIB, budget: 20 * MIB }, 80 * MIB);
+    const lists = ()=>d.keeper.figures().metadataBytes;
+    assert.equal(d.reader.put('first', bodyOf(length, 1), stay), true);
+    assert.equal(lists(), buddyBytes(2 * MIB));
+    // The page after it another's, found so by a body its lists have a block for.
+    const hold = d.reader.lend('first');
+    const next = Math.ceil((/** @type {{ at: number }} */ (hold).at + length) / PAGE);
+    assert.ok(d.run.pages.takeAt(next, 1) !== null);
+    assert.equal(d.reader.put('small', bodyOf(200 * KIB, 2), stay), true);
+    assert.equal(d.keeper.figures().segments, 2);
+    // A block of 4 MiB: the second segment's lists grow for it, the first's stay.
+    assert.equal(d.reader.put('larger', bodyOf(3 * MIB, 3), stay), true);
+    assert.equal(lists(), buddyBytes(2 * MIB) + buddyBytes(8 * MIB));
+    d.run.close();
+
+    // Room left in the budget, not enough for such a body: refused, the lists as they were.
+    const e = await cacheOver({ segmentBytes: 16 * MIB, budget: 2 * MIB }, 80 * MIB);
+    assert.equal(e.reader.put('first', bodyOf(length, 1), stay), true);
+    assert.equal(e.reader.put('refused', bodyOf(length, 2), stay), false);
+    assert.equal(e.keeper.figures().metadataBytes, buddyBytes(2 * MIB));
+    e.run.close();
 });

@@ -32,8 +32,9 @@ heads, tails and counters). `indexBytes` includes their ranges rounded to the ar
 charged once as `controlKind` ([Account](account.md)). Lists for a whole 16 MiB segment occupy
 295,052 bytes, or five 64 KiB pages. Where a segment holds pages as its bodies reach them (below),
 its lists cover at first only as much of it as one unit of the arena holds lists for (2 MiB on
-64 KiB pages), and are moved to a range twice as large each time the segment reaches past what
-they cover: they cost what is placed, not the whole segment.
+64 KiB pages), and are moved to a range twice as large where they have no block for a body the segment and
+the budget have room for: they cost about what is placed, 18 KiB for each MiB they cover, not the
+whole segment.
 
 ## Page and worker
 

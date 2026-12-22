@@ -1646,17 +1646,21 @@ async function keeperOf(options, taking){
 
     /**
      * Room for `length` bytes in shared segment `at`, past its reach too: its offset,
-     * or -1. Lists that cover too little of it are grown (`widen`) only where the
-     * segment reaches past them already (a fresh one's first body too): so they cover
-     * twice what the budget holds of it at most, not a block that found no room in a
-     * segment that has.
+     * or -1. Lists with no block for it are grown (`widen`) while they cover less than the
+     * segment: a segment is made for want of room, not of a list. Not where it would be for
+     * nothing: the budget holds no such body more, or the page past the segment's reach is
+     * another's. That page is taken first, as a block past the lists needs it, but in a
+     * segment with no body, whose first lies at its start.
      *
      * @param {number} at @param {number} length
      */
     const placeCovered = (at, length)=>{
         const one = segmentAt(at);
         let offset = buddyOf(at).place(length);
-        while (offset < 0 && one.cover < segmentBytes && one.reach >= one.cover && widen(at))
+        while (offset < 0 && one.cover < segmentBytes && account.fits(pageOf(length), kind)
+            && (buddyOf(at).end() === 0
+                || grow(at, Math.min(one.reach + holdUnit, segmentBytes)))
+            && widen(at))
         {
             offset = buddyOf(at).place(length);
         }
