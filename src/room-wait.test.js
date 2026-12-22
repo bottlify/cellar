@@ -722,3 +722,42 @@ test('a run chosen whose pages never come ends in 5 s, never a fault\'s 30', asy
         run.close();
     }
 });
+
+test('a keeper whose thread ends while it empties segments for a run: the asker waits a second, not'
+    + ' the 5 a run may take, and the next run begins with nothing said of it', ()=>{
+    const { ids, mine, other } = account();
+    // The keeper on a thread of its own, saying what it may give.
+    const keeping = openPages({ identity: ids.join(), memory: mine.memory, at: 0, first: 1,
+        count: 8 });
+    keeping.setSpare(4);
+    const began = performance.now();
+    let gone = 0;
+    const unserve = serveWhileWaiting(()=>{
+        const run = other.run();
+        if (gone === 0 && run !== null)
+        {
+            keeping.keeperRun(run.generation, 'making');
+            if (performance.now() - began > 1200)
+            {
+                gone = performance.now();
+                ids.gone(keeping.id);
+            }
+        }
+    });
+    try
+    {
+        const { refused } = ended(()=>mine.withRoom(3, ()=>mine.takeRun(3), ()=>'no run'));
+        assert.ok(gone > 0, 'waited for while the keeper was at it');
+        assert.equal(refused?.why, 'timed-out');
+        assert.ok(performance.now() - gone < 1500, `${performance.now() - gone} ms after`);
+        // Another keeper, and a run it has not looked at: not taken for one being made.
+        other.setSpare(4);
+        const next = ended(()=>mine.withRoom(3, ()=>mine.takeRun(3), ()=>'no run'));
+        assert.equal(next.refused?.why, 'timed-out');
+        assert.ok(next.ms < 1500, `${next.ms} ms`);
+    }
+    finally
+    {
+        unserve();
+    }
+});

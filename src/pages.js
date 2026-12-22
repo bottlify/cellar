@@ -464,6 +464,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     {@internal} `opening` of the space at `place` on this thread says whether the thread is
  *     inside a section of it; null as it closes
  * @property {(place: number) => boolean} heldHere  {@internal} whether this thread is
+ *     inside a section of the space at `place`, by what its openings said (`insideBy`)
  * @property {() => void} apart  {@internal} the take under way needs its pages in no row: more
  *     than one asked of `withRoom` is then no run
  * @property {() => number} late  {@internal} the pages takers wait for and no longer count on
@@ -474,10 +475,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     {@internal} the keeper's answer to it
  * @property {(place?: number, here?: boolean) => number} coming  {@internal} the pages on their
  *     way back in every space, or in the one at `place`; `here`, but those a section of this
- * @property {(opening: object, place: number, inside: (() => boolean) | null) => void}
- *     insideBy
- *     given once quiet. Read in the spaces' own words, so one whose put-out fails or whose
- *     thread's end is repaired is none of them any more
+ *     thread's own holds back, which come to no wait of its: put out and waiting for quiet,
+ *     being written, or given once quiet. Read in the spaces' own words, so one whose put-out
+ *     fails or whose thread's end is repaired is none of them any more
  * @property {() => void} step  {@internal} a giver made a step (a page given, a body written):
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
@@ -1241,6 +1241,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         if (Atomics.compareExchange(head, H_GIVER, opening, 0) === opening)
         {
             Atomics.store(head, H_SPARE, 0);
+            // The run it was making is made by nobody now.
+            Atomics.and(head, H_RUN_WHY, ~RUN_KEEPING);
         }
         // Stopped between its place let go of and the count made.
         recount();
