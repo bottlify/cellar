@@ -961,3 +961,63 @@ test('a home the cache has a body on: the body moves, and the frame is at home a
     await keeper.close();
     run.close();
 });
+
+test('a cache filled before the program is there, and the run\'s own ranges: the first homes are'
+    + ' free as it starts, and its maps wait for none', async()=>{
+    const run = await createMemory({ memory: { hot: 512 * MIB, window: 2 ** 31 }, threads: 8 });
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    for (let n = 0; n < 90; n++)
+    {
+        assert.equal(reader.put(`b/${n}`, new Uint8Array(MIB)), true);
+        n % 9 === 0 && run.place(2 * MIB);
+    }
+    const count = 8192;
+    const nullFrame = run.place(F);
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    for (let frame = 0; frame < count; frame++)
+    {
+        mapFrame(table, nullFrame, frame, -1);
+    }
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+        slots: 8, identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count, pageCount: run.pages.count })), window: true });
+    for (let frame = 0; frame < 800; frame += 16)
+    {
+        assert.equal(space.map(frame * F, 16 * F), 'ok');
+    }
+    assert.equal(new Int32Array(run.memory.buffer)[space.windowStateAt / 4], 0);
+    assert.equal(space.figures().homeWaits, 0);
+    await keeper.close();
+    run.close();
+});
+
+test('a map of many frames that waits for a reader of a home is no run asked of the spaces: none is'
+    + ' chosen over the homes it waits for', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space } = s;
+    assert.equal(space.map(0, F), 'ok');
+    // A page of the run's own on a home: its frame lies elsewhere, once the readers know.
+    const held = run.pages.takeHome(run.pages.homesAt + 20);
+    assert.ok(held !== null);
+    run.pages.placed(held.page);
+    const other = openQuiet({ memory: run.memory, at: s.quiet.at, slots: 8,
+        identity: run.identity.identities.join() });
+    const slot = other.join();
+    other.enter(slot);
+    let asks = 0;
+    const started = performance.now();
+    const said = run.pages.withRoom(16, ()=>{
+        asks === 3 && other.leave(slot);
+        asks++;
+        space.settle();
+        const answer = space.map(16 * F, 16 * F);
+        assert.equal(run.pages.run(), null, 'no run asked');
+        return answer === 'later' ? null : answer;
+    }, ()=>'no pages');
+    assert.equal(said, 'ok');
+    assert.ok(performance.now() - started < 900);
+    assert.equal(s.state(), 1);
+    run.close();
+});

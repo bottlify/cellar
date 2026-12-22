@@ -1629,11 +1629,10 @@ test('homes for one space\'s frames: others take below them, then past its progr
     }
     assert.ok(asked !== 0 && pages.chooseRun(asked, 142) >= 0);
     assert.equal(pages.takeRun(6)?.page, 142);
-    // The space ended, no take keeps out of them, and the next one may have them.
+    // The space ended, the next one may have them, and how far that program reached is forgotten.
     pages.endSpace(space);
-    assert.equal(pages.roomToGrow(3), undefined);
-    assert.equal(pages.take()?.page, 22);
     assert.equal(pages.holdHomes(other), true);
+    assert.equal(pages.homesEnd(), 21 + 22);
     assert.equal(pages.holdHomes(space), false, 'an ended space has none');
 });
 

@@ -268,6 +268,8 @@ const higher = (/** @type {number} */ was, /** @type {number} */ by)=>Math.max(w
 const SPACES = 64;
 /** No homes. */
 const NO_HOMES = Object.freeze({ at: 0, count: 0 });
+/** The homes others keep out of before any program has them: 64 MiB, an eighth of fewer. */
+const HOMES_LEAST = 1024;
 /** The program's part of the homes grows by this many pages at a time. */
 const EDGE_STEP = 64;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
@@ -424,13 +426,13 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
  *     pages is free beside the homes a space's program is on
  * @property {(length: number, unit?: number, among?: boolean) => (number | null | undefined)}
- *     roomToGrow  {@internal} while a space has the homes, the first page of a free run of `length`
- *     beside its program's, or `among` them, null where there is none; undefined while none has
- *     them
+ *     roomToGrow  {@internal} in an account with homes, the first page of a free run of `length`
+ *     beside its program's, or `among` them, null where there is none; undefined in one
+ *     without
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
- *     0 while no space has them
+ *     0 in an account without
  * @property {() => ({ page: number, length: number } | null)} placeWanted  {@internal} the pages
  *     `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
  * @property {(place: { page: number, length: number }) => void} placeCleared  {@internal}
@@ -1609,6 +1611,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return false;
             }
+            if (held !== space)
+            {
+                // Another program's: how far that one reached says nothing of this.
+                Atomics.store(head, H_EDGE, 0);
+                Atomics.store(head, H_CLEARED, 0);
+            }
             Atomics.store(head, H_WINDOW, space + 1);
             return true;
         }
@@ -1965,15 +1973,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return true;
     };
-    /** Whether an open space has the homes: others keep out of its program's then. */
-    const homesHeldNow = ()=>{
-        const held = homes.count === 0 ? 0 : Atomics.load(head, H_WINDOW);
-        return held !== 0 && !ended(held - 1);
-    };
-    /** The first page past the homes that are the program's. */
-    const edgeNow = ()=>Math.max(homesLo, Atomics.load(head, H_EDGE));
     /**
-     * A run for a take that says no place, where a space has the homes: below them, else past its
+     * The first page past the homes that are the program's: some from the start, as the cache is
+     * there before a program is, and what never moves with it.
+     */
+    const edgeNow = ()=>Math.max(homesLo + Math.min(HOMES_LEAST, homes.count >>> 3),
+        Atomics.load(head, H_EDGE));
+    /**
+     * A run for a take that says no place, in an account with homes: below them, else past its
      * program's, the lowest each time, so the memory grows no further than it must; and only then
      * among those, the highest first, as a program grows up from the lowest.
      *
@@ -2006,7 +2013,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return null;
     };
     /** @param {number} length @param {number} unit */
-    const anyRun = (length, unit)=>(homesHeldNow() ? besideHomes(length, unit)
+    const anyRun = (length, unit)=>(homes.count > 0 ? besideHomes(length, unit)
         : lowestRun(0, count, length, unit));
     /**
      * `withRoom` past a take that found nothing: a function of its own, so a take that finds
@@ -2370,7 +2377,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         homesAhead(){
-            const edge = homesHeldNow() ? Atomics.load(head, H_EDGE) : 0;
+            const edge = homes.count > 0 ? Atomics.load(head, H_EDGE) : 0;
             const cleared = Math.max(homesLo, Atomics.load(head, H_CLEARED));
             if (edge <= cleared)
             {
@@ -2387,7 +2394,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return word === 0 ? null : { page: first + (word & PLACE_PAGE) - 1,
                 length: word >>> PLACE_SHIFT };
         },
-        homesEnd: ()=>(homesHeldNow() ? first + edgeNow() : 0),
+        homesEnd: ()=>(homes.count > 0 ? first + edgeNow() : 0),
         placeCleared({ page, length }){
             const word = placeAsked(page - first, length);
             if (Atomics.compareExchange(head, H_PLACE, word, 0) === word)
@@ -2454,7 +2461,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return null;
             }
-            if (homesHeldNow())
+            if (homes.count > 0)
             {
                 const run = besideHomes(1, 1);
                 const one = run === null ? null
@@ -2533,9 +2540,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return spared(length) ? pastWaiters(anyRun(length, unit), length) : null;
         },
-        besideHomes: length=>!homesHeldNow() || besideRun(length, 1) >= 0,
+        besideHomes: length=>homes.count === 0 || besideRun(length, 1) >= 0,
         roomToGrow(length, unit = 1, among = false){
-            if (!homesHeldNow())
+            if (homes.count === 0)
             {
                 return undefined;
             }
@@ -2606,7 +2613,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             readKept();
             let spare = -1;
-            const held = homesHeldNow();
+            const held = homes.count > 0;
             for (let start = 0; start + 32 <= count; start += 32)
             {
                 if (held && start + 32 > homesLo && start < edgeNow())

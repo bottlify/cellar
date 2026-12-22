@@ -4355,6 +4355,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return answer;
             }
+            homeBusy && pages.apart();
             const room = homeBusy ? 'later' : makeRoom(wanted);
             return combine(answer, room === 'ok' ? restoreRun(first, run) : room);
         }
@@ -5875,6 +5876,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             if (got.length < last - frame && busy)
             {
+                // Homes, each its own: no run is to be asked for whoever waits.
+                pages.apart();
                 settle();
                 count1('later');
                 return 'later';
