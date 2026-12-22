@@ -18,7 +18,7 @@ import { serveWhileWaiting } from './bell.js';
 import { bodyOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
-import { closeTable } from './frames-space.fixture.js';
+import { closeTable, fileSource } from './frames-space.fixture.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { createMemory } from './memory.js';
 import { RoomRefused, openPages } from './pages.js';
@@ -759,5 +759,142 @@ test('a keeper whose thread ends while it empties segments for a run: the asker 
     finally
     {
         unserve();
+    }
+});
+
+/**
+ * A run with no page file whose RAM one space's frames fill: `clean` of them a source's, the
+ * rest written by the program.
+ *
+ * @param {number} clean
+ */
+const noFileOf = async clean=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 8 * MIB }, threads: 6,
+        small: 256 * KIB });
+    assert.equal(run.place(F), F);
+    /** @param {import('./frames.js').PageFile | null} pageFile @param {any} memory */
+    const spaceOn = (pageFile, memory)=>{
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+            slots: 8, identity: memory.identity });
+        return { quiet, space: openFrames({ memory: run.memory, table, nullFrame: F,
+            pages: memory, quiet, pageFile,
+            at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })) }) };
+    };
+    const { quiet, space } = spaceOn(null, run.pages);
+    const other = openPages({ identity: run.identity.identities.join(), memory: run.memory,
+        at: run.pages.at, first: run.pages.first, count: run.pages.count,
+        spaces: run.pages.spaces, room: run.pages.room });
+    const { source } = fileSource();
+    assert.equal(space.source(0, clean * F, source), 'ok');
+    for (let frame = 0; frame < clean; frame++)
+    {
+        assert.equal(space.fault(frame), 'ok');
+    }
+    let mapped = clean;
+    return { run, space, quiet, withFile: ()=>spaceOn({ evict: ()=>true, restore: ()=>false,
+        drop: ()=>true }, other), fill(){
+        for (; run.pages.free() > 0; mapped++)
+        {
+            assert.equal(space.map(mapped * F, F), 'ok');
+        }
+        return mapped - clean;
+    } };
+};
+
+test('a run with no page file: a source\'s clean frames are put out for a page and for a run, and'
+    + ' no frame its program wrote', async()=>{
+    const { run, space, fill } = await noFileOf(40);
+    try
+    {
+        const dirty = fill();
+        assert.ok(dirty > 20);
+        const page = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        assert.ok(page.got?.page > 0 && page.ms < 300, page.refused?.message);
+        const row = ended(()=>run.place(8 * F));
+        assert.ok(row.got > 0 && row.ms < 300, row.refused?.message);
+        const figures = space.figures();
+        assert.equal(figures.resident, 40 + dirty - 9, 'nine clean ones went');
+        assert.deepEqual([figures.pagesOut, figures.evictFailed], [0, 0]);
+        // Until none is left: then at once, saying why.
+        let more = 0;
+        let last = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        for (; last.got !== undefined; more++)
+        {
+            last = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        }
+        assert.equal(more, 31, 'every clean one, one by one');
+        assert.equal(last.refused?.why, 'pinned');
+        assert.match(last.refused?.message ?? '', /the run has no page file$/);
+        assert.ok(last.ms < 300, `${last.ms} ms`);
+        assert.equal(space.figures().resident, dirty);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a run with no page file whose thread is inside its section, and one whose frames are all'
+    + ' written: refused at once, nothing put out; where another thread has a page file the'
+    + ' dirty ones are waited for', async()=>{
+    const inside = await noFileOf(40);
+    try
+    {
+        inside.fill();
+        inside.quiet.enter(inside.quiet.join());
+        const { refused, ms } = ended(()=>inside.run.pages.withRoom(1,
+            ()=>inside.run.pages.take(), ()=>'no page'));
+        assert.equal(refused?.why, 'pinned');
+        assert.ok(ms < 300, `${ms} ms`);
+        assert.equal(inside.run.pages.coming(), 0);
+    }
+    finally
+    {
+        inside.run.close();
+    }
+    const written = await noFileOf(1);
+    try
+    {
+        written.withFile();
+        written.space.unmap(0, F);
+        written.space.settle();
+        written.fill();
+        const page = ended(()=>written.run.pages.withRoom(1, ()=>written.run.pages.take(),
+            ()=>'no page'));
+        assert.equal(page.refused?.why, 'timed-out', 'its thread may still put one out');
+        assert.ok(page.ms > 900 && page.ms < 1500, `${page.ms} ms`);
+    }
+    finally
+    {
+        written.run.close();
+    }
+});
+
+test('a run the frames cannot make and the asking thread\'s own keeper can: the wait serves the'
+    + ' keeper, not kept awake by its own refusals', async()=>{
+    const { run, fill } = await bodiesOf(MIB, false);
+    try
+    {
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+            slots: 8, identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+            quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+            pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+        // Frames that stay: the giver refuses each run, and has nothing else to say.
+        assert.equal(space.map(0, 4 * F), 'ok');
+        assert.equal(space.pin(0, 4 * F), 'ok');
+        fill(20);
+        const { got, refused, ms } = ended(()=>run.place(8 * F));
+        assert.equal(refused, undefined, refused?.message);
+        assert.ok(got > 0 && ms < 500, `${ms} ms`);
+        space.release(0, 4 * F);
+    }
+    finally
+    {
+        run.close();
     }
 });

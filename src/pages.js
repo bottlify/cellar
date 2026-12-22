@@ -65,7 +65,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Older users of the account left word 9 unused and could return
 // pages without observing a binding change in another space.
-const PAGES_LAYOUT = -0x504c0000;
+const PAGES_LAYOUT = -0x504d0000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -174,11 +174,13 @@ const HERE_WORDS = 4;
 const H_STEPS = 26;
 /** Who said `H_SPARE`: gone, it gives nothing. */
 const H_GIVER = 27;
+/** 1 once any thread opened a space's frames with a page file: a dirty frame may go to it. */
+const H_FILED = 28;
 /**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 28;
+const H_SPACE_AT = 29;
 /** Binding journal in the account. A positive entry names a page
  * being returned. A negative one names a wait being published, with
  * its space and operation in the next word. @param {number} spaces */
@@ -465,6 +467,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     inside a section of it; null as it closes
  * @property {(place: number) => boolean} heldHere  {@internal} whether this thread is
  *     inside a section of the space at `place`, by what its openings said (`insideBy`)
+ * @property {() => boolean} filed  {@internal} whether any thread of the run opened frames with
+ *     a page file (`haveFile`)
+ * @property {() => void} haveFile  {@internal} this one did
  * @property {() => void} apart  {@internal} the take under way needs its pages in no row: more
  *     than one asked of `withRoom` is then no run
  * @property {() => number} late  {@internal} the pages takers wait for and no longer count on
@@ -482,7 +487,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
  *     | null) => void} giveBy  {@internal} this opening's way to put out frames of any space
- *     itself, which `withRoom` uses before it waits (a thread's frames with a page file give it):
+ *     itself, which `withRoom` uses before it waits (a thread's frames give it):
  *     it puts out what it can for `wanted` pages or the run asked, and answers whether that is
  *     on its way (`ROOM_COMING`), refused for now (`ROOM_AGAIN`) or neither (`ROOM_ASKED`), or
  *     why nothing can go, in words
@@ -2436,6 +2441,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
             }
             return false;
+        },
+        filed: ()=>Atomics.load(head, H_FILED) !== 0,
+        haveFile(){
+            Atomics.store(head, H_FILED, 1);
         },
         apart(){
             takesApart = true;

@@ -588,9 +588,10 @@ const LOOK_PINNED = 3;
 const LOOK_NO_FILE = 4;
 /**
  * The opening of each account that puts out frames for a take that is no space's
- * (`Pages.giveBy`): the first with a page file on that thread's opening of the account.
+ * (`Pages.giveBy`): the first on that thread's opening of the account, or the first with a page
+ * file. One without puts out clean frames, which their source makes again.
  *
- * @type {WeakMap<import('./pages.js').Pages, object>}
+ * @type {WeakMap<import('./pages.js').Pages, { frames: object, filed: boolean }>}
  */
 const givers = new WeakMap();
 
@@ -2220,7 +2221,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         others.clear();
         othersOut.clear();
         opened?.close();
-        if (givers.get(pages) === frames)
+        if (givers.get(pages)?.frames === frames)
         {
             givers.delete(pages);
             pages.giveBy(null);
@@ -2513,6 +2514,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
     };
+    /** The last run this thread refused for every space. */
+    let runRefusedAny = 0;
     /** Whether the run `answerRunAny` answers is this thread's own, which it waits for. */
     let runIsMine = false;
     /**
@@ -2540,11 +2543,25 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const answerRunAny = run=>{
         runIsMine = pages.runAsks(run.generation);
         let first = run.page;
+        // Without a page file of its own this thread sees dirty frames as ones that stay; one
+        // that has a file may put them out, so the run is not refused here for them.
+        const leftToFile = pageFile === null && pages.filed();
         if (first < 0)
         {
+            // Refused once an ask, as a space's: a refusal rings the bell its asker sleeps on,
+            // which refused at every look would never sleep, nor serve a keeper of its thread.
+            if (run.generation === runRefusedAny)
+            {
+                return;
+            }
             first = runFor(run.length, run.floor, kindAny);
+            if (first < 0 && leftToFile)
+            {
+                return;
+            }
             if (first < 0)
             {
+                runRefusedAny = run.generation;
                 pages.refuseRun(run.generation, -first, true);
                 return;
             }
@@ -2558,7 +2575,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             if (kindAny(page) > 0)
             {
-                pages.unchooseRun(run.generation, first, page + 1);
+                if (!leftToFile)
+                {
+                    pages.unchooseRun(run.generation, first, page + 1);
+                }
                 return;
             }
         }
@@ -2580,12 +2600,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
     /**
-     * The other spaces with put-outs on their way settled from this thread too, where it has
-     * a page file: whoever began them may be asleep.
+     * The other spaces with put-outs on their way settled from this thread too, as far as it
+     * can without a page file: whoever began them may be asleep.
      */
     const settleFor = ()=>{
-        const places = pageFile === null ? 0 : pages.spaces;
-        for (let there = 0; there < places; there++)
+        for (let there = 0; there < pages.spaces; there++)
         {
             const other = there !== place && pages.coming(there) > 0 ? otherAt(there) : null;
             if (other !== null)
@@ -2650,6 +2669,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (pages.spare() > 0)
         {
             return ROOM_ASKED;
+        }
+        // Dirty frames, and no page file here: another thread's may take them.
+        if ((anyFound & 1 << LOOK_NO_FILE) !== 0)
+        {
+            return pages.filed() ? ROOM_ASKED : 'every frame that could be put out must be written,'
+                + ' and the run has no page file';
         }
         return 'no frame of any space can be put out (every one pinned, busy or of a space this'
             + ' thread is inside a section of) and no giver that is no space said it may give';
@@ -6658,10 +6683,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
     pages.insideBy(frames, place, ()=>quiet.mine());
     // The thread's way to put out frames for a take that is no space's (a place, a reach):
-    // the first opening its host gave a page file, on that opening of the account.
-    if (pageFile !== null && opened === null && !givers.has(pages))
+    // the first opening on that opening of the account, one given a page file before it.
+    if (pageFile !== null)
     {
-        givers.set(pages, frames);
+        pages.haveFile();
+    }
+    if (opened === null && (givers.get(pages) === undefined
+        || (pageFile !== null && givers.get(pages)?.filed === false)))
+    {
+        givers.set(pages, { frames, filed: pageFile !== null });
         pages.giveBy(giveForTake);
     }
     return frames;

@@ -172,16 +172,15 @@ test('the RAM held by a space whose put-outs nobody serves, or whose frames are 
     const unservedRun = await fullOfFrames(0, false);
     try
     {
-        // The keeper's own thread asks with no page file of its frames, so it puts out
-        // nothing itself, and nothing runs the space's slow path while it waits: the space
-        // never gives, the wait runs out. Never a hang.
+        // No thread of the run opened frames with a page file, and every frame must be
+        // written: nobody can give, said at once.
         const { run, reader } = unservedRun;
         const unserved = refused(()=>reader.reserve('a', 60 * KIB, 0, URGENT));
-        assert.equal(unserved.error.reason, 'held');
+        assert.equal(unserved.error.reason, 'nothing');
         assert.match(unserved.error.message, /the memory refused the keeper \d+ pages;/);
         assert.match(unserved.error.message,
-            /1 page asked of the spaces of frames, none given in 1000 ms/);
-        assert.ok(unserved.ms < 5000, `bounded: ${unserved.ms} ms`);
+            /every frame that could be put out must be written, and the run has no page file/);
+        assert.ok(unserved.ms < 300, `at once: ${unserved.ms} ms`);
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
     }
     finally

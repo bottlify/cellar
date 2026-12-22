@@ -106,7 +106,10 @@ share: the run's own memory comes before a frame ([Frames](frames.md#the-frames)
 On a thread with a page file (a space its host opened there with one, the first such on that
 thread's opening of the account), the taker does not wait for any space: it puts the
 frames out itself by the run's clock (below), and where no frame of any space can go and no giver
-that is no space said it may give, it is refused at once (`'pinned'`). On a thread with none, the
+that is no space said it may give, it is refused at once (`'pinned'`). A thread whose spaces have no
+page file puts out clean frames alone, which their source makes again; where only frames that must
+be written are left, it is refused at once if no thread of the run has a page file (the account
+says so), else it waits for one that has. On a thread with no space, the
 pages come at a space's own next slow path, as a space's giving for the demand does, or from the
 keeper (below). Refused - no space holds a page and the keeper says none, the thread may not wait, nothing can go, or
 no giver made a step in time - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
