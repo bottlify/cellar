@@ -114,9 +114,18 @@ once. In a run with no window such a space's frames lie at one constant too, a q
 far as those places are free: a preference, which keeps no page from anybody, and `space.window` is null.
 
 `space.windowViews` holds this thread's views that begin at the window (`u8`, `i32`, `f32`, `view` and
-the rest), made once at the opening and good for the space's life, null for a reader of the table: a
+the rest), made once, null for a reader of the table: a
 host's own code indexes them by the guest address. The sum of an address and `window.at` is past 2^30,
 which a browser's engine keeps as a number on its heap wherever it is stored or handed on.
+
+`window: { most }` gives homes to the frames below that many bytes alone: a page a system keeps near 2 GiB
+lies outside then, by the table. `window: { step }` has the memory reach the homes of `step` bytes at the
+opening, and of twice as many each time a frame past them is mapped or the host asks (`space.raiseTop(bytes)`,
+as its program reserves addresses), up to all of them. The word at `space.windowTopAt` is that top in frames
+of 64 KiB, moved after the memory grew and never down: an access below it never traps, one past it may, so
+code compares with the top it read as it was made and leaves to its host past it. Without `step` the memory
+has the window's whole length at the opening. `space.windowViews` are as long as the top, and other ones once it
+rose.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An

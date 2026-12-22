@@ -299,14 +299,16 @@ const DETACHED_WORDS = 2 + 3 * DETACHED_SLOTS;
  * (`WINDOW_WHOLE` and after, a state that only rises), how many frames have a home in it (0: the
  * space has none), the quiet ticket of its last rise (below 0 where its thread ended before it had
  * one), and its readers' page flags: the memory's word they begin at, and the bit that says a page
- * is away (0: they have none, and nothing of the window goes).
+ * is away (0: they have none, and nothing of the window goes). Last its top: the frames whose
+ * homes the memory reaches, which only rises.
  */
 const W_STATE = 0;
 const W_FRAMES = 1;
 const W_TICKET = 2;
 const W_FLAGS = 3;
 const W_BIT = 4;
-const WINDOW_WORDS = 5;
+const W_TOP = 5;
+const WINDOW_WORDS = 6;
 /** No frame of the window is away from its home: a plain access to one is right. */
 const WINDOW_WHOLE = 0;
 /** A frame may be away: its pages' flags say so, tested before each access. */
@@ -518,9 +520,11 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
             }
             const space = Atomics.load(words, H_SPACE) - 1;
             pages.joined(space);
-            const { flags = null, table = false, starts = 'whole' } = typeof window === 'object'
-                ? window : {};
-            if (window && pages.holdWindow(space, !table))
+            const { flags = null, table = false, starts = 'whole', most: homed = Infinity,
+                step = Infinity } = typeof window === 'object' ? window : {};
+            const homes = Math.min(pages.window, count, framesHolding('window\'s most', homed));
+            const top = Math.min(homes, framesHolding('window\'s step', step));
+            if (window && pages.holdWindow(space, table ? 0 : top))
             {
                 if (starts === 'away' && flags === null)
                 {
@@ -534,8 +538,8 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
                     table || starts === 'away' ? WINDOW_AWAY : WINDOW_WHOLE);
                 // Nobody read it otherwise: no section to wait for.
                 Atomics.store(words, words.length - WINDOW_WORDS + W_TICKET, NOBODY);
-                Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES,
-                    Math.min(pages.window, count));
+                Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES, homes);
+                Atomics.store(words, words.length - WINDOW_WORDS + W_TOP, table ? homes : top);
             }
             else if (table && pages.holdHome(space))
             {
@@ -550,6 +554,14 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
         Atomics.compareExchange(words, H_MAKING, pages.id, 0);
     }
 };
+
+/**
+ * The frames that hold `bytes` bytes, Infinity as many as there are.
+ *
+ * @param {string} what @param {number} bytes
+ */
+const framesHolding = (what, bytes)=>(bytes === Infinity ? Infinity
+    : Math.ceil(whole('frames', `a ${what}`, bytes, 1) / FRAME_BYTES));
 
 /**
  * Views of a window, each from its first byte (`Frames.windowViews`).
@@ -745,7 +757,8 @@ export function openFrames(options){
  * @property {number} [most]  the most pages this space's frames may hold, its
  *     host's ceiling for a process it keeps small; none by default (the share alone)
  * @property {boolean | { flags?: { at: number, bit: number }, starts?: 'whole' | 'away',
- *     table?: boolean }} [window]  the space asks for the run's window (`createMemory`'s) as
+ *     table?: boolean, most?: number, step?: number }} [window]  the space asks for the run's
+ *     window (`createMemory`'s) as
  *     it is made: each of its frames from 0 on then lies at its home there, or is not backed, and
  *     nothing of the space goes from its page while that is so. `flags`: its readers' page flags,
  *     a byte a 4 KiB page of the space from byte `at` of the memory (a multiple of 4), `bit` the
@@ -754,7 +767,11 @@ export function openFrames(options){
  *     default), so a source's frames may be filled later, until `becomeWhole`. `table`: its readers
  *     read the table at every access all the same: its frames have their homes, and all else is as
  *     in any space; in a run with no window they lie at one constant as far as the RAM has the
- *     places free. What it got is `Frames.window`; an opening after the first reads it from
+ *     places free. `most`: the bytes of the space from 0 on that have homes, all the window holds
+ *     by default; a frame past them lies outside, by the table. `step`: the memory reaches the
+ *     homes of this many bytes at first, and of twice as many each time one past them is mapped
+ *     (`windowTopAt`), all by default. What it got is `Frames.window`; an opening after the first
+ *     reads it from
  *     the space's head
  * @property {boolean} [debug]  views revoked at `release`, so a use after it throws
  */
@@ -811,6 +828,30 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** How many frames, from 0 on, lie at their homes or are not backed: 0 with no window. */
     const homes = ()=>(Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_LEFT ? 0
         : Atomics.load(words, WINDOW_AT + W_FRAMES));
+    /**
+     * Whether the memory reaches the homes of the first `frames` frames of the window, grown to
+     * twice as many as it did, and again, till it does; the top said after, so a plain access
+     * below it never traps.
+     *
+     * @param {number} frames
+     */
+    const topOver = frames=>{
+        const all = Atomics.load(words, WINDOW_AT + W_FRAMES);
+        for (let was = Atomics.load(words, WINDOW_AT + W_TOP); was < frames;)
+        {
+            const next = Math.min(all, 2 * was);
+            if (!pages.holdWindow(space, next))
+            {
+                return false;
+            }
+            Atomics.compareExchange(words, WINDOW_AT + W_TOP, was, next);
+            was = Atomics.load(words, WINDOW_AT + W_TOP);
+        }
+        return true;
+    };
+    /** The views `windowViews` made last, and the top they reach. @type {WindowViews | null} */
+    let viewsMade = null;
+    let viewsTop = 0;
     /** Whether every section entered before the window's last rise has ended. */
     const windowRead = ()=>{
         const ticket = Atomics.load(words, WINDOW_AT + W_TICKET);
@@ -5619,6 +5660,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @returns {FrameAnswer}
      */
     const mapRange = (first, end, backing = true)=>{
+        if (backing && first < homes() && !topOver(Math.min(end, homes())))
+        {
+            return 'failed';
+        }
         const placed = backing ? -1 : faultPage;
         for (let frame = first; frame < end;)
         {
@@ -6550,6 +6595,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return made;
             }
+            if (first < homes() && !topOver(Math.min(end, homes())))
+            {
+                return 'failed';
+            }
             // The range looked at and backed under one lock, let go of whatever throws.
             const given = locked(()=>{
                 for (let frame = first; frame < end; frame++)
@@ -7235,17 +7284,43 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             : { at: homeOf(0) * PAGE_BYTES,
                 bytes: Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES },
         /**
-         * This thread's views of a window read by a constant, each begun at its first byte and as
-         * long as it: element `address` of `u8` is the byte at guest address `address`, `i32` and
-         * the others by their width. Made at the opening, the same ones always, as the memory has
-         * the window's whole length from then on. Null where `window` is, and for readers of the
+         * This thread's views of a window read by a constant, each begun at its first
+         * byte: element `address` of `u8` is the byte at guest address `address`, `i32` and
+         * the others by their width. As long as the window's top (`windowTopAt`): the same ones
+         * till that rises, then made anew as they are next asked for. Null where `window` is, and
+         * for readers of the
          * table. What `windowStateAt` says holds for them.
          *
          * @type {import('./frames.js').WindowViews | null}
          */
-        windowViews: Atomics.load(words, WINDOW_AT + W_FRAMES) === 0 || byTable ? null
-            : viewsOf(memory, homeOf(0) * PAGE_BYTES,
-                Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES),
+        get windowViews(){
+            const top = byTable ? 0 : Atomics.load(words, WINDOW_AT + W_TOP);
+            if (top > viewsTop)
+            {
+                viewsMade = viewsOf(memory, homeOf(0) * PAGE_BYTES, top * FRAME_BYTES);
+                viewsTop = top;
+            }
+            return viewsMade;
+        },
+        /**
+         * The byte of the memory's word that says how much of the window is there, an int32 that
+         * only rises: the frames from 0 on whose homes the memory reaches, all of the window but
+         * where its space asked for a `step`. An access past them may trap. Read as
+         * `windowStateAt` is; nobody waits for its readers, as what was there stays.
+         */
+        windowTopAt: at + (WINDOW_AT + W_TOP) * 4,
+        /**
+         * The window's top raised over the first `bytes` of the space, before anything is mapped
+         * there: what a host calls as its program reserves addresses. Whether it is there now, as
+         * far as the window goes; false where there is none or the memory would not grow.
+         *
+         * @param {number} bytes
+         */
+        raiseTop(bytes){
+            live();
+            const wanted = framesHolding('window\'s top', bytes);
+            return homes() > 0 && topOver(Math.min(wanted, homes()));
+        },
         /**
          * The byte of the memory's word that says how the window may be read, an int32 that only
          * rises: 0, a plain access to a home is right; 1, a frame may be away, and an access tests

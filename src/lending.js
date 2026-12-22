@@ -779,9 +779,23 @@ function openSides(lending, source, identity, side){
                 + ` of ${windowBytes} bytes at ${windowAt}: whole in it, or whole below it`);
         }
     };
-    /** The window's bytes, the whole of it there from its space's opening on. */
-    const inWindow = window === null ? null : new Uint8Array(bufferReaching(memory,
-        window.at + window.bytes), window.at, window.bytes);
+    const windowed = window !== null;
+    /** The window's bytes as far as the memory was last needed there, from its first. */
+    let inWindow = NO_BYTES;
+    /**
+     * The window's view, over `end` bytes of it at least: made again where the memory grew.
+     *
+     * @param {number} end
+     */
+    const windowNow = end=>{
+        if (inWindow.length < end)
+        {
+            const buffer = bufferReaching(memory, windowAt + end);
+            inWindow = new Uint8Array(buffer, windowAt,
+                Math.min(windowBytes, buffer.byteLength - windowAt));
+        }
+        return inWindow;
+    };
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
     let bytes = new Uint8Array(memory.buffer);
     /**
@@ -841,12 +855,12 @@ function openSides(lending, source, identity, side){
         if (space === null)
         {
             lastPiece.length = end - address;
-            if (inWindow !== null)
+            if (windowed)
             {
                 besideWindow(address, end);
                 if (address < windowBytes)
                 {
-                    lastPiece.bytes = inWindow;
+                    lastPiece.bytes = windowNow(end);
                     return address;
                 }
                 const below = address + windowAt - 2 ** 32;
@@ -1000,7 +1014,7 @@ function openSides(lending, source, identity, side){
         freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
             fresh: true }),
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space,
-        slots, BITS, bitCount, inWindow, besideWindow, slotOf, slotOfLend, numberOf, moveFrom,
+        slots, BITS, bitCount, windowed, besideWindow, slotOf, slotOfLend, numberOf, moveFrom,
         finish, bytesNow, copyOut, copyFrom, pieceOf, check, live,
         eachPiece,
         stashWords, roomInUse, lastPiece,
@@ -1104,7 +1118,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, moveFrom, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords, roomInUse, lastPiece, inWindow, besideWindow, copyFrom } = sides;
+        stashWords, roomInUse, lastPiece, windowed, besideWindow, copyFrom } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that; then the
     // stash's lists made again from the slots (`remakeStash`, below).
@@ -1652,9 +1666,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 const where = pieceOf(from + done, from + length, stashPiece.epoch);
                 const run = lastPiece.length;
-                if (lastPiece.bytes === inWindow)
+                if (lastPiece.bytes.byteOffset > 0)
                 {
-                    copyFrom(inWindow, where, run, bytesNow(into + length), into + done);
+                    copyFrom(lastPiece.bytes, where, run, bytesNow(into + length), into + done);
                 }
                 else
                 {
@@ -1776,7 +1790,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             whole('lending', 'a length', length, 1, own === undefined ? 0x7fffffff : stash);
             endWithin(address, length);
-            inWindow !== null && own === undefined && besideWindow(address, address + length);
+            windowed && own === undefined && besideWindow(address, address + length);
             enter();
             try
             {

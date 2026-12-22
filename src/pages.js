@@ -641,10 +641,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {number} places  how many of `count`, the first, any take may have
  * @property {number} window  the pages after them, the homes of one space's frames: addresses, in
  *     use only as they are taken, and then of the RAM's number
- * @property {(space: number, grown?: boolean) => boolean} holdWindow  the window space `space`'s
- *     from now until it ends, the memory grown to its last page unless `grown` is false (it grows
- *     to each page as that is taken): false where another open space has it, there is none, or the
- *     memory would not grow
+ * @property {(space: number, grown?: number) => boolean} holdWindow  the window space `space`'s
+ *     from now until it ends, the memory grown to the first `grown` of its pages (all by default;
+ *     past them it grows to each page as that is taken): false where another open space has it,
+ *     there is none, or the memory would not grow. Asked again by its space, it grows further
  * @property {(space: number) => boolean} holdHome  in an account without a window: space `space`
  *     the one whose frames have the places best for them, until it ends; false where another open
  *     space is, or the account has a window
@@ -2181,9 +2181,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         places,
         window,
         spaces,
-        holdWindow(space, grown = true){
+        holdWindow(space, grown = window){
             // Its addresses at once: an access to a home is a plain load, which may not trap.
-            return window > 0 && holdPlaces(space) && (!grown || holding(count));
+            return window > 0 && holdPlaces(space) && (grown === 0 || holding(places + grown));
         },
         holdHome: space=>window === 0 && holdPlaces(space),
         windowHeld: space=>window > 0 && Atomics.load(head, H_WINDOW) === space + 1,

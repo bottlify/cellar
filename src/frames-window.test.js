@@ -806,3 +806,68 @@ test('a source given late in a window: the word rises, a reader inside is waited
     assert.deepEqual([filled, bare.state()], [[0, 1, 2], 0]);
     bare.run.close();
 });
+
+test('a window that grows by steps: the memory and its top reach the first, twice as much as a'
+    + ' frame past it is mapped or its host asks, no more than the frames with homes', async()=>{
+    const s = await windowed({ flagged: true, more: { step: 8 * MIB, most: 48 * MIB } });
+    const { run, space } = s;
+    const length = ()=>new Uint8Array(run.memory.buffer).length / MIB - 32;
+    const top = ()=>new Int32Array(run.memory.buffer)[space.windowTopAt / 4] * F / MIB;
+    assert.deepEqual(space.window, { at: 32 * MIB, bytes: 48 * MIB });
+    assert.deepEqual([top(), length()], [8, 8]);
+    const views = space.windowViews;
+    assert.equal(views?.u8.length, 8 * MIB);
+    assert.equal(space.map(0, 128 * F), 'ok');
+    assert.deepEqual([top(), length()], [8, 8]);
+    assert.equal(space.windowViews, views);
+    // An opening of another thread's reads the top there is.
+    const again = openFrames({ pages: run.pages, space: space.place });
+    assert.equal(space.map(127 * F, 3 * F), 'ok', 'over the edge');
+    assert.deepEqual([top(), length()], [16, 16]);
+    assert.equal(s.whole(), 130);
+    assert.equal(space.windowViews?.u8.length, 16 * MIB);
+    assert.equal(again.windowViews?.f64.length, 2 * MIB);
+    assert.equal(space.raiseTop(10 * MIB), true);
+    assert.equal(top(), 16, 'never less, nor more than asked for');
+    assert.equal(again.raiseTop(17 * MIB), true);
+    assert.deepEqual([top(), length()], [32, 32]);
+    assert.equal(space.raiseTop(2 ** 31), true);
+    assert.deepEqual([top(), length()], [48, 48]);
+    // Past those with homes: in the RAM, whatever the window holds.
+    assert.equal(space.map(48 * MIB, F), 'ok');
+    assert.ok(frameAt(s.table, 768) < 32 * MIB);
+    assert.equal(space.map(47 * MIB, 32 * F), 'ok');
+    assert.equal(frameAt(s.table, 767), 32 * MIB + 767 * F);
+    assert.ok(frameAt(s.table, 769) < 32 * MIB);
+    assert.throws(()=>space.raiseTop(-1), RangeError);
+    again.close();
+    const plain = s.make(false, 64);
+    assert.equal(plain.space.raiseTop(MIB), false);
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+});
+
+test('lends counted from a window follow its top as it grows, on either side', async()=>{
+    const s = await windowed({ more: { step: MIB } });
+    const { run, space } = s;
+    const window = /** @type {{ at: number, bytes: number }} */ (space.window);
+    const pack = { slots: 64, stash: MIB };
+    const lending = createLendingMemory({ memory: run.memory, at: run.place(lendingBytes(pack)),
+        ...pack });
+    const lender = openLender(lending, { window }, { identity: run.identity });
+    const borrower = openBorrower(lending, { window }, { identity: run.identity });
+    const target = new Uint8Array(200);
+    for (const frame of [3, 40, 300, 1023])
+    {
+        assert.equal(space.map(frame * F, F), 'ok');
+        space.windowViews?.u8.fill(frame & 255, frame * F, frame * F + 200);
+        assert.equal(borrower.copyInto(lender.lend(frame * F, 200), target), true);
+        assert.ok(target.every(one=>one === (frame & 255)));
+        const kept = lender.lend(frame * F, 200);
+        lender.claim(frame * F, 200);
+        space.windowViews?.u8.fill(1, frame * F, frame * F + 200);
+        assert.equal(borrower.copyInto(kept, target), true);
+        assert.ok(target.every(one=>one === (frame & 255)));
+    }
+    run.close();
+});
