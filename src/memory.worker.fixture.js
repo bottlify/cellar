@@ -46,6 +46,25 @@ const joining = joined({ timeoutMs, calls, handlers: { worker: {
         here.give(at);
         return at;
     },
+    /**
+     * This thread stopped for good at its first take of a lock it holds in its name, the
+     * lock held: as one is that is terminated there. Its host is told by a message.
+     */
+    stopHolding(){
+        const take = Atomics.compareExchange;
+        /** @type {any} */ (Atomics).compareExchange = (/** @type {any} */ words,
+            /** @type {number} */ at, /** @type {number} */ free, /** @type {number} */ held)=>
+        {
+            const was = /** @type {any} */ (take)(words, at, free, held);
+            if (free === 0 && was === 0 && held === here.identity.id)
+            {
+                port.send('holding');
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+            }
+            return was;
+        };
+        here.place(4096);
+    },
     /** A range of `bytes` placed here and kept: its place. @param {number} bytes */
     hold: bytes=>here.place(bytes),
     /**

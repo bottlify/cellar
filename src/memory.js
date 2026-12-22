@@ -43,9 +43,9 @@
  */
 
 import { WrongLayout, alignUp, bufferReaching, viewReaching, zero } from './bytes.js';
-import { Fenced, identitiesBytes, lockForRepair, lockOwned, openIdentities, unlockOwned }
-    from './identity.js';
-import { PAGE_BYTES, openPages, pageArena, pagesAccountBytes } from './pages.js';
+import { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, lockForRepair, lockOwned,
+    openIdentities, unlockOwned } from './identity.js';
+import { PAGE_BYTES, SETTLE_MS, openPages, pageArena, pagesAccountBytes } from './pages.js';
 import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
@@ -381,6 +381,10 @@ const messageOf = e=>(e instanceof Error ? e.message : String(e));
 
 /** What a step of `resumable` answers where it finishes later, on its own. */
 const LATER = Symbol('later');
+/** This thread's event loop let run a while. */
+const turn = ()=>new Promise(resolve=>{
+    setTimeout(resolve, SETTLE_MS);
+});
 
 /**
  * Steps of an end that run in their order, each once: one that throws stops the
@@ -935,6 +939,10 @@ function handleOf(memory, directory, identities, identity, pages){
     const unrepair = identities.onGone(identity.id, reclaim, true);
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
+    /** The ids of those not ended yet: their ends come by this thread's event loop. @type {Set<number>} */
+    const attached = new Set();
+    /** The ends put off, a lock they need held by another of these (`attach`). @type {Set<() => void>} */
+    const putOff = new Set();
 
     /** A failure that is the thread's own fence: its step done, its gone does the rest. */
     const ownFence = (/** @type {unknown} */ e)=>e instanceof Fenced && identity.fenced();
@@ -1488,6 +1496,14 @@ function handleOf(memory, directory, identities, identity, pages){
             /** @type {string | null} */
             let ended = null;
             const node = typeof worker.on === 'function';
+            /** Whether its thread is known to have ended: Node says so, a browser nothing. */
+            let exited = false;
+            /** @type {number | null} */
+            let heldSince = null;
+            /** Its end put off gone on with, once. */
+            const again = ()=>{
+                putOff.delete(again) && onEnd(ended);
+            };
             /** @param {any} why */
             const onEnd = why=>{
                 // A browser's worker may run on after an error: fenced now, it is of
@@ -1506,6 +1522,11 @@ function handleOf(memory, directory, identities, identity, pages){
                     console.error(e);
                 }
             };
+            /** @param {any} code */
+            const onExit = code=>{
+                exited = true;
+                onEnd(code);
+            };
             /**
              * The end's steps: its thread repaired, then its link closed, then the link's
              * range given back - never the range before the repair of the thread that
@@ -1513,9 +1534,34 @@ function handleOf(memory, directory, identities, identity, pages){
              */
             const ending = resumable([
                 ['its repair', ()=>{
-                    if (theirs !== null)
+                    if (theirs === null)
                     {
-                        identities.gone(theirs.id);
+                        return;
+                    }
+                    const { id } = theirs;
+                    attached.delete(id);
+                    heldSince ??= performance.now();
+                    // Past the bound its holder is one that hangs: waited for and said.
+                    const over = performance.now() - heldSince > GONE_BOUND_MS;
+                    try
+                    {
+                        identities.gone(id, { ended: exited,
+                            awaits: over ? null : holder=>attached.has(holder) });
+                    }
+                    catch (e){
+                        if (over || !(e instanceof LockHeld) || !attached.has(e.holder))
+                        {
+                            throw e;
+                        }
+                        // Its holder's end, or that one letting go, comes by this thread's
+                        // event loop: gone on with after either.
+                        putOff.add(again);
+                        setTimeout(again, SETTLE_MS);
+                        return LATER;
+                    }
+                    for (const other of [...putOff])
+                    {
+                        other();
                     }
                 }],
                 ['closing its link', ()=>{
@@ -1548,7 +1594,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 if (listening)
                 {
                     listening = false;
-                    worker.off?.('exit', onEnd);
+                    worker.off?.('exit', onExit);
                     worker.off?.('error', onEnd);
                     worker.removeEventListener?.('error', onEnd);
                 }
@@ -1565,6 +1611,7 @@ function handleOf(memory, directory, identities, identity, pages){
             try
             {
                 theirs = identities.join();
+                attached.add(theirs.id);
                 bell = bellOf(theirs.place);
                 seen = bell.seen();
                 at = self.place(linkBytes(shape));
@@ -1574,7 +1621,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 listening = true;
                 if (node)
                 {
-                    worker.on?.('exit', onEnd);
+                    worker.on?.('exit', onExit);
                     worker.on?.('error', onEnd);
                 }
                 else
@@ -1623,6 +1670,13 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             await worker.terminate();
             end('ended by end()');
+            // Put off where another worker's end is to come first.
+            const until = performance.now() + GONE_BOUND_MS;
+            while (workers.get(worker) === end && performance.now() < until)
+            {
+                await turn();
+            }
+            workers.get(worker) === end && end('ended by end()');
         },
 
         /**
