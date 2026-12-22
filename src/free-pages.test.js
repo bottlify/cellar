@@ -107,6 +107,74 @@ test('pages wanted of a full memory while the cache holds free ones: those are g
     run.close();
 });
 
+test('bodies cooled for pages wanted are the least recently read, none for lying in one segment'
+    + ' with them: those read since stay', async()=>{
+    let now = 0;
+    const c = await cacheOver({ now: ()=>now });
+    const { run, reader } = c;
+    for (let n = 0; n < 48; n++)
+    {
+        assert.equal(reader.put(`b/${n}`, bodyOf(PAGE, n)), true);
+    }
+    now = 5000;
+    // The clock reads are marked with is the keeper's, set at its sweeps.
+    c.keeper.sweep();
+    // Every other one read since, so each page of a segment lies between two of another age.
+    for (let n = 0; n < 48; n += 2)
+    {
+        reader.with(`b/${n}`, ()=>0);
+    }
+    while (run.pages.free() > 0)
+    {
+        run.pages.take();
+    }
+    const hot = (/** @type {number} */ odd)=>Array.from({ length: 24 }, (_, k)=>2 * k + odd)
+        .filter(n=>reader.look(`b/${n}`) === 'hot').length;
+    const spare = c.keeper.freeInsideBytes() + c.keeper.freeEndBytes();
+    for (let n = 0; n < spare / PAGE + 16; n++)
+    {
+        run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page');
+    }
+    assert.equal(hot(0), 24, 'read since: all there');
+    assert.equal(hot(1), 24 - 16, 'one gone for each page past the free ones');
+    splitAdds(c.keeper);
+    run.close();
+});
+
+test('small bodies cooled for pages wanted go by the page, all that share it: not one here and'
+    + ' one there by when each was read, which leaves no page bare until most are gone', async()=>{
+    let now = 0;
+    const c = await cacheOver({ now: ()=>now });
+    const { run, keeper, reader } = c;
+    // Sixteen a page, 64 pages of them; the read ones differ in age across every page.
+    for (let n = 0; n < 1024; n++)
+    {
+        assert.equal(reader.put(`s/${n}`, bodyOf(4 * KIB, n & 0x7f)), true);
+    }
+    for (let age = 1; age < 16; age++)
+    {
+        now += 1000;
+        keeper.sweep();
+        for (let n = 0; n < 1024; n++)
+        {
+            n % 16 >= age && reader.with(`s/${n}`, ()=>0);
+        }
+    }
+    while (run.pages.free() > 0)
+    {
+        run.pages.take();
+    }
+    const spare = (keeper.freeInsideBytes() + keeper.freeEndBytes()) / PAGE;
+    const was = keeper.figures().hot;
+    for (let n = 0; n < spare + 8; n++)
+    {
+        run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page');
+    }
+    assert.equal(was - keeper.figures().hot, 8 * 16, 'eight pages, those in them and no other');
+    splitAdds(keeper);
+    run.close();
+});
+
 test('room asked of the account, and a large body reserved past the budget: the free pages are'
     + ' the budget\'s first, and no body leaves', async()=>{
     const c = await cacheOver({ budget: 3 * MIB });

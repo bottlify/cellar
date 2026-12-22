@@ -130,7 +130,7 @@ thread wait for it.
   thread's end is repaired is out of it at once and the want in force again. A giver puts out what
   is wanted past that. Nobody holds a lock between the look and the put-out: threads that look in
   the same instant may each put out for the same wants, so the most past them is the wants once
-  more for each such thread; a keeper gives by whole segments.
+  more for each such thread; a keeper gives page by page, by whole segments for a run.
 - **The clock runs from a giver's last step**, not from the ask: a page given back, a frame or, by
   a keeper that may give, a body written. With no giver known to be at it the taker waits a second
   past the last step (a thread's end is one, as it gives back what it held), 30 s where one is: a
@@ -193,10 +193,9 @@ run's clock runs only past them.
 
 The cache's cold bodies give pages to the same want as the frames, by one mechanism: a keeper over
 the run's pages (`pageArena`) reads the account's demand and a run asked that no space chose yet at
-each `sweep` (`Arena.wanted`), and where any is, cools bodies by its own rules - the least recently
-read first, each with every other of its segment - until whole segments went and their pages given
-back are as many as wanted: the vacating its own budget's room makes (`vacateUntil`, one loop for
-both). Those it gave are taken off the demand and the room bell rung (`Arena.gave`, the keeper's
+each `sweep` (`Arena.wanted`), and where any is, gives the pages no body lies in, then cools bodies
+by its own rules, the least recently read first and each with those that share its pages, until the
+pages given back are as many as wanted: the way its own budget's room is made (`coolFor`, one loop for both). Those it gave are taken off the demand and the room bell rung (`Arena.gave`, the keeper's
 `figures().gaveForDemand`); its bodies read back from the disk at their next read. After each sweep
 it says what it may give the next time (`Arena.spare`, `pages.spare()`): its segments' pages, held
 memory's not - none where it was asked and gave less, until what it holds changes - and between
@@ -229,7 +228,7 @@ Measured 2026-12-22 on Node 24.22 with a program larger than the RAM beside a re
   for 16 s once, a cause not found.
 
 What stays open: nothing weighs the cache against the frames on purpose. How far a cache shrinks
-follows from whole segments going for runs and wants.
+follows from the wants, and from whole segments going for runs.
 
 ### A run of pages
 

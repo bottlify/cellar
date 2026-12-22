@@ -60,11 +60,12 @@ const runOf = ()=>createMemory({ memory: { hot: 24 * MIB, limit: 72 * MIB }, thr
 
 /**
  * A run whose RAM bodies fill, segments of eight, over a disk each of whose writes takes
- * `writeMs(n)` from when it is told to be slow, its first pack `openMs` late.
+ * `writeMs(n)` from when it is told to be slow, its first pack `openMs` late; bodies of
+ * `length`.
  *
- * @param {(n: number) => number} writeMs @param {number} [openMs]
+ * @param {(n: number) => number} writeMs @param {number} [openMs] @param {number} [length]
  */
-const bodiesOf = async(writeMs, openMs = 0)=>{
+const bodiesOf = async(writeMs, openMs = 0, length = 60 * KIB)=>{
     const run = await runOf();
     const base = memoryDisk();
     let slow = false;
@@ -94,7 +95,7 @@ const bodiesOf = async(writeMs, openMs = 0)=>{
     let n = 0;
     /** The pages taken by bodies as far as a segment fits: none of them on the disk yet. */
     const fill = ()=>{
-        while (run.pages.free() > 10 && reader.put(`b/${n}`, bodyOf(60 * KIB, n & 255),
+        while (run.pages.free() > 10 && reader.put(`b/${n}`, bodyOf(length, n & 255),
             ONLY_COPY))
         {
             n++;
@@ -114,14 +115,15 @@ const bodiesOf = async(writeMs, openMs = 0)=>{
         } };
 };
 
-for (const [what, writeMs, saving] of /** @type {[string, (n: number) => number, boolean][]} */ ([
-    ['every write takes 200 ms', ()=>200, false],
-    ['one write stalls 1500 ms', n=>(n === 0 ? 1500 : 0), false],
-    ['a save is under way as the want rises', ()=>6, true],
+for (const [what, writeMs, saving, length] of /** @type {[string, (n: number) => number, boolean, number][]} */ ([
+    // Eight bodies a page: each write under the second, a page's not.
+    ['every write takes 200 ms', ()=>200, false, 7 * KIB],
+    ['one write stalls 1500 ms', n=>(n === 0 ? 1500 : 0), false, 60 * KIB],
+    ['a save is under way as the want rises', ()=>6, true, 60 * KIB],
 ]))
 {
     test(`a keeper at work on the want is waited for: ${what}`, async()=>{
-        const { run, keeper, fill, rest, slowly } = await bodiesOf(writeMs);
+        const { run, keeper, fill, rest, slowly } = await bodiesOf(writeMs, 0, length);
         const taker = await thread(run, { role: 'taker', asks: 1 });
         try
         {
