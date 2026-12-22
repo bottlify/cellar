@@ -111,6 +111,59 @@ test('pages wanted of a full memory while the cache holds free ones: those are g
     run.close();
 });
 
+test('a segment weighed with no page to give is weighed again once it grew: the pages its next body'
+    + ' leaves before it are given, and no body goes', async()=>{
+    const { run, keeper, reader } = await cacheOver();
+    /** Every page free, taken. */
+    const fill = ()=>{
+        const taken = [];
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            taken.push(page.page);
+        }
+        return taken;
+    };
+    const wanted = ()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page').page;
+    assert.equal(reader.put('first', bodyOf(PAGE, 1)), true);
+    assert.equal(reader.put('second', bodyOf(PAGE, 2)), true);
+    let taken = fill();
+    // No page is free in it: a body goes.
+    taken.push(wanted());
+    assert.equal(keeper.figures().hot, 1);
+    taken.forEach(page=>run.pages.give(page));
+    // Its block starts four pages on: those before it had lain past the reach.
+    assert.equal(reader.put('large', bodyOf(4 * PAGE, 3)), true);
+    assert.equal(keeper.freeInsideBytes(), 2 * PAGE);
+    taken = fill();
+    taken.push(wanted(), wanted());
+    assert.equal(keeper.figures().hot, 2, 'no body went');
+    assert.equal(keeper.freeInsideBytes(), 0);
+    taken.forEach(page=>run.pages.give(page));
+    run.close();
+});
+
+test('a segment stopped at a page of another\'s grows past it once that page is free: no segment is'
+    + ' made beside it', async()=>{
+    const { run, keeper, reader } = await cacheOver();
+    assert.equal(reader.put('first', bodyOf(PAGE, 1)), true);
+    // Read all the while, so it cannot leave.
+    reader.with('first', ()=>{
+        const taken = [];
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            taken.push(page.page);
+        }
+        // Twice: the second finds it stopped still.
+        assert.equal(reader.put('next', bodyOf(PAGE, 2)), false);
+        assert.equal(reader.put('next', bodyOf(PAGE, 2)), false);
+        taken.forEach(page=>run.pages.give(page));
+        const { segments } = keeper.figures();
+        assert.equal(reader.put('next', bodyOf(PAGE, 2)), true);
+        assert.equal(keeper.figures().segments, segments);
+    });
+    run.close();
+});
+
 test('bodies cooled for pages wanted are the least recently read, none for lying in one segment'
     + ' with them: those read since stay', async()=>{
     let now = 0;

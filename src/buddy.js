@@ -134,9 +134,13 @@ export function createBuddy(bytes, store){
     const orders = store === undefined ? new Int8Array(grains)
         : new Int8Array(store.buffer, store.at + words.byteLength, grains);
 
+    /** The largest order freed since `weighed`: a list opened over others' marks says all. */
+    let freedMost = top;
+
     /** @param {number} order @param {number} start  a block not free, added free */
     const addFree = (order, start)=>{
         orders[start] = FREE | order;
+        freedMost = Math.max(freedMost, order);
         next[start] = -1;
         previous[start] = tails[order];
         if (tails[order] >= 0)
@@ -571,6 +575,16 @@ export function createBuddy(bytes, store){
         lengthOf: (/** @type {number} */ offset)=>lengths[offset / GRAIN] * GRAIN,
         /** The bytes its lists take beside the segment: heads, tails, links and marks. */
         metadataBytes: ()=>words.byteLength + orders.byteLength,
+        /**
+         * Whether a free block of `span` bytes may have come since `weighed`: where none did, one
+         * who found none then finds none now.
+         *
+         * @param {number} span
+         */
+        freed: span=>freedMost >= 0 && 1 << freedMost >= span / GRAIN,
+        weighed(){
+            freedMost = -1;
+        },
         /**
          * A whole free `span` (a power of two, on a multiple of itself) that ends at `below`
          * at most taken out of the room, of the smallest free block that has one, the last in

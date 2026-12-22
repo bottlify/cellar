@@ -708,6 +708,26 @@ const workloads = {
         keeper.close();
         return ns;
     },
+    // As a game's cache held to a budget in a load: a run's memory, a body gone for each put, and
+    // the pages past a body given back, so its segments are many and few pages lie in a row.
+    'cache put past its budget 300 KB, a run\'s memory': async()=>{
+        const MIB = 1 << 20;
+        const run = await lib.createMemory({ memory: { hot: 180 * MIB, limit: 360 * MIB },
+            threads: 4 });
+        const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, budget: 128 * MIB,
+            disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        const body = new Uint8Array(300_000);
+        let n = 0;
+        const put = ()=>reader.put(`past/${n++}`, body);
+        for (let filled = 0; filled < 800; filled++)
+        {
+            put();
+        }
+        const ns = timed(200, put);
+        run.close();
+        return ns;
+    },
     // A reservation written in place, committed and read back.
     'cache reserve 256 B': async()=>{
         const { keeper, reader } = await cacheOf(64 << 20, 1 << 20);

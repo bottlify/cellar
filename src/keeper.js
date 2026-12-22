@@ -577,12 +577,14 @@ async function keeperOf(options, taking){
      * below its reach were given back while no body lay in them (`giveFree`), marked in its
      * lists, neither the budget's nor the memory's the segment holds until taken again
      * (`recall`): another's by then, maybe. `recallAt`: the tick none could be, `recallOn` the
-     * first page that was another's then.
+     * first page that was another's then. `stoppedAt`: the first page past its
+     * reach that was another's as it last grew (`grow`): it grows no further while that one is.
+     * `weighed`: it had no page to give (`giveFree`), and has not grown since.
      *
      * @type {({ base: number, size: number,
      *     lists: number, cover: number, buddy: import('./buddy.js').Buddy | null,
      *     emptySince: number, length: number, reach: number, away: number, recallAt: number,
-     *     recallOn: number,
+     *     recallOn: number, stoppedAt: number, weighed: boolean,
      *     owner: number } | null)[]}
      */
     const segments = [];
@@ -1326,7 +1328,8 @@ async function keeperOf(options, taking){
         const buddy = lists < 0 ? null : openLists(lists, firstCover, true);
         const at = segments.length;
         segments.push({ base, size, lists, cover: firstCover, buddy, emptySince: tick(),
-            length: 0, reach: 0, away: 0, recallAt: -1, recallOn: -1,
+            length: 0, reach: 0, away: 0, recallAt: -1, recallOn: -1, stoppedAt: -1,
+            weighed: false,
             owner: -1 });
         if (buddy === null)
         {
@@ -1567,6 +1570,11 @@ async function keeperOf(options, taking){
         }
         if (!extended)
         {
+            one.stoppedAt = one.reach;
+            while (one.stoppedAt < bytes && arena.taken?.(one.base + one.stoppedAt) !== true)
+            {
+                one.stoppedAt += holdUnit;
+            }
             return false;
         }
         if (reaching)
@@ -1574,6 +1582,7 @@ async function keeperOf(options, taking){
             sayTaken(bytes - one.reach);
         }
         one.reach = bytes;
+        one.weighed = false;
         return true;
     };
 
@@ -1671,6 +1680,23 @@ async function keeperOf(options, taking){
     };
 
     /**
+     * Whether shared segment `at` can grow to hold `length` bytes no block within its reach has
+     * room for: the lowest block past those takes pages the budget has, and none of them is the
+     * one that stopped it last, another's still. Asked before its lists are tried, as a full
+     * cache asks every segment at each put.
+     *
+     * @param {number} at @param {number} length
+     */
+    const mayGrow = (at, length)=>{
+        const one = segmentAt(at);
+        const block = blockOf(length);
+        const end = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block) + length;
+        return (!reaching || account.fits(heldOf(end) - one.reach, kind))
+            && (one.stoppedAt < one.reach || end <= one.stoppedAt
+                || arena.taken?.(one.base + one.stoppedAt) !== true);
+    };
+
+    /**
      * Room for `length` bytes in a segment of `list`: where it is (a place,
      * `segmentOf`, `offsetOf`), or -1. Within the memory the segments hold
      * first, so that none grows while another has room; then in one grown
@@ -1709,7 +1735,7 @@ async function keeperOf(options, taking){
         for (let i = 0; i < list.length; i++)
         {
             const at = list[i];
-            const offset = placeCovered(at, length);
+            const offset = mayGrow(at, length) ? placeCovered(at, length) : -1;
             if (offset < 0)
             {
                 continue;
@@ -2138,6 +2164,10 @@ async function keeperOf(options, taking){
         {
             const one = segmentAt(list[i]);
             const buddy = buddyOf(list[i]);
+            if (one.weighed && !buddy.freed(holdUnit))
+            {
+                continue;
+            }
             // By its last page alone: no walk of a segment that ends in a body.
             while (one.reach > 0 && buddy.bare(one.reach - holdUnit, holdUnit))
             {
@@ -2160,6 +2190,10 @@ async function keeperOf(options, taking){
         {
             const one = segmentAt(list[i]);
             const buddy = buddyOf(list[i]);
+            if (one.weighed && !buddy.freed(holdUnit))
+            {
+                continue;
+            }
             while (buddy.freeSpans(holdUnit, one.reach) > 0)
             {
                 if (done(arg, 0))
@@ -2173,6 +2207,8 @@ async function keeperOf(options, taking){
                 account.give(holdUnit, kind);
                 counts.letGoBytes += holdUnit;
             }
+            one.weighed = true;
+            buddy.weighed();
         }
         return false;
     };
@@ -2390,7 +2426,8 @@ async function keeperOf(options, taking){
         // fresh segment's page its grains reach.
         const need = ownSegment ? ownNeed(length) : freshNeed(length);
         // Pages no body lies in are the budget's before any body leaves for it.
-        if (!account.fits(need, kind) && giveFree(budgetFits, need) > 0 && account.fits(need, kind))
+        if (reaching && !account.fits(need, kind) && giveFree(budgetFits, need) > 0
+            && account.fits(need, kind))
         {
             found = placeNow(length, flags);
             if (found >= 0)

@@ -387,6 +387,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
  *     a range that grows in place (`takeAt` after it) meets the lowest pages others take last;
  *     null where none is
+ * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
+ *     that found none met: no run longer is there to look for, but the one kept
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
@@ -1361,6 +1363,27 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         const hi = Math.min(keptTo, (word + 1) << 5);
         return lo >= hi ? 0 : (hi - lo === 32 ? -1 : (1 << (hi - lo)) - 1) << (lo & 31);
     };
+    /** The longest free run `highestRun` met in its last walk, those of a run kept not free. */
+    let longestSeen = 0;
+    /**
+     * Where the run of pages alike that ends at index `end` starts: free ones for `skip` 0,
+     * taken ones for -1, by the hint words with the run kept as taken.
+     *
+     * @param {number} end @param {number} skip
+     */
+    const pastRun = (end, skip)=>{
+        for (let index = end - 1; index >= 0; index = (index >>> 5 << 5) - 1)
+        {
+            const word = index >>> 5;
+            const other = ((Atomics.load(used, word) | (keptTo > keptFrom ? keptBits(word) : 0))
+                ^ skip) & -1 >>> 31 - (index & 31);
+            if (other !== 0)
+            {
+                return (word << 5) + 32 - Math.clz32(other);
+            }
+        }
+        return 0;
+    };
     /** Whether `[start, start + length)` reaches into the run kept. @param {number} start @param {number} length */
     const intoKept = (start, length)=>start < keptTo && start + length > keptFrom;
     /**
@@ -2124,24 +2147,23 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             check();
             whole('pages', 'a run of', length, 1);
             readKept();
-            // `[index, end)` free so far, walked down from the top.
+            // Walked down from the top by whole runs, the free and the taken, a word a step.
             let end = Math.min(count, whole('pages', 'a search limit', limit));
-            for (let index = end - 1; index >= 0; index--)
+            longestSeen = 0;
+            while (end > 0)
             {
-                if ((Atomics.load(used, index >>> 5) & 1 << (index & 31)) !== 0
-                    || (index >= keptFrom && index < keptTo))
+                const start = pastRun(end, 0);
+                longestSeen = Math.max(longestSeen, end - start);
+                const lies = Math.floor((first + end - length) / unit) * unit - first;
+                if (lies >= start && end > start)
                 {
-                    end = index;
-                    continue;
+                    return first + lies;
                 }
-                const start = Math.floor((first + end - length) / unit) * unit - first;
-                if (start >= index)
-                {
-                    return first + start;
-                }
+                end = pastRun(start, -1);
             }
             return null;
         },
+        longestSeen: ()=>longestSeen,
         takeInWord(offset, avoid, length){
             check();
             if (!(Number.isInteger(offset) && offset >= 0 && offset < 32))
@@ -3069,13 +3091,28 @@ export function pageArena(memory, pages, mark = PLACED){
             // A range that will grow: at the bottom of the highest free run of its room, or
             // of half of it and so on, above the lowest pages frames take first.
             let run = null;
-            for (let free = Math.ceil(room / PAGE_BYTES); run === null && free > length;
-                free = Math.floor(free / 2))
+            let longest = Infinity;
+            let free = Math.ceil(room / PAGE_BYTES);
+            while (run === null && free > length)
             {
                 // Keep room for growth without reaching the far end of a sparse memory.
                 const held = lengthOf(memory) / PAGE_BYTES - pages.first;
-                const page = pages.highestRun(free, unit, Math.max(64, held + 2 * free));
+                const limit = Math.max(64, held + 2 * free);
+                const page = pages.highestRun(free, unit, limit);
                 run = page === null ? null : pages.takeAt(page, length);
+                // One walk says how long a run there is: none is made for a longer.
+                const most = page === null ? pages.longestSeen() : free;
+                longest = page === null && limit >= pages.count ? most : longest;
+                free = Math.floor(free / 2);
+                while (free > most)
+                {
+                    free = Math.floor(free / 2);
+                }
+            }
+            // None as long in the whole account, nor one kept for who asked: no second walk.
+            if (run === null && longest < length && pages.run() === null)
+            {
+                return -1;
             }
             run ??= pages.takeRun(length, unit);
             if (run === null)

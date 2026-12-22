@@ -1521,3 +1521,58 @@ test('the pages given ever are counted, those free again and those charged of th
         assert.equal(pages.charged(at + 1), false);
     }
 });
+
+test('the highest run is the one a walk page by page finds, whatever is taken and kept, and its'
+    + ' walk says the longest there is', ()=>{
+    let seed = 5;
+    const random = (/** @type {number} */ most)=>{
+        seed = Math.imul(seed, 1103515245) + 12345 | 0;
+        return (seed >>> 8) % most;
+    };
+    for (let round = 0; round < 60; round++)
+    {
+        const count = 40 + random(120);
+        const memory = memoryOf(count + 1);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+        const taken = new Array(count).fill(false);
+        for (let index = 0; index < count; index += 1 + random(round % 3 === 0 ? 40 : 6))
+        {
+            for (let end = Math.min(count, index + 1 + random(4)); index < end; index++)
+            {
+                taken[index] = pages.takeAt(index + 1, 1) !== null;
+            }
+        }
+        // A run of free pages kept for one that asked: as taken.
+        const free = taken.findIndex((_, index)=>!taken[index] && taken[index + 1] === false);
+        if (round % 2 === 0 && free >= 0)
+        {
+            pages.chooseRun(pages.askRun(2), free + 1);
+            taken.fill(true, free, free + 2);
+        }
+        for (const unit of [1, 4])
+        {
+            for (const length of [1, 2, 3, 5, 9, 33])
+            {
+                const limit = 1 + random(count);
+                let found = null;
+                let longest = 0;
+                for (let end = limit, start = limit; end > 0; end = --start)
+                {
+                    for (; start > 0 && !taken[start - 1]; start--)
+                    {
+                        // Free down to there.
+                    }
+                    longest = Math.max(longest, end - start);
+                    const page = Math.floor((1 + end - length) / unit) * unit;
+                    if (page > start && end > start)
+                    {
+                        found = page;
+                        break;
+                    }
+                }
+                assert.equal(pages.highestRun(length, unit, limit), found);
+                assert.equal(pages.longestSeen(), longest);
+            }
+        }
+    }
+});
