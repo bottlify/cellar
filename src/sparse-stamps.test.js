@@ -126,3 +126,35 @@ test('a watch taken in parts of any place and length, over and beside each other
     }
     run.close();
 });
+
+test('a take into the caller\'s array writes what a take lists, from 0, and answers the count,'
+    + ' making nothing', async()=>{
+    const run = await createMemory({ memory: { hot: 8 << 20 } });
+    const stamps = advanced.createStamps(run);
+    const edge = 2 ** 20;
+    const listed = stamps.watch(0, edge * 8);
+    const filled = stamps.watch(0, edge * 8);
+    /** @type {number[]} */
+    const into = [];
+    // Regions made out of order, and a range of fewer than it holds: walked, then sorted.
+    for (const pages of [[1300, 3, 700, 701], [5], [], [2, 1, 1301]])
+    {
+        pages.forEach(page=>stamps.mark(page * 4096, 1));
+        const expected = listed.take(0, edge * 8);
+        assert.deepEqual(expected, [...pages].sort((a, b)=>a - b));
+        const n = filled.take(0, edge * 8, into);
+        assert.deepEqual(into.slice(0, n), expected);
+    }
+    into.splice(0, Infinity, 7, 8, 9);
+    stamps.mark(4096, 1);
+    assert.equal(filled.take(0, 8192, into), 1);
+    assert.deepEqual(into, [1, 8, 9], 'what it held past them stays');
+    const made = await bytesPerCall(()=>{
+        stamps.mark(0, 40 * 4096);
+        filled.take(0, 40 * 4096, into);
+        return undefined;
+    }, { empty: ()=>undefined });
+    assert.ok(made < 16, `${made.toFixed(1)} bytes a take`);
+    stamps.close();
+    run.close();
+});

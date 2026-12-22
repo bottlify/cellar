@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A watch of write stamps takes into the caller's array.** `watcher.take(from, bytes, into)` writes the pages into `into` and answers their count: the list each take made was 2 KB a frame in one game's draws.
 - **An urgent body that needs two ranges asks for both.** The keeper's new segment takes a page for its lists and one for its bodies, apart, and a refusal named the one refused: with that one free the next try was refused the other, for the second the wait had. And a try that took a range and gave it back rang the bell its own wait sleeps on, so the wait spun and its thread's servers never ran; a wait hears only what others ring now.
 - **A timed wait on Node's event loop sleeps once.** Node drops the part of a millisecond of `Atomics.waitAsync`'s time, so the last part of each timed wait slept and woke 50 to 90 times over until its deadline. It is rounded up on Node: such a wait ends up to a millisecond later than before.
 - **A ring's and a link's wait on the event loop make the wait alone.** A ring's reader made and raced a watch on its writer at each wait, and a link's side an async frame and closures: 2544 bytes a ring's wait, now what the engine makes for one; 1267 a link's, 552 now, and 4012 with host answers beside it, 912 now. The writer is watched once for all of a reader's waits (`identities.watchFreed`).

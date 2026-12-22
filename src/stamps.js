@@ -621,6 +621,9 @@ class PartialWatch {
     }
 }
 
+/** @param {number} a @param {number} b */
+const ascending = (a, b)=>a - b;
+
 const REGION_PAGES = 256;
 const REGION_BYTES = REGION_PAGES * 4096;
 const REGION_STORAGE = stampsTableBytes({ pages: REGION_PAGES });
@@ -784,13 +787,27 @@ export function createStamps(run){
             const seen = [];
             let unordered = false;
             return {
-                /** @param {number} from @param {number} bytes */
-                take(from, bytes){
+                /**
+                 * The pages written, as a list of its own. With `into`, an array the caller
+                 * keeps, they are written into it from 0 and the answer is how many: past
+                 * them it holds what it held, so a take a draw makes no list.
+                 *
+                 * @template {number[] | undefined} [T=undefined]
+                 * @param {number} from @param {number} bytes @param {T} [into]
+                 * @returns {T extends number[] ? number : number[]}
+                 */
+                take(from, bytes, into){
                     /** @type {number[]} */
-                    const out = [];
+                    const out = into ?? [];
                     unordered = false;
-                    takeInto(from, bytes, out);
-                    return unordered ? out.sort((a, b)=>a - b) : out;
+                    const n = takeInto(from, bytes, out);
+                    if (unordered && n > 1)
+                    {
+                        // Cut to them for the sort: only a range wider than the regions held.
+                        out.length = n;
+                        out.sort(ascending);
+                    }
+                    return /** @type {any} */ (into === undefined ? out : n);
                 },
                 /**
                  * What `take` does, answering only how many pages it listed: a caller that
