@@ -99,6 +99,9 @@ nothing changed, where one does not. The word rises after it as before.
 lying in order: each frame has its home, and trims, page-outs, deferral, lending and `detach` are as in
 any space. A frame whose home is not to be had yet lies elsewhere, as the table says. The state word is 1
 and no flag is kept: it is not a window to read by a constant.
+The memory grows to each home as it is taken, where a window read by a constant has its whole length at
+once. In a run with no window such a space's frames lie at one constant too, a quarter of the RAM up, as
+far as those places are free: a preference, which keeps no page from anybody, and `space.window` is null.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An
@@ -288,6 +291,7 @@ cancels the pending return. With no remaining view the page returns after
 quiet. Call `settle()` on the retiring space to drain old readers' tickets.
 Called by a thread inside its own section with frames waiting for quiet, `close({ end: true })` throws,
 the end under way: leave the section and close again.
+On a thread that may not block it returns false there, as for any reader waited for.
 If `close({ end: true })` returned false before the end started, repeat the
 close after quiet.
 

@@ -446,3 +446,50 @@ test('a window that starts away: a source\'s frames flagged until they are fille
     await assert.rejects(windowed({ more: { starts: 'away' } }), /names its flags/);
     s.run.close();
 });
+
+test('for a reader of the table the memory grows to each home as it is taken, for plain accesses to'
+    + ' the whole window at once', async()=>{
+    const length = async(/** @type {object} */ more)=>{
+        const s = await windowed({ more });
+        const { run, space } = s;
+        const opened = run.memory.buffer.byteLength;
+        assert.equal(space.map(100 * F, F), 'ok');
+        const mapped = run.memory.buffer.byteLength;
+        run.close();
+        return [opened >= 96 * MIB, mapped >= 96 * MIB, mapped >= 32 * MIB + 101 * F];
+    };
+    assert.deepEqual(await length({ table: true }), [false, false, true]);
+    assert.deepEqual(await length({}), [true, true, true]);
+});
+
+test('in a run with no window a reader of the table has its frames at one constant as far as the'
+    + ' RAM has the places, and anywhere past that', async()=>{
+    const s = await windowed({ hot: 64 * MIB, window: 0, more: { table: true } });
+    const { run, space, table } = s;
+    assert.equal(space.window, null);
+    const second = s.make(true, 256);
+    const at = ()=>new Set(Array.from({ length: 2048 }, (_, frame)=>frame)
+        .filter(frame=>!isUnmapped(table, frame, s.nullFrame))
+        .map(frame=>frameAt(table, frame) - frame * F));
+    // Far apart, in any order, with another space's and the run's own taken between.
+    for (const frame of [500, 3, 40, 200, 41, 90, 7, 300])
+    {
+        assert.equal(space.map(frame * F, 4 * F), 'ok');
+        assert.equal(second.space.map(frame % 200 * F, F), 'ok');
+        run.place(F);
+    }
+    assert.equal(at().size, 1);
+    space.unmap(40 * F, 4 * F);
+    space.settle();
+    assert.equal(space.map(40 * F, 4 * F), 'ok');
+    assert.equal(at().size, 1, 'and mapped again');
+    // More than its places: no page is kept from it, none refused.
+    let mapped = 0;
+    for (let frame = 1000; run.pages.free() > 0; frame++, mapped++)
+    {
+        assert.equal(space.map(frame * F, F), 'ok');
+    }
+    assert.ok(mapped > 500);
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+});

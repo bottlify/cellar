@@ -518,10 +518,10 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
             }
             const space = Atomics.load(words, H_SPACE) - 1;
             pages.joined(space);
-            if (window && pages.holdWindow(space))
+            const { flags = null, table = false, starts = 'whole' } = typeof window === 'object'
+                ? window : {};
+            if (window && pages.holdWindow(space, !table))
             {
-                const { flags = null, table = false, starts = 'whole' } = typeof window === 'object'
-                    ? window : {};
                 if (starts === 'away' && flags === null)
                 {
                     throw new TypeError('frames: a window that starts away names its flags');
@@ -536,6 +536,10 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
                 Atomics.store(words, words.length - WINDOW_WORDS + W_TICKET, NOBODY);
                 Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES,
                     Math.min(pages.window, count));
+            }
+            else if (table && pages.holdHome(space))
+            {
+                Atomics.store(words, words.length - WINDOW_WORDS + W_BIT, BY_TABLE);
             }
             Atomics.store(words, H_COUNT, FRAME_LAYOUT + count);
         }
@@ -726,7 +730,8 @@ export function openFrames(options){
  *     without none does. `starts`: `'away'`, read by the flags from the start (`'whole'` by
  *     default), so a source's frames may be filled later, until `becomeWhole`. `table`: its readers
  *     read the table at every access all the same: its frames have their homes, and all else is as
- *     in any space. What it got is `Frames.window`; an opening after the first reads it from
+ *     in any space; in a run with no window they lie at one constant as far as the RAM has the
+ *     places free. What it got is `Frames.window`; an opening after the first reads it from
  *     the space's head
  * @property {boolean} [debug]  views revoked at `release`, so a use after it throws
  */
@@ -907,6 +912,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const awayBit = Atomics.load(words, WINDOW_AT + W_BIT);
     /** Whether its readers read the table at every access: a home is where a frame lies best. */
     const byTable = awayBit === BY_TABLE;
+    /**
+     * Without a window, where the first frame of a space that reads the table lies best: a quarter
+     * of the RAM up, so the cache and the other spaces, who take the lowest, meet it last. Below 0
+     * for any other space.
+     */
+    const oneHome = byTable && Atomics.load(words, WINDOW_AT + W_FRAMES) === 0
+        ? pages.first + Math.floor(pages.places / 4) : -1;
     /** The page flags of the window's readers, four words a frame. @type {Int32Array | null} */
     const pageFlags = awayBit === 0 || byTable ? null
         : new Int32Array(bufferReaching(memory, flagsEnd(words, WINDOW_AT)),
@@ -1753,6 +1765,42 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * Pages for the `length` frames from `first` where they lie best in a RAM without a window
+     * (`oneHome`): as many from the first on as are free there, none where the first is not.
+     *
+     * @param {number} first @param {number} length
+     * @returns {{ page: number, given: boolean }[]}
+     */
+    const takeAtOne = (first, length)=>{
+        const start = oneHome + first;
+        const run = length > 1 ? pages.takeAt(start, length) : null;
+        if (run !== null)
+        {
+            return Array.from({ length }, (_, k)=>({ page: start + k,
+                given: run.given.includes(start + k) }));
+        }
+        /** @type {{ page: number, given: boolean }[]} */
+        const got = [];
+        try
+        {
+            for (let k = 0; k < length; k++)
+            {
+                const one = pages.takeAt(start + k, 1);
+                if (one === null)
+                {
+                    break;
+                }
+                got.push({ page: start + k, given: one.given.length > 0 });
+            }
+        }
+        catch (e){
+            giveUnplaced(got);
+            throw e;
+        }
+        return got;
+    };
+
+    /**
      * Pages for the `wanted` frames from `first`, one run where possible:
      * its last page, saved delta, neighbour, any run or single pages. As many as were
      * there and the space's ceiling lets it hold, with whether each was given before.
@@ -1780,6 +1828,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return got;
             }
             homeBusy = false;
+        }
+        if (oneHome >= 0)
+        {
+            const got = takeAtOne(first, length);
+            if (got.length > 0)
+            {
+                return got;
+            }
         }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
             ? pageOf(first - 1) : -1;
@@ -7300,9 +7356,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             transferBusy = false;
             while (settle() + Atomics.load(words, H_LEAVING) > 0)
             {
-                // It would wait for itself. Thrown, not `false`: a host that gives back the
-                // pages under the space as it closes must not get past this.
-                if (quiet.mine())
+                // It would wait for itself. Thrown, not `false`, where the thread may block and
+                // so expects the end done; one that may not asks again anyway.
+                if (quiet.mine() && mayBlock())
                 {
                     throw new Error('frames: the end of the space waits for this thread\'s own'
                         + ' section of it: leave the section, then close again');

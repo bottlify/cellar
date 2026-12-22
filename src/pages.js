@@ -639,9 +639,13 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {number} places  how many of `count`, the first, any take may have
  * @property {number} window  the pages after them, the homes of one space's frames: addresses, in
  *     use only as they are taken, and then of the RAM's number
- * @property {(space: number) => boolean} holdWindow  the window space `space`'s from now until it
- *     ends, the memory grown to its last page: false where another open space has it, there is
- *     none, or the memory would not grow
+ * @property {(space: number, grown?: boolean) => boolean} holdWindow  the window space `space`'s
+ *     from now until it ends, the memory grown to its last page unless `grown` is false (it grows
+ *     to each page as that is taken): false where another open space has it, there is none, or the
+ *     memory would not grow
+ * @property {(space: number) => boolean} holdHome  in an account without a window: space `space`
+ *     the one whose frames have the places best for them, until it ends; false where another open
+ *     space is, or the account has a window
  * @property {(space: number) => boolean} windowHeld  whether space `space` has the window
  * @property {(page: number, length?: number) => ({ page: number, given: number[] } | null)}
  *     takeHome  pages of the window, by the space that has it alone: as `takeAt`, null where one
@@ -1553,6 +1557,31 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         lockOwned(head, H_LOCK, identity, breakLock, 'pages');
     };
     /**
+     * The places one space has at a time, space `space`'s from now until it ends: false where
+     * another open space has them.
+     *
+     * @param {number} space
+     */
+    const holdPlaces = space=>{
+        check();
+        spaceWord(space);
+        lockAccount();
+        try
+        {
+            const held = Atomics.load(head, H_WINDOW) - 1;
+            if (ended(space) || (held >= 0 && held !== space && !ended(held)))
+            {
+                return false;
+            }
+            Atomics.store(head, H_WINDOW, space + 1);
+            return true;
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+    };
+    /**
      * The memory made to hold pages up to index `end` (exclusive), grown under the
      * account's lock so two threads growing at once grow it once: whether it holds them.
      *
@@ -2119,26 +2148,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         places,
         window,
         spaces,
-        holdWindow(space){
-            check();
-            spaceWord(space);
-            lockAccount();
-            try
-            {
-                const held = Atomics.load(head, H_WINDOW) - 1;
-                if (window === 0 || ended(space) || (held >= 0 && held !== space && !ended(held)))
-                {
-                    return false;
-                }
-                Atomics.store(head, H_WINDOW, space + 1);
-            }
-            finally
-            {
-                unlockOwned(head, H_LOCK, identity);
-            }
+        holdWindow(space, grown = true){
             // Its addresses at once: an access to a home is a plain load, which may not trap.
-            return holding(count);
+            return window > 0 && holdPlaces(space) && (!grown || holding(count));
         },
+        holdHome: space=>window === 0 && holdPlaces(space),
         windowHeld: space=>window > 0 && Atomics.load(head, H_WINDOW) === space + 1,
         takeHome(page, length = 1){
             check();

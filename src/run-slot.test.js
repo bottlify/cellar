@@ -124,6 +124,19 @@ test('a space ended by a thread inside its own section of it: thrown at once, as
     + ' for that section, and ended by the close after it', async()=>{
     const { run, space, leave } = await fullRun();
     assert.throws(()=>space.close({ end: true }), /leave the section, then close again/);
+    // A thread that may not block asks again by its contract.
+    const wait = Atomics.wait;
+    Reflect.set(Atomics, 'wait', ()=>{
+        throw new TypeError('no blocking here');
+    });
+    try
+    {
+        assert.equal(space.close({ end: true }), false);
+    }
+    finally
+    {
+        Reflect.set(Atomics, 'wait', wait);
+    }
     const held = run.pages.free();
     leave();
     assert.equal(space.close({ end: true }), true);
