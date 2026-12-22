@@ -19,7 +19,9 @@ import { memoryDisk } from './disk.fixture.js';
 import { closeTable } from './frames-space.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
+import { WrongLayout } from './bytes.js';
 import { openPages } from './pages.js';
+import { identitiesBytes, openIdentities } from './identity.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
 const KIB = 1024;
@@ -64,6 +66,9 @@ const fullRun = async(bodies = 130)=>{
     return { run, space, other, leave: ()=>quiet.leave(slot) };
 };
 
+/** A table of identities for one thread more than the first. */
+const twoIds = ()=>openIdentities({ at: 0, count: 2,
+    memory: new SharedArrayBuffer(identitiesBytes({ count: 2 })) });
 /** A run of 16 pages placed and given back: the ms it took. @param {any} run */
 const placed = run=>{
     const started = performance.now();
@@ -231,6 +236,36 @@ test('a taker said gone and not repaired yet, its place in the table still there
     assert.deepEqual(seen, [true, false]);
     leave();
     run.close();
+});
+
+test('a run\'s floor past 2^17 pages, 8 GiB of RAM: the generation beside it stands, and the ask is'
+    + ' answered', ()=>{
+    // The words alone: no page of these is ever touched.
+    const count = 2 ** 17 + 64;
+    const memory = new WebAssembly.Memory({ initial: 16, maximum: 65536, shared: true });
+    const identities = twoIds();
+    const pages = openPages({ memory, at: 0, first: 16, count, identity: identities.join() });
+    const space = pages.joinSpace();
+    pages.joined(space);
+    pages.hold(space, 1);
+    const asked = pages.askRun(4);
+    for (const floor of [2 ** 17 - 1, 2 ** 17, count])
+    {
+        pages.unchooseRun(asked, 16, 16 + floor);
+        assert.equal(pages.run()?.floor, 16 + floor);
+    }
+    pages.refuseRun(asked, 2);
+    assert.equal(pages.runRefused(asked), 2, 'the answer of this ask still');
+    pages.dropRun();
+});
+
+test('the account of a build whose words lay elsewhere is refused, not read as this one\'s', ()=>{
+    const memory = new WebAssembly.Memory({ initial: 2, maximum: 16, shared: true });
+    const identities = twoIds();
+    // The tag of the words as they lay before a run's slot had its owner.
+    new Int32Array(memory.buffer)[2] = -0x504d0000 + 64;
+    assert.throws(()=>openPages({ memory, at: 0, first: 2, count: 8, identity: identities.join() }),
+        WrongLayout);
 });
 
 /**

@@ -63,9 +63,9 @@ export const PAGE_BYTES = 65536;
  */
 const H_LOCK = 0;
 const H_COUNT = 1;
-// Older users of the account left word 9 unused and could return
-// pages without observing a binding change in another space.
-const PAGES_LAYOUT = -0x504d0000;
+// Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
+// tag before this one a thread would read another's words as its own.
+const PAGES_LAYOUT = -0x504e0000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -221,10 +221,11 @@ export const RUN_WAITED = 16;
 /**
  * The words that answer an ask - why it was refused, by how many, its floor - hold the ask's
  * generation above these bits: an answer that comes late changes no ask after it (`sayRun`).
+ * As many of its low bits as fit: one late by a whole turn of them, 2^13 asks and more, would
+ * pass. The floor's are as many as the account's pages need (`floorBits`).
  */
 const WHY_BITS = 8;
 const REFUSED_BITS = 18;
-const FLOOR_BITS = 17;
 const either = (/** @type {number} */ was, /** @type {number} */ by)=>was | by;
 const without = (/** @type {number} */ was, /** @type {number} */ by)=>was & ~by;
 const more = (/** @type {number} */ was, /** @type {number} */ by, /** @type {number} */ most)=>
@@ -636,6 +637,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     sharedOnly(memory.buffer, 'pages');
     // The pages and the room after them, one word and two bits each.
     const total = count + room;
+    /** The bits a page's index, or the count, takes in the word of a run's floor. */
+    const floorBits = 32 - Math.clz32(count);
     const words = Math.ceil(total / 32);
     const accountEnd = at + pagesAccountBytes({ count, spaces, room });
     // The binding guard admits just one journal entry at a time.
@@ -909,8 +912,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         // its pages are no one's withheld.
         if (keptTo > keptFrom && overdue())
         {
-            Atomics.add(head, H_OVERDUE, 1);
-            letGoRun(Atomics.load(head, H_RUN_GEN));
+            letGoRun(Atomics.load(head, H_RUN_GEN)) && Atomics.add(head, H_OVERDUE, 1);
             keptTo = keptFrom;
         }
     };
@@ -924,7 +926,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * its asker does not wait for it: one that waits keeps its run however slow it is made.
      */
     const overdue = ()=>((Date.now() | 0) - Atomics.load(head, H_RUN_SINCE) | 0) > ROOM_MS
-        && !waitsForRun(Atomics.load(head, H_RUN_BY));
+        && waitsForRun(Atomics.load(head, H_RUN_BY)) < 0;
     /** The word of place `place` of the table of who waits. @param {number} place */
     const hereAt = place=>H_HERE + place * HERE_WORDS;
     /**
@@ -974,10 +976,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 Atomics.store(head, entry + 2, wants);
                 Atomics.store(head, entry + 3, 0);
                 Atomics.store(head, entry + H_HELD, 0);
-                for (let n = 0; n < INSIDE_MOST; n++)
-                {
-                    Atomics.store(head, entry + H_INSIDE + n, insideHere(n));
-                }
+                sayInside(entry);
                 let ticket = 0;
                 while (ticket === 0)
                 {
@@ -1068,25 +1067,47 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return older;
     };
-    /**
-     * The space, its place and 1 more, that is the one of number `n` this thread is inside a
-     * section of now; 0 past the last, -1 for each where they are more than `INSIDE_MOST`.
-     *
-     * @param {number} [n]
-     */
-    const insideHere = (n = 0)=>{
-        insides.clear();
+    /** Whether this thread is inside a section of any space now. */
+    const insideAny = ()=>{
         for (const one of sections.values())
         {
             if (one.inside())
             {
-                insides.add(one.place + 1);
+                return true;
             }
         }
-        return insides.size > INSIDE_MOST ? -1 : [...insides][n] ?? 0;
+        return false;
     };
-    /** The places `insideHere` found. @type {Set<number>} */
-    const insides = new Set();
+    /**
+     * The spaces this thread is inside sections of now, their places and 1 more, written to its
+     * place of the table: 0 after the last, -1 for each where they are more than `INSIDE_MOST`.
+     *
+     * @param {number} entry
+     */
+    const sayInside = entry=>{
+        let found = 0;
+        for (const one of sections.values())
+        {
+            let known = !one.inside();
+            for (let n = 0; n < found && !known; n++)
+            {
+                known = Atomics.load(head, entry + H_INSIDE + n) === one.place + 1;
+            }
+            if (!known && found < INSIDE_MOST)
+            {
+                Atomics.store(head, entry + H_INSIDE + found, one.place + 1);
+            }
+            found += known ? 0 : 1;
+            if (found > INSIDE_MOST)
+            {
+                break;
+            }
+        }
+        for (let n = found > INSIDE_MOST ? 0 : found; n < INSIDE_MOST; n++)
+        {
+            Atomics.store(head, entry + H_INSIDE + n, found > INSIDE_MOST ? -1 : 0);
+        }
+    };
     /**
      * What the other live takers that wait said of where they are inside, as last looked at.
      *
@@ -1100,7 +1121,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     let herePlace = -1;
     /** Whether the look under way found nothing but frames held up by takers that wait. */
     let heldNow = false;
-    /** This thread's taker said held up or not: the others looked at again where it is newly. @param {number} held */
+    /**
+     * This thread's taker said held up or not: the others look again where it is newly.
+     *
+     * @param {number} held
+     */
     const sayHeld = held=>{
         if (herePlace >= 0 && Atomics.exchange(head, hereAt(herePlace) + H_HELD, held) !== held
             && held === 1)
@@ -1138,25 +1163,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         // Those seen at the look have theirs by now: looked again.
         return others && older;
     };
-    /** Whether the asker of the run asked waits for it inside a section. */
-    const runInside = ()=>{
-        const by = Atomics.load(head, H_RUN_BY);
-        if (by === id)
-        {
-            return insideHere() !== 0;
-        }
-        for (let place = 0; place < HERE; place++)
-        {
-            const entry = hereAt(place);
-            if (by !== 0 && Atomics.load(head, entry) === by && Atomics.load(head, entry + 1) !== 0
-                && Atomics.load(head, entry + 2) > 1)
-            {
-                return Atomics.load(head, entry + H_INSIDE) !== 0;
-            }
-        }
-        return false;
-    };
-    /** Whether the thread of `opening` lives and waits for a run. @param {number} opening */
+    /**
+     * Where in the table the live thread of `opening` waits for a run, -1 where it does not.
+     *
+     * @param {number} opening
+     */
     const waitsForRun = opening=>{
         for (let place = 0; place < HERE; place++)
         {
@@ -1164,10 +1175,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             if (opening !== 0 && Atomics.load(head, entry) === opening
                 && Atomics.load(head, entry + 1) !== 0 && Atomics.load(head, entry + 2) > 1)
             {
-                return identity.identities.live(opening);
+                return identity.identities.live(opening) ? entry : -1;
             }
         }
-        return false;
+        return -1;
     };
     /** Whether `length` pages may be taken past those owed to the takers before this one. @param {number} length */
     const spared = length=>freeNow() - before(false) >= length;
@@ -1233,10 +1244,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} generation
      */
     const letGoRun = generation=>{
-        if (holdRun(generation))
-        {
-            freeSlot();
-        }
+        const held = holdRun(generation);
+        held && freeSlot();
+        return held;
     };
     /** The slot this thread holds, or one gone held, made free: its choice first. */
     const freeSlot = ()=>{
@@ -2270,7 +2280,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             whole('pages', 'a run asked of', length, 1, count);
             // One run is asked at a time: a taker that waits for one before this comes first,
             // and one that waits inside a section before any outside.
-            const inside = turn !== 0 && insideHere() !== 0;
+            const inside = turn !== 0 && insideAny();
             if (anyWaits() && before(true, inside) > 0)
             {
                 return 0;
@@ -2279,9 +2289,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             // that waits, one nobody waits for, or, from outside every section, one that no
             // pages are chosen for while this taker holds some up; to any, one past its bound.
             const last = self.run();
-            const by = Atomics.load(head, H_RUN_BY);
-            const way = last !== null && turn !== 0 && (!waitsForRun(by)
-                || (inside && by !== id && last.page < 0 && !runInside()));
+            const by = waitsForRun(Atomics.load(head, H_RUN_BY));
+            const way = last !== null && turn !== 0 && (by < 0
+                || (inside && last.page < 0 && Atomics.load(head, by + H_INSIDE) === 0));
             const late = last !== null && !way && overdue();
             const passed = last !== null && (way || late) && holdRun(last.generation);
             if (passed)
@@ -2305,7 +2315,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             Atomics.store(head, H_RUN_AT, 0);
             Atomics.store(head, H_RUN_WHY, generation << WHY_BITS);
             Atomics.store(head, H_RUN_REFUSED, generation << REFUSED_BITS);
-            Atomics.store(head, H_RUN_FLOOR, generation << FLOOR_BITS);
+            Atomics.store(head, H_RUN_FLOOR, generation << floorBits);
             Atomics.store(head, H_RUN_SEEN, 0);
             Atomics.store(head, H_RUN_SINCE, Date.now() | 0);
             Atomics.store(head, H_RUN, length);
@@ -2333,7 +2343,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const generation = Atomics.load(head, H_RUN_GEN);
             const chosen = Atomics.load(head, H_RUN_AT);
             return { length, page: chosen === 0 ? -1 : first + chosen - 1, generation,
-                floor: first + (Atomics.load(head, H_RUN_FLOOR) & (1 << FLOOR_BITS) - 1) };
+                floor: first + (Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1) };
         },
         chooseRun(generation, page){
             const index = whole('pages', 'a page', page) - first;
@@ -2355,7 +2365,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         unchooseRun(generation, page, past){
             // The floor first: the next to choose looks past the page in the way.
-            if (!sayRun(H_RUN_FLOOR, FLOOR_BITS, generation, higher, past - first))
+            if (!sayRun(H_RUN_FLOOR, floorBits, generation, higher, past - first))
             {
                 return;
             }
@@ -2667,8 +2677,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             let pagesComing = 0;
             for (let n = place < 0 ? 0 : place; n < (place < 0 ? spaces : place + 1); n++)
             {
-                const there = here && (self.heldHere(n) || self.waitedIn(n)) ? null
-                    : self.spaceAt(n);
+                const there = here && self.waitedIn(n) ? null : self.spaceAt(n);
                 if (there !== null)
                 {
                     const its = new Int32Array(memory.buffer, there.at, SPACE_KINDS + KIND_WRITING
@@ -2730,7 +2739,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             heldNow = true;
             // Said first, the others' word read after: the last of a circle to say it sees it.
             sayHeld(1);
-            return insideHere() !== 0 && circled(oldest);
+            return insideAny() && circled(oldest);
         },
         filed: ()=>Atomics.load(head, H_FILED) !== 0,
         haveFile(){
