@@ -423,9 +423,10 @@ export class RoomRefused extends RangeError {
  *     frames hold moved by `delta`
  * @property {(space: number, held: number) => void} holdNow  {@internal} the pages space `space`'s
  *     frames hold, said again (its repair, from its words)
- * @property {(space: number, frames: number) => boolean} commit  {@internal} `frames` frames of
- *     space `space` charged, where the charge stays within the limit; false, nothing charged, where
- *     it would pass it or the space has ended
+ * @property {(space: number, frames: number, past?: boolean) => boolean} commit  {@internal}
+ *     `frames` frames of space `space` charged, where the charge stays within the limit, or
+ *     whatever it is with `past`; false, nothing charged, where it would pass it or the space
+ *     has ended
  * @property {(space: number, frames: number) => void} uncommit  {@internal} `frames` frames' charge
  *     given back: one step on the space's word, never a wait nor a lock; nothing where
  *     the space ended
@@ -1732,7 +1733,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             unlockOwned(head, H_LOCK, identity);
         },
-        commit: (space, frames)=>{
+        commit: (space, frames, past = false)=>{
             // The space and the count checked before the lock is taken: a throw inside
             // would keep it.
             const charge = chargeOf(space);
@@ -1741,11 +1742,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const most = Atomics.load(head, H_COMMIT_LIMIT);
             // The commits one at a time, under the lock; a give back meanwhile only
             // lowers a space's word, so a sum read before it is high, never low: the
-            // limit is never passed.
+            // limit is never passed but by a charge its caller could not refuse (`past`).
             const was = committed();
             // A space ended is charged nothing: refused as past the limit is, under
             // the lock its frames may hold too (no throw inside it).
-            const within = (most === 0 || was + frames <= most) && !ended(space);
+            const within = (past || most === 0 || was + frames <= most) && !ended(space);
             if (within)
             {
                 Atomics.add(head, charge, frames);
