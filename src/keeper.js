@@ -4288,24 +4288,36 @@ async function keeperOf(options, taking){
     // of pages waits for it (`withRoom`). Answered
     // on this thread's event loop the turn after, and inside its waits, which that loop
     // cannot reach - whatever thread wants.
+    // Never inside itself: a wait of its own work may ask it again.
+    let answering = false;
     const answerWant = ()=>{
-        if (!closed)
+        if (closed || answering)
+        {
+            return;
+        }
+        answering = true;
+        try
         {
             answerDemand();
         }
+        finally
+        {
+            answering = false;
+        }
     };
-    const unwanted = arena.onWanted?.(answerWant) ?? (()=>{});
+    const answerInWait = ()=>{
+        answerWant();
+        // This thread waits, so its event loop opens no pack: nothing to wait for here.
+        if (wantWaitsForPack && spareSaid > 0)
+        {
+            spareSaid = 0;
+            arena.spare?.(0);
+        }
+    };
+    const unwanted = arena.onWanted?.(answerWant, answerInWait) ?? (()=>{});
     const wantsAt = arena.wantsAt?.();
     const unserved = wantsAt === undefined ? ()=>{}
-        : serveWhileWaiting(()=>{
-            answerWant();
-            // This thread waits, so its event loop opens no pack: nothing to wait for here.
-            if (wantWaitsForPack && spareSaid > 0)
-            {
-                spareSaid = 0;
-                arena.spare?.(0);
-            }
-        }, { bell: wantsAt });
+        : serveWhileWaiting(answerInWait, { bell: wantsAt });
 
     /**
      * Reservation `id`, placed at `found` and stored writing with `mark`, answered:

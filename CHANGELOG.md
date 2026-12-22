@@ -4,6 +4,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **Room asked for inside another wait of the keeper's thread.** The keeper answers a want in its thread's waits as their server, and a wait made inside a server's turn runs none: a request handled there - a file written by a process whose thread waits for the answer - had an urgent hold refused after a second with the keeper able to give all it asked. A wait for room asks its own thread's keeper itself now.
+- **A cell stored, a watch taken in parts: no garbage.** A store into a shared table's cell made a bigint each, 24 bytes, and a part of a watched range taken cut its intervals into new objects.
 - **A page file told its frames by numbers.** Each frame put out, read back or dropped made its name, and a view of its page, though a host whose page file is on another thread sends numbers. `pageFile.byFrame`, optional, takes the space's prefix, the frame, its generation, the page's offset and length; `frameName` makes the name where the disk needs it. A frame put out and read back makes 442 bytes so, 675 by name. Without it the calls are as before.
 - **A frame read back makes no closure.** A machine short of memory reads a frame back at each fault, and each made a run's lists and closures: a frame put out and read back made 1902 bytes, 675 now, and a fill from a source takes the same way. A run of frames, a contended lock or no page at hand goes on as before.
 - **A link says what it was called for.** `figures().handed`: the calls the other side made here by method, their count and the bytes of their records as they crossed, the most bytes first. Counted on an entry found once as the method's name comes, so a call makes nothing for it.

@@ -28,10 +28,10 @@ import { openQuiet, quietBytes } from './quiet.js';
 import { memoryDisk } from './disk.fixture.js';
 import { NULL_FRAME, closeTable, keeperFile } from './frames-space.fixture.js';
 import { NoRoom } from './reader.js';
-import { serveWhileWaiting } from './bell.js';
+import { createDoorbell, openDoorbell, serveWhileWaiting } from './bell.js';
 import { bodyOf } from './cache.fixture.js';
 import { placeOf } from './frame-table.js';
-import { RoomRefused } from './pages.js';
+import { RoomRefused, openPages } from './pages.js';
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -640,6 +640,71 @@ test('a frame put out, then the RAM filled with bodies that can leave and frames
     }
     finally
     {
+        run.close();
+    }
+});
+
+test('an urgent hold and a place asked inside another wait of the keeper\'s own thread, the frames'
+    + ' another thread\'s and pinned: the keeper makes the run at once', async()=>{
+    for (const nested of [false, true])
+    {
+        const run = await createMemory({ memory: { hot: 16 * MIB, limit: 48 * MIB }, threads: 4,
+            small: 256 * KIB });
+        const keeper = await run.openKeeper({ segmentBytes: 64 * KIB, disk: memoryDisk() });
+        await keeper.ready();
+        const reader = run.reader({ ownThread: true, reserve: keeper.reserve,
+            raise: (/** @type {string} */ name)=>keeper.raise(name), raiseLater: ()=>{},
+            drop: (/** @type {string} */ name)=>{
+                keeper.drop(name);
+            } });
+        assert.equal(run.place(65536), NULL_FRAME);
+        // The space of another thread: this one has no opening of it on the run's pages.
+        const identity = run.identities.join();
+        const { at, first, count } = run.pages;
+        const { space } = spaceIn({ ...run, identity,
+            pages: openPages({ memory: run.memory, at, first, count, identity }),
+            place: run.place }, null);
+        for (let n = 0; n < 80; n++)
+        {
+            assert.equal(reader.put(`body/${n}`, bodyOf(60 * KIB, 1)), true);
+        }
+        let frames = 0;
+        while (run.pages.free() > 0)
+        {
+            assert.equal(space.map(frames++ * 65536, 65536), 'ok');
+        }
+        assert.equal(space.pin(0, frames * 65536), 'ok');
+        /** @type {number[]} */
+        const took = [];
+        const ask = ()=>{
+            for (const work of [()=>reader.hold('held', MIB, URGENT)?.length,
+                ()=>run.place(MIB)])
+            {
+                const started = performance.now();
+                assert.ok(work());
+                took.push(performance.now() - started);
+            }
+        };
+        if (nested)
+        {
+            const unserve = serveWhileWaiting(()=>{
+                if (took.length === 0)
+                {
+                    ask();
+                }
+            });
+            const bell = openDoorbell(createDoorbell());
+            bell.wait(bell.seen(), 1);
+            unserve();
+        }
+        else
+        {
+            ask();
+        }
+        assert.equal(took.length, 2);
+        assert.ok(took.every(ms=>ms < 500), `nested ${nested}: ${took.map(Math.round)} ms`);
+        assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        space.release(0, frames * 65536);
         run.close();
     }
 });

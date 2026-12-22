@@ -205,7 +205,9 @@ that word says it may give - `later` meanwhile - and is refused at once where it
 Each rise of the want - a space's demand, a taker's, a run asked - moves a word of the account and
 wakes the keeper (`Arena.onWanted`): it answers on its thread's event loop the turn after, and inside
 any blocking wait of its thread (a server of its waits, `serveWhileWaiting`, watching that word),
-whatever thread wants. So a thread short of pages is answered in the turn of the keeper's thread,
+whatever thread wants. A wait for room on the keeper's own thread asks it itself, before it sleeps:
+a request answered inside another wait of that thread, where no server runs again, is given its room
+too. So a thread short of pages is answered in the turn of the keeper's thread,
 not at its next sweep, a second apart. Where the platform
 has no `Atomics.waitAsync`, only the sweep and the waits answer.
 

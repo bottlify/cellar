@@ -53,8 +53,9 @@ export const RANGE_UNIT = 4096;
  * `wantedRun()` the run asked that nobody makes yet, `runOver(length, ranges, into)` where one
  * lies among pages free and ranges its user can give back, `keeperRun(generation, says)` that
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
- * `onWanted(answer)` runs `answer` on its user's thread's event loop each time that want
- * rises, and `wantsAt()` is the word that moves then, for a wait of that thread to watch.
+ * `onWanted(answer, inWait)` runs `answer` on its user's thread's event loop each time that
+ * want rises, and `inWait` in that thread's own waits for room, and `wantsAt()` is the word
+ * that moves then, for a wait of that thread to watch.
  *
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number) => number,
@@ -67,7 +68,7 @@ export const RANGE_UNIT = 4096;
  *     runOver?: (length: number, ranges: number[], into: Set<number>) => number,
  *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done') => void,
  *     chooseRun?: (generation: number, offset: number) => boolean,
- *     onWanted?: (answer: () => void) => () => void,
+ *     onWanted?: (answer: () => void, inWait?: () => void) => () => void,
  *     wantsAt?: () => import('./bell.js').DoorbellMemory }} Arena
  */
 

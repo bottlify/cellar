@@ -391,9 +391,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     this thread's waits watches (`serveWhileWaiting`'s `bell`, at `wantsAt()`)
  * @property {() => import('./bell.js').DoorbellMemory} wantsAt  {@internal} that word's
  *     place
- * @property {(answer: () => void) => () => void} onWanted  {@internal} `answer` run on this
- *     thread's event loop each time the want rises (a space's demand, a taker's, a run asked),
- *     the turn after; the function that stops it. The keeper's answer to the run's memory
+ * @property {(answer: () => void, inWait?: () => void) => () => void} onWanted  {@internal}
+ *     `answer` run on this thread's event loop each time the want rises (a space's demand, a taker's, a run asked),
+ *     the turn after, and `inWait` by every wait for room of this opening, once a rise, before
+ *     it sleeps; the function that stops both. The keeper's answer to the run's memory
  *     (`Arena.onWanted`); nothing where the memory is not shared or the platform has no
  *     `Atomics.waitAsync`, the keeper's sweep answering then
  * @property {(pages: number) => number} met  {@internal} pages taken off the demand, never past 0:
@@ -732,6 +733,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @type {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null}
      */
     let giver = null;
+    /**
+     * What answers the want on this thread where the keeper is here (`onWanted`'s `inWait`):
+     * a wait asks it itself, as it does this thread's frames (`giver`). The servers of a
+     * thread's waits do not run in a wait made inside one of them, and nobody else can
+     * have a keeper give while its own thread waits.
+     *
+     * @type {(() => void) | null}
+     */
+    let keeperHere = null;
+    /** The want `keeperHere` answered last (`H_WANTS`). */
+    let answeredWant = 0;
+    const askKeeperHere = ()=>{
+        if (keeperHere !== null)
+        {
+            const want = Atomics.load(head, H_WANTS);
+            if (want !== answeredWant)
+            {
+                answeredWant = want;
+                keeperHere();
+            }
+        }
+    };
     /** The ticket this opening takes by now: a waiting taker's in its own look, else 0. */
     let turn = 0;
     /** Whether the take under way said its pages need not be one after another (`apart`). */
@@ -1521,6 +1544,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                         : `${wanted} page${wanted > 1 ? 's' : ''} asked of the spaces of frames,`
                             + ` none given in ${bounded} ms`}${numbers}`, 'timed-out');
                 }
+                askKeeperHere();
                 // Its own put-outs are settled by no other thread, and a giver gone or
                 // stopped rings nothing: looked at again in a while whatever rings.
                 waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, Math.min(since + bound,
@@ -1958,13 +1982,24 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         wants: ()=>Atomics.load(head, H_WANTS),
         wantsAt: ()=>({ buffer: /** @type {SharedArrayBuffer} */ (/** @type {unknown} */ (head.buffer)),
             index: head.byteOffset / 4 + H_WANTS }),
-        onWanted(answer){
+        onWanted(answer, inWait){
             let live = true;
+            if (inWait !== undefined)
+            {
+                keeperHere = inWait;
+                answeredWant = Atomics.load(head, H_WANTS) - 1 | 0;
+            }
+            const notHere = ()=>{
+                if (keeperHere === inWait)
+                {
+                    keeperHere = null;
+                }
+            };
             // A memory not shared has no other thread to want, and no wait on its words.
             const waitAsync = /** @type {any} */ (Atomics).waitAsync;
             if (!isShared(head.buffer) || typeof waitAsync !== 'function')
             {
-                return ()=>{};
+                return notHere;
             }
             let seen = Atomics.load(head, H_WANTS);
             const sleep = ()=>{
@@ -2004,6 +2039,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             sleep();
             return ()=>{
                 live = false;
+                notHere();
                 Atomics.notify(head, H_WANTS);
             };
         },
@@ -2307,8 +2343,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return Math.floor(count / Math.max(1, open));
         },
         roomSeen: ()=>Atomics.load(head, H_ROOM),
-        waitRoom: (seen, timeoutMs)=>waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS,
-            deadlineOf(timeoutMs)) !== 'timed-out' || Atomics.load(head, H_ROOM) !== seen,
+        waitRoom(seen, timeoutMs){
+            const deadline = deadlineOf(timeoutMs);
+            askKeeperHere();
+            return waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, deadline) !== 'timed-out'
+                || Atomics.load(head, H_ROOM) !== seen;
+        },
         ringRoom: ()=>{
             Atomics.add(head, H_ROOM, 1);
             wake(head, H_ROOM, H_ROOM_SLEEPS);
@@ -2732,7 +2772,7 @@ export function pageArena(memory, pages, mark = PLACED){
         step(){
             pages.step();
         },
-        onWanted: answer=>pages.onWanted(answer),
+        onWanted: (answer, inWait)=>pages.onWanted(answer, inWait),
         wantsAt: ()=>pages.wantsAt(),
         /**
          * Gives back every page placed with this arena's mark: what its user held,
