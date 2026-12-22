@@ -1619,8 +1619,16 @@ test('homes for one space\'s frames: others take below them, then past its progr
     pages.give(150);
     pages.give(151);
     assert.equal(pages.roomToGrow(2), 150);
-    assert.equal(pages.roomToGrow(3), null);
+    assert.deepEqual([pages.roomToGrow(3), pages.roomToGrow(3, 1, true)], [null, 139]);
     assert.equal(pages.takeRun(2)?.page, 150);
+    // A run chosen for its asker is had where it lies, among the program's homes too.
+    const asked = pages.askRun(6);
+    for (let page = 142; page < 149; page++)
+    {
+        pages.taken(page) && pages.give(page);
+    }
+    assert.ok(asked !== 0 && pages.chooseRun(asked, 142) >= 0);
+    assert.equal(pages.takeRun(6)?.page, 142);
     // The space ended, no take keeps out of them, and the next one may have them.
     pages.endSpace(space);
     assert.equal(pages.roomToGrow(3), undefined);

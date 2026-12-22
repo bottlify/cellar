@@ -1763,6 +1763,13 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
+        // Kept off a program's homes, with no pages beside them: a segment that lies there already
+        // is filled before one more is begun, which would cut up what is free.
+        if (avoidEnd > 0 && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
+            && arena.beside?.(freshNeed(length) + listsOf(firstCover)) === false)
+        {
+            return -1;
+        }
         const at = newShared(list, freshNeed(length));
         if (at < 0)
         {
@@ -3209,7 +3216,13 @@ async function keeperOf(options, taking){
         const bytes = need + listsOf(firstCover);
         if (reaching && need > holdUnit)
         {
-            chooseSegments(bytes / holdUnit, false, spare) >= 0 && emptyChosen();
+            // Whole segments first, which lie together; else the bodies of a run of pages one by one.
+            if (chooseSegments(bytes / holdUnit, false, spare) >= 0 && emptyChosen())
+            {
+                return;
+            }
+            const at = arena.clearable?.(bytes / holdUnit) ?? -1;
+            at >= 0 && clearPlace(at, bytes);
             return;
         }
         const was = heldAt;

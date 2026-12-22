@@ -321,8 +321,13 @@ const FRAME_FLAGS = 4;
 const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
 const WINDOW_LEFT_MS = 200;
-/** The homes past half as many more than the program has that others keep out of: 64 MiB of them. */
-const HOMES_AHEAD = 1024;
+/**
+ * The homes past half as many more than the program has that others keep out of: 64 MiB of them, an
+ * eighth of all where those are few.
+ *
+ * @param {import('./pages.js').Pages} pages
+ */
+const homesAhead = pages=>Math.min(1024, pages.homes >>> 3);
 /** How long a map waits for its homes to be moved out of, at most, in ms. */
 const HOME_MS = 8;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
@@ -547,7 +552,7 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
                 Atomics.store(words, words.length - WINDOW_WORDS + W_TICKET, NOBODY);
                 Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES, homes);
                 Atomics.store(words, words.length - WINDOW_WORDS + W_TOP, 0);
-                pages.homesFor(HOMES_AHEAD);
+                pages.homesFor(homesAhead(pages));
             }
             else if (table && pages.holdHome(space))
             {
@@ -844,7 +849,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} frames
      */
     const topOver = frames=>{
-        pages.homesFor(frames + (frames >>> 1) + HOMES_AHEAD);
+        pages.homesFor(frames + (frames >>> 1) + homesAhead(pages));
         let was = Atomics.load(words, WINDOW_AT + W_TOP);
         if (was >= frames)
         {
@@ -1862,7 +1867,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 homeward.add(frame);
             }
-            else if (pages.markOf(home) < -1)
+            else if (pages.placedAs(home) !== 0)
             {
                 pages.clearHomes(home, 1, 0);
             }
@@ -1918,7 +1923,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const clearHomes = (start, length)=>{
         let from = start;
-        while (from < start + length && pages.markOf(from) >= -1)
+        while (from < start + length && pages.placedAs(from) === 0)
         {
             from++;
         }

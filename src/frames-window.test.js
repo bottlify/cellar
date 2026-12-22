@@ -258,7 +258,8 @@ test('one space has the window: another asks and has none, and lies in the RAM; 
     const second = s.make(true, 256);
     assert.equal(second.space.window, null);
     assert.equal(second.space.map(0, 4 * F), 'ok');
-    assert.ok(frameAt(second.table, 0) < s.home, 'below the homes');
+    const lies = frameAt(second.table, 0);
+    assert.ok(lies < s.home || lies >= s.home + 8 * MIB, 'beside the first homes');
     // An opening of the first by its place reads what it has.
     const again = openFrames({ pages: s.run.pages, space: s.space.place });
     assert.deepEqual(again.window, s.space.window);

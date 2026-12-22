@@ -268,6 +268,8 @@ const SPACES = 64;
 const NO_HOMES = Object.freeze({ at: 0, count: 0 });
 /** The program's part of the homes grows by this many pages at a time. */
 const EDGE_STEP = 64;
+/** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
+const GROW_LEAST = 64;
 /** The pages below the homes the cache leaves for what never moves: 32 MiB of them. */
 const LOW_KEPT = 512;
 /** A place wanted in one word: the page and 1 more in the low bits, the length above. */
@@ -417,10 +419,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
  *     a range that grows in place (`takeAt` after it) meets the lowest pages others take last;
  *     null where none is
- * @property {(length: number, unit?: number) => (number | null | undefined)} roomToGrow
- *     {@internal}
- *     while a space has the homes, the first page of a free run of `length` beside its program's,
- *     null where there is none; undefined while none has them
+ * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
+ *     pages is free beside the homes a space's program is on
+ * @property {(length: number, unit?: number, among?: boolean) => (number | null | undefined)}
+ *     roomToGrow  {@internal} while a space has the homes, the first page of a free run of `length`
+ *     beside its program's, or `among` them, null where there is none; undefined while none has
+ *     them
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -455,6 +459,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     (an urgent reserve's `'held'`): the pages free; those every space's frames hold; those
  *     placed with no mark (the frames' among them); by mark, those placed with one (a
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
+ * @property {(page: number) => number} placedAs  {@internal} the mark page `page` is placed with,
+ *     -1 for none, by an owner that is no space's frames; 0 for any other page
  * @property {(page: number) => number} markOf  {@internal} the mark page `page` is placed with (-2
  *     or less), 0 for a page free, taken, or placed with none
  * @property {(mark: number) => number[]} marked  {@internal} the account's pages placed with `mark`
@@ -1867,35 +1873,65 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return free;
     };
     /**
-     * The first of `length` pages free now, within `[lo, hi)` and on `unit`, -1 where there is
-     * none.
+     * Where the highest of `length` pages free now lie, within `[lo, hi)` and on `unit`, -1 where
+     * there are none: ranges begun one after another each have room above them to grow.
      *
      * @param {number} lo @param {number} hi @param {number} length @param {number} unit
      */
-    const freeRun = (lo, hi, length, unit)=>{
-        let start = aligned(lo, unit, first);
-        for (let index = start; start + length <= hi; index++)
+    const highestIn = (lo, hi, length, unit)=>{
+        for (let end = hi; end - length >= lo;)
         {
-            if (index - start === length)
+            const from = Math.max(lo, pastRun(end, 0));
+            const lies = Math.floor((first + end - length) / unit) * unit - first;
+            if (end > from && lies >= from)
             {
-                return start;
+                return lies;
             }
-            const value = Atomics.load(used, index >>> 5);
-            if (value === -1 && (index & 31) === 0)
-            {
-                index += 31;
-                start = aligned(index + 1, unit, first);
-            }
-            else if ((value & (1 << (index & 31))) !== 0)
-            {
-                start = aligned(index + 1, unit, first);
-            }
-            if (index < start)
-            {
-                index = start - 1;
-            }
+            end = pastRun(from, -1);
         }
         return -1;
+    };
+    /**
+     * Where `length` pages lie free beside the homes a program is on: below the homes while enough
+     * is left there for what never moves, else past the program's part, else below all the same.
+     * -1 where there are none.
+     *
+     * @param {number} length @param {number} unit
+     */
+    const besideRun = (length, unit)=>{
+        const low = highestIn(0, homesLo, length, unit);
+        if (low >= 0 && freeBelow() - length >= Math.min(LOW_KEPT, homesLo >>> 1))
+        {
+            return low;
+        }
+        // By places of that length, the lowest free: each grows in its own, and the memory no
+        // further than they reach.
+        for (let start = Math.ceil(edgeNow() / length) * length; start + length <= count;
+            start += length)
+        {
+            const lies = aligned(start, unit, first);
+            if (lies + length <= count && freeAll(lies, length))
+            {
+                return lies;
+            }
+        }
+        const past = highestIn(edgeNow(), count, length, unit);
+        return past >= 0 ? past : low;
+    };
+    /**
+     * Whether the `length` pages from `start` are free now.
+     *
+     * @param {number} start @param {number} length
+     */
+    const freeAll = (start, length)=>{
+        for (let index = start; index < start + length; index++)
+        {
+            if ((Atomics.load(used, index >>> 5) & (1 << (index & 31))) !== 0)
+            {
+                return false;
+            }
+        }
+        return true;
     };
     /** Whether an open space has the homes: others keep out of its program's then. */
     const homesHeldNow = ()=>{
@@ -1913,7 +1949,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      */
     const besideHomes = (length, unit)=>{
         const edge = edgeNow();
-        const run = lowestRun(0, homesLo, length, unit) ?? lowestRun(edge, count, length, unit);
+        let run = lowestRun(0, homesLo, length, unit) ?? lowestRun(edge, count, length, unit);
+        // The run made for who asked one of this length, wherever it lies.
+        if (run === null && keptTo - keptFrom === length)
+        {
+            run = lowestRun(keptFrom, keptTo, length, unit);
+        }
         if (run !== null)
         {
             return run;
@@ -2460,15 +2501,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return spared(length) ? pastWaiters(anyRun(length, unit), length) : null;
         },
-        roomToGrow(length, unit = 1){
+        besideHomes: length=>!homesHeldNow() || besideRun(length, 1) >= 0,
+        roomToGrow(length, unit = 1, among = false){
             if (!homesHeldNow())
             {
                 return undefined;
             }
             readKept();
-            // Below the homes only while enough is left there for what never moves.
-            const low = freeBelow() - length >= LOW_KEPT ? freeRun(0, homesLo, length, unit) : -1;
-            const start = low >= 0 ? low : freeRun(edgeNow(), count, length, unit);
+            const start = among ? highestIn(homesLo, edgeNow(), length, unit)
+                : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },
         highestRun(length, unit = 1, limit = count){
@@ -2643,6 +2684,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
             }
             return { free, frames: self.heldByOthers(-1), placed, marks, taken };
+        },
+        placedAs: page=>{
+            const word = page >= first && page < first + total
+                ? Atomics.load(takers, page - first) : 0;
+            return word < 0 && !isFramed(word) ? word : 0;
         },
         markOf: page=>{
             const word = page >= first && page < first + total
@@ -3426,13 +3472,20 @@ export function pageArena(memory, pages, mark = PLACED){
             let run = null;
             let longest = Infinity;
             let free = Math.ceil(room / PAGE_BYTES);
+            let among = false;
             while (run === null && free > length)
             {
-                const beside = pages.roomToGrow(free, unit);
+                const beside = pages.roomToGrow(free, unit, among);
                 if (beside !== undefined)
                 {
                     run = beside === null ? null : pages.takeAt(beside, length);
                     free = Math.floor(free / 2);
+                    // Beside a program's homes while there is room worth it, then among them.
+                    if (!among && free < Math.max(length, GROW_LEAST))
+                    {
+                        among = true;
+                        free = Math.ceil(room / PAGE_BYTES);
+                    }
                     continue;
                 }
                 // Keep room for growth without reaching the far end of a sparse memory.
@@ -3562,6 +3615,7 @@ export function pageArena(memory, pages, mark = PLACED){
                 bytes: place.length * PAGE_BYTES };
         },
         homesFrom: pages.homesAt * PAGE_BYTES,
+        beside: bytes=>pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES))),
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
         placeCleared: ({ at, bytes })=>pages.placeCleared({ page: at / PAGE_BYTES,
             length: bytes / PAGE_BYTES }),
@@ -3637,6 +3691,36 @@ export function pageArena(memory, pages, mark = PLACED){
                 }
             }
             return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
+        },
+        /**
+         * Where `length` pages lie one after another, each free or this arena's, with the fewest
+         * of its: what a run of them is made of by moving what lies there. -1 where there is none.
+         */
+        clearable(length){
+            let best = -1;
+            let least = Infinity;
+            let its = 0;
+            for (let page = pages.first, start = page; page < pages.first + pages.count; page++)
+            {
+                const own = pages.placedAs(page) === mark ? 1 : 0;
+                if (own === 0 && pages.taken(page))
+                {
+                    start = page + 1;
+                    its = 0;
+                    continue;
+                }
+                its += own;
+                if (page - start + 1 > length)
+                {
+                    its -= pages.placedAs(start++) === mark ? 1 : 0;
+                }
+                if (page - start + 1 === length && its < least)
+                {
+                    best = start;
+                    least = its;
+                }
+            }
+            return best * (best < 0 ? 1 : PAGE_BYTES);
         },
         taken: offset=>pages.taken(offset / PAGE_BYTES),
         gave(given){
