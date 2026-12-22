@@ -113,6 +113,18 @@ A take of the account asks for room once (`makeRoom`), and is made whole or refu
 
 A keeper over the run's pages gives to the run's memory too: at each `sweep`, where a space of frames short of pages or a taker that is no space wants pages of the account (its demand, or a run asked that no space chose), it gives the pages no body lies in, then cools the least recently read bodies and gives the pages they leave bare, until they are as many as wanted - the loop urgent room uses - and says those given (`gaveForDemand`); after each sweep it says on the account what it may give the next time, its segments' pages but held memory's ([Memory](memory.md#the-keeper-a-giver-to-the-same-want)).
 
+### A bound on what a prefix keeps in memory
+
+`openKeeper({ hotMost: { 'blocks/': 32 * MIB } })` bounds the bytes in memory of the bodies whose names begin with each prefix, for bodies that are cheap to read back and would otherwise fill the budget. No prefix may lie within another (a `RangeError`).
+
+- Counted is every body under the prefix that holds memory: hot, being written, held (`hold`), and one still read after its name was written anew.
+- A put or a raise that would pass the bound first cools the least recently read bodies of the prefix until it fits. So the bound holds before the new body is placed, not only after a sweep. The new body itself never goes for it: one larger than the bound stays, alone.
+- A body the disk policy sends to the disk is written there first. One put or raise writes 1 MiB for it at most; what lacks goes at the next ones and at the sweeps, a sweep's 4 MiB shared with its idle bodies. Where bodies are larger than 1 MiB, or one put waits for more than that, the bound is passed for that long.
+- Passed by are bodies read or kept now, held memory, an only copy with no disk, and a body whose pack file is not open yet. A put is never refused and never waits for the bound.
+- A body that can be made again and that the disk refused (full, or failed) is dropped, and counted.
+
+`figures().hotMost` has for each prefix `most`, `hotBytes` and `hotBytesPeak`, `pastBytes` (past the bound now, as nothing more could go), `cooled` and `cooledBytes` (gone for the bound), and `dropped`.
+
 ## Disk policies
 
 A recreatable body may go away when there is no room. An `onlyCopy` body is not discarded merely for eviction. Explicit replacement, release and drop are different operations.

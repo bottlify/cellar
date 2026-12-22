@@ -56,6 +56,7 @@ import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
 import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
+import { hotBoundsOf, openHotCount } from './hot-bounds.js';
 import { placeOfId } from './identity.js';
 import { INDEX_FILES, MAX_PACKS, newerIndex, packFile } from './saved-index.js';
 import {
@@ -153,6 +154,11 @@ const COMPACT_PASS_BYTES = 1 << 20;
  */
 const COOL_PASS_BYTES = 4 << 20;
 /**
+ * The bytes a put or a raise writes for its prefix's bound (`hotMost`) at most: about a
+ * millisecond of the keeper's thread. The rest at the next ones and at the sweeps.
+ */
+const BOUND_WRITE_BYTES = 1 << 20;
+/**
  * Records a sweep looks at: its scan resumes after the last one it saw, so
  * that a sweep holds the keeper's thread for a part of the index whatever
  * its size. 16k records are about 1 ms of looks and loads (a sweep of
@@ -232,6 +238,9 @@ const IO_PIECE = 1 << 20;
  * @property {number} [packBytes]
  * @property {number} [coldAfterMs]  idle so long, a hot body goes to the disk
  * @property {number} [goneAfterMs]  idle so long, a cold body that can be made again goes
+ * @property {Record<string, number>} [hotMost]  bytes in memory at most of the bodies whose
+ *     names begin with each prefix, no prefix within another: past it the least recently read
+ *     of them go cold as one is put or raised
  * @property {number} [releaseAfterMs]  empty so long, a segment is let go
  * @property {number} [abandonAfterMs]  reserved so long and not committed, a reservation is
  *     taken back: its writer is taken for gone, its room given back, and its commit fails.
@@ -317,6 +326,9 @@ async function keeperOf(options, taking){
             throw new RangeError(`cache: ${name} ${ms} is not a span of 0 to 24.8 days`);
         }
     }
+    const hotBounds = hotBoundsOf(options.hotMost, MAX_RECORDS);
+    /** The bodies counted in those bounds, null for a keeper of none. */
+    const hotCount = hotBounds.length === 0 ? null : openHotCount(hotBounds);
     checkSegmentBytes(segmentBytes);
     if (!(Number.isInteger(segmentAlign) && segmentAlign >= RANGE_UNIT && segmentAlign <= 2 ** 30
         && (segmentAlign & (segmentAlign - 1)) === 0))
@@ -1283,7 +1295,7 @@ async function keeperOf(options, taking){
      */
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
-        + oldestKeys.byteLength + oldestTicks.byteLength;
+        + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0);
     /**
      * The control kind made to hold the keeper's own memory: run where that
      * memory changes (the index, the names, the room lists, the disk's piece,
@@ -2636,6 +2648,7 @@ async function keeperOf(options, taking){
                 one.reach = heldOf(pages);
             }
             // The segment the new body's from now on: not let go of with the old one.
+            hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
             set(id, R_SEGMENT, -1);
             one.length = length;
             return segment * segmentBytes;
@@ -2906,6 +2919,7 @@ async function keeperOf(options, taking){
         memoryBytes.copyWithin(to, was, was + length);
         giveBack(id);
         placeBody(id, segment, offsetOf(found));
+        hotCount !== null && countHot(id);
         store(id, HOT);
         counts.moved++;
         counts.movedBytes += length;
@@ -3019,6 +3033,12 @@ async function keeperOf(options, taking){
                     unmoved += moveBody(clearing[i], from, end, must) || must ? 0 : 1;
                 }
             }
+        }
+        if (!reaching)
+        {
+            // A segment of such an arena goes whole or not at all.
+            letGoEmpty(0);
+            return;
         }
         // Once all went: a move that found its room there first took a page given back again.
         for (let at = 0; at < segments.length; at++)
@@ -3369,6 +3389,7 @@ async function keeperOf(options, taking){
     /** @param {number} id */
     const giveBack = id=>{
         giveUpOutgoing(id);
+        hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
         giveRoom(get(id, R_SEGMENT), offsetIn(id), get(id, R_LENGTH));
         set(id, R_SEGMENT, -1);
     };
@@ -4165,6 +4186,136 @@ async function keeperOf(options, taking){
         return true;
     };
 
+    /** The bound (`hotMost`) record `id`'s name lies under, or null. @param {number} id */
+    const boundUnder = id=>{
+        for (let i = 0; i < hotBounds.length; i++)
+        {
+            if (namedUnder(id, hotBounds[i].prefix))
+            {
+                return hotBounds[i];
+            }
+        }
+        return null;
+    };
+    /** Record `id`'s body, placed now, counted in its name's bound. @param {number} id */
+    const countHot = id=>{
+        const bound = boundUnder(id);
+        bound !== null && hotCount?.count(id, bound, get(id, R_LENGTH));
+    };
+    /** @param {number} id */
+    const tickOf = id=>get(id, R_TICK);
+    /** @param {number} since */
+    const ageNow = since=>age(tick(), since);
+    /**
+     * Body `id` out of memory for its bound: a part of it written where `most` bytes are fewer
+     * than it lacks on the disk, and it goes at a later put. One the disk should have goes only
+     * once it is there, or where the disk refused it and it can be made again; not for a pack
+     * that is not open yet. The bytes written.
+     *
+     * @param {import('./hot-bounds.js').HotBound} bound @param {number} id @param {number} most
+     */
+    const coolForBound = (bound, id, most)=>{
+        let wrote = 0;
+        let lost = false;
+        const length = get(id, R_LENGTH);
+        if (wantsDisk(id))
+        {
+            const lacks = length - (outgoing.get(id)?.done ?? 0);
+            const refusals = counts.diskFull + counts.diskFailures;
+            if (most > 0)
+            {
+                wrote = lacks > most ? writeOutPart(id, most, HOT)
+                    : writeOut(id, false) ? lacks : 0;
+            }
+            if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
+            {
+                lost = refusals !== counts.diskFull + counts.diskFailures;
+                if (!lost)
+                {
+                    bound.writing = wrote > 0 ? id : bound.writing;
+                    return wrote;
+                }
+            }
+        }
+        // Where the disk refused it, held and finished with no second write asked of it.
+        const gone = lost ? Atomics.compareExchange(words, recordAt(id) + R_STATE,
+            stateWord(HOT), stateWord(MOVING)) === stateWord(HOT) && finishCooling(id) : cool(id);
+        if (gone)
+        {
+            bound.cooled++;
+            bound.cooledBytes += length;
+            bound.dropped += lost ? 1 : 0;
+        }
+        return wrote;
+    };
+    /**
+     * Room in `bound` for `coming` bytes: the least recently read of its bodies out of memory
+     * until it holds them, writing `most` bytes at most. One read, written or an only copy with
+     * no disk is passed by, and the bound with it: nothing is refused or waited for.
+     *
+     * @param {import('./hot-bounds.js').HotBound | null} bound @param {number} coming
+     * @param {number} spare  never this record
+     * @param {number} [most]
+     * @returns {number}  the bytes written
+     */
+    const holdBound = (bound, coming, spare, most = BOUND_WRITE_BYTES)=>{
+        if (bound === null || hotCount === null)
+        {
+            return 0;
+        }
+        // What is read from now on is stamped now, not with the last sweep's tick: a body put
+        // since that sweep and read would look older than one never read.
+        Atomics.store(header, H_TICK, tick());
+        let wrote = 0;
+        const begun = bound.writing;
+        if (bound.hot + coming > bound.most && begun >= 0)
+        {
+            bound.writing = -1;
+            if (outgoing.has(begun) && hotCount.boundOf(begun) === bound
+                && canLeave(begun, spare))
+            {
+                wrote += coolForBound(bound, begun, most);
+            }
+        }
+        for (let listed = false; bound.hot + coming > bound.most;)
+        {
+            const id = hotCount.next(bound, tickOf);
+            if (id >= 0)
+            {
+                if (canLeave(id, spare) && stateOf(stateWordOf(id)) === HOT)
+                {
+                    wrote += coolForBound(bound, id, most - wrote);
+                }
+            }
+            else if (listed)
+            {
+                break;
+            }
+            else
+            {
+                hotCount.list(bound, tickOf, ageNow);
+                listed = true;
+            }
+        }
+        return wrote;
+    };
+    /**
+     * `holdBound` for a reserve of `name`, before its body is placed: what the name has in
+     * memory now goes as the new one comes, unless it is read.
+     *
+     * @param {string} name @param {number} length
+     */
+    const holdBoundOf = (name, length)=>{
+        const bound = hotBounds.find(one=>name.startsWith(one.prefix)) ?? null;
+        if (bound !== null)
+        {
+            takeLetGo();
+            const id = index.find(name);
+            const goes = id >= 0 && stateWordOf(id) === stateWord(HOT);
+            holdBound(bound, length - (goes ? get(id, R_LENGTH) : 0), id);
+        }
+    };
+
     /**
      * Takes record `id`'s body away: false where it is written now, marked to
      * go once committed (`F_DROP`), or read now, its name leading to no body
@@ -4248,6 +4399,7 @@ async function keeperOf(options, taking){
         const diskWas = counts.diskFull + counts.diskFailures;
         const notOpenWas = counts.packNotOpen;
         const heldWas = rangesRefused;
+        hotCount !== null && holdBound(boundUnder(id), length, id);
         store(id, MOVING);
         const found = room(length);
         const segment = segmentOf(found);
@@ -4302,6 +4454,7 @@ async function keeperOf(options, taking){
             return false;
         }
         placeBody(id, segment, offset);
+        hotCount !== null && countHot(id);
         // Brought back now: not taken for idle since the last sweep.
         set(id, R_TICK, tick());
         store(id, HOT);
@@ -5666,6 +5819,10 @@ async function keeperOf(options, taking){
             /** Idle bodies held and written, to leave memory once their packs are flushed. @type {number[]} */
             const cooling = [];
             let coolingBytes = 0;
+            for (const bound of hotBounds)
+            {
+                coolingBytes += holdBound(bound, 0, -1, COOL_PASS_BYTES - coolingBytes);
+            }
             // A body larger than a pass, a part of it written in a sweep
             // before: its next part first, so one begun goes on a part a
             // sweep whatever the scan's window holds.
@@ -6203,6 +6360,13 @@ async function keeperOf(options, taking){
                 diskBytes: onDiskBytes,
                 liveDiskBytes: [...live.values()].reduce((sum, bytes)=>sum + bytes, 0),
                 ...counts,
+                // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
+                // there were, those past its bound as none could go, the bodies that went for
+                // it, and of them those dropped as the disk refused them.
+                hotMost: Object.fromEntries(hotBounds.map(one=>[one.prefix, { most: one.most,
+                    hotBytes: one.hot, hotBytesPeak: one.peak,
+                    pastBytes: Math.max(0, one.hot - one.most), cooled: one.cooled,
+                    cooledBytes: one.cooledBytes, dropped: one.dropped }])),
                 // Entries of threads said gone: taken out of their records, or left
                 // half made (`entered.js`).
                 ...entries?.figures() ?? { entriesTakenOut: 0, entriesUndecided: 0 },
@@ -6210,6 +6374,20 @@ async function keeperOf(options, taking){
             };
         },
     };
+    if (hotCount !== null)
+    {
+        // Around the reserve, not in it: a keeper of no bound pays nothing for them.
+        const { reserve } = keeper;
+        keeper.reserve = (name, length, flags, place, owner, writer)=>{
+            if (typeof name === 'string' && length > 0 && fits(length))
+            {
+                holdBoundOf(name, length);
+            }
+            const placed = reserve(name, length, flags, place, owner, writer);
+            placed && countHot(place[P_ID]);
+            return placed;
+        };
+    }
     // Its own memory counted from the start, not from its first sweep.
     settleControl();
     return keeper;
