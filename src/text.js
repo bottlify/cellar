@@ -87,6 +87,10 @@ export const writeText = (bytes, at, text, end = bytes.length, whole = false)=>{
 
 /** The most a string is made from at once: a call takes no more arguments than that. */
 const PIECE = 8192;
+/** The longest text whose units are read into a list kept for its length, as a name's are. */
+const NAME_UNITS = 128;
+/** Those lists, by length: one each at most, made as a length is first read. @type {number[][]} */
+const keptUnits = [];
 
 /**
  * The UTF-8 text of `length` bytes of `bytes` from `at`, wherever they lie:
@@ -171,6 +175,16 @@ export const narrowText = text=>{
  * @param {Uint8Array} bytes @param {number} at @param {number} count @param {boolean} wide
  */
 export const readUnits = (bytes, at, count, wide)=>{
+    if (count <= NAME_UNITS)
+    {
+        // A name, read for every request: its units in a list kept for its length.
+        const units = keptUnits[count] ??= new Array(count).fill(0);
+        for (let n = 0; n < count; n++)
+        {
+            units[n] = wide ? bytes[at + n * 2] | bytes[at + n * 2 + 1] << 8 : bytes[at + n];
+        }
+        return String.fromCharCode.apply(null, units);
+    }
     if (!wide && count <= PIECE)
     {
         return String.fromCharCode.apply(null, /** @type {any} */ (bytes.subarray(at, at + count)));

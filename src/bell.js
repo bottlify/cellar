@@ -865,50 +865,82 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
 }));
 
 /**
- * The rest of a wait on the event loop that sleeps: each sleep awaited, then
- * looked again (`lookAsync`).
+ * One wait on the event loop while it sleeps: what it waits for, and `woken`, what its sleep
+ * ends with, made once with the record. As many are kept as this thread's waits ever slept
+ * at once, each used again by a later one, so a wait makes only what the engine makes: its
+ * sleep, that sleep's promise and the one the wait is answered with.
+ *
+ * @typedef {{ words: Int32Array, index: number, seen: number, sleeps: number, deadline: number,
+ *     closed: number, bell: number, quit: WaitQuit | null,
+ *     woken: () => WaitEnd | Promise<WaitEnd> }} Sleeper
+ */
+
+/** The records of waits that sleep no more. @type {Sleeper[]} */
+const spareSleepers = [];
+const NO_WORDS = new Int32Array(0);
+/** @returns {Sleeper} */
+const newSleeper = ()=>{
+    /** @type {Sleeper} */
+    const sleeper = { words: NO_WORDS, index: 0, seen: 0, sleeps: 0, deadline: Infinity, closed: -1,
+        bell: 0, quit: null, woken: ()=>sleepOver(sleeper) };
+    return sleeper;
+};
+/**
+ * A wait that sleeps (`sleeping`, `lookAsync`'s), its end answered by the promise.
  *
  * @param {Promise<unknown>} sleeping @param {Int32Array} words @param {number} index
  * @param {number} seen @param {number} sleeps @param {number} deadline @param {number} closed
  * @param {number} bell @param {WaitQuit | null} quit
  * @returns {Promise<WaitEnd>}
  */
-async function sleptAsync(sleeping, words, index, seen, sleeps, deadline, closed, bell, quit){
-    for (;;)
+const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell, quit)=>{
+    const sleeper = spareSleepers.pop() ?? newSleeper();
+    sleeper.words = words;
+    sleeper.index = index;
+    sleeper.seen = seen;
+    sleeper.sleeps = sleeps;
+    sleeper.deadline = deadline;
+    sleeper.closed = closed;
+    sleeper.bell = bell;
+    sleeper.quit = quit;
+    if (quit !== null)
     {
-        if (quit !== null)
-        {
-            quit.asleep = true;
-        }
-        try
-        {
-            await sleeping;
-        }
-        finally
-        {
-            // Ended by its owner (`Doorbell.quit`): off the count already.
-            if (quit === null || !quit.ended)
-            {
-                awake(words, sleeps);
-            }
-        }
-        if (quit !== null)
-        {
-            quit.asleep = false;
-            if (quit.ended)
-            {
-                return 'closed';
-            }
-        }
-        const end = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
-        if (typeof end === 'string')
-        {
-            // It counted itself asleep: a move now is a wake.
-            return end === 'moved' ? 'woke' : end;
-        }
-        sleeping = end;
+        quit.asleep = true;
     }
-}
+    return sleeping.then(sleeper.woken);
+};
+/**
+ * The sleep of `sleeper` over: how its wait ended, or, where its word stands still, the
+ * promise of its next sleep. Its record is spare before the answer, holding nothing of it.
+ *
+ * @param {Sleeper} sleeper @returns {WaitEnd | Promise<WaitEnd>}
+ */
+const sleepOver = sleeper=>{
+    const { words, index, seen, sleeps, deadline, closed, bell, quit } = sleeper;
+    sleeper.words = NO_WORDS;
+    sleeper.quit = null;
+    spareSleepers.push(sleeper);
+    // Ended by its owner (`Doorbell.quit`): off the count already.
+    if (quit === null || !quit.ended)
+    {
+        awake(words, sleeps);
+    }
+    if (quit !== null)
+    {
+        quit.asleep = false;
+        if (quit.ended)
+        {
+            return 'closed';
+        }
+    }
+    const end = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
+    if (typeof end === 'string')
+    {
+        // It counted itself asleep: a move now is a wake.
+        return end === 'moved' ? 'woke' : end;
+    }
+    return sleptAsync(end, words, index, seen, sleeps, deadline, closed, bell, quit);
+};
 
 /**
  * One look of a wait on the event loop, with no await: how it ended, or the
@@ -932,7 +964,8 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
             }
             return 'closed';
         }
-        const left = deadline - clock.now();
+        // An endless wait reads no clock.
+        const left = deadline === Infinity ? Infinity : deadline - clock.now();
         if (left <= 0)
         {
             return 'timed-out';
@@ -991,14 +1024,15 @@ let holding = null;
 const hold = ()=>{
     if (NODE && held++ === 0)
     {
-        holding = setInterval(()=>{}, 1 << 30);
+        holding ??= setInterval(()=>{}, 1 << 30);
+        // Kept between waits, holding the thread only while one sleeps.
+        /** @type {any} */ (holding).ref();
     }
 };
 const letGo = ()=>{
     if (NODE && --held === 0 && holding !== null)
     {
-        clearInterval(holding);
-        holding = null;
+        /** @type {any} */ (holding).unref();
     }
 };
 
@@ -1236,7 +1270,7 @@ export function openDoorbell(memory){
 const IMMEDIATE = typeof setImmediate === 'function';
 /** @param {(value?: any) => void} resolve */
 const immediate = resolve=>{
-    setImmediate(()=>setImmediate(resolve));
+    setImmediate(setImmediate, resolve);
 };
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */

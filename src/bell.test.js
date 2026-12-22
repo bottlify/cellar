@@ -466,9 +466,8 @@ test('a wait on the event loop that ends without sleeping makes no promise of it
     assert.ok(bytes < 16, `${bytes.toFixed(1)} bytes a wait: ${allocatedWhere()}`);
 });
 
-test('waits on the event loop asleep at once hold a node thread with one'
-    + ' timer, let go with the last',
-async()=>{
+test('waits on the event loop asleep at once hold a node thread with one timer, kept, let go with'
+    + ' the last: a wait makes no timer of its own', async()=>{
     const words = new Int32Array(new SharedArrayBuffer(12));
     const made = setInterval;
     let timers = 0;
@@ -476,18 +475,23 @@ async()=>{
         timers++;
         return /** @type {any} */ (made)(...args);
     });
+    /** The timers that hold this thread now. */
+    const holding = ()=>process.getActiveResourcesInfo().filter(one=>one === 'Timeout').length;
     try
     {
-        const waits = [0, 1, 2].map(()=>waitForAsync(words, WORD, 0, SLEEPS));
-        assert.equal(Atomics.load(words, SLEEPS), 3, 'all three asleep');
-        assert.equal(timers, 1, 'one timer holds the thread for all of them');
-        publish(words, WORD, 1, SLEEPS);
-        assert.deepEqual(await Promise.all(waits), ['woke', 'woke', 'woke']);
-        assert.equal(Atomics.load(words, SLEEPS), 0);
-        const again = waitForAsync(words, WORD, 1, SLEEPS);
-        assert.equal(timers, 2, 'let go with the last, held again by the next');
-        publish(words, WORD, 2, SLEEPS);
-        assert.equal(await again, 'woke');
+        const before = holding();
+        for (let round = 0; round < 3; round++)
+        {
+            const waits = [0, 1, 2].map(()=>waitForAsync(words, WORD, round, SLEEPS));
+            assert.equal(Atomics.load(words, SLEEPS), 3, 'all three asleep');
+            const held = holding();
+            publish(words, WORD, round + 1, SLEEPS);
+            assert.deepEqual(await Promise.all(waits), ['woke', 'woke', 'woke']);
+            assert.equal(Atomics.load(words, SLEEPS), 0);
+            assert.equal(held, before + 1, 'one timer holds the thread for all of them');
+            assert.equal(holding(), before, 'let go with the last');
+        }
+        assert.ok(timers <= 1, `${timers} timers made in three rounds`);
     }
     finally
     {
@@ -805,4 +809,33 @@ test('a doorbell past 4 GiB of a shared buffer opens and rings', ()=>{
     const seen = bell.seen();
     bell.ring();
     assert.notEqual(bell.seen(), seen);
+});
+
+test('waits asleep at once on one doorbell and on several each end as their own, whatever record'
+    + ' the thread keeps them in; one woken with its word still sleeps on', async()=>{
+    const words = new Int32Array(new SharedArrayBuffer(16));
+    // Word 0 waited on through bell word 2, its sleepers counted in word 1.
+    /** @type {string[]} */
+    const order = [];
+    const first = waitForAsync(words, 0, 0, 1, Infinity, -1, 2);
+    const timed = waitForAsync(words, 0, 0, 1, performance.now() + 60, -1, 2);
+    const bell = openDoorbell(createDoorbell());
+    const others = [0, 1, 2].map(n=>bell.waitAsync(bell.seen()).then(end=>{
+        order.push(`${n} ${end}`);
+    }));
+    void first.then(end=>{
+        order.push(`first ${end}`);
+    });
+    // Rung with nothing for them: both look again and sleep on.
+    Atomics.add(words, 2, 1);
+    Atomics.notify(words, 2);
+    bell.ring();
+    await Promise.all(others);
+    assert.deepEqual(order, ['0 woke', '1 woke', '2 woke']);
+    assert.equal(await timed, 'timed-out');
+    assert.deepEqual(order.length, 3, 'the first sleeps still');
+    assert.equal(Atomics.load(words, 1), 1, 'counted once');
+    publish(words, 0, 1, 1, 2);
+    assert.equal(await first, 'woke');
+    assert.equal(Atomics.load(words, 1), 0);
 });

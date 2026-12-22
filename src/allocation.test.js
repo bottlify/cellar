@@ -22,11 +22,12 @@ import { createLinkMemory, openLink } from './link.js';
 import { openPages } from './pages.js';
 import { createAccountMemory, openAccount } from './account.js';
 import { tableOf } from './identity.fixture.js';
-import { mayWait, pause } from './bell.js';
+import { createDoorbell, mayWait, openDoorbell, pause } from './bell.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
 import { closeTable } from './frames-space.fixture.js';
 import { openQuiet, quietBytes } from './quiet.js';
+import { readUnits } from './text.js';
 
 const empty = ()=>undefined;
 /** @param {() => unknown} body */
@@ -249,4 +250,51 @@ test('a frame put out makes its name in the page file and the view of its page, 
     const own = /\bwriteOut frames\.js:\d+ ([\d.]+) B/.exec(allocatedWhere(Infinity))?.[1] ?? '0';
     assert.ok(Number(own) < 60, `${own} bytes in writeOut a frame: ${allocatedWhere(12)}`);
     run.close();
+});
+
+test('a wait on the event loop that sleeps makes what the engine makes for it, nothing of its own:'
+    + ' endless, with an end, or one its owner may end', async()=>{
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    const ended = ()=>'woke';
+    // The engine's own: its sleep, the sleep's promise and the one it is answered with.
+    const engine = await measured(()=>{
+        const { value } = /** @type {any} */ (Atomics).waitAsync(words, 0, words[0]);
+        const answer = value.then(ended);
+        Atomics.add(words, 0, 1);
+        Atomics.notify(words, 0);
+        return answer;
+    });
+    const bell = openDoorbell(createDoorbell());
+    const quit = { asleep: false, ended: false };
+    /** @type {[string, () => Promise<unknown>, number][]} */
+    const waits = [['endless', ()=>bell.waitAsync(bell.seen()), 24],
+        ['its owner may end', ()=>bell.waitAsync(bell.seen(), undefined, quit), 24],
+        // Its deadline and the time left are numbers made on the heap.
+        ['with an end', ()=>bell.waitAsync(bell.seen(), 1000), 80]];
+    for (const [what, wait, room] of waits)
+    {
+        const bytes = await measured(()=>{
+            const answer = wait();
+            bell.ring();
+            return answer;
+        });
+        assert.ok(bytes - engine < room, `${bytes.toFixed(1)} bytes a wait (${what}), the engine's`
+            + ` ${engine.toFixed(1)}: ${allocatedWhere(8)}`);
+    }
+});
+
+test('a name read from its bytes makes its string and nothing else, of either width', async()=>{
+    const bytes = new Uint8Array(new SharedArrayBuffer(256)).map((_, n)=>97 + n % 26);
+    for (const wide of [false, true])
+    {
+        let units = 0;
+        await measured(()=>{
+            units += readUnits(bytes, 8, 24, wide).length;
+            return undefined;
+        });
+        assert.ok(units >= 24 * 4000);
+        const sites = allocatedWhere(8);
+        const own = /\breadUnits text\.js:\d+ ([\d.]+) B/.exec(sites)?.[1] ?? '0';
+        assert.ok(Number(own) < NOISE_BYTES && !/subarray/.test(sites), sites);
+    }
 });
