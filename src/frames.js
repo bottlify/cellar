@@ -52,7 +52,7 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
-import { bufferReaching, bytesOptions, reaches, viewReaching, zero } from './bytes.js';
+import { bufferReaching, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { R_LENGTH, R_OFFSET, R_STATE, TRANSFER, viewIndex, wordPlace } from './shared.js';
 import { NoRoom } from './reader.js';
 import { openQuiet } from './quiet.js';
@@ -321,6 +321,13 @@ const FRAME_FLAGS = 4;
 const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
 const WINDOW_LEFT_MS = 200;
+/** The homes past half as many more than the program has that others keep out of: 64 MiB of them. */
+const HOMES_AHEAD = 1024;
+/** How long a map waits for its homes to be moved out of, at most, in ms. */
+const HOME_MS = 8;
+/** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
+const STRAY_MS = 20;
+const STRAYS_AT_ONCE = 16;
 /** In `W_TICKET`: no reader has to be waited for. */
 const NOBODY = 0;
 /** The slot frame `frame`'s entries begin their look at. @param {number} frame */
@@ -520,11 +527,11 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
             }
             const space = Atomics.load(words, H_SPACE) - 1;
             pages.joined(space);
-            const { flags = null, table = false, starts = 'whole', most: homed = Infinity,
-                step = Infinity } = typeof window === 'object' ? window : {};
-            const homes = Math.min(pages.window, count, framesHolding('window\'s most', homed));
-            const top = Math.min(homes, framesHolding('window\'s step', step));
-            if (window && pages.holdWindow(space, table ? 0 : top))
+            const { flags = null, table = false, starts = 'whole', most: homed = Infinity }
+                = typeof window === 'object' ? window : {};
+            const homes = Math.min(pages.homes, count, framesHolding('window\'s most', homed));
+            // The memory up to the first home from the start, so a view from there can be made.
+            if (window && pages.holdHomes(space) && pages.reach(pages.homesAt))
             {
                 if (starts === 'away' && flags === null)
                 {
@@ -539,7 +546,8 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
                 // Nobody read it otherwise: no section to wait for.
                 Atomics.store(words, words.length - WINDOW_WORDS + W_TICKET, NOBODY);
                 Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES, homes);
-                Atomics.store(words, words.length - WINDOW_WORDS + W_TOP, table ? homes : top);
+                Atomics.store(words, words.length - WINDOW_WORDS + W_TOP, 0);
+                pages.homesFor(HOMES_AHEAD);
             }
             else if (table && pages.holdHome(space))
             {
@@ -824,28 +832,34 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const ALTERNATES = HOMES + Math.ceil(count / EXTENT);
     const WINDOW_AT = words.length - WINDOW_WORDS;
     /** The page guest frame `frame` lies on where it has a home. @param {number} frame */
-    const homeOf = frame=>pages.first + pages.places + frame;
+    const homeOf = frame=>pages.homesAt + frame;
     /** How many frames, from 0 on, lie at their homes or are not backed: 0 with no window. */
     const homes = ()=>(Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_LEFT ? 0
         : Atomics.load(words, WINDOW_AT + W_FRAMES));
     /**
      * Whether the memory reaches the homes of the first `frames` frames of the window, grown to
-     * twice as many as it did, and again, till it does; the top said after, so a plain access
-     * below it never traps.
+     * them where it does not; the top said after, as far as the memory is by then: a plain access
+     * below it never traps. Others keep out of the homes from here on, and of half as many more.
      *
      * @param {number} frames
      */
     const topOver = frames=>{
-        const all = Atomics.load(words, WINDOW_AT + W_FRAMES);
-        for (let was = Atomics.load(words, WINDOW_AT + W_TOP); was < frames;)
+        pages.homesFor(frames + (frames >>> 1) + HOMES_AHEAD);
+        let was = Atomics.load(words, WINDOW_AT + W_TOP);
+        if (was >= frames)
         {
-            const next = Math.min(all, 2 * was);
-            if (!pages.holdWindow(space, next))
-            {
-                return false;
-            }
-            Atomics.compareExchange(words, WINDOW_AT + W_TOP, was, next);
-            was = Atomics.load(words, WINDOW_AT + W_TOP);
+            return true;
+        }
+        if (!pages.reach(homeOf(frames)))
+        {
+            return false;
+        }
+        const top = Math.min(Atomics.load(words, WINDOW_AT + W_FRAMES),
+            Math.floor(lengthOf(memory) / PAGE_BYTES) - homeOf(0));
+        while (was < top)
+        {
+            const now = Atomics.compareExchange(words, WINDOW_AT + W_TOP, was, top);
+            was = now === was ? top : now;
         }
         return true;
     };
@@ -982,7 +996,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * for any other space.
      */
     const oneHome = byTable && Atomics.load(words, WINDOW_AT + W_FRAMES) === 0
-        ? pages.first + Math.floor(pages.places / 4) : -1;
+        ? pages.first + Math.floor(pages.count / 4) : -1;
     /** The page flags of the window's readers, four words a frame. @type {Int32Array | null} */
     const pageFlags = awayBit === 0 || byTable ? null
         : new Int32Array(bufferReaching(memory, flagsEnd(words, WINDOW_AT)),
@@ -1786,6 +1800,144 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return true;
     };
     /**
+     * The frame of this space that lies astray on page `page`, another's home, put out for that
+     * one: whether it is on its way. Under the lock; made once.
+     *
+     * @param {number} page
+     */
+    const evictStray = page=>{
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        return frame >= 0 && pages.framer(page) === place && page !== homeOf(frame)
+            && (flagless(frame) === EVICTING || beginEvict(frame));
+    };
+    /** The frames this opening placed astray, looked at till they are at home (`goHome`). */
+    /** @type {Set<number>} */
+    const strays = new Set();
+    /** Of those, the ones unmapped for the move, waiting for quiet. @type {Set<number>} */
+    const homeward = new Set();
+    let strayedAt = 0;
+    /**
+     * A few frames astray whose homes are free again moved there: unmapped as one put out is, and
+     * copied once no thread can be reading it. A page of the cache's there is asked for.
+     */
+    const goHome = ()=>{
+        for (const frame of homeward)
+        {
+            if (flagless(frame) !== EVICTING)
+            {
+                homeward.delete(frame);
+            }
+            else if (quiet.passed(get(frame, F_TICKET)))
+            {
+                homeward.delete(frame);
+                const home = pages.takeHome(homeOf(frame));
+                if (home !== null && !locked(moveHome, frame, home.page))
+                {
+                    pages.give(home.page);
+                }
+            }
+        }
+        const now = performance.now();
+        if (homeward.size > 0 || now - strayedAt < STRAY_MS)
+        {
+            return;
+        }
+        strayedAt = now;
+        let looks = strays.size;
+        for (const frame of strays)
+        {
+            if (looks-- === 0 || homeward.size >= STRAYS_AT_ONCE)
+            {
+                break;
+            }
+            const home = homeOf(frame);
+            strays.delete(frame);
+            if (homes() === 0 || (stateOf(frame) & KIND) !== RESIDENT || pageOf(frame) === home)
+            {
+                continue;
+            }
+            // Behind the others for the next look.
+            strays.add(frame);
+            if (!pages.taken(home) && locked(leaveForHome, frame))
+            {
+                homeward.add(frame);
+            }
+            else if (pages.markOf(home) < -1)
+            {
+                pages.clearHomes(home, 1, 0);
+            }
+        }
+    };
+    /**
+     * Frame `frame`, astray, unmapped for its move home. Under the lock; made once.
+     *
+     * @param {number} frame
+     */
+    const leaveForHome = frame=>{
+        if (flagless(frame) !== RESIDENT || windowWhole())
+        {
+            return false;
+        }
+        writeEntry(frame, -1, FRAME_OUT | (frameBits(table, frame) & FRAME_CLOSED));
+        put(frame, F_TICKET, quiet.ticket());
+        kindTo(frame, EVICTING);
+        waiting(pageOf(frame));
+        return true;
+    };
+    /**
+     * Frame `frame`, unmapped and read by nobody, copied to its home `home` and mapped there.
+     * False where it was touched meanwhile. Under the lock; made once.
+     *
+     * @param {number} frame @param {number} home
+     */
+    const moveHome = (frame, home)=>{
+        const was = pageOf(frame);
+        if (flagless(frame) !== EVICTING || !quiet.passed(get(frame, F_TICKET)))
+        {
+            return false;
+        }
+        bytesOfPage(home).set(bytesOfPage(was));
+        setPage(frame, home);
+        own(home, frame);
+        own(was, -1);
+        pages.placed(home, 1, framed);
+        advanceGeneration(frame);
+        mapTo(frame, home, frameBits(table, frame) & FRAME_CLOSED);
+        kindTo(frame, RESIDENT);
+        waitsNoMore(was);
+        retakeFrame(was);
+        pages.give(was);
+        count1('wentHome');
+        return true;
+    };
+    /**
+     * The cache's bodies moved out of those of the `length` homes from page `start` it has: asked
+     * of the keeper, waited for `HOME_MS` at most, and counted.
+     *
+     * @param {number} start @param {number} length
+     */
+    const clearHomes = (start, length)=>{
+        let from = start;
+        while (from < start + length && pages.markOf(from) >= -1)
+        {
+            from++;
+        }
+        if (from === start + length)
+        {
+            return;
+        }
+        const asked = performance.now();
+        pages.clearHomes(from, start + length - from, HOME_MS);
+        const us = Math.ceil((performance.now() - asked) * 1000);
+        count1('homeWaits');
+        count1('homeWaitUs', us);
+        for (let was = Atomics.load(words, C('homeWaitMostUs')); was < us;)
+        {
+            const now = Atomics.compareExchange(words, C('homeWaitMostUs'), was, us);
+            was = now === was ? us : now;
+        }
+    };
+    /**
      * The homes of the `length` frames from `first`, taken: as many from the first on as are to
      * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
      * `homeLost` where that one is another's now, a page shared and still held there.
@@ -1801,6 +1953,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return Array.from({ length }, (_, k)=>({ page: start + k,
                 given: run.given.includes(start + k) }));
         }
+        clearHomes(start, length);
         /** @type {{ page: number, given: boolean }[]} */
         const got = [];
         try
@@ -1818,11 +1971,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else
                 {
+                    homeBusy = pages.taken(page);
+                    // A frame of this space astray there goes to the disk for the one at home.
+                    if (got.length === 0 && locked(evictStray, page))
+                    {
+                        break;
+                    }
                     // Placed by its taker, or left by one that ended; one on its way is waited for.
                     const taker = pages.takerOf(page);
-                    const lost = pages.taken(page) && pages.framer(page) !== place
+                    const lost = pages.taken(page) && (pages.framer(page) !== place
+                        || Atomics.load(words, pw(page, P_OWNER)) > 0)
                         && (taker === 0 || !identity.identities.live(taker));
-                    homeBusy = pages.taken(page);
                     homeLost = lost && got.length === 0;
                     break;
                 }
@@ -1882,7 +2041,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const takeFor = (first, wanted)=>{
         // No more than this space's ceiling lets it hold: the rest is room to make.
         const ceiling = Atomics.load(words, H_MOST);
-        let length = ceiling === 0 ? wanted
+        const length = ceiling === 0 ? wanted
             : Math.max(0, Math.min(wanted, ceiling - pages.heldBy(space)));
         if (length === 0)
         {
@@ -1895,12 +2054,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const got = takeHomes(first, length);
             // Its home another's: anywhere, that frame alone, once its readers know. And anywhere
             // at once for readers of the table, where the home is not to be had now.
-            if (got.length > 0 || (!byTable && !(homeLost && mayStray())))
+            if (got.length > 0 || !homeLost || (!byTable && !mayStray()))
             {
                 return got;
             }
-            length = byTable ? length : 1;
             homeBusy = false;
+            // Where any take that names no place goes: beside the program's homes while it can.
+            const one = pages.take();
+            one !== null && strays.add(first);
+            return one === null ? [] : [one];
         }
         if (oneHome >= 0)
         {
@@ -1936,15 +2098,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             run = pages.takeAt(before + 1, length);
         }
         // Leave the bottom for the keeper. Bound the initial growth on large accounts.
-        if (!run && !home && pages.places >= 2 * EXTENT)
+        if (!run && !home && pages.count >= 2 * EXTENT)
         {
-            const gap = Math.min(2 * EXTENT, Math.floor(pages.places / 3));
+            const gap = Math.min(2 * EXTENT, Math.floor(pages.count / 3));
             const start = pages.first + Math.floor(gap / (place + 1));
-            const next = Atomics.load(words, NEXT_EXTENT) || start;
-            run = pages.takeAt(next, length);
+            // Beside the homes where another space has them.
+            const beside = pages.roomToGrow(EXTENT);
+            const next = beside === undefined ? Atomics.load(words, NEXT_EXTENT) || start : beside;
+            run = next === null ? null : pages.takeAt(next, length);
         }
         // A peer can occupy the old extent while scattered faults bring it back.
-        if (!run && length === 1 && pages.places >= 2 * EXTENT)
+        if (!run && length === 1 && pages.count >= 2 * EXTENT)
         {
             const slot = ALTERNATES + Math.floor(first / 32);
             const saved = Atomics.load(words, slot);
@@ -1966,7 +2130,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
         run ??= length > 1 ? pages.takeRun(length) : null;
-        if (run && pages.places >= 2 * EXTENT)
+        if (run && pages.count >= 2 * EXTENT)
         {
             const span = Math.ceil((first % EXTENT + length) / EXTENT);
             for (let k = 0; k < span; k++)
@@ -1976,7 +2140,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     === 0)
                 {
                     const next = run.page + (k + 1) * EXTENT - first % EXTENT;
-                    Atomics.store(words, NEXT_EXTENT, next < pages.first + pages.places ? next : 0);
+                    Atomics.store(words, NEXT_EXTENT, next < pages.first + pages.count ? next : 0);
                 }
             }
         }
@@ -2477,7 +2641,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
         if (pageFile !== null && frame >= 0 && flagless(frame) === EVICTING
-            && quiet.passed(get(frame, F_TICKET)))
+            && !homeward.has(frame) && quiet.passed(get(frame, F_TICKET)))
         {
             writeOut(frame);
         }
@@ -2563,6 +2727,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const settle = ()=>{
         answerDemand();
+        if (strays.size > 0)
+        {
+            goHome();
+        }
         // What this thread put out of other spaces' frames, written out once quiet too.
         if (othersOut.size > 0)
         {
@@ -7294,8 +7462,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * @type {import('./frames.js').WindowViews | null}
          */
         get windowViews(){
-            const top = byTable ? 0 : Atomics.load(words, WINDOW_AT + W_TOP);
-            if (top > viewsTop)
+            const none = byTable || Atomics.load(words, WINDOW_AT + W_FRAMES) === 0;
+            const top = none ? 0 : Atomics.load(words, WINDOW_AT + W_TOP);
+            if (top > viewsTop || (viewsMade === null && !none))
             {
                 viewsMade = viewsOf(memory, homeOf(0) * PAGE_BYTES, top * FRAME_BYTES);
                 viewsTop = top;
@@ -7310,16 +7479,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          */
         windowTopAt: at + (WINDOW_AT + W_TOP) * 4,
         /**
-         * The window's top raised over the first `bytes` of the space, before anything is mapped
-         * there: what a host calls as its program reserves addresses. Whether it is there now, as
-         * far as the window goes; false where there is none or the memory would not grow.
+         * The first `bytes` of the space the program's from now on, before anything is mapped
+         * there: what a host calls as its program reserves addresses. Others keep out of their
+         * homes, and the cache moves out as far as there is room; the memory and its top grow as
+         * frames are mapped. Whether the space has a window.
          *
          * @param {number} bytes
          */
         raiseTop(bytes){
             live();
             const wanted = framesHolding('window\'s top', bytes);
-            return homes() > 0 && topOver(Math.min(wanted, homes()));
+            homes() > 0 && pages.homesFor(Math.min(wanted, homes()));
+            return homes() > 0;
         },
         /**
          * The byte of the memory's word that says how the window may be read, an int32 that only

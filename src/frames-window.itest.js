@@ -12,7 +12,7 @@
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
-import { FRAME_BYTES as F, mapFrame } from './frame-table.js';
+import { FRAME_BYTES as F, frameAt, mapFrame } from './frame-table.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
 import { openQuiet, quietBytes } from './quiet.js';
@@ -20,14 +20,14 @@ import { openQuiet, quietBytes } from './quiet.js';
 const MIB = 1 << 20;
 /** The program's frames, read all the while; as many again pass through the RAM beside them. */
 const FRAMES = 180;
-const COUNT = 1024;
+const COUNT = 480;
 /** The last of those others: with the program's, fewer than the commit limit. */
-const LAST = 640;
+const LAST = 470;
 
 test('threads that read a window by plain accesses, then by its flags, while its frames go to the'
     + ' disk and come back, lose no write', { timeout: 60_000 }, async()=>{
-    const run = await createMemory({ memory: { hot: 16 * MIB, window: 64 * MIB,
-        limit: 48 * MIB }, threads: 8 });
+    const run = await createMemory({ memory: { hot: 40 * MIB, window: 64 * MIB,
+        limit: 120 * MIB }, threads: 8 });
     const nullFrame = run.place(F);
     const tableAt = run.place(COUNT * 4);
     const quietAt = run.place(quietBytes({ slots: 8 }));
@@ -54,6 +54,11 @@ test('threads that read a window by plain accesses, then by its flags, while its
             },
             drop: name=>disk.delete(name),
         } });
+    // The rest of the RAM another's, homes past the program's first among it.
+    for (let k = 0; k < 330; k++)
+    {
+        run.pages.placed(run.pages.take()?.page ?? 0);
+    }
     const window = /** @type {{ at: number, bytes: number }} */ (space.window);
     /** @param {number} frame */
     const mapped = async frame=>{
@@ -89,7 +94,7 @@ test('threads that read a window by plain accesses, then by its flags, while its
         {
             space.unmap(next * F, F);
             await mapped(next);
-            new Int32Array(run.memory.buffer, window.at + next * F, F / 4).fill(-next);
+            new Int32Array(run.memory.buffer, frameAt(table, next), F / 4).fill(-next);
             // One of the program's back, wherever it went.
             for (let asks = 0; asks < 50 && space.fault(next % FRAMES) === 'later'; asks++)
             {

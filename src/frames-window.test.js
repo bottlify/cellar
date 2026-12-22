@@ -33,9 +33,17 @@ const AWAY = 128;
  * @param {{ hot?: number, window?: number, count?: number, asks?: boolean,
  *     flagged?: boolean, more?: object }} [shape]
  */
-const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks = true,
+const windowed = async({ hot = 96 * MIB, window = 64 * MIB, count = 2048, asks = true,
     flagged = false, more = {} } = {})=>{
     const run = await createMemory({ memory: { hot, window, limit: 3 * hot }, threads: 8 });
+    /** Pages of the RAM that are another's for good, `n` or all there are. @param {number} [n] */
+    const others = (n = Infinity)=>{
+        for (let one = n > 0 ? run.pages.take() : null; one !== null;
+            one = --n > 0 ? run.pages.take() : null)
+        {
+            run.pages.placed(one.page);
+        }
+    };
     const nullFrame = run.place(F);
     /** @param {boolean} wants @param {number} frames */
     const make = (wants, frames)=>{
@@ -68,7 +76,7 @@ const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks =
     };
     const made = make(asks, count);
     const at = made.space.window?.at ?? NaN;
-    return { run, make, nullFrame, ...made,
+    return { run, make, nullFrame, others, home: at, ...made,
         /** @param {number} address */
         reads: address=>new Uint8Array(run.memory.buffer)[at + address],
         /** @param {number} address @param {number} value */
@@ -79,7 +87,7 @@ const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks =
         /** Every frame backed lies at its home, with no reason to ask; how many are backed. */
         whole: ()=>{
             let backed = 0;
-            for (let frame = 0; frame < Math.min(count, window / F); frame++)
+            for (let frame = 0; frame < (made.space.window?.bytes ?? 0) / F; frame++)
             {
                 if (!isUnmapped(made.table, frame, nullFrame))
                 {
@@ -105,7 +113,7 @@ test('a space that asks for the window has its frames at one constant, whatever 
     + ' freed, in any order, with the cache and others taking pages beside it', async()=>{
     const s = await windowed();
     const { run, space } = s;
-    assert.deepEqual(space.window, { at: 32 * MIB, bytes: 64 * MIB });
+    assert.deepEqual(space.window, { at: 24 * MIB, bytes: 64 * MIB });
     assert.equal(s.state(), 0);
     const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
     const reader = run.reader({ ...keeper.calls });
@@ -182,31 +190,34 @@ test('a frame freed is had again at its home at once, zeroed, though a thread th
 });
 
 test('nothing of a window read by plain accesses goes from its page: not by the clock, a trim, an'
-    + ' owner\'s word or another\'s want; the RAM full is said, and no page more is in use',
+    + ' owner\'s word or another\'s want',
 async()=>{
-    const s = await windowed({ hot: 16 * MIB });
+    const s = await windowed({ hot: 16 * MIB, count: 192 });
     const { run, space } = s;
-    let mapped = 0;
-    while (space.map(mapped * 3 * F, F) === 'ok')
+    // Others have the rest: below the homes, and past the program's.
+    space.map(0, F);
+    s.writes(0, 1);
+    let mapped = 1;
+    s.others(run.pages.free() - 40);
+    for (; mapped < 41; mapped++)
     {
-        s.writes(mapped * 3 * F, 1 + mapped % 200);
-        mapped++;
+        assert.equal(space.map(mapped * F, F), 'ok');
+        s.writes(mapped * F, 1 + mapped % 200);
     }
-    assert.ok(mapped > 100 && mapped < 256, `${mapped} frames of a RAM of 256 pages`);
     assert.equal(run.pages.free(), 0);
     assert.equal(space.trim(10_000), 0);
     assert.equal(space.evictCold(100), 0);
-    assert.equal(space.evictNow(0, 300 * F), 0);
+    assert.equal(space.evictNow(0, 190 * F), 0);
     assert.throws(()=>run.place(2 * MIB), /no room/);
     assert.equal(s.disk.size, 0);
     assert.equal(s.whole(), mapped);
     for (let k = 0; k < mapped; k++)
     {
-        assert.equal(s.reads(k * 3 * F), 1 + k % 200);
+        assert.equal(s.reads(k * F), 1 + k % 200);
     }
     // One freed is one to have, wherever.
     space.unmap(0, F);
-    assert.equal(space.map(7 * F, F), 'ok');
+    assert.equal(space.map(0, F), 'ok');
     assert.equal(space.discard(3 * F, F), 1, 'let go of: zeros where it lies');
     assert.equal(s.reads(3 * F), 0);
     run.close();
@@ -237,7 +248,7 @@ test('a source\'s frames with a home are filled before it answers, again where i
     assert.deepEqual([12, 13, 14, 15].map(frame=>s.reads(frame * F + 9)), [12, 13, 14, 15]);
     assert.equal(s.whole(), 4);
     assert.equal(s.space.fault(17), 'ok');
-    assert.ok(frameAt(s.table, 17) < 32 * MIB, 'in the RAM, by the table');
+    assert.ok(frameAt(s.table, 17) !== s.home + 17 * F, 'by the table');
     s.run.close();
 });
 
@@ -247,7 +258,7 @@ test('one space has the window: another asks and has none, and lies in the RAM; 
     const second = s.make(true, 256);
     assert.equal(second.space.window, null);
     assert.equal(second.space.map(0, 4 * F), 'ok');
-    assert.ok(frameAt(second.table, 0) < 32 * MIB);
+    assert.ok(frameAt(second.table, 0) < s.home, 'below the homes');
     // An opening of the first by its place reads what it has.
     const again = openFrames({ pages: s.run.pages, space: s.space.place });
     assert.deepEqual(again.window, s.space.window);
@@ -257,7 +268,7 @@ test('one space has the window: another asks and has none, and lies in the RAM; 
     assert.equal(s.space.map(0, 4 * F), 'ok');
     s.space.close({ end: true });
     const third = s.make(true, 4096);
-    assert.deepEqual(third.space.window, { at: 32 * MIB, bytes: 64 * MIB });
+    assert.deepEqual(third.space.window, { at: 24 * MIB, bytes: 64 * MIB });
     assert.equal(third.space.map(0, F), 'ok');
     const plain = s.make(false, 256);
     assert.equal(plain.space.window, null, 'not asked for');
@@ -283,7 +294,7 @@ test('with no flags a page at a second address of the space ends its window for 
     assert.ok(s.space.share(6 * F, F, view) !== null);
     assert.equal(frameAt(s.table, 6), frameAt(s.table, 2));
     assert.equal(s.space.map(40 * F, 4 * F), 'ok');
-    assert.ok(frameAt(s.table, 40) < 32 * MIB);
+    assert.ok(frameAt(s.table, 40) !== s.home + 40 * F);
     assert.equal(s.reads(2 * F), 42, 'those there stay');
     assert.ok(s.space.trim(10_000) > 0, 'and may go');
     s.run.close();
@@ -292,28 +303,45 @@ test('with no flags a page at a second address of the space ends its window for 
 test('short of RAM a window\'s frames go, once its readers know: the word rises, those inside are'
     + ' waited for, and from then on a page away is flagged before it goes and until it is back',
 async()=>{
-    const s = await windowed({ hot: 16 * MIB, flagged: true });
+    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 192 });
     const { run, space } = s;
-    const flags = new Uint8Array(run.memory.buffer);
+    run.pages.reach(run.pages.first + run.pages.count);
+    const memory = new Uint8Array(run.memory.buffer);
+    const flags = memory;
     const flagsAt = s.options.flags.at;
-    /** A program's access as its code makes it once the word says 1. @param {number} address */
+    /**
+     * Where a program's access goes, as its code makes it once the word says 1: its home, or by
+     * the table where the flag stays.
+     *
+     * @param {number} address
+     */
     const access = address=>{
         for (let asks = 0; (flags[flagsAt + (address >>> 12)] & AWAY) !== 0; asks++)
         {
             const said = space.fault(Math.floor(address / F));
+            const at = frameAt(s.table, Math.floor(address / F)) + address % F;
+            if (said === 'ok' && at !== s.home + address)
+            {
+                strays++;
+                return at;
+            }
             assert.ok(said === 'ok' || said === 'later', said);
-            assert.ok(asks < 1000);
+            assert.ok(asks < 1000, `${said} for ${address / F}, ${run.pages.free()} free`);
             space.settle();
         }
-        assert.equal(frameAt(s.table, Math.floor(address / F)), 16 * MIB + address - address % F);
+        assert.equal(frameAt(s.table, Math.floor(address / F)), s.home + address - address % F);
+        return s.home + address;
     };
+    let strays = 0;
     let mapped = 0;
-    while (run.pages.free() > 0)
+    while (mapped < 90)
     {
         assert.equal(space.map(mapped * F, F), 'ok');
         s.writes(mapped * F + 5, 1 + mapped % 200);
         mapped++;
     }
+    // Others have the rest, homes the program has not come to among it.
+    s.others();
     assert.equal(s.state(), 0);
     // Another bit of the byte is its owner's.
     flags[flagsAt + 3 * 16] = 1;
@@ -331,7 +359,7 @@ async()=>{
     const holds = new Map(Array.from({ length: mapped }, (_, k)=>[k, 1 + k % 200]));
     for (let step = 0; step < 3000; step++)
     {
-        const frame = random(400);
+        const frame = random(170);
         if (!holds.has(frame))
         {
             let said = space.map(frame * F, F);
@@ -341,7 +369,7 @@ async()=>{
                 said = space.map(frame * F, F);
             }
             assert.equal(said, 'ok');
-            assert.equal(s.reads(frame * F + 5), 0);
+            assert.equal(memory[access(frame * F + 5)], 0);
         }
         else if (random(6) === 0)
         {
@@ -351,23 +379,23 @@ async()=>{
         }
         else
         {
-            access(frame * F + 5);
-            assert.equal(s.reads(frame * F + 5), holds.get(frame), `frame ${frame} at ${step}`);
+            assert.equal(memory[access(frame * F + 5)], holds.get(frame),
+                `frame ${frame} at ${step}`);
         }
-        access(frame * F + 5);
         const value = 1 + random(250);
-        s.writes(frame * F + 5, value);
+        memory[access(frame * F + 5)] = value;
         holds.set(frame, value);
         assert.ok(run.pages.free() >= 0);
     }
-    assert.ok(space.figures().pagesOut > 100 && space.figures().pagesIn > 100);
+    assert.ok(space.figures().pagesOut > 100 && space.figures().pagesIn > 100 && strays > 100);
     assert.equal(space.audit().wrong, 0);
     for (const [frame, value] of holds)
     {
-        access(frame * F + 5);
-        assert.equal(s.reads(frame * F + 5), value);
+        const at = access(frame * F + 5);
+        assert.equal(memory[at], value);
         // The flag as the entry says it, on each page of the frame; its owner's bit as it was.
-        const asks = (frameBits(s.table, frame) & FRAME_CHECK) !== 0;
+        const asks = (frameBits(s.table, frame) & FRAME_CHECK) !== 0
+            || at !== s.home + frame * F + 5;
         assert.equal((flags[flagsAt + frame * 16 + 15] & AWAY) !== 0, asks);
     }
     assert.equal(flags[flagsAt + 3 * 16] & 1, 1);
@@ -377,35 +405,38 @@ async()=>{
 
 test('a window whose readers read the table: every frame at its home, and trims, page-outs,'
     + ' deferral and a source\'s first access as in any space', async()=>{
-    const s = await windowed({ hot: 16 * MIB, more: { table: true } });
+    const s = await windowed({ hot: 16 * MIB, count: 192, more: { table: true } });
     const { run, space } = s;
-    assert.deepEqual(space.window, { at: 16 * MIB, bytes: 64 * MIB });
+    assert.deepEqual(space.window, { at: 4 * MIB, bytes: 12 * MIB });
     assert.equal(space.map(0, 4 * F, { deferred: true }), 'ok');
     assert.equal(run.pages.heldByOthers(-1), 0, 'no page yet');
     assert.equal(space.fault(2), 'ok');
-    assert.equal(frameAt(s.table, 2), 16 * MIB + 2 * F);
+    assert.equal(frameAt(s.table, 2), s.home + 2 * F);
     assert.equal(space.trim(10_000), 1);
     const random = numbers();
+    s.others(90);
     for (let step = 0; step < 2000; step++)
     {
-        const frame = random(400);
+        const frame = random(190);
         const said = isUnmapped(s.table, frame, s.nullFrame) ? space.map(frame * F, F)
             : space.fault(frame);
         assert.ok(['ok', 'later', 'real'].includes(said), said);
         space.settle();
-        random(20) === 0 && space.unmap(random(400) * F, F);
+        random(20) === 0 && space.unmap(random(190) * F, F);
         step % 100 === 0 && space.evictCold(3);
     }
     let resident = 0;
-    for (let frame = 0; frame < 400; frame++)
+    let home = 0;
+    for (let frame = 0; frame < 190; frame++)
     {
         if (!isUnmapped(s.table, frame, s.nullFrame) && (frameBits(s.table, frame) & 8) === 0)
         {
             resident++;
-            assert.equal(frameAt(s.table, frame), 16 * MIB + frame * F);
+            home += frameAt(s.table, frame) === s.home + frame * F ? 1 : 0;
         }
     }
-    assert.ok(resident > 150 && space.figures().pagesOut > 100);
+    assert.ok(resident > 100 && home > 60 && space.figures().pagesOut > 100,
+        `${home} of ${resident} at home`);
     assert.equal(space.becomeWhole(), false, 'not for these readers');
     assert.equal(space.audit().wrong, 0);
     run.close();
@@ -437,6 +468,7 @@ test('a window that starts away: a source\'s frames flagged until they are fille
     assert.equal(s.whole(), 5);
     assert.equal(s.space.source(20 * F, F, source), 'ok');
     assert.equal(s.reads(20 * F), 20, 'filled at once now');
+    s.others(s.run.pages.free() - 20);
     let next = 30;
     for (; s.state() === 0; next++)
     {
@@ -444,24 +476,36 @@ test('a window that starts away: a source\'s frames flagged until they are fille
     }
     s.space.map(next * F, F);
     s.space.settle();
-    assert.ok(s.space.figures().pagesOut + s.space.figures().trimmed > 0);
     await assert.rejects(windowed({ more: { starts: 'away' } }), /names its flags/);
     s.run.close();
 });
 
-test('for a reader of the table the memory grows to each home as it is taken, for plain accesses to'
-    + ' the whole window at once', async()=>{
-    const length = async(/** @type {object} */ more)=>{
+test('the memory grows with the frames mapped and no further, and the window\'s top says how far;'
+    + ' a top raised ahead keeps others out and grows nothing', async()=>{
+    for (const more of [{}, { table: true }])
+    {
         const s = await windowed({ more });
         const { run, space } = s;
-        const opened = run.memory.buffer.byteLength;
+        const length = ()=>new Uint8Array(run.memory.buffer).length;
+        const top = ()=>new Int32Array(run.memory.buffer)[space.windowTopAt / 4];
+        assert.equal(length(), s.home);
+        assert.equal(space.raiseTop(20 * MIB), true);
+        assert.equal(length(), s.home);
         assert.equal(space.map(100 * F, F), 'ok');
-        const mapped = run.memory.buffer.byteLength;
+        assert.deepEqual([length(), top()], [s.home + 101 * F, 101]);
+        assert.equal(space.windowViews?.u8.length, 'table' in more ? undefined : 101 * F);
+        assert.equal(space.map(3 * F, F), 'ok');
+        assert.equal(top(), 101, 'never less');
+        // One that grew the memory for itself is seen at the next map past the top.
+        while (length() < s.home + 200 * F)
+        {
+            const one = run.pages.take();
+            assert.ok(one !== null && (one.page * F < s.home || one.page * F >= s.home + 20 * MIB));
+        }
+        assert.equal(space.map(150 * F, F), 'ok');
+        assert.ok(top() >= 200);
         run.close();
-        return [opened >= 96 * MIB, mapped >= 96 * MIB, mapped >= 32 * MIB + 101 * F];
-    };
-    assert.deepEqual(await length({ table: true }), [false, false, true]);
-    assert.deepEqual(await length({}), [true, true, true]);
+    }
 });
 
 test('in a run with no window a reader of the table has its frames at one constant as far as the'
@@ -500,15 +544,16 @@ test('a window\'s views begin at it, the same ones for good, indexed by the gues
     + ' a reader of the table', async()=>{
     const s = await windowed();
     const { space, run } = s;
-    const views = /** @type {NonNullable<typeof space.windowViews>} */ (space.windowViews);
+    assert.equal(space.windowViews?.u8.length, 0, 'nothing mapped');
     assert.equal(space.map(3 * F, F), 'ok');
+    const views = /** @type {NonNullable<typeof space.windowViews>} */ (space.windowViews);
     views.i32[(3 * F + 8) / 4] = 0x3f800000;
     assert.equal(s.reads(3 * F + 11), 0x3f);
     assert.deepEqual([views.u8[3 * F + 11], views.f32[(3 * F + 8) / 4],
         views.view.getInt32(3 * F + 8, true)], [0x3f, 1, 0x3f800000]);
     for (const view of Object.values(views))
     {
-        assert.deepEqual([view.byteOffset, view.byteLength], [space.window?.at, 64 * MIB]);
+        assert.deepEqual([view.byteOffset, view.byteLength], [space.window?.at, 4 * F]);
     }
     assert.equal(space.windowViews, views);
     run.close();
@@ -517,13 +562,13 @@ test('a window\'s views begin at it, the same ones for good, indexed by the gues
     table.run.close();
 });
 
-test('lends counted from a window past 2 GiB: read in place, stashed by a claim, copied and viewed'
+test('lends counted from a window: read in place, stashed by a claim, copied and viewed'
     + ' by the guest address, a place below the window beside them; and no number made of a place',
 async()=>{
     const s = await windowed({ hot: 2048 * MIB, count: 4096, window: 256 * MIB });
     const { run, space } = s;
     const window = /** @type {{ at: number, bytes: number }} */ (space.window);
-    assert.equal(window.at, 2 ** 31);
+    assert.equal(window.at, 64 * MIB);
     const pack = { slots: 64, stash: MIB };
     const lending = createLendingMemory({ memory: run.memory, at: run.place(lendingBytes(pack)),
         ...pack });
@@ -600,7 +645,7 @@ test('with flags a page at a second address keeps the window: that address flagg
         assert.ok(said === 0 || said === 16);
         return said === 16;
     });
-    const home = (/** @type {number} */ frame)=>frameAt(table, frame) === 32 * MIB + frame * F;
+    const home = (/** @type {number} */ frame)=>frameAt(table, frame) === s.home + frame * F;
     assert.equal(space.map(0, 12 * F), 'ok');
     s.writes(2 * F, 42);
     const first = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
@@ -661,7 +706,7 @@ test('a home another space holds still, a page shared with it: its frame mapped 
     assert.equal(said, 'ok');
     assert.equal(s.state(), 1);
     assert.deepEqual([2, 3, 4].map(frame=>flags[frame * 16] & AWAY), [0, AWAY, 0]);
-    assert.ok(frameAt(table, 3) < 32 * MIB && frameAt(table, 4) === 32 * MIB + 4 * F);
+    assert.ok(frameAt(table, 3) !== s.home + 3 * F && frameAt(table, 4) === s.home + 4 * F);
     assert.equal(new Uint8Array(run.memory.buffer)[frameAt(table, 3)], 0, 'a page of its own');
     assert.equal(new Uint8Array(run.memory.buffer)[frameAt(child.table, 9)], 42);
     assert.equal(space.audit().wrong, 0);
@@ -670,15 +715,16 @@ test('a home another space holds still, a page shared with it: its frame mapped 
     space.unmap(3 * F, F);
     space.settle();
     assert.equal(space.map(3 * F, F), 'ok');
-    assert.equal(frameAt(table, 3), 32 * MIB + 3 * F);
+    assert.equal(frameAt(table, 3), s.home + 3 * F);
     assert.equal(flags[3 * 16] & AWAY, 0);
     run.close();
 });
 
 test('two thousand shares, releases, private copies, maps and unmaps in a window with flags: each'
     + ' frame reads its own bytes, by the constant where its flag is clear', async()=>{
-    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 256, window: 16 * MIB });
+    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 192 });
     const { run, space, table } = s;
+    run.pages.reach(run.pages.first + run.pages.count);
     const memory = new Uint8Array(run.memory.buffer);
     const flagsAt = s.options.flags.at;
     const random = numbers();
@@ -747,7 +793,7 @@ test('two thousand shares, releases, private copies, maps and unmaps in a window
         {
             const flagged = (memory[flagsAt + one * 16 + 7] & AWAY) !== 0;
             flagged && assert.equal(space.fault(one), 'ok');
-            const at = flagged ? frameAt(table, one) : 16 * MIB + one * F;
+            const at = flagged ? frameAt(table, one) : s.home + one * F;
             assert.equal(memory[at + 9], holds.value, `frame ${one} at ${step}, ${flagged}`);
             assert.ok(!flagged || s.state() === 1);
             anew += flagged && !views.has(one) ? 1 : 0;
@@ -766,9 +812,9 @@ test('two thousand shares, releases, private copies, maps and unmaps in a window
 
 test('a source given late in a window: the word rises, a reader inside is waited for, and its'
     + ' frames are flagged and filled one by one; with no flags it is filled at once', async()=>{
-    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 1024 });
+    const s = await windowed({ hot: 64 * MIB, flagged: true, count: 760 });
     const { run, space } = s;
-    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 1024 * 16);
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 760 * 16);
     /** @type {number[]} */
     const filled = [];
     const source = { writable: ()=>false,
@@ -807,40 +853,17 @@ test('a source given late in a window: the word rises, a reader inside is waited
     bare.run.close();
 });
 
-test('a window that grows by steps: the memory and its top reach the first, twice as much as a'
-    + ' frame past it is mapped or its host asks, no more than the frames with homes', async()=>{
-    const s = await windowed({ flagged: true, more: { step: 8 * MIB, most: 48 * MIB } });
+test('most: the frames past it have no home, and lie anywhere by the table', async()=>{
+    const s = await windowed({ flagged: true, more: { most: 48 * MIB } });
     const { run, space } = s;
-    const length = ()=>new Uint8Array(run.memory.buffer).length / MIB - 32;
-    const top = ()=>new Int32Array(run.memory.buffer)[space.windowTopAt / 4] * F / MIB;
-    assert.deepEqual(space.window, { at: 32 * MIB, bytes: 48 * MIB });
-    assert.deepEqual([top(), length()], [8, 8]);
-    const views = space.windowViews;
-    assert.equal(views?.u8.length, 8 * MIB);
-    assert.equal(space.map(0, 128 * F), 'ok');
-    assert.deepEqual([top(), length()], [8, 8]);
-    assert.equal(space.windowViews, views);
-    // An opening of another thread's reads the top there is.
-    const again = openFrames({ pages: run.pages, space: space.place });
-    assert.equal(space.map(127 * F, 3 * F), 'ok', 'over the edge');
-    assert.deepEqual([top(), length()], [16, 16]);
-    assert.equal(s.whole(), 130);
-    assert.equal(space.windowViews?.u8.length, 16 * MIB);
-    assert.equal(again.windowViews?.f64.length, 2 * MIB);
-    assert.equal(space.raiseTop(10 * MIB), true);
-    assert.equal(top(), 16, 'never less, nor more than asked for');
-    assert.equal(again.raiseTop(17 * MIB), true);
-    assert.deepEqual([top(), length()], [32, 32]);
-    assert.equal(space.raiseTop(2 ** 31), true);
-    assert.deepEqual([top(), length()], [48, 48]);
-    // Past those with homes: in the RAM, whatever the window holds.
-    assert.equal(space.map(48 * MIB, F), 'ok');
-    assert.ok(frameAt(s.table, 768) < 32 * MIB);
+    assert.deepEqual(space.window, { at: 24 * MIB, bytes: 48 * MIB });
     assert.equal(space.map(47 * MIB, 32 * F), 'ok');
-    assert.equal(frameAt(s.table, 767), 32 * MIB + 767 * F);
-    assert.ok(frameAt(s.table, 769) < 32 * MIB);
+    assert.equal(frameAt(s.table, 767), s.home + 767 * F);
+    const top = new Int32Array(run.memory.buffer)[space.windowTopAt / 4];
+    assert.ok(top === 768, 'the last with a home');
+    assert.equal(s.state(), 0);
     assert.throws(()=>space.raiseTop(-1), RangeError);
-    again.close();
+    assert.equal(space.raiseTop(2 ** 31), true);
     const plain = s.make(false, 64);
     assert.equal(plain.space.raiseTop(MIB), false);
     assert.equal(space.audit().wrong, 0);
@@ -848,7 +871,7 @@ test('a window that grows by steps: the memory and its top reach the first, twic
 });
 
 test('lends counted from a window follow its top as it grows, on either side', async()=>{
-    const s = await windowed({ more: { step: MIB } });
+    const s = await windowed();
     const { run, space } = s;
     const window = /** @type {{ at: number, bytes: number }} */ (space.window);
     const pack = { slots: 64, stash: MIB };
@@ -869,5 +892,71 @@ test('lends counted from a window follow its top as it grows, on either side', a
         assert.equal(borrower.copyInto(kept, target), true);
         assert.ok(target.every(one=>one === (frame & 255)));
     }
+    run.close();
+});
+
+test('a home the cache has a body on: the body moves, and the frame is at home as the map answers;'
+    + ' one being read keeps it, and the frame goes home once it is read', async()=>{
+    const s = await windowed({ hot: 48 * MIB, flagged: true });
+    const { run, space, table } = s;
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 2048 * 16);
+    const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    let count = 0;
+    /** The body that lies on frame `frame`'s home, -1 for none. @param {number} frame */
+    const over = frame=>{
+        for (let n = 0; n < count; n++)
+        {
+            const found = reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>
+                b.byteOffset < s.home + (frame + 1) * F
+                    && b.byteOffset + b.length > s.home + frame * F);
+            if (found)
+            {
+                return n;
+            }
+        }
+        return -1;
+    };
+    // Bodies fill all but a few pages, the homes past the program's part and then within it.
+    while (run.pages.free() > 40)
+    {
+        reader.put(`b/${count}`, bodyOf(40_000 + 9 * count, count));
+        count++;
+    }
+    const frames = Array.from({ length: 500 }, (_, k)=>k).filter(frame=>over(frame) >= 0);
+    assert.ok(frames.length > 100);
+    const first = frames[0];
+    assert.equal(space.map(first * F, F), 'ok');
+    assert.equal(frameAt(table, first), s.home + first * F);
+    assert.equal(s.state(), 0);
+    assert.ok(space.figures().homeWaits >= 1 && keeper.figures().moved >= 1);
+    const next = frames.find(frame=>frame > first + 2 && over(frame) >= 0) ?? -1;
+    const n = over(next);
+    reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>{
+        let said = space.map(next * F, F);
+        for (let asks = 0; said === 'later' && asks < 50; asks++)
+        {
+            space.settle();
+            said = space.map(next * F, F);
+        }
+        assert.equal(said, 'ok');
+        assert.deepEqual(b.slice(), bodyOf(b.length, n));
+    });
+    assert.deepEqual([s.state(), flags[next * 16] & AWAY], [1, AWAY]);
+    const all = new Uint8Array(run.memory.buffer);
+    all[frameAt(table, next) + 9] = 77;
+    for (let asks = 0; asks < 200 && frameAt(table, next) !== s.home + next * F; asks++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        space.settle();
+    }
+    assert.deepEqual([frameAt(table, next), flags[next * 16] & AWAY], [s.home + next * F, 0]);
+    assert.equal(s.reads(next * F + 9), 77);
+    assert.equal(space.figures().wentHome, 1);
+    assert.equal(space.becomeWhole(), true);
+    assert.deepEqual(reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>b.slice()),
+        bodyOf(40_000 + 9 * n, n));
+    assert.equal(space.audit().wrong, 0);
+    await keeper.close();
     run.close();
 });

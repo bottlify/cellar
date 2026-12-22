@@ -109,9 +109,8 @@ nothing changed, where one does not. The word rises after it as before.
 lying in order: each frame has its home, and trims, page-outs, deferral, lending and `detach` are as in
 any space. A frame whose home is not to be had yet lies elsewhere, as the table says. The state word is 1
 and no flag is kept: it is not a window to read by a constant.
-The memory grows to each home as it is taken, where a window read by a constant has its whole length at
-once. In a run with no window such a space's frames lie at one constant too, a quarter of the RAM up, as
-far as those places are free: a preference, which keeps no page from anybody, and `space.window` is null.
+In a run with no window such a space's frames lie at one constant too, a quarter of the RAM up, as far as
+those places are free: a preference, which keeps no page from anybody, and `space.window` is null.
 
 `space.windowViews` holds this thread's views that begin at the window (`u8`, `i32`, `f32`, `view` and
 the rest), made once, null for a reader of the table: a
@@ -119,13 +118,18 @@ host's own code indexes them by the guest address. The sum of an address and `wi
 which a browser's engine keeps as a number on its heap wherever it is stored or handed on.
 
 `window: { most }` gives homes to the frames below that many bytes alone: a page a system keeps near 2 GiB
-lies outside then, by the table. `window: { step }` has the memory reach the homes of `step` bytes at the
-opening, and of twice as many each time a frame past them is mapped or the host asks (`space.raiseTop(bytes)`,
-as its program reserves addresses), up to all of them. The word at `space.windowTopAt` is that top in frames
-of 64 KiB, moved after the memory grew and never down: an access below it never traps, one past it may, so
-code compares with the top it read as it was made and leaves to its host past it. Without `step` the memory
-has the window's whole length at the opening. `space.windowViews` are as long as the top, and other ones once it
-rose.
+lies outside then, by the table. The memory grows to a home as its frame is mapped. The word at
+`space.windowTopAt` says how many frames' homes it reaches, moved after it grew and never down: an access
+below it never traps, one past it may, so code compares with it and leaves to its host past it.
+`space.windowViews` are as long as the top, and other ones once it rose. `space.raiseTop(bytes)`, as a program
+reserves addresses, has others keep out of those homes and the cache move out ahead; it grows nothing.
+
+A home is a page of the RAM, and others may be on it when its frame is mapped. The cache's bodies are moved
+out of the way, waited for 8 ms at most (`figures().homeWaits`, `homeWaitUs`, `homeWaitMostUs`); a frame of
+the same space astray there is put out. What cannot go - a body being read or written, a page of the run's
+own - leaves the frame astray, as a page given a second address: elsewhere, flagged, the word at 1. It is
+moved home by a later `settle()` once the home is free (`wentHome`), its flag cleared, and the host has the
+word fall by `becomeWhole()`.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An

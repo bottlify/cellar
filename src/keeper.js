@@ -1696,6 +1696,12 @@ async function keeperOf(options, taking){
                 || arena.taken?.(one.base + one.stoppedAt) !== true);
     };
 
+    /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
+    let avoidFrom = 0;
+    let avoidEnd = 0;
+    /** Whether segment `at` reaches into them. @param {number} at */
+    const avoided = at=>avoidEnd > 0 && segmentAt(at).base < avoidEnd
+        && segmentAt(at).base + segmentAt(at).size > avoidFrom;
     /**
      * Room for `length` bytes in a segment of `list`: where it is (a place,
      * `segmentOf`, `offsetOf`), or -1. Within the memory the segments hold
@@ -1709,6 +1715,10 @@ async function keeperOf(options, taking){
         for (let i = 0; i < list.length; i++)
         {
             const at = list[i];
+            if (avoided(at))
+            {
+                continue;
+            }
             const offset = buddyOf(at).place(length, segmentAt(at).reach);
             if (offset >= 0)
             {
@@ -1723,7 +1733,7 @@ async function keeperOf(options, taking){
         // Pages given back while they were free, before a segment grows for the body.
         for (let i = 0; i < list.length; i++)
         {
-            if (recallFor(list[i], length))
+            if (!avoided(list[i]) && recallFor(list[i], length))
             {
                 const offset = buddyOf(list[i]).place(length, segmentAt(list[i]).reach);
                 if (offset >= 0)
@@ -1735,7 +1745,7 @@ async function keeperOf(options, taking){
         for (let i = 0; i < list.length; i++)
         {
             const at = list[i];
-            const offset = mayGrow(at, length) ? placeCovered(at, length) : -1;
+            const offset = !avoided(at) && mayGrow(at, length) ? placeCovered(at, length) : -1;
             if (offset < 0)
             {
                 continue;
@@ -1815,6 +1825,19 @@ async function keeperOf(options, taking){
             return placeOwn(length);
         }
         const list = (flags & F_HELD) !== 0 ? heldSegments : liveSegments;
+        // Beside the homes a program is on, or it would move from there as soon.
+        const program = avoidEnd === 0 ? arena.homesEnd?.() ?? 0 : 0;
+        if (program > 0)
+        {
+            avoidFrom = arena.homesFrom ?? 0;
+            avoidEnd = program;
+            const beside = placeIn(list, length);
+            avoidEnd = 0;
+            if (beside >= 0)
+            {
+                return beside;
+            }
+        }
         const found = placeIn(list, length);
         if (found >= 0)
         {
@@ -2840,8 +2863,9 @@ async function keeperOf(options, taking){
      * is read or written.
      *
      * @param {number} id @param {number} from @param {number} end
+     * @param {boolean} must  cooled then; else it stays
      */
-    const moveBody = (id, from, end)=>{
+    const moveBody = (id, from, end, must)=>{
         const word = stateWordOf(id);
         if (stateOf(word) === RETIRED)
         {
@@ -2866,7 +2890,7 @@ async function keeperOf(options, taking){
         if (found < 0)
         {
             store(id, HOT);
-            return canLeave(id, -1) && cool(id);
+            return must && canLeave(id, -1) && cool(id);
         }
         const segment = segmentOf(found);
         const to = segmentAt(segment).base + offsetOf(found);
@@ -2920,10 +2944,40 @@ async function keeperOf(options, taking){
      * being read or written, the index's own ranges - keeps its page, and the others go.
      *
      * @param {number} from @param {number} bytes
+     * @param {boolean} [must]  bodies with no free place elsewhere cooled, as by default, or left
+     * @param {number} [beside]  the end of what bodies are not moved to while there is other room
      */
-    const clearPlace = (from, bytes)=>{
+    const clearPlace = (from, bytes, must = true, beside = 0)=>{
         const end = from + bytes;
-        for (let at = reaching ? 0 : segments.length; at < segments.length; at++)
+        avoidFrom = beside > 0 ? Math.min(from, arena.homesFrom ?? from) : from;
+        avoidEnd = Math.max(end, beside);
+        try
+        {
+            moveOutOf(from, end, must && avoidEnd === end);
+            if (avoidEnd > end && must)
+            {
+                avoidFrom = from;
+                avoidEnd = end;
+                moveOutOf(from, end, true);
+            }
+        }
+        finally
+        {
+            avoidEnd = 0;
+        }
+        letGoEmpty(0);
+    };
+    /** How many bodies found no place to move to, before the rest of a place not must go stay too. */
+    const UNMOVED_MOST = 4;
+    /**
+     * `clearPlace`'s work.
+     *
+     * @param {number} from @param {number} end @param {boolean} must
+     */
+    const moveOutOf = (from, end, must)=>{
+        let unmoved = 0;
+        for (let at = reaching ? 0 : segments.length;
+            at < segments.length && unmoved < UNMOVED_MOST; at++)
         {
             const one = segments[at];
             if (one === null || one === undefined)
@@ -2940,7 +2994,7 @@ async function keeperOf(options, taking){
             }
             if (one.buddy === null)
             {
-                moveBody(one.owner, from, end);
+                unmoved += moveBody(one.owner, from, end, must) || must ? 0 : 1;
                 continue;
             }
             for (let page = Math.max(0, from - one.base);
@@ -2953,9 +3007,9 @@ async function keeperOf(options, taking){
                     continue;
                 }
                 const inside = buddy.ownersInto(page, holdUnit, clearing);
-                for (let i = 0; i < inside; i++)
+                for (let i = 0; i < inside && unmoved < UNMOVED_MOST; i++)
                 {
-                    moveBody(clearing[i], from, end);
+                    unmoved += moveBody(clearing[i], from, end, must) || must ? 0 : 1;
                 }
             }
         }
@@ -2978,7 +3032,6 @@ async function keeperOf(options, taking){
                 }
             }
         }
-        letGoEmpty(0);
     };
 
     /** The bodies a round of `coolFor` cools, kept between them. @type {number[]} */
@@ -3207,6 +3260,18 @@ async function keeperOf(options, taking){
      */
     const answerDemand = ()=>{
         wantWaitsForPack = false;
+        // Places first: a frame waits for one, and pages given go to whoever takes them.
+        const place = arena.placeWanted?.() ?? null;
+        if (place !== null)
+        {
+            clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
+            arena.placeCleared?.(place);
+        }
+        const ahead = arena.homesAhead?.() ?? null;
+        if (ahead !== null)
+        {
+            clearPlace(ahead.at, ahead.bytes, false, arena.homesEnd?.());
+        }
         const unit = arena.holds ?? 0;
         const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
         if (wanted > 0)
