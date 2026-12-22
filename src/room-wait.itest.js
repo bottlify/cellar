@@ -15,8 +15,10 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { bodyOf } from './cache.fixture.js';
+import { createChannel } from './channel.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createMemory } from './memory.js';
+import { answerKeeper, serveKeeperChannel } from './remote.js';
 import { reserveFlags } from './shared.js';
 
 const KIB = 1024;
@@ -283,3 +285,59 @@ test('a space whose thread ends in its write: the taker waited for the write, an
         run.close();
     }
 });
+
+for (const seed of [3, 4])
+{
+    test(`seed ${seed}: a program larger than the RAM, long runs asked mid-turn, and a reader of`
+        + ' the cache: every body asked back from the disk comes, and no run holds the program',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 64 * MIB, limit: 192 * MIB }, threads: 5,
+            small: 512 * KIB });
+        // Room on the disk for all: a full page file stops every put-out till it is packed.
+        const keeper = await run.openKeeper({ segmentBytes: 4 * MIB, disk: memoryDisk(),
+            diskBytes: 4e9 });
+        await keeper.ready();
+        const nullFrame = run.place(F);
+        const done = new SharedArrayBuffer(4);
+        /** @param {object} extra */
+        const served = extra=>{
+            const channel = createChannel({ slots: 4, slotBytes: 512 });
+            const server = serveKeeperChannel(channel, answerKeeper({ keeper,
+                pages: run.memory }));
+            return thread(run, { ...extra, channel, done, seed, nullFrame }).then(worker=>({
+                worker, server }));
+        };
+        const bodies = 2400;
+        const engine = await served({ role: 'engine', frames: 1000 });
+        const reader = await served({ role: 'reader', bodies });
+        const mine = run.reader(keeper.calls);
+        for (let n = 0; n < bodies; n++)
+        {
+            assert.ok(mine.put(`b/${n}`, bodyOf(8 * KIB, n & 255), ONLY_COPY));
+        }
+        const sweeping = setInterval(()=>keeper.sweep(), 200);
+        try
+        {
+            const heardOf = [engine, reader].map(({ worker })=>heard(worker));
+            engine.worker.postMessage('go');
+            reader.worker.postMessage('go');
+            setTimeout(()=>Atomics.store(new Int32Array(done), 0, 1), 2500);
+            const [ran, read] = await Promise.all(heardOf);
+            assert.ok(read.back > 200, `${read.back} bodies came back from the disk`);
+            assert.equal(read.away, 0, 'none still away after 250 ms');
+            assert.ok(ran.runs >= 5, `${ran.runs} runs asked`);
+            assert.ok(ran.longest < 900, `a run held the program ${ran.longest} ms`);
+        }
+        finally
+        {
+            clearInterval(sweeping);
+            await Promise.all([engine, reader].map(({ worker })=>worker.terminate()));
+            for (const { server } of [engine, reader])
+            {
+                server.close();
+                await server.ended;
+            }
+            run.close();
+        }
+    });
+}

@@ -7,14 +7,17 @@
 /**
  * A thread of the wait for room's gate (`room-wait.itest.js`): a taker that asks for pages
  * again and again, a hoarder that takes every page it finds free and waits for none, or a
- * space of frames whose page file stalls.
+ * space of frames whose page file stalls; or, of a game's threads, the one that runs the
+ * program (`engine`) and one that reads the cache's bodies (`reader`).
  */
 
 import { parentPort } from 'node:worker_threads';
+import { openClient } from './channel.js';
 import { framesBytes, openFrames } from './frames.js';
-import { closeTable } from './frames-space.fixture.js';
+import { closeTable, remoteFile } from './frames-space.fixture.js';
 import { joined } from './memory.js';
 import { openQuiet, quietBytes } from './quiet.js';
+import { openKeeperClient } from './remote.js';
 
 const F = 65536;
 const FRAMES = 512;
@@ -94,6 +97,97 @@ else if (role === 'hoarder')
             run.pages.give(page);
         }
         port.postMessage('over');
+    });
+}
+else if (role === 'engine')
+{
+    // The program's frames, more than the RAM has room for, touched at random; and now and
+    // then a long run asked from inside its section, as a translator's room is mid-turn.
+    const { frames, done, channel } = run.extra;
+    const over = new Int32Array(done);
+    const table = new Uint32Array(run.memory.buffer, run.place(frames * 4), frames);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+        slots: 8, identity: run.identity });
+    const slot = quiet.join();
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count: frames, pageCount: run.pages.count })),
+        pageFile: remoteFile(openKeeperClient(openClient(channel))) });
+    /** @param {() => string} call */
+    const answered = call=>{
+        const first = call();
+        return first !== 'later' ? first : run.pages.withRoom(1, ()=>{
+            space.settle();
+            const answer = call();
+            return answer === 'later' ? null : answer;
+        }, ()=>'no page');
+    };
+    port.on('message', ()=>{
+        let faults = 0;
+        let runs = 0;
+        let longest = 0;
+        let nextRun = performance.now() + 300;
+        for (let frame = 0; frame < frames && Atomics.load(over, 0) === 0; frame++)
+        {
+            answered(()=>space.map(frame * F, F));
+        }
+        while (Atomics.load(over, 0) === 0)
+        {
+            const frame = next(4) === 0 ? next(frames) : next(Math.floor(frames / 2));
+            answered(()=>space.fault(frame));
+            faults++;
+            if ((faults & 15) === 0)
+            {
+                held(0.2);
+            }
+            if (performance.now() > nextRun)
+            {
+                const started = performance.now();
+                quiet.enter(slot);
+                try
+                {
+                    run.give(run.place(64 * F));
+                }
+                catch {
+                    // Refused: what it waited is what is asked.
+                }
+                quiet.leave(slot);
+                runs++;
+                longest = Math.max(longest, performance.now() - started);
+                nextRun = performance.now() + 100;
+            }
+        }
+        port.postMessage({ faults, runs, longest });
+    });
+}
+else if (role === 'reader')
+{
+    // Six bodies at a time, those on the disk asked back and waited for 250 ms.
+    const { bodies, done, channel } = run.extra;
+    const over = new Int32Array(done);
+    const reader = run.reader(openKeeperClient(openClient(channel)).keeper);
+    const later = (/** @type {number} */ ms)=>new Promise(resolve=>{
+        setTimeout(resolve, ms);
+    });
+    port.on('message', async()=>{
+        let back = 0;
+        let away = 0;
+        while (Atomics.load(over, 0) === 0)
+        {
+            let names = Array.from({ length: 6 }, ()=>`b/${next(bodies)}`)
+                .filter(name=>reader.with(name, ()=>true) !== true);
+            const asked = names.length;
+            const started = performance.now();
+            while (names.length > 0 && performance.now() - started < 250)
+            {
+                await later(1);
+                names = names.filter(name=>reader.with(name, ()=>true) !== true);
+            }
+            back += asked - names.length;
+            away += names.length;
+            await later(4);
+        }
+        port.postMessage({ back, away });
     });
 }
 else
