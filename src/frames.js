@@ -838,8 +838,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const WINDOW_AT = words.length - WINDOW_WORDS;
     /** The page guest frame `frame` lies on where it has a home. @param {number} frame */
     const homeOf = frame=>pages.homesAt + frame;
+    /** Whether the space has a window, as its head says once it is made: so for its life. */
+    let windowed = false;
     /** How many frames, from 0 on, lie at their homes or are not backed: 0 with no window. */
-    const homes = ()=>(Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_LEFT ? 0
+    const homes = ()=>(!windowed || Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_LEFT ? 0
         : Atomics.load(words, WINDOW_AT + W_FRAMES));
     /**
      * Whether the memory reaches the homes of the first `frames` frames of the window, grown to
@@ -992,6 +994,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 + ' same, as any thread opens it by what its head records');
         }
     });
+    windowed = Atomics.load(words, WINDOW_AT + W_FRAMES) !== 0;
     const awayBit = Atomics.load(words, WINDOW_AT + W_BIT);
     /** Whether its readers read the table at every access: a home is where a frame lies best. */
     const byTable = awayBit === BY_TABLE;
@@ -6424,6 +6427,28 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     const frames = {
+        // Not among the others: an accessor there makes every call of the space's slower.
+        __proto__: {
+            /**
+             * This thread's views of a window read by a constant, each begun at its first byte:
+             * element `address` of `u8` is the byte at guest address `address`, `i32` and the
+             * others by their width. As long as the window's top (`windowTopAt`): the same ones
+             * till that rises, then made anew as they are next asked for. Null where `window` is,
+             * and for readers of the table. What `windowStateAt` says holds for them.
+             *
+             * @type {import('./frames.js').WindowViews | null}
+             */
+            get windowViews(){
+                const none = byTable || Atomics.load(words, WINDOW_AT + W_FRAMES) === 0;
+                const top = none ? 0 : Atomics.load(words, WINDOW_AT + W_TOP);
+                if (top > viewsTop || (viewsMade === null && !none))
+                {
+                    viewsMade = viewsOf(memory, homeOf(0) * PAGE_BYTES, top * FRAME_BYTES);
+                    viewsTop = top;
+                }
+                return viewsMade;
+            },
+        },
         /**
          * The frames whose entry disagrees with their state, under the lock: a frame
          * of its own mapped anywhere but its page, or on a page another owns; one
@@ -7457,26 +7482,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             : { at: homeOf(0) * PAGE_BYTES,
                 bytes: Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES },
         /**
-         * This thread's views of a window read by a constant, each begun at its first
-         * byte: element `address` of `u8` is the byte at guest address `address`, `i32` and
-         * the others by their width. As long as the window's top (`windowTopAt`): the same ones
-         * till that rises, then made anew as they are next asked for. Null where `window` is, and
-         * for readers of the
-         * table. What `windowStateAt` says holds for them.
-         *
-         * @type {import('./frames.js').WindowViews | null}
-         */
-        get windowViews(){
-            const none = byTable || Atomics.load(words, WINDOW_AT + W_FRAMES) === 0;
-            const top = none ? 0 : Atomics.load(words, WINDOW_AT + W_TOP);
-            if (top > viewsTop || (viewsMade === null && !none))
-            {
-                viewsMade = viewsOf(memory, homeOf(0) * PAGE_BYTES, top * FRAME_BYTES);
-                viewsTop = top;
-            }
-            return viewsMade;
-        },
-        /**
          * The byte of the memory's word that says how much of the window is there, an int32 that
          * only rises: the frames from 0 on whose homes the memory reaches, all of the window but
          * where its space asked for a `step`. An access past them may trap. Read as
@@ -7767,7 +7772,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         givers.set(pages, { frames, filed: pageFile !== null });
         pages.giveBy(giveForTake);
     }
-    return frames;
+    return /** @type {typeof frames & { readonly windowViews: WindowViews | null }} */ (frames);
 }
 
 /** @typedef {ReturnType<typeof framesOf>} Frames */
