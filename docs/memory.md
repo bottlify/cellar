@@ -206,6 +206,24 @@ whatever thread wants. So a thread short of pages is answered in the turn of the
 not at its next sweep, a second apart. Where the platform
 has no `Atomics.waitAsync`, only the sweep and the waits answer.
 
+### Tried for room, and dropped
+
+Measured 2026-12-22 on Node 24.22 with a program larger than the RAM beside a reader of the cache
+(`room-wait.itest.js`):
+
+- **A raise the memory refused asks the spaces for its room as a run**, as the index asks its own.
+  It holds the one run asked at a time: other askers waited their second, and a frame put out for it
+  could need a name the index had no range for, each waiting for the other.
+- **A thread puts out its own frames before the keeper is woken.** The cache then gave nothing: with
+  40 KiB bodies it held 822 pages of 1024, and the program made 4 times fewer faults (30 000 against
+  134 000 in 3 s).
+- **The coldest page of the cache given where it lay unused longer than a frame does.** By the
+  keeper's turn the want was met already, so the rule never ran; the build it was tried in stalled
+  for 16 s once, a cause not found.
+
+What stays open: nothing weighs the cache against the frames on purpose. How far a cache shrinks
+follows from whole segments going for runs and wants.
+
 ### A run of pages
 
 A place's run, a keeper's segment or a range of its index is pages one after another, and pages a
