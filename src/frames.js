@@ -1670,6 +1670,62 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return begun;
     });
 
+    /** What `beginWrite` found last, read at once: a write may serve another in its wait. */
+    let writeGeneration = 0;
+    let writePage = 0;
+    /**
+     * Frame `frame`, its quiet come, taken to be written by this thread: its generation and
+     * page in `writeGeneration` and `writePage`. Whether it was: not where another thread took
+     * it first, or a cancel came. Under the lock; made once.
+     *
+     * @param {number} frame
+     */
+    const beginWrite = frame=>{
+        writeGeneration = get(frame, F_GEN);
+        writePage = pageOf(frame);
+        // The eviction seen by settlePage may have been cancelled and replaced.
+        if (flagless(frame) !== EVICTING || !quiet.passed(get(frame, F_TICKET)))
+        {
+            return false;
+        }
+        put(frame, F_TICKET, id);
+        kindTo(frame, WRITING);
+        // Discard or unmap can replace both F_TICKET and F_PAGE while
+        // evict still reads this view. Keep the writer on the page too.
+        Atomics.store(words, pw(writePage, P_GIVE), -id);
+        return true;
+    };
+    /**
+     * The write of frame `frame` on page `page` over: the frame on the disk and its page given
+     * back where it was `written`, resident again where it was not. Whether a free came
+     * meanwhile, its page given back and its copy, if any, stale. Under the lock; made once.
+     *
+     * @param {number} frame @param {number} page @param {number} generation
+     * @param {boolean} written
+     */
+    const endWrite = (frame, page, generation, written)=>{
+        const stale = get(frame, F_GEN) !== generation;
+        Atomics.store(words, pw(page, P_GIVE), 0);
+        if (stale || written)
+        {
+            retakeFrame(page);
+            own(page, -1);
+            pages.give(page);
+            gave++;
+        }
+        if (!stale && written)
+        {
+            kindTo(frame, ON_DISK);
+            count1('pagesOut');
+        }
+        else if (!stale)
+        {
+            remap(frame, 0);
+            kindTo(frame, RESIDENT);
+            count1('evictFailed');
+        }
+        return stale;
+    };
     /**
      * The page of frame `frame` written to the page file, no thread holding its old
      * delta now: the frame on the disk and its page given back; mapped again where
@@ -1680,27 +1736,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} frame
      */
     const writeOut = frame=>{
-        let generation = 0;
-        let page = 0;
-        const started = locked(()=>{
-            generation = get(frame, F_GEN);
-            page = pageOf(frame);
-            // The eviction seen by settlePage may have been cancelled and replaced.
-            if (flagless(frame) !== EVICTING || !quiet.passed(get(frame, F_TICKET)))
-            {
-                return false;
-            }
-            put(frame, F_TICKET, id);
-            kindTo(frame, WRITING);
-            // Discard or unmap can replace both F_TICKET and F_PAGE while
-            // evict still reads this view. Keep the writer on the page too.
-            Atomics.store(words, pw(page, P_GIVE), -id);
-            return true;
-        });
-        if (!started)
+        if (!locked(beginWrite, frame))
         {
             return;
         }
+        const generation = writeGeneration;
+        const page = writePage;
         const name = nameOf(frame, generation);
         let written = false;
         try
@@ -1710,30 +1751,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         catch {
             // Said below: the frame stays in memory.
         }
-        const freed = locked(()=>{
-            const stale = get(frame, F_GEN) !== generation;
-            Atomics.store(words, pw(page, P_GIVE), 0);
-            if (stale || written)
-            {
-                retakeFrame(page);
-                own(page, -1);
-                pages.give(page);
-                gave++;
-            }
-            if (!stale && written)
-            {
-                kindTo(frame, ON_DISK);
-                count1('pagesOut');
-            }
-            else if (!stale)
-            {
-                remap(frame, 0);
-                kindTo(frame, RESIDENT);
-                count1('evictFailed');
-            }
-            return stale;
-        });
-        if (freed)
+        if (locked(endWrite, frame, page, generation, written))
         {
             count1('stale');
             if (written)

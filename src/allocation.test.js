@@ -23,6 +23,10 @@ import { openPages } from './pages.js';
 import { createAccountMemory, openAccount } from './account.js';
 import { tableOf } from './identity.fixture.js';
 import { mayWait, pause } from './bell.js';
+import { createMemory } from './memory.js';
+import { framesBytes, openFrames } from './frames.js';
+import { closeTable } from './frames-space.fixture.js';
+import { openQuiet, quietBytes } from './quiet.js';
 
 const empty = ()=>undefined;
 /** @param {() => unknown} body */
@@ -218,4 +222,31 @@ test('a page taken and given back, and an account\'s take and give, make nothing
     });
     assert.ok(taken < NOISE_BYTES, `${taken.toFixed(1)} bytes an account's take and give:`
         + ` ${allocatedWhere()}`);
+});
+
+test('a frame put out makes its name in the page file and the view of its page, which the page file'
+    + ' is given, and nothing of its own', async()=>{
+    const run = await createMemory({ memory: { hot: 16 << 20, limit: 48 << 20 }, threads: 4,
+        small: 256 << 10 });
+    const nullFrame = run.place(65536);
+    const table = new Uint32Array(run.memory.buffer, run.place(4096), 1024);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+        slots: 8, identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count: 1024, pageCount: run.pages.count })),
+        pageFile: { evict: ()=>true, restore: ()=>true, drop: ()=>true } });
+    space.map(0, 65536);
+    let out = 0;
+    await measured(()=>{
+        space.evictNow(0, 65536);
+        out += space.settle() === 0 ? 1 : 0;
+        space.fault(0);
+        return undefined;
+    });
+    assert.ok(out > 2000);
+    // Named by the profile: the name and the view, no closure of `writeOut`'s.
+    const own = /\bwriteOut frames\.js:\d+ ([\d.]+) B/.exec(allocatedWhere(Infinity))?.[1] ?? '0';
+    assert.ok(Number(own) < 60, `${own} bytes in writeOut a frame: ${allocatedWhere(12)}`);
+    run.close();
 });

@@ -68,7 +68,7 @@ const total = node=>(hooks(node) ? 0 : node.selfSize
  * Where a profile's bytes were allocated, the most first: function, file
  * and line, the bytes a call.
  *
- * @param {any} head @param {number} calls @returns {string}
+ * @param {any} head @param {number} calls @returns {string[]}
  */
 const sitesOf = (head, calls)=>{
     /** @type {Map<string, number>} */
@@ -89,18 +89,21 @@ const sitesOf = (head, calls)=>{
         node.children.forEach(walk);
     };
     walk(head);
-    return [...bytes].sort((a, b)=>b[1] - a[1]).slice(0, 4)
-        .map(([where, sum])=>`${where} ${(sum / calls).toFixed(1)} B`).join('; ');
+    return [...bytes].sort((a, b)=>b[1] - a[1])
+        .map(([where, sum])=>`${where} ${(sum / calls).toFixed(1)} B`);
 };
 
 /** Where the last measurement's least round allocated (`allocatedWhere`). */
-let lastSites = 'not measured';
+let lastSites = ['not measured'];
 
 /**
  * Where the bytes of the last `bytesPerCall` were allocated, its least round:
- * for a test's message, so that a measurement over its bound says where.
+ * for a test's message, so that a measurement over its bound says where. The `most` that
+ * made the most, 4 unless said.
+ *
+ * @param {number} [most]
  */
-export const allocatedWhere = ()=>lastSites;
+export const allocatedWhere = (most = 4)=>lastSites.slice(0, most).join('; ');
 
 /**
  * Where a plain loop puts each answer: a body's answer kept nowhere is one an
