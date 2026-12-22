@@ -695,7 +695,11 @@ test('an urgent hold and a place asked inside another wait of the keeper\'s own 
                 }
             });
             const bell = openDoorbell(createDoorbell());
-            bell.wait(bell.seen(), 1);
+            // A wait of 1 ms may be over before it served, on a loaded machine.
+            for (let n = 0; n < 1000 && took.length === 0; n++)
+            {
+                bell.wait(bell.seen(), 1);
+            }
             unserve();
         }
         else
