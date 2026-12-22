@@ -49,15 +49,19 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
-import { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
-    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
-    chunksOf, frameCount, runFor } from './frame-words.js';
+import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { bytesOptions, reaches, viewReaching, zero } from './bytes.js';
 import { R_LENGTH, R_OFFSET, R_STATE, TRANSFER, viewIndex, wordPlace } from './shared.js';
 import { NoRoom } from './reader.js';
 import { openQuiet } from './quiet.js';
+
+// This module's own: the engine folds a constant of a module into its code, and reads an imported
+// one at each use, a fifth more of a map's time.
+const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
+    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
+    chunksOf, frameCount, runFor } = frameWords;
 
 /**
  * A host coordinates the mappings, the table is shared by all its readers.
