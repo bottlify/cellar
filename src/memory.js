@@ -61,10 +61,11 @@ import { RUN_MAGIC, markRun } from './same-memory.js';
 const MAGIC = RUN_MAGIC;
 const LAYOUT = 5;
 /**
- * Where the homes of a space's frames begin (`window`): room below them for what never moves, the
- * same place for every run of a RAM of 256 MiB and more, a quarter up a smaller one.
+ * Where the homes of a space's frames begin (`window`): room below them for what never moves, as
+ * the tables a translator keeps for a process, 85 MiB of one host's. The same place for every run
+ * of a RAM of 512 MiB and more, a quarter up a smaller one.
  */
-const HOMES_AT = 64 * 1024 * 1024;
+const HOMES_AT = 128 * 1024 * 1024;
 const H_MAGIC = 0;
 const H_LAYOUT = 1;
 const H_ADDRESS = 2;
@@ -123,7 +124,7 @@ const KIND_SPANS = 1;
  *     memory's addresses, hot and reserve together, up to 2 TiB (Cellar's words) and what
  *     the engine makes, a memory64 past 4 GiB; window: how many bytes of one space's
  *     frames lie each at its own place in the RAM (`openFrames`' `window`), 0 by default: as many
- *     as asked for or as the RAM has past the first 64 MiB (past a quarter of a smaller one)
+ *     as asked for or as the RAM has past the first 128 MiB (past a quarter of a smaller one)
  * @property {number} [threads]  the identities, a thread each (64)
  * @property {number} [spaces]  the spaces of frames the pages' account has words for (64)
  * @property {{ slots?: number }} [readers]  each thread's long holds of the keeper's

@@ -33,7 +33,7 @@ Four sizes, each saying one thing:
   Room nothing reached costs addresses only: no page of the account and nothing resident.
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
-  nothing up. The places begin 64 MiB up the RAM (a quarter up one smaller than 256 MiB), the same for every
+  nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every
   run of that size, and are as many as asked for or as the RAM has past there. They are pages like any: others
   take below them first, then past the part the space's program has reached and 64 MiB more (those from the
   start, before there is a program), the lowest each time so the memory grows no further

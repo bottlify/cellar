@@ -299,8 +299,9 @@ const DETACHED_WORDS = 2 + 3 * DETACHED_SLOTS;
  * (`WINDOW_WHOLE` and after, a state that only rises), how many frames have a home in it (0: the
  * space has none), the quiet ticket of its last rise (below 0 where its thread ended before it had
  * one), and its readers' page flags: the memory's word they begin at, and the bit that says a page
- * is away (0: they have none, and nothing of the window goes). Last its top: the frames whose
- * homes the memory reaches, which only rises.
+ * is away (0: they have none, and nothing of the window goes). Then its top: the frames whose
+ * homes the memory reaches, which only rises. Last how many frames were ever laid astray, by which
+ * every thread knows of one another thread laid.
  */
 const W_STATE = 0;
 const W_FRAMES = 1;
@@ -308,7 +309,8 @@ const W_TICKET = 2;
 const W_FLAGS = 3;
 const W_BIT = 4;
 const W_TOP = 5;
-const WINDOW_WORDS = 6;
+const W_STRAYED = 6;
+const WINDOW_WORDS = 7;
 /** No frame of the window is away from its home: a plain access to one is right. */
 const WINDOW_WHOLE = 0;
 /** A frame may be away: its pages' flags say so, tested before each access. */
@@ -1818,9 +1820,29 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return frame >= 0 && pages.framer(page) === place && page !== homeOf(frame)
             && (flagless(frame) === EVICTING || beginEvict(frame));
     };
-    /** The frames this opening placed astray, looked at till they are at home (`goHome`). */
-    /** @type {Set<number>} */
+    /**
+     * The frames astray, whoever laid them, looked at till they are at home (`goHome`), and how
+     * many were ever laid so when this opening last went over all.
+     *
+     * @type {Set<number>}
+     */
     const strays = new Set();
+    let straysSeen = 0;
+    /** The frames astray found by a walk of those mapped: once for each time more were laid so. */
+    const findStrays = ()=>{
+        straysSeen = Atomics.load(words, WINDOW_AT + W_STRAYED);
+        for (let frame = 0, end = homes(); frame < end; frame++)
+        {
+            if (fw(frame, F_STATE) < 0)
+            {
+                frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
+            }
+            else if ((stateOf(frame) & KIND) === RESIDENT && pageOf(frame) !== homeOf(frame))
+            {
+                strays.add(frame);
+            }
+        }
+    };
     /** Of those, the ones unmapped for the move, waiting for quiet. @type {Set<number>} */
     const homeward = new Set();
     let strayedAt = 0;
@@ -1851,6 +1873,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return;
         }
         strayedAt = now;
+        Atomics.load(words, WINDOW_AT + W_STRAYED) !== straysSeen && findStrays();
         let looks = strays.size;
         for (const frame of strays)
         {
@@ -2069,7 +2092,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             homeBusy = false;
             // Where any take that names no place goes: beside the program's homes while it can.
             const one = pages.take();
-            one !== null && strays.add(first);
+            if (one !== null)
+            {
+                Atomics.add(words, WINDOW_AT + W_STRAYED, 1);
+            }
             return one === null ? [] : [one];
         }
         if (oneHome >= 0)
@@ -2735,7 +2761,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const settle = ()=>{
         answerDemand();
-        if (strays.size > 0)
+        if (windowed && (strays.size > 0 || homeward.size > 0
+            || Atomics.load(words, WINDOW_AT + W_STRAYED) !== straysSeen))
         {
             goHome();
         }
@@ -5873,6 +5900,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             if (backed !== 'ok')
             {
                 return backed;
+            }
+            if (got.length > 0 && busy)
+            {
+                // As far as homes were to be had: the one that was not is looked at for itself.
+                frame += got.length;
+                continue;
             }
             if (got.length < last - frame && busy)
             {

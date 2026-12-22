@@ -194,16 +194,14 @@ test('nothing of a window read by plain accesses goes from its page: not by the 
 async()=>{
     const s = await windowed({ hot: 16 * MIB, count: 192 });
     const { run, space } = s;
-    // Others have the rest: below the homes, and past the program's.
-    space.map(0, F);
-    s.writes(0, 1);
-    let mapped = 1;
-    s.others(run.pages.free() - 40);
+    let mapped = 0;
     for (; mapped < 41; mapped++)
     {
         assert.equal(space.map(mapped * F, F), 'ok');
         s.writes(mapped * F, 1 + mapped % 200);
     }
+    // Others have the rest: below the homes, and past the program's.
+    s.others();
     assert.equal(run.pages.free(), 0);
     assert.equal(space.trim(10_000), 0);
     assert.equal(space.evictCold(100), 0);
@@ -503,7 +501,7 @@ test('the memory grows with the frames mapped and no further, and the window\'s 
             const one = run.pages.take();
             assert.ok(one !== null && (one.page * F < s.home || one.page * F >= s.home + 20 * MIB));
         }
-        assert.equal(space.map(150 * F, F), 'ok');
+        assert.equal(space.map(110 * F, F), 'ok');
         assert.ok(top() >= 200);
         run.close();
     }
@@ -569,7 +567,7 @@ async()=>{
     const s = await windowed({ hot: 2048 * MIB, count: 4096, window: 256 * MIB });
     const { run, space } = s;
     const window = /** @type {{ at: number, bytes: number }} */ (space.window);
-    assert.equal(window.at, 64 * MIB);
+    assert.equal(window.at, 128 * MIB);
     const pack = { slots: 64, stash: MIB };
     const lending = createLendingMemory({ memory: run.memory, at: run.place(lendingBytes(pack)),
         ...pack });
@@ -983,7 +981,7 @@ test('a cache filled before the program is there, and the run\'s own ranges: the
         slots: 8, identity: run.identity });
     const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
         at: run.place(framesBytes({ count, pageCount: run.pages.count })), window: true });
-    for (let frame = 0; frame < 800; frame += 16)
+    for (let frame = 0; frame < 752; frame += 16)
     {
         assert.equal(space.map(frame * F, 16 * F), 'ok');
     }
@@ -1021,3 +1019,28 @@ test('a map of many frames that waits for a reader of a home is no run asked of 
     assert.equal(s.state(), 1);
     run.close();
 });
+
+test('a frame one thread laid astray goes home by another\'s settle, once its home is free',
+    async()=>{
+        const s = await windowed({ flagged: true });
+        const { run, space, table } = s;
+        const held = run.pages.takeHome(run.pages.homesAt + 5);
+        assert.ok(held !== null);
+        run.pages.placed(held.page);
+        const again = openFrames({ pages: run.pages, space: space.place });
+        assert.equal(space.map(4 * F, 3 * F), 'ok');
+        assert.notEqual(frameAt(table, 5), s.home + 5 * F);
+        new Uint8Array(run.memory.buffer)[frameAt(table, 5) + 3] = 9;
+        run.pages.give(held.page);
+        for (let asks = 0; asks < 100 && frameAt(table, 5) !== s.home + 5 * F; asks++)
+        {
+            await new Promise(resolve=>setTimeout(resolve, 5));
+            again.settle();
+        }
+        assert.equal(frameAt(table, 5), s.home + 5 * F);
+        assert.equal(s.reads(5 * F + 3), 9);
+        assert.equal(again.becomeWhole(), true);
+        assert.equal(space.audit().wrong, 0);
+        again.close();
+        run.close();
+    });

@@ -268,14 +268,17 @@ const higher = (/** @type {number} */ was, /** @type {number} */ by)=>Math.max(w
 const SPACES = 64;
 /** No homes. */
 const NO_HOMES = Object.freeze({ at: 0, count: 0 });
-/** The homes others keep out of before any program has them: 64 MiB, an eighth of fewer. */
-const HOMES_LEAST = 1024;
+/**
+ * The first homes, which others take last of all, before there is a program as well: 128 MiB, an
+ * eighth of fewer. A program's image and its libraries lie there.
+ */
+const HOMES_LEAST = 2048;
 /** The program's part of the homes grows by this many pages at a time. */
 const EDGE_STEP = 64;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
 const GROW_LEAST = 64;
-/** The pages below the homes the cache leaves for what never moves: 32 MiB of them. */
-const LOW_KEPT = 512;
+/** The pages below the homes the cache leaves for what never moves: 16 MiB of them. */
+const LOW_KEPT = 256;
 /** A place wanted in one word: the page and 1 more in the low bits, the length above. */
 const PLACE_SHIFT = 18;
 const PLACE_PAGE = (1 << PLACE_SHIFT) - 1;
@@ -1973,16 +1976,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return true;
     };
+    /** The page past the first homes, which others take last of all. */
+    const leastEnd = homesLo + Math.min(HOMES_LEAST, homes.count >>> 3);
+    /** The first page past the homes that are the program's. */
+    const edgeNow = ()=>Math.max(leastEnd, Atomics.load(head, H_EDGE));
     /**
-     * The first page past the homes that are the program's: some from the start, as the cache is
-     * there before a program is, and what never moves with it.
-     */
-    const edgeNow = ()=>Math.max(homesLo + Math.min(HOMES_LEAST, homes.count >>> 3),
-        Atomics.load(head, H_EDGE));
-    /**
-     * A run for a take that says no place, in an account with homes: below them, else past its
-     * program's, the lowest each time, so the memory grows no further than it must; and only then
-     * among those, the highest first, as a program grows up from the lowest.
+     * A run for a take that says no place, in an account with homes: below them, else past the
+     * program's part, the lowest each time so the memory is no longer than it must be; only then
+     * among the program's, the highest first, as it grows up from the lowest.
      *
      * @param {number} length @param {number} unit
      */
