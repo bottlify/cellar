@@ -140,7 +140,10 @@ export function createBuddy(bytes, store){
     /** @param {number} order @param {number} start  a block not free, added free */
     const addFree = (order, start)=>{
         orders[start] = FREE | order;
-        freedMost = Math.max(freedMost, order);
+        if (order > freedMost)
+        {
+            freedMost = order;
+        }
         next[start] = -1;
         previous[start] = tails[order];
         if (tails[order] >= 0)
