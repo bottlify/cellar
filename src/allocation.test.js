@@ -352,8 +352,19 @@ test('a wait of a ring\'s reader that watches its writer, and one of a link\'s s
     const { a, b } = createLinkMemory({ capacity: 4096 });
     const link = openLink(a, {});
     const other = openLink(b, {});
-    const idle = await measured(()=>link.idleAsync(0.01));
-    assert.ok(idle < 900, `${idle.toFixed(1)} bytes a link's: ${allocatedWhere(8)}`);
+    // Ended by a host's answer, beside one that does not come: no clock in the measure.
+    const never = new Promise(()=>{});
+    const idle = await measured(()=>{
+        /** @type {(value?: unknown) => void} */
+        let answer = ()=>{};
+        const wait = link.idleAsync(Infinity, undefined, [never, new Promise(resolve=>{
+            answer = resolve;
+        })]);
+        answer();
+        return wait;
+    });
+    assert.ok(idle < 1800 && !/\bsleepAsync\b|waitForWake|\bSet\b/.test(allocatedWhere(10)),
+        `${idle.toFixed(1)} bytes a link's: ${allocatedWhere(10)}`);
     assert.equal(await link.idleAsync(1), 'timed-out');
     link.close();
     other.close();

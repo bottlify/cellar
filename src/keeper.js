@@ -464,6 +464,7 @@ async function keeperOf(options, taking){
      * of the spaces of frames.
      */
     let rangesRefused = 0;
+    /** Negative where they lie apart, in ranges of their own (`newShared`): no run of pages. */
     let refusedBytes = 0;
     /**
      * Why the index last could not grow, the spaces of frames asked for its range and
@@ -1515,6 +1516,12 @@ async function keeperOf(options, taking){
             {
                 arena.give(lists, buddyBytes(firstCover));
                 sayTaken(-buddyBytes(firstCover));
+            }
+            // Both ranges, whichever was refused: with room for that one alone the next
+            // take would be refused the other.
+            if (!together && reaching && whole > 0)
+            {
+                refusedBytes = -(heldOf(buddyBytes(firstCover)) + heldOf(whole));
             }
             heldBytes -= whole;
             account.give(whole, kind);
@@ -5512,7 +5519,7 @@ async function keeperOf(options, taking){
                 // Ranges the memory refused (a segment, its growth, its lists, the index):
                 // no contiguous pages, where the account had the budget.
                 rangesRefused,
-                refusedBytes,
+                refusedBytes: Math.abs(refusedBytes),
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,
                 writerReservations: writers.size,

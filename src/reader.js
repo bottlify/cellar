@@ -910,7 +910,7 @@ export function createReader({ shared, keeper, identity, pages }){
      * @param {'refused' | 'misses' | 'keepFailed'} count
      */
     const fromSpaces = (name, length, again, count)=>{
-        const wanted = Math.max(1, Math.ceil(granted[P_SEGMENT] / PAGE_BYTES));
+        const wanted = Math.max(1, Math.ceil(Math.abs(granted[P_SEGMENT]) / PAGE_BYTES));
         try
         {
             return /** @type {import('./pages.js').Pages} */ (pages).withRoom(wanted, askHeld,
@@ -931,7 +931,22 @@ export function createReader({ shared, keeper, identity, pages }){
      *
      * @param {() => boolean} again
      */
-    const askHeld = again=>(again() ? true : granted[P_ID] === -REFUSED_HELD ? null : false);
+    const askHeld = again=>{
+        if (again())
+        {
+            return true;
+        }
+        if (granted[P_ID] !== -REFUSED_HELD)
+        {
+            return false;
+        }
+        // In ranges apart: no run of the pages is asked of the spaces.
+        if (granted[P_SEGMENT] < 0)
+        {
+            /** @type {import('./pages.js').Pages} */ (pages).apart();
+        }
+        return null;
+    };
     /** `fromSpaces`'s refusal, in withRoom's words. @param {unknown} again @param {number} wanted */
     const heldRefused = (again, wanted)=>`the memory refused the keeper ${wanted} pages`;
 

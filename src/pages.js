@@ -756,6 +756,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** How often this opening rang the room bell. */
+    let rungHere = 0;
     /** The ticket this opening takes by now: a waiting taker's in its own look, else 0. */
     let turn = 0;
     /** Whether the take under way said its pages need not be one after another (`apart`). */
@@ -1448,7 +1450,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             for (;;)
             {
                 // The bell read before the take: a page given between is seen by it.
-                const seen = Atomics.load(head, H_ROOM);
+                let seen = Atomics.load(head, H_ROOM);
+                const rungWas = rungHere;
                 // Every place taken: this taker waits too, in no order, and looks often.
                 if (place < 0)
                 {
@@ -1484,6 +1487,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (again !== null)
                 {
                     return again;
+                }
+                // What it rang itself up to here - a range taken and given back as the next
+                // was refused - the take has seen: heard as news, it would have the wait
+                // never sleep, nor this thread's servers run.
+                const heard = Atomics.load(head, H_ROOM);
+                if ((heard - seen | 0) === (rungHere - rungWas | 0))
+                {
+                    seen = heard;
                 }
                 if (typeof coming === 'string')
                 {
@@ -2351,6 +2362,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 || Atomics.load(head, H_ROOM) !== seen;
         },
         ringRoom: ()=>{
+            rungHere = rungHere + 1 | 0;
             Atomics.add(head, H_ROOM, 1);
             wake(head, H_ROOM, H_ROOM_SLEEPS);
         },

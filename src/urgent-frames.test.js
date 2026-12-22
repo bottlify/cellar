@@ -20,7 +20,7 @@
  * refused at once, saying why.
  */
 
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
@@ -734,4 +734,36 @@ test('a run asked of a keeper none of whose bodies can leave, only copies with n
     assert.equal(reader.put('free', bodyOf(20 * KIB, 1)), true);
     assert.ok(run.pages.spare() > 0, 'what it holds changed');
     run.close();
+});
+
+test('an urgent reserve that needs a segment of its own, its lists and its page apart, the RAM all'
+    + ' cold frames: both are asked, and a try that rings its own bell does not keep the wait'
+    + ' from sleeping', async()=>{
+    const { run, reader, space } = await fullOfFrames(1, true, 16 * MIB);
+    const stay = reserveFlags({ onlyCopy: true, disk: 'never' });
+    for (let n = 0; reader.put(`stay/${n}`, bodyOf(4096, 1), stay); n++)
+    {
+        // Until the keeper has no room of its own left.
+    }
+    const pages = run.pages;
+    const free = pages.free();
+    let looks = 0;
+    const coming = pages.coming;
+    try
+    {
+        const started = performance.now();
+        const body = replacing(pages, 'coming', (/** @type {any[]} */ ...args)=>{
+            looks++;
+            return coming.apply(pages, /** @type {any} */ (args));
+        }, ()=>reader.reserve('needed', 4096, 0, URGENT));
+        assert.equal(body?.length, 4096);
+        assert.ok(performance.now() - started < 500, 'not a second waited');
+        assert.ok(looks < 100, `${looks} looks`);
+        assert.ok(free === 0 && space.figures().pagesOut >= 2, 'a page for each of its ranges');
+        reader.abandon('needed');
+    }
+    finally
+    {
+        run.close();
+    }
 });
