@@ -209,6 +209,30 @@ test('of two takers held up by each other the younger alone is refused; one that
     run.close();
 });
 
+test('a taker said gone and not repaired yet, its place in the table still there: its space is held'
+    + ' up by it no more', async()=>{
+    const { run, other: a, leave } = await fullRun(0);
+    const identities = run.identity.identities;
+    const b = openPages({ memory: run.memory, at: run.pages.at, first: run.pages.first,
+        count: run.pages.count, identity: identities.join() });
+    b.insideBy(b, 41, ()=>true);
+    /** @type {boolean[]} */
+    const seen = [];
+    b.giveBy(()=>{
+        a.seeWaited();
+        seen.push(a.waitedIn(41));
+        // Its thread ended here, as it waits: fenced, its repairs still to run.
+        identities.fence(b.id);
+        a.seeWaited();
+        seen.push(a.waitedIn(41));
+        return 'ended';
+    });
+    assert.throws(()=>b.withRoom(1, ()=>null, ()=>'b'));
+    assert.deepEqual(seen, [true, false]);
+    leave();
+    run.close();
+});
+
 /**
  * `Atomics[name]` as `made` makes it of its own, while `work` runs.
  *
