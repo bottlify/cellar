@@ -347,7 +347,7 @@ test('a wait of a ring\'s reader that watches its writer, and one of a link\'s s
         return wait;
     });
     // What the engine makes for a sleep, more of it before its code is compiled well.
-    assert.ok(rung < 900 && !/waitFreed|watchFreed|race|waitBellAsync/.test(allocatedWhere(8)),
+    assert.ok(rung < 900 && !/waitFreed|watchFreed|\brace\b|waitUnwatched/.test(allocatedWhere(8)),
         `${rung.toFixed(1)} bytes a ring's wait: ${allocatedWhere(8)}`);
     const { a, b } = createLinkMemory({ capacity: 4096 });
     const link = openLink(a, {});

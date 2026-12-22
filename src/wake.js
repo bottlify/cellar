@@ -10,34 +10,53 @@
  * A pending answer with no owner must itself be collectible.
  *
  * @typedef {{ wake: () => void, fail: (error: unknown) => void }} Listener
- * @type {WeakMap<Promise<unknown>, Set<Listener>>}
+ * @typedef {{ answer: Promise<unknown> | null, count: number, listeners: (Listener | null)[],
+ *     settled: () => void, failed: (error: unknown) => void }} Listened  `count` of
+ *     `listeners` listen: a list kept long, as one cut short is made again to grow
+ * @type {WeakMap<Promise<unknown>, Listened>}
  */
 const listening = new WeakMap();
+/** Records of answers that settled, used again by later ones. @type {Listened[]} */
+const spare = [];
+
+/**
+ * The listeners of `one` told, its answer settled: `failed`, with `error`.
+ *
+ * @param {Listened} one @param {boolean} failed @param {unknown} error
+ */
+const tell = (one, failed, error)=>{
+    listening.delete(/** @type {Promise<unknown>} */ (one.answer));
+    one.answer = null;
+    // The answer is listened to no more: nothing adds to the list or takes off it now.
+    for (let i = 0; i < one.count; i++)
+    {
+        const listener = /** @type {Listener} */ (one.listeners[i]);
+        one.listeners[i] = null;
+        failed ? listener.fail(error) : listener.wake();
+    }
+    one.count = 0;
+    spare.push(one);
+};
+
+/** @returns {Listened} */
+const newListened = ()=>{
+    /** @type {Listened} */
+    const one = { answer: null, count: 0, listeners: [null],
+        settled: ()=>tell(one, false, undefined), failed: error=>tell(one, true, error) };
+    return one;
+};
 
 /** @param {Promise<unknown>} answer */
-function listenersOf(answer){
-    const waiting = listening.get(answer);
-    if (waiting)
+function listenedOf(answer){
+    let one = listening.get(answer);
+    if (one === undefined)
     {
-        return waiting;
+        one = spare.pop() ?? newListened();
+        one.answer = answer;
+        listening.set(answer, one);
+        answer.then(one.settled, one.failed);
     }
-    /** @type {Set<Listener>} */
-    const listeners = new Set();
-    listening.set(answer, listeners);
-    answer.then(()=>{
-        listening.delete(answer);
-        for (const listener of listeners)
-        {
-            listener.wake();
-        }
-    }, error=>{
-        listening.delete(answer);
-        for (const listener of listeners)
-        {
-            listener.fail(error);
-        }
-    });
-    return listeners;
+    return one;
 }
 
 /**
@@ -48,21 +67,28 @@ function listenersOf(answer){
 export function listen(answers, listener){
     for (let i = 0; i < answers.length; i++)
     {
-        listenersOf(answers[i]).add(listener);
+        const one = listenedOf(answers[i]);
+        one.listeners[one.count++] = listener;
     }
 }
 /** @param {readonly Promise<unknown>[]} answers @param {Listener} listener */
 export function stopListening(answers, listener){
     for (let i = 0; i < answers.length; i++)
     {
-        listening.get(answers[i])?.delete(listener);
+        const one = listening.get(answers[i]);
+        const at = one === undefined ? -1 : one.listeners.indexOf(listener);
+        if (one !== undefined && at >= 0)
+        {
+            one.listeners[at] = one.listeners[--one.count];
+            one.listeners[one.count] = null;
+        }
     }
 }
 /** Has a rejection of one of `answers` be somebody's. @param {readonly Promise<unknown>[]} answers */
 export function observe(answers){
     for (let i = 0; i < answers.length; i++)
     {
-        listenersOf(answers[i]);
+        listenedOf(answers[i]);
     }
 }
 
@@ -81,25 +107,13 @@ export function waitForWake(look, wakes){
     {
         return look;
     }
-    /** @type {Set<Listener>[]} */
-    const lists = [];
     /** @type {Listener} */
     let listener;
     /** @type {Promise<T | 'woke'>} */
     const waiting = new Promise((resolve, reject)=>{
         listener = { wake: ()=>resolve('woke'), fail: reject };
         look.then(resolve, reject);
-        for (const answer of wakes)
-        {
-            const list = listenersOf(answer);
-            list.add(listener);
-            lists.push(list);
-        }
+        listen(wakes, listener);
     });
-    return waiting.finally(()=>{
-        for (const list of lists)
-        {
-            list.delete(listener);
-        }
-    });
+    return waiting.finally(()=>stopListening(wakes, listener));
 }

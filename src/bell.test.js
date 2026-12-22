@@ -916,3 +916,23 @@ test('an endless wait on the event loop keeps nothing of the wakes that find its
     }
     assert.equal(turns[1], turns[0], 'as many turns after many wakes');
 });
+
+test('a timed wait on the event loop sleeps once or twice, its last part of a millisecond too',
+    async()=>{
+        const bell = openDoorbell(createDoorbell());
+        const real = /** @type {any} */ (Atomics).waitAsync;
+        let sleeps = 0;
+        const counted = (/** @type {any[]} */ ...args)=>{
+            sleeps++;
+            return real(...args);
+        };
+        await replacing(Atomics, 'waitAsync', counted, async()=>{
+            for (let n = 0; n < 20; n++)
+            {
+                const began = performance.now();
+                assert.equal(await bell.waitAsync(bell.seen(), 0.3 + n % 3), 'timed-out');
+                assert.ok(performance.now() - began >= 0.3 + n % 3, 'not before its time');
+            }
+        });
+        assert.ok(sleeps <= 40, `${sleeps} sleeps of 20 waits`);
+    });

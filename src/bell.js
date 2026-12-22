@@ -1049,10 +1049,13 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
+                // Node drops the part of a millisecond: a sleep of the last 0.3 ms ended at
+                // once, slept again some 50 times till the deadline. Rounded up there.
                 // A word of memory not shared only this thread moves, between turns:
                 // looked at again on a later turn, as where there is no waitAsync.
                 const waited = isShared(words.buffer) ? /** @type {any} */ (Atomics).waitAsync
-                    ?.(words, bell, rung, left === Infinity ? undefined : left) : undefined;
+                    ?.(words, bell, rung, left === Infinity ? undefined
+                        : NODE ? Math.ceil(left) : left) : undefined;
                 if (waited?.async || !waited)
                 {
                     hold();
