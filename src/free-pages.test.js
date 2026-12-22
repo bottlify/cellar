@@ -1,0 +1,356 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The pages a cache's shared segments hold and no body lies in - the ends of the segments and
+ * whole pages between bodies that went - given back before any body leaves, where the run's
+ * memory or its account wants room: apart, each marked away in its segment's lists, taken
+ * again in place for a body only while nobody else took it. A page another took is that
+ * one's: no body is placed on it, no run counts on it and no segment gives it back.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { createMemory } from './memory.js';
+import { reserveFlags } from './shared.js';
+import { RoomRefused } from './pages.js';
+import { createBuddy } from './buddy.js';
+import { bodyOf } from './cache.fixture.js';
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+const PAGE = 64 * KIB;
+
+/**
+ * A run and the keeper over its pages, with a reader of it on this thread; `placed` how many
+ * pages of the run hold a segment's bytes.
+ *
+ * @param {import('./keeper.js').KeeperOptions} [options] @param {number} [hot]
+ */
+const cacheOver = async(options = {}, hot = 32 * MIB)=>{
+    const run = await createMemory({ memory: { hot }, threads: 2 });
+    /** The pages free with no keeper yet: all of them again once it closed. */
+    const empty = run.pages.free();
+    const keeper = await run.openKeeper({ segmentBytes: 4 * MIB, disk: null, ...options });
+    const reader = run.reader({ ...keeper.calls });
+    return { run, keeper, reader, empty };
+};
+
+/** The three numbers and what the segments hold past the bodies agree. @param {any} keeper */
+const splitAdds = keeper=>{
+    const { segmentBytes, placedBytes } = keeper.figures();
+    assert.equal(keeper.freeInsideBytes() + keeper.freeEndBytes() + keeper.holeBytes(),
+        segmentBytes - placedBytes);
+    assert.ok(keeper.holeBytes() >= 0);
+};
+
+/** Bodies of a page each, every one but each third dropped: free pages between them. @param {any} c */
+const withHoles = c=>{
+    for (let n = 0; n < 48; n++)
+    {
+        assert.equal(c.reader.put(`b/${n}`, bodyOf(PAGE, n)), true);
+    }
+    for (let n = 0; n < 48; n++)
+    {
+        n % 3 === 0 || c.keeper.drop(`b/${n}`);
+    }
+    // The end: past 45, the last kept.
+    assert.equal(c.keeper.freeInsideBytes(), 30 * PAGE);
+    assert.equal(c.keeper.freeEndBytes(), 2 * PAGE);
+    splitAdds(c.keeper);
+    // The dropped counted as gone too: what goes from here is what left for room.
+    const { gone } = c.keeper.figures();
+    return ()=>c.keeper.figures().cooled + c.keeper.figures().gone - gone;
+};
+/** The bodies `withHoles` kept, whole. @param {any} reader */
+const keptWhole = reader=>{
+    for (let n = 0; n < 48; n += 3)
+    {
+        assert.deepEqual(reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>b.slice()),
+            bodyOf(PAGE, n), `body ${n}`);
+    }
+};
+
+test('pages wanted of a full memory while the cache holds free ones: those are given, ends and'
+    + ' middles, and no body is cooled; once they are gone, bodies leave as before', async()=>{
+    const c = await cacheOver();
+    const left = withHoles(c);
+    const { run, keeper, reader } = c;
+    /** @type {number[]} */
+    const others = [];
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        others.push(page.page);
+    }
+    assert.equal(run.pages.free(), 0);
+    const held = keeper.figures().segmentBytes;
+    for (let n = 1; n <= 32; n++)
+    {
+        const page = run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page');
+        others.push(page.page);
+        const { segmentBytes, freeGivenBytes } = keeper.figures();
+        assert.equal(left(), 0, `page ${n}: no body left`);
+        assert.equal(segmentBytes, held - freeGivenBytes);
+        assert.ok(freeGivenBytes >= n * PAGE);
+        splitAdds(keeper);
+    }
+    assert.equal(keeper.freeInsideBytes() + keeper.freeEndBytes(), 0);
+    keptWhole(reader);
+    // None free is left to give: a body goes for the next.
+    others.push(run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page').page);
+    assert.ok(left() > 0);
+    assert.equal(new Set(others).size, others.length, 'no page given to two');
+    others.forEach(page=>run.pages.give(page));
+    run.close();
+});
+
+test('room asked of the account, and a large body reserved past the budget: the free pages are'
+    + ' the budget\'s first, and no body leaves', async()=>{
+    const c = await cacheOver({ budget: 3 * MIB });
+    const left = withHoles(c);
+    const { keeper, reader } = c;
+    assert.equal(keeper.figures().segmentBytes, 3 * MIB, 'the budget held whole');
+    // A segment of its own, past a quarter of a shared one.
+    assert.equal(reader.put('large', bodyOf(MIB + 5 * PAGE, 9)), true);
+    assert.equal(left(), 0);
+    assert.ok(keeper.figures().segmentBytes <= 3 * MIB);
+    keptWhole(reader);
+    assert.deepEqual(reader.with('large', b=>b.slice()), bodyOf(MIB + 5 * PAGE, 9));
+    splitAdds(keeper);
+    // The next one finds none free enough, and bodies go for it.
+    assert.equal(reader.put('second', bodyOf(MIB + 5 * PAGE, 3)), true);
+    assert.ok(left() > 0 && keeper.figures().segmentBytes <= 3 * MIB);
+    c.run.close();
+});
+
+test('a page given back and taken by another: bodies are placed beside it, none on it, in its'
+    + ' segment again once it is free; the segment let go gives it to nobody', async()=>{
+    const c = await cacheOver();
+    const left = withHoles(c);
+    const { run, keeper, reader } = c;
+    const bytes = ()=>new Uint8Array(run.memory.buffer);
+    while (run.pages.free() > 0)
+    {
+        run.pages.take();
+    }
+    // All 32, each filled by who took it, as a frame is.
+    const taken = Array.from({ length: 32 }, ()=>run.pages.withRoom(1, ()=>run.pages.take(),
+        ()=>'no page').page);
+    taken.forEach((page, n)=>bytes().fill(0x80 + n, page * PAGE, (page + 1) * PAGE));
+    const whole = ()=>taken.forEach((page, n)=>assert.ok(bytes()
+        .subarray(page * PAGE, (page + 1) * PAGE).every(byte=>byte === 0x80 + n), `page ${n}`));
+    // No page anywhere: a body of one finds no room but by another leaving.
+    assert.equal(reader.reserve('none', PAGE, reserveFlags({ onlyCopy: true, disk: 'never' }))
+        === null || left() > 0, true);
+    reader.abandon('none');
+    whole();
+    // Half of them free again: bodies go to those, and only those.
+    const back = taken.splice(0, 16);
+    back.forEach(page=>run.pages.give(page));
+    for (let n = 0; n < 12; n++)
+    {
+        assert.equal(reader.put(`again/${n}`, bodyOf(PAGE, 50 + n)), true);
+    }
+    taken.forEach((page, n)=>bytes().fill(0x80 + n, page * PAGE, (page + 1) * PAGE));
+    for (let n = 0; n < 12; n++)
+    {
+        assert.deepEqual(reader.with(`again/${n}`, b=>b.slice()), bodyOf(PAGE, 50 + n));
+    }
+    splitAdds(keeper);
+    keeper.release('again/');
+    keeper.release('b/');
+    assert.equal(keeper.makeRoom(1), true);
+    const free = run.pages.free();
+    keeper.close();
+    whole();
+    // Taken still: a give of each is its holder's, one page each.
+    const before = run.pages.free();
+    assert.ok(before >= free);
+    taken.forEach(page=>run.pages.give(page));
+    assert.equal(run.pages.free(), before + taken.length);
+    run.close();
+});
+
+test('pages given back lie with another between the bodies: a run of pages is not made over them,'
+    + ' refused at once with no body gone for it; a body written anew larger is not placed over'
+    + ' one', async()=>{
+    for (const work of ['run', 'anew'])
+    {
+        const c = await cacheOver();
+        const left = withHoles(c);
+        const { run, keeper, reader } = c;
+        while (run.pages.free() > 0)
+        {
+            run.pages.take();
+        }
+        for (let n = 0; n < 32; n++)
+        {
+            const { page } = run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page');
+            new Uint8Array(run.memory.buffer).fill(0xee, page * PAGE, (page + 1) * PAGE);
+        }
+        assert.equal(left(), 0);
+        if (work === 'run')
+        {
+            // Two there are: the page of the segment's lists and the first body's after it.
+            const started = performance.now();
+            assert.throws(()=>run.pages.withRoom(3, ()=>run.pages.takeRun(3), ()=>'no run'),
+                (/** @type {any} */ e)=>e instanceof RoomRefused && e.why === 'apart');
+            assert.ok(performance.now() - started < 500, 'at once');
+            assert.equal(left(), 0, 'none cooled for a run that cannot be');
+            keptWhole(reader);
+        }
+        else
+        {
+            // Its own block would hold it, but for the page after it. None else can leave.
+            const stops = Array.from({ length: 15 }, (_, n)=>reader.lend(`b/${3 * n + 3}`));
+            assert.equal(stops.every(one=>one !== null), true);
+            assert.equal(reader.put('b/0', bodyOf(2 * PAGE, 77)), false);
+            assert.deepEqual(reader.with('b/0', b=>b.slice()), bodyOf(PAGE, 0), 'as it was');
+            const ee = new Uint8Array(run.memory.buffer).reduce((n, byte)=>n + (byte === 0xee
+                ? 1 : 0), 0);
+            assert.ok(ee >= 32 * PAGE, 'the other\'s pages untouched');
+        }
+        splitAdds(keeper);
+        run.close();
+    }
+});
+
+test('bodies of any size put and dropped, room asked, pages taken and given by another, in any'
+    + ' order: nobody\'s bytes change, and the pages are the keeper\'s or another\'s, each once',
+async()=>{
+    let away = 0;
+    for (let seed = 1; seed <= 12; seed++)
+    {
+        let state = seed * 7919;
+        /** @param {number} most */
+        const next = most=>(state = Math.imul(state, 1103515245) + 12345 >>> 0) % 65521 % most;
+        let clock = 0;
+        const { run, keeper, reader, empty } = await cacheOver({ now: ()=>clock, coldAfterMs: 50,
+            segmentBytes: seed % 2 ? 4 * MIB : MIB }, 12 * MIB);
+        /** @type {Map<string, Uint8Array>} */
+        const bodies = new Map();
+        /** @type {Map<number, number>} */
+        const others = new Map();
+        const memory = ()=>new Uint8Array(run.memory.buffer);
+        for (let step = 0; step < 400; step++)
+        {
+            const what = next(10);
+            clock += next(4);
+            if (what < 4)
+            {
+                const length = [1 + next(3000), PAGE, 1 + next(6) * PAGE, 90_000 + next(400_000)][
+                    next(4)];
+                const body = bodyOf(length, step);
+                if (reader.put(`x/${step}`, body, 0))
+                {
+                    bodies.set(`x/${step}`, body);
+                }
+            }
+            else if (what < 7 && bodies.size > 0)
+            {
+                const name = [...bodies.keys()][next(bodies.size)];
+                keeper.drop(name);
+                bodies.delete(name);
+            }
+            else if (what === 7)
+            {
+                // Pages apart, as frames take them, or a run, as a place does.
+                const length = next(4) === 0 ? 2 + next(12) : 1;
+                for (let n = length > 1 ? 0 : next(60); n >= 0; n--)
+                {
+                    let from = -1;
+                    try
+                    {
+                        from = run.pages.withRoom(length, ()=>run.pages.takeRun(length),
+                            ()=>'none').page;
+                    }
+                    catch {
+                        // Every body gone and every page another's.
+                    }
+                    for (let page = from; page >= 0 && page < from + length; page++)
+                    {
+                        assert.ok(!others.has(page));
+                        others.set(page, step & 0xff);
+                        memory().fill(step & 0xff, page * PAGE, (page + 1) * PAGE);
+                    }
+                }
+            }
+            else if (what === 8)
+            {
+                for (const page of [...others.keys()].slice(0, next(20)))
+                {
+                    run.pages.give(page);
+                    others.delete(page);
+                }
+            }
+            else
+            {
+                next(2) ? keeper.sweep() : keeper.makeRoom((1 + next(20)) * PAGE);
+            }
+            const { segmentBytes, metadataBytes } = keeper.figures();
+            splitAdds(keeper);
+            assert.ok(segmentBytes % PAGE === 0 && metadataBytes >= 0);
+            for (const [name, body] of bodies)
+            {
+                const same = reader.with(name, (/** @type {Uint8Array} */ now)=>
+                    Buffer.compare(now, body) === 0);
+                // Gone for room, or cooled away with no disk: no more ours to look for.
+                same === null || same === undefined ? bodies.delete(name)
+                    : assert.ok(same, `seed ${seed}, step ${step}: ${name}`);
+            }
+            for (const [page, mark] of others)
+            {
+                const at = page * PAGE;
+                assert.ok(memory()[at] === mark && memory()[at + 40_000] === mark
+                    && memory()[at + PAGE - 1] === mark, `seed ${seed}, step ${step}: ${page}`);
+            }
+        }
+        away += keeper.figures().freeGivenBytes;
+        bodies.clear();
+        keeper.close();
+        assert.equal(run.pages.free() + others.size, empty, `seed ${seed}: every page back`);
+        run.close();
+    }
+    assert.ok(away > 100 * PAGE, `${away / PAGE} pages given`);
+});
+
+test('room lists: a span withdrawn is no room and joins nothing until restored; bodies grow'
+    + ' up to it, not over it; lists moved to a larger range keep it', ()=>{
+    const buddy = createBuddy(MIB);
+    const at = buddy.place(PAGE - 512);
+    assert.equal(at, 0);
+    assert.equal(buddy.freeSpans(PAGE, MIB), 15 * PAGE);
+    // The smallest block with a whole page first: the one beside the body.
+    assert.equal(buddy.withdraw(PAGE, MIB), PAGE);
+    assert.equal(buddy.withdrawAt(3 * PAGE, PAGE), true);
+    assert.equal(buddy.withdrawAt(3 * PAGE, PAGE), false, 'withdrawn already');
+    assert.equal(buddy.withdrawAt(0, PAGE), false, 'a body lies there');
+    assert.equal(buddy.freeSpans(PAGE, MIB), 13 * PAGE);
+    assert.equal(buddy.end(), PAGE - 512);
+    assert.deepEqual(buddy.ownersWithin(0, MIB).length, 1);
+    assert.equal(buddy.formable(2 * PAGE, PAGE, MIB), 2 * PAGE, 'free but for one withdrawn');
+    assert.equal(buddy.formable(MIB, PAGE, MIB), -1, 'a body lies in it');
+    const wide = buddy.grown(2 * MIB, { buffer: new ArrayBuffer(200_000), at: 0 });
+    for (const one of [buddy, wide])
+    {
+        assert.ok(one.away(PAGE) && one.away(3 * PAGE) && !one.away(2 * PAGE));
+        // Every page placed in: none of them on either.
+        const places = new Set();
+        for (let place = one.place(PAGE); place >= 0; place = one.place(PAGE))
+        {
+            places.add(place / PAGE);
+        }
+        assert.equal(places.size, one.bytes / PAGE - 3);
+        assert.ok(!places.has(1) && !places.has(3) && !places.has(0));
+        places.forEach(page=>one.give(page * PAGE, PAGE));
+        one.give(0, PAGE - 512);
+        assert.equal(one.empty(), true);
+        one.restore(PAGE);
+        one.restore(3 * PAGE);
+        assert.throws(()=>one.restore(PAGE), /no room withdrawn/);
+        assert.equal(one.place(one.bytes), 0, 'one block again');
+    }
+});

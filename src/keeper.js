@@ -573,11 +573,15 @@ async function keeperOf(options, taking){
      * (`grow`).
      *
      * A shared segment's room lists (`buddy`, at `lists`) cover `cover` bytes of it
-     * from its start, grown as it fills (`widen`).
+     * from its start, grown as it fills (`widen`). `away`: how many pages of the arena
+     * below its reach were given back while no body lay in them (`giveFree`), marked in its
+     * lists, neither the budget's nor the memory's the segment holds until taken again
+     * (`recall`): another's by then, maybe.
      *
      * @type {({ base: number, size: number,
      *     lists: number, cover: number, buddy: import('./buddy.js').Buddy | null,
-     *     emptySince: number, length: number, reach: number, owner: number } | null)[]}
+     *     emptySince: number, length: number, reach: number, away: number, recallAt: number,
+     *     owner: number } | null)[]}
      */
     const segments = [];
     /**
@@ -690,7 +694,7 @@ async function keeperOf(options, taking){
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
-        gaveForDemand: 0,
+        gaveForDemand: 0, freeGivenBytes: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
@@ -1320,7 +1324,7 @@ async function keeperOf(options, taking){
         const buddy = lists < 0 ? null : openLists(lists, firstCover, true);
         const at = segments.length;
         segments.push({ base, size, lists, cover: firstCover, buddy, emptySince: tick(),
-            length: 0, reach: 0, owner: -1 });
+            length: 0, reach: 0, away: 0, recallAt: -1, owner: -1 });
         if (buddy === null)
         {
             ownHeld.add(at);
@@ -1404,6 +1408,34 @@ async function keeperOf(options, taking){
         return base;
     };
 
+    /** The bytes segment `at` holds, of the memory and the budget. @param {number} at */
+    const heldIn = at=>{
+        const one = segmentAt(at);
+        return one.reach - one.away * holdUnit;
+    };
+    /**
+     * The pages of shared segment `at` from `from` to its reach given back to the memory,
+     * those given before passed over: a page another took since is not given for it.
+     *
+     * @param {number} at @param {number} from  a multiple of the arena's unit
+     */
+    const givePast = (at, from)=>{
+        const one = segmentAt(at);
+        if (one.away === 0)
+        {
+            arena.give(one.base + from, one.reach - from);
+            return;
+        }
+        const buddy = buddyOf(at);
+        for (let page = from; page < one.reach; page += holdUnit)
+        {
+            if (!buddy.away(page))
+            {
+                arena.give(one.base + page, holdUnit);
+            }
+        }
+    };
+
     /**
      * Segment `at` let go of: no body is in it, its range the memory's again.
      *
@@ -1411,21 +1443,22 @@ async function keeperOf(options, taking){
      */
     const letGoSegment = at=>{
         const one = segmentAt(at);
-        const bytes = one.reach;
+        const bytes = heldIn(at);
+        // Before its lists go, which say the pages given already.
+        if (reaching && one.buddy !== null && one.reach > 0)
+        {
+            givePast(at, 0);
+        }
         if (one.lists >= 0)
         {
             giveRange(one.lists, buddyBytes(one.cover));
         }
         ownHeld.delete(at);
         segments[at] = null;
-        // A shared segment that reached its pages holds no more than its reach.
+        // A shared segment that reached its pages holds no more than its reach (above).
         if (!reaching || one.buddy === null)
         {
             arena.give(one.base, one.size);
-        }
-        else if (one.reach > 0)
-        {
-            arena.give(one.base, one.reach);
         }
         heldBytes -= bytes;
         account.give(bytes, kind);
@@ -1653,6 +1686,18 @@ async function keeperOf(options, taking){
         if (!account.fits(UNIT, kind))
         {
             return -1;
+        }
+        // Pages given back while they were free, before a segment grows for the body.
+        for (let i = 0; i < list.length; i++)
+        {
+            if (recallFor(list[i], length))
+            {
+                const offset = buddyOf(list[i]).place(length, segmentAt(list[i]).reach);
+                if (offset >= 0)
+                {
+                    return list[i] * segmentBytes + offset;
+                }
+            }
         }
         for (let i = 0; i < list.length; i++)
         {
@@ -2047,19 +2092,176 @@ async function keeperOf(options, taking){
      * @param {number} at @param {number} id
      */
     const trimTo = (at, id)=>{
+        return reaching ? cutTo(at, reachTo(at, id)) : 0;
+    };
+    /**
+     * Shared segment `at` held to `kept` bytes and no further, no body past them. The
+     * budget given back.
+     *
+     * @param {number} at @param {number} kept  a multiple of the arena's unit
+     */
+    const cutTo = (at, kept)=>{
         const one = segmentAt(at);
-        const kept = reachTo(at, id);
-        const fewer = reaching ? one.reach - kept : 0;
-        if (fewer <= 0)
+        if (one.reach <= kept)
         {
             return 0;
         }
-        arena.give(one.base + kept, fewer);
+        givePast(at, kept);
+        const was = heldIn(at);
+        // Past its reach nothing is held, given back early or not: room again to grow into.
+        for (let page = kept; one.away > 0 && page < one.reach; page += holdUnit)
+        {
+            if (buddyOf(at).away(page))
+            {
+                buddyOf(at).restore(page);
+                one.away--;
+            }
+        }
         one.reach = kept;
+        const fewer = was - heldIn(at);
         heldBytes -= fewer;
         account.give(fewer, kind);
         counts.letGoBytes += fewer;
         return fewer;
+    };
+
+    /**
+     * The whole pages of the arena no body lies in given back - each shared segment's end
+     * first, which it grows into again as it would have, then those between its bodies - until
+     * `done(arg)`: what room is made of before any body leaves for it (`vacateUntil`). Only
+     * where the arena takes a page back alone and gives one in place (`reaching`). The budget
+     * it gave back.
+     *
+     * @param {(arg: number) => boolean} done @param {number} arg
+     */
+    const giveFree = (done, arg)=>{
+        if (!reaching)
+        {
+            return 0;
+        }
+        const was = heldBytes;
+        giveEnds(liveSegments, done, arg) || giveEnds(heldSegments, done, arg)
+            || giveMiddles(liveSegments, done, arg) || giveMiddles(heldSegments, done, arg);
+        counts.freeGivenBytes += was - heldBytes;
+        sayTaken(heldBytes - was);
+        return was - heldBytes;
+    };
+    /**
+     * The free ends of the segments of `list` given back (`giveFree`): whether it is done.
+     * Asked only with a page there to give, as the asking weighs every segment.
+     *
+     * @param {number[]} list @param {(arg: number) => boolean} done @param {number} arg
+     */
+    const giveEnds = (list, done, arg)=>{
+        for (let i = 0; i < list.length; i++)
+        {
+            const one = segmentAt(list[i]);
+            const buddy = buddyOf(list[i]);
+            // By its last page alone: no walk of a segment that ends in a body.
+            while (one.reach > 0 && buddy.bare(one.reach - holdUnit, holdUnit))
+            {
+                if (done(arg))
+                {
+                    return true;
+                }
+                cutTo(list[i], one.reach - holdUnit);
+            }
+        }
+        return false;
+    };
+    /**
+     * The free pages between the bodies of the segments of `list` given back, as `giveEnds`.
+     *
+     * @param {number[]} list @param {(arg: number) => boolean} done @param {number} arg
+     */
+    const giveMiddles = (list, done, arg)=>{
+        for (let i = 0; i < list.length; i++)
+        {
+            const one = segmentAt(list[i]);
+            const buddy = buddyOf(list[i]);
+            while (buddy.freeSpans(holdUnit, one.reach) > 0)
+            {
+                if (done(arg))
+                {
+                    return true;
+                }
+                const page = buddy.withdraw(holdUnit, one.reach);
+                one.away++;
+                arena.give(one.base + page, holdUnit);
+                heldBytes -= holdUnit;
+                account.give(holdUnit, kind);
+                counts.letGoBytes += holdUnit;
+            }
+        }
+        return false;
+    };
+
+    /** Where the last page a body lies in ends in shared segment `at`. @param {number} at */
+    const insideOf = at=>Math.min(segmentAt(at).reach, heldOf(buddyOf(at).end()));
+    /** What shared segment `at` holds past `from`, its pages given back not. @param {number} at @param {number} from */
+    const heldPast = (at, from)=>{
+        const one = segmentAt(at);
+        let bytes = one.reach - from;
+        for (let page = from; one.away > 0 && page < one.reach; page += holdUnit)
+        {
+            bytes -= buddyOf(at).away(page) ? holdUnit : 0;
+        }
+        return bytes;
+    };
+
+    /**
+     * The pages given back of shared segment `at` within `[from, from + bytes)` taken again,
+     * the budget's and the memory's: whether all were. One another took since stays away,
+     * those taken again before it room as any.
+     *
+     * @param {number} at @param {number} from @param {number} bytes
+     */
+    const recall = (at, from, bytes)=>{
+        const one = segmentAt(at);
+        for (let page = Math.floor(from / holdUnit) * holdUnit; one.away > 0
+            && page < from + bytes && page < one.reach; page += holdUnit)
+        {
+            if (!buddyOf(at).away(page))
+            {
+                continue;
+            }
+            if (!take(holdUnit))
+            {
+                return false;
+            }
+            // Taken in place, zeroed as any page the arena gives.
+            if (arena.extend?.(one.base, page, page + holdUnit) !== true)
+            {
+                heldBytes -= holdUnit;
+                account.give(holdUnit, kind);
+                return false;
+            }
+            one.away--;
+            buddyOf(at).restore(page);
+            sayTaken(holdUnit);
+        }
+        return true;
+    };
+    /**
+     * A block for `length` bytes made in shared segment `at` of pages it gave back, taken
+     * again: whether one was. A segment whose pages others hold is looked at once a tick, not
+     * at every body placed.
+     *
+     * @param {number} at @param {number} length
+     */
+    const recallFor = (at, length)=>{
+        const one = segmentAt(at);
+        if (one.away === 0 || one.recallAt === tick())
+        {
+            return false;
+        }
+        const from = buddyOf(at).formable(length, holdUnit, one.reach);
+        if (from >= 0 && recall(at, from, blockOf(length)))
+        {
+            return true;
+        }
+        one.recallAt = tick();
+        return false;
     };
 
     /** What `room` knows of the budget the bodies that can leave give back. */
@@ -2125,11 +2327,11 @@ async function keeperOf(options, taking){
                 : allCanLeave(owners, inside, spare) ? -1 : inside;
             if (stays < 0)
             {
-                bytes += segmentAt(at).reach + (forTake ? listsOf(segmentAt(at).cover) : 0);
+                bytes += heldIn(at) + (forTake ? listsOf(segmentAt(at).cover) : 0);
             }
             else if (stays < inside)
             {
-                bytes += segmentAt(at).reach - reachTo(at, owners[stays]);
+                bytes += heldPast(at, reachTo(at, owners[stays]));
             }
         }
         return bytes;
@@ -2169,11 +2371,20 @@ async function keeperOf(options, taking){
         const memory = (flags & F_HELD) !== 0;
         // Held memory past a quarter of a segment is a segment of its own too.
         const ownSegment = ownsSegment(length);
-        // What making room costs the keeper, charged before any weighing.
-        prepareRoom();
         // The budget a body takes where it grows a segment: its pages, or a
         // fresh segment's page its grains reach.
         const need = ownSegment ? ownNeed(length) : freshNeed(length);
+        // Pages no body lies in are the budget's before any body leaves for it.
+        if (!account.fits(need, kind) && giveFree(fitsKind, need) > 0 && account.fits(need, kind))
+        {
+            found = placeNow(length, flags);
+            if (found >= 0)
+            {
+                return found;
+            }
+        }
+        // What making room costs the keeper, charged before any weighing.
+        prepareRoom();
         // Whether what can leave gives back budget enough: asked once, where
         // it matters - a state of the call, not a closure that would make a
         // context at every reserve.
@@ -2272,8 +2483,12 @@ async function keeperOf(options, taking){
                 const inside = makes ? buddyOf(segment).ownersInto(from,
                     Math.min(block, segmentAt(segment).cover), roomOwners) : 0;
                 // A body alone in its block leaves as any body cools.
-                const canLeaveNow = inside > 0 && (inside === 1 && roomOwners[0] === id ? cool(id)
-                    : allCanLeave(roomOwners, inside, spare) && vacate(roomOwners, inside));
+                // A page of the block given back and another's by now: no body leaves for it.
+                const whole = end > reach || block === segmentBytes;
+                const canLeaveNow = inside > 0 && (inside === 1 && roomOwners[0] === id
+                    ? (whole || recall(segment, from, block)) && cool(id)
+                    : allCanLeave(roomOwners, inside, spare)
+                        && (whole || recall(segment, from, block)) && vacate(roomOwners, inside));
                 if (!canLeaveNow)
                 {
                     (held ??= new Set()).add(key);
@@ -2353,6 +2568,10 @@ async function keeperOf(options, taking){
         }
         // The old body is in the block, held (MOVING): no other leaving
         // gives nothing to vacate, and vacate passes a body it holds by.
+        if (!recall(segment, from, block))
+        {
+            return -1;
+        }
         const inside = buddyOf(segment).ownersInto(from, block, roomOwners);
         const alone = inside === 1 && roomOwners[0] === id;
         if (!alone && (!evict || !othersCanLeave(roomOwners, inside, id) || !vacate(roomOwners,
@@ -2476,6 +2695,8 @@ async function keeperOf(options, taking){
         // it, or the lists for moving one are made.
         takeLetGo();
         letGoEmpty(0);
+        // Then the pages no body lies in: none leaves while they are there to give.
+        giveFree(fitsNow, bytes);
         if (account.fits(bytes))
         {
             return true;
@@ -2495,6 +2716,8 @@ async function keeperOf(options, taking){
         counts[made ? 'roomMade' : 'roomRefused']++;
         return made;
     };
+    /** Whether the budget holds `bytes` more of the segments: `room`'s end. @param {number} bytes */
+    const fitsKind = bytes=>account.fits(bytes, kind);
     /** Whether the account holds `bytes` more: `makeRoom`'s end. @param {number} bytes */
     const fitsNow = bytes=>account.fits(bytes);
 
@@ -2518,7 +2741,7 @@ async function keeperOf(options, taking){
         {
             const segment = get(id, R_SEGMENT);
             // What the segment's going gives back, read before it goes.
-            const reach = segmentAt(segment).reach;
+            const reach = heldIn(segment);
             if (segmentAt(segment).buddy === null)
             {
                 if (cool(id))
@@ -2587,6 +2810,28 @@ async function keeperOf(options, taking){
         return buddyOf(at).ownersInto(0, one.cover, runOwners);
     };
     /**
+     * The ranges of the memory segment `at` holds added to `ranges`, an offset, a length and
+     * its number each: one, or where it gave pages back those between them, which may be
+     * another's now and make no run with it.
+     *
+     * @param {number} at @param {number[]} ranges
+     */
+    const rangesOf = (at, ranges)=>{
+        const one = segmentAt(at);
+        if (one.away === 0)
+        {
+            ranges.push(one.base, one.buddy === null || !reaching ? one.size : one.reach, at);
+            return;
+        }
+        for (let page = 0; page < one.reach; page += holdUnit)
+        {
+            if (!buddyOf(at).away(page))
+            {
+                ranges.push(one.base + page, holdUnit, at);
+            }
+        }
+    };
+    /**
      * The run asked of the run's memory made of whole segments whose every body can leave and
      * pages free beside them, as few of the segments' pages as can be; chosen for its asker
      * once they went. Said none where there is no such run: pages given apart would empty the
@@ -2611,7 +2856,7 @@ async function keeperOf(options, taking){
             may ||= stays < inside - 1 || inside === 0 || !stuck(runOwners[stays]);
             if (stays < 0)
             {
-                ranges.push(one.base, one.buddy === null || !reaching ? one.size : one.reach, at);
+                rangesOf(at, ranges);
                 if (one.lists >= 0)
                 {
                     ranges.push(one.lists, buddyBytes(one.cover), at);
@@ -2668,8 +2913,12 @@ async function keeperOf(options, taking){
             const notOpenWas = counts.packNotOpen;
             takeLetGo();
             letGoEmpty(0);
-            prepareRoom();
-            vacateUntil(gaveBack, wanted * unit);
+            giveFree(gaveBack, wanted * unit);
+            if (!gaveBack(wanted * unit))
+            {
+                prepareRoom();
+                vacateUntil(gaveBack, wanted * unit);
+            }
             const given = Math.floor((heldAt - segmentStorage()) / unit);
             if (given > 0)
             {
@@ -2691,7 +2940,7 @@ async function keeperOf(options, taking){
             let heldMemory = listsHeld(heldSegments);
             for (let i = 0; i < heldSegments.length; i++)
             {
-                heldMemory += segmentAt(heldSegments[i]).reach;
+                heldMemory += heldIn(heldSegments[i]);
             }
             spareSaid = segmentStorage() === spareRefusedAt ? 0
                 : Math.floor((segmentStorage() - heldMemory) / unit);
@@ -5421,6 +5670,40 @@ async function keeperOf(options, taking){
                 }
             }
             return bytes;
+        },
+
+        /**
+         * What the segments hold past the bodies' blocks (`segmentBytes` less `placedBytes`),
+         * in three numbers: the whole pages of the memory free between bodies
+         * (`freeInsideBytes`), those free past the last body of each segment (`freeEndBytes`) -
+         * both given first where room is wanted - and what is free in pages a body lies in too
+         * (`holeBytes`), an own segment's rounding to a page among it.
+         */
+        freeInsideBytes(){
+            let bytes = 0;
+            for (let at = 0; at < segments.length; at++)
+            {
+                if (segments[at] && segmentAt(at).buddy !== null)
+                {
+                    bytes += buddyOf(at).freeSpans(holdUnit, insideOf(at));
+                }
+            }
+            return bytes;
+        },
+        freeEndBytes(){
+            let bytes = 0;
+            for (let at = 0; at < segments.length; at++)
+            {
+                if (segments[at] && segmentAt(at).buddy !== null)
+                {
+                    bytes += heldPast(at, insideOf(at));
+                }
+            }
+            return bytes;
+        },
+        holeBytes(){
+            return heldBytes - keeper.placedBytes() - keeper.freeInsideBytes()
+                - keeper.freeEndBytes();
         },
 
         /** Of `placedBytes`, those the bodies do not fill (`figures().roundingBytes`). */

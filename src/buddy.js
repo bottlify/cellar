@@ -38,6 +38,13 @@ const log2 = n=>31 - Math.clz32(n);
 const FREE = 0x40;
 /** By the grain a body starts at (`orders`). */
 const BODY = 0x20;
+/**
+ * By the grain a block given away starts at (`withdraw`), its order below these bits: no
+ * room and no body, so nothing is placed there and no twin joins it.
+ */
+const AWAY = FREE | BODY;
+/** The order's bits of a mark. */
+const ORDER = 0x1f;
 
 /** @param {number} grains */
 const orderOf = grains=>(grains <= 1 ? 0 : log2(grains - 1) + 1);
@@ -120,7 +127,10 @@ export function createBuddy(bytes, store){
     const GIVEN = 0;
     const USED = 1;
     const ASKED = 2;
-    /** By the grain a block starts at: `FREE` and its order, `BODY`, or -1 where none starts. */
+    /**
+     * By the grain a block starts at: `FREE` or `AWAY` and its order, `BODY`, or -1 where
+     * none starts.
+     */
     const orders = store === undefined ? new Int8Array(grains)
         : new Int8Array(store.buffer, store.at + words.byteLength, grains);
 
@@ -142,7 +152,7 @@ export function createBuddy(bytes, store){
 
     /** @param {number} start  a free block, taken off its list */
     const takeFree = start=>{
-        const order = orders[start] & ~FREE;
+        const order = orders[start] & ORDER;
         orders[start] = -1;
         if (previous[start] >= 0)
         {
@@ -176,6 +186,39 @@ export function createBuddy(bytes, store){
             order++;
         }
         addFree(order, start);
+    };
+
+    /**
+     * The order of the free block that holds the one of `order` at `start`, past `top` where
+     * none does.
+     *
+     * @param {number} start @param {number} order
+     */
+    const freeAround = (start, order)=>{
+        let at = order;
+        while (at <= top && orders[start & -(1 << at)] !== (FREE | at))
+        {
+            at++;
+        }
+        return at;
+    };
+
+    /**
+     * The free block of order `at` that holds `start` taken off its list and split down to
+     * the one of `order` that starts there, the half that does not hold it left free each time.
+     *
+     * @param {number} start @param {number} at @param {number} order
+     */
+    const splitTo = (start, at, order)=>{
+        let block = start & -(1 << at);
+        takeFree(block);
+        while (at > order)
+        {
+            at--;
+            const upper = block + (1 << at);
+            addFree(at, start >= upper ? block : upper);
+            block = start >= upper ? upper : block;
+        }
     };
 
     /**
@@ -311,25 +354,12 @@ export function createBuddy(bytes, store){
                 return false;
             }
             // The free block that holds it, of its order or larger.
-            let at = order;
-            while (at <= top && orders[start & -(1 << at)] !== (FREE | at))
-            {
-                at++;
-            }
+            const at = freeAround(start, order);
             if (at > top)
             {
                 return false;
             }
-            let block = start & -(1 << at);
-            takeFree(block);
-            // Split down, the half that does not hold it left free each time.
-            while (at > order)
-            {
-                at--;
-                const upper = block + (1 << at);
-                addFree(at, start >= upper ? block : upper);
-                block = start >= upper ? upper : block;
-            }
+            splitTo(start, at, order);
             body(start, order, count, length, owner);
             return true;
         },
@@ -361,16 +391,17 @@ export function createBuddy(bytes, store){
             // The grains after it: free blocks, each starting where the one before ends
             // (its tail was left so, and given back so).
             let end = start + count;
-            for (; end < start + wanted; end += 1 << (orders[end] & ~FREE))
+            for (; end < start + wanted; end += 1 << (orders[end] & ORDER))
             {
-                if (orders[end] === -1 || orders[end] === BODY)
+                // Nothing starts there, a body does, or a page given away.
+                if ((orders[end] & AWAY) !== FREE)
                 {
                     return false;
                 }
             }
             for (let at = start + count; at < end;)
             {
-                const step = 1 << (orders[at] & ~FREE);
+                const step = 1 << (orders[at] & ORDER);
                 takeFree(at);
                 at += step;
             }
@@ -477,7 +508,7 @@ export function createBuddy(bytes, store){
                 }
                 else
                 {
-                    at += 1 << (orders[at] & ~FREE);
+                    at += 1 << (orders[at] & ORDER);
                 }
             }
             return count;
@@ -499,7 +530,7 @@ export function createBuddy(bytes, store){
                 }
                 else
                 {
-                    at += orders[at] === -1 ? 1 : 1 << (orders[at] & ~FREE);
+                    at += orders[at] === -1 ? 1 : 1 << (orders[at] & ORDER);
                 }
             }
         },
@@ -540,6 +571,122 @@ export function createBuddy(bytes, store){
         lengthOf: (/** @type {number} */ offset)=>lengths[offset / GRAIN] * GRAIN,
         /** The bytes its lists take beside the segment: heads, tails, links and marks. */
         metadataBytes: ()=>words.byteLength + orders.byteLength,
+        /**
+         * A whole free `span` (a power of two, on a multiple of itself) that ends at `below`
+         * at most taken out of the room, of the smallest free block that has one, the last in
+         * it: nothing is placed there until `restore`. Its offset, or -1 where none is.
+         *
+         * @param {number} span @param {number} below
+         */
+        withdraw(span, below){
+            const unit = log2(span / GRAIN);
+            const most = Math.floor(below / span) << unit;
+            for (let at = unit; at <= top; at++)
+            {
+                for (let block = heads[at]; block >= 0; block = next[block])
+                {
+                    const start = Math.min(block + (1 << at), most) - (1 << unit);
+                    if (start >= block)
+                    {
+                        self.withdrawAt(start * GRAIN, span);
+                        return start * GRAIN;
+                    }
+                }
+            }
+            return -1;
+        },
+        /**
+         * The free `span` at `offset` taken out of the room (`withdraw`), where a free block
+         * holds all of it. Whether one did.
+         *
+         * @param {number} offset @param {number} span
+         */
+        withdrawAt(offset, span){
+            const unit = log2(span / GRAIN);
+            const start = offset / GRAIN;
+            const at = freeAround(start, unit);
+            if (at > top)
+            {
+                return false;
+            }
+            splitTo(start, at, unit);
+            orders[start] = AWAY | unit;
+            return true;
+        },
+        /** The span withdrawn at `offset` room again, joined as far as it goes. @param {number} offset */
+        restore(offset){
+            const start = offset / GRAIN;
+            const mark = orders[start];
+            if ((mark & AWAY) !== AWAY || mark === -1)
+            {
+                throw new Error(`cache: no room withdrawn at ${offset}`);
+            }
+            orders[start] = -1;
+            join(mark & ORDER, start);
+        },
+        /** Whether the span at `offset` is free, withdrawn or not. @param {number} offset @param {number} span */
+        bare: (offset, span)=>self.away(offset)
+            || freeAround(offset / GRAIN, log2(span / GRAIN)) <= top,
+        /** Whether a span withdrawn starts at `offset`. @param {number} offset */
+        away: (/** @type {number} */ offset)=>orders[offset / GRAIN] !== -1
+            && (orders[offset / GRAIN] & AWAY) === AWAY,
+        /**
+         * The first block for `length` bytes below `below` that is all free or withdrawn, some
+         * of it withdrawn (in spans of `span`), so a body fits once those are restored: its
+         * offset, or -1.
+         *
+         * @param {number} length @param {number} span @param {number} below
+         */
+        formable(length, span, below){
+            const size = Math.max(blockOf(length), span) / GRAIN;
+            for (let block = 0; block * GRAIN + length <= below; block += size)
+            {
+                let some = false;
+                let at = block;
+                while (at < block + size && orders[at] !== -1 && (orders[at] & FREE) !== 0)
+                {
+                    some ||= (orders[at] & AWAY) === AWAY;
+                    at += 1 << (orders[at] & ORDER);
+                }
+                if (some && at >= block + size)
+                {
+                    return block * GRAIN;
+                }
+            }
+            return -1;
+        },
+        /** Where the last body ends, 0 with none. */
+        end(){
+            let end = 0;
+            for (let at = 0; at < grains;)
+            {
+                if (orders[at] === BODY)
+                {
+                    at += lengths[at];
+                    end = at;
+                }
+                else
+                {
+                    at += 1 << (orders[at] & ORDER);
+                }
+            }
+            return end * GRAIN;
+        },
+        /** The bytes of whole free spans below `below` (`withdraw`). @param {number} span @param {number} below */
+        freeSpans(span, below){
+            const unit = log2(span / GRAIN);
+            const most = Math.floor(below / span) << unit;
+            let spans = 0;
+            for (let at = unit; at <= top; at++)
+            {
+                for (let block = heads[at]; block >= 0; block = next[block])
+                {
+                    // Whole spans: both ends lie on a multiple of one.
+                    spans += Math.max(0, Math.min(block + (1 << at), most) - block) / (1 << unit);
+                }
+            }
+            return spans * span;
+        },
         /** No body placed: the segment can be let go whole. */
         empty: ()=>counts[GIVEN] === 0,
         /** Bytes the bodies placed take. */
