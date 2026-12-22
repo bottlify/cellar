@@ -392,9 +392,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => import('./bell.js').DoorbellMemory} wantsAt  {@internal} that word's
  *     place
  * @property {(answer: () => void, inWait?: () => void) => () => void} onWanted  {@internal}
- *     `answer` run on this thread's event loop each time the want rises (a space's demand, a taker's, a run asked),
- *     the turn after, and `inWait` by every wait for room of this opening, once a rise, before
- *     it sleeps; the function that stops both. The keeper's answer to the run's memory
+ *     `answer` run on this thread's event loop each time the want rises (a space's demand, a
+ *     taker's, a run asked), the turn after, and `inWait` by every wait for room of this
+ *     opening, once a rise, before it sleeps; the function that stops both. The keeper's
+ *     answer to the run's memory
  *     (`Arena.onWanted`); nothing where the memory is not shared or the platform has no
  *     `Atomics.waitAsync`, the keeper's sweep answering then
  * @property {(pages: number) => number} met  {@internal} pages taken off the demand, never past 0:
