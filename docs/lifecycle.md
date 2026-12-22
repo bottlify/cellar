@@ -17,6 +17,10 @@ Each thread joins one table of identities ([`openIdentities`](api.md), in the sh
 to true when the slot is free or has a new generation, including after repair
 by another opening. Fencing alone is too early. Calling `cancel()` ends a pending
 wait with false. Cancel and await outstanding waits before reusing the table.
+`identities.watchFreed(id, freed)` calls `freed` then instead, on this thread's event loop, and
+answers the function that ends the watch: one that stands beside many waits, holding no Node
+thread and making nothing while the id lives. A ring's reader watches its writer so from its
+first wait on the event loop until the ring closes: close it before the table is used again.
 A tagged count rejects old tables whose writers did not notify on release.
 
 **A lock held by a thread that ended.** The frames' lock, the account's lock (around a grow or a change of the commit charge) and the places' lock of the run's memory are one lock (`lockOwned` in [`src/identity.js`](../src/identity.js)): a word holding its holder's id, taken by one compare-exchange when free. A thread that meets it held looks at the holder: fenced or gone, the holder's repair for that lock runs there - the frames' whole `gone`, the account's lock broken (its charge is made again by the frames' `gone`, which alone knows the pages the frames record), the places' ranges given back - and the take goes on, so a thread that died holding a lock does not hold another's call, another's `gone` included. Live, it is spun on, `GONE_BOUND_MS` at most from when that holder was first seen, the clock read once every 1024 spins, then `LockHeld` (the lock, the holder, the wait): a thread that died unseen is an error the caller sees, never a hang. A host that gets `LockHeld` from `gone(X)` fences the holder if its thread ended and says `gone(X)` again: a gone that threw part way runs the repairs it had not run, none of those it had twice (a gone that completed, said again, runs them all, to mend a zombie).

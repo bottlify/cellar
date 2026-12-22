@@ -49,7 +49,8 @@
  */
 
 import { WrongLayout, bytesOptions } from './bytes.js';
-import { CannotWait, awake, mayBlock, pause, sharedOnly, waitForAsync, whole } from './bell.js';
+import { CannotWait, awake, awakeBy, mayBlock, pause, sharedOnly, waitForAsync, whole }
+    from './bell.js';
 
 /** A place's states. */
 const FREE = 0;
@@ -679,6 +680,45 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             }
             const was = Atomics.load(words, HEAD_WORDS + place);
             return !ofId(was, id) || (was & STATES) === FREE;
+        },
+        /**
+         * `freed()` once `id`'s place is free or another's (`waitFreed`), from this thread's
+         * event loop: a watch that stands beside many waits, so it holds no Node thread and
+         * makes nothing while the id lives. The function that ends it; ended before the
+         * table is used again.
+         *
+         * @param {number} id @param {() => void} freed
+         */
+        watchFreed(id, freed){
+            const word = placeOf(id);
+            const watch = { asleep: false, ended: false, idle: true, over: ()=>{
+                if (!watch.ended)
+                {
+                    look();
+                }
+            } };
+            const look = ()=>{
+                const seen = Atomics.load(words, word);
+                if (!ofId(seen, id) || (seen & STATES) === FREE)
+                {
+                    watch.ended = true;
+                    freed();
+                    return;
+                }
+                void waitForAsync(words, word, seen, H_WAIT, Infinity, -1, word, watch);
+            };
+            look();
+            return ()=>{
+                if (!watch.ended)
+                {
+                    watch.ended = true;
+                    if (watch.asleep)
+                    {
+                        Atomics.notify(words, word);
+                        awakeBy(watch, words, H_WAIT);
+                    }
+                }
+            };
         },
         /**
          * Wait through fencing and the last repair, including one made

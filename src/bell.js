@@ -848,6 +848,10 @@ export function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
         seen |= 0;
         checkTimes(deadline, 0);
         const first = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
+        if (typeof first === 'string' && quit?.over)
+        {
+            return Promise.resolve(quit.over(first));
+        }
         return typeof first === 'string' ? ENDED[first]
             : sleptAsync(first, words, index, seen, sleeps, deadline, closed, bell, quit);
     }
@@ -888,6 +892,30 @@ const newSleeper = ()=>{
         bell: 0, quit: null, resolve: null, reject: null, woken: ()=>sleepOver(sleeper) };
     return sleeper;
 };
+/** A wait of `quit` asleep now: one `idle` holds its thread no more. @param {WaitQuit | null} quit */
+const asleepBy = quit=>{
+    if (quit !== null)
+    {
+        quit.asleep = true;
+        if (quit.idle === true)
+        {
+            letGo();
+        }
+    }
+};
+/**
+ * `awake` of a wait made with `quit`: one `idle` let go of its thread as it slept.
+ *
+ * @param {WaitQuit | null} quit @param {Int32Array} words @param {number} sleeps
+ */
+export const awakeBy = (quit, words, sleeps)=>{
+    if (quit?.idle === true)
+    {
+        Atomics.sub(words, sleeps, 1);
+        return;
+    }
+    awake(words, sleeps);
+};
 /**
  * A wait that sleeps (`sleeping`, `lookAsync`'s), its end answered by the promise.
  *
@@ -906,10 +934,7 @@ const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell
     sleeper.closed = closed;
     sleeper.bell = bell;
     sleeper.quit = quit;
-    if (quit !== null)
-    {
-        quit.asleep = true;
-    }
+    asleepBy(quit);
     return /** @type {Promise<WaitEnd>} */ (sleeping.then(sleeper.woken));
 };
 /**
@@ -920,23 +945,30 @@ const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell
  * @param {unknown} [error] @returns {WaitEnd | undefined}
  */
 const endSleep = (sleeper, end, error)=>{
-    const { resolve, reject } = sleeper;
+    const { resolve, reject, quit } = sleeper;
     sleeper.words = NO_WORDS;
     sleeper.quit = null;
     sleeper.resolve = null;
     sleeper.reject = null;
     spareSleepers.push(sleeper);
-    if (end === null)
+    try
     {
-        if (reject === null)
+        if (end === null)
         {
             throw error;
         }
-        reject(error);
+        const answer = quit?.over ? quit.over(end) : end;
+        resolve?.(answer);
+        return answer;
+    }
+    catch (e){
+        if (reject === null)
+        {
+            throw e;
+        }
+        reject(e);
         return undefined;
     }
-    resolve?.(end);
-    return end;
 };
 /**
  * A sleep of `sleeper` over: how its wait ended, or, where its word stands still, asleep
@@ -949,7 +981,7 @@ const sleepOver = sleeper=>{
     // Ended by its owner (`Doorbell.quit`): off the count already.
     if (quit === null || !quit.ended)
     {
-        awake(words, sleeps);
+        awakeBy(quit, words, sleeps);
     }
     if (quit !== null)
     {
@@ -972,10 +1004,7 @@ const sleepOver = sleeper=>{
         // It counted itself asleep: a move now is a wake.
         return endSleep(sleeper, end === 'moved' ? 'woke' : end);
     }
-    if (quit !== null)
-    {
-        quit.asleep = true;
-    }
+    asleepBy(quit);
     end.then(sleeper.woken);
     // cold loop: once a wait at most, and only one whose word stood still at a wake
     return sleeper.resolve !== null ? undefined : new Promise((resolve, reject)=>{
@@ -1277,7 +1306,7 @@ export function openDoorbell(memory){
             {
                 ring(words, at, sleeps);
                 quit.ended = true;
-                awake(words, sleeps);
+                awakeBy(quit, words, sleeps);
             }
         },
         /** Moves the count on and wakes the waits asleep on it. */
@@ -1322,7 +1351,13 @@ const immediate = resolve=>{
  * sleeps now, and whether it was ended. Made once by its owner, `ended` false again
  * before each wait.
  *
- * @typedef {{ asleep: boolean, ended: boolean }} WaitQuit
+ * `over`, where it is given, is told how the wait ended and answers what the wait's promise
+ * is settled with, or throws what it fails with: what an owner does as its wait ends, with
+ * no promise of its own over the wait's. `idle`, the wait does not hold a Node thread, as a
+ * watch kept beside waits that do.
+ *
+ * @typedef {{ asleep: boolean, ended: boolean, over?: (end: WaitEnd) => any,
+ *     idle?: boolean }} WaitQuit
  */
 
 /**

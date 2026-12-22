@@ -48,7 +48,7 @@
  * for room in the stash as a record waits for room in the ring.
  */
 
-import { waitForWake } from './wake.js';
+import { listen, observe, stopListening } from './wake.js';
 import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere, serverLook } from './bell.js';
 import { WrongLayout, alignUp, bufferReaching, bytesOf, drawNumber, numberOf, placeIn, reaches }
@@ -3882,31 +3882,62 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * by what a close ends each at once (`Doorbell.quit`): the side lets go of its range
      * only once none of them can touch it.
      *
-     * @type {Set<WaitQuit>}
+     * As many as ever slept at once, each used again once its wait ended.
+     *
+     * @type {SideWait[]}
      */
-    const sleepers = new Set();
+    const sleepers = [];
+    /** @type {SideWait[]} */
+    const spareSleepers = [];
+    /** @returns {SideWait} */
+    const newSleeper = ()=>{
+        /** @type {SideWait} */
+        const sleeper = { asleep: false, ended: false, wakes: null, woke: false, failed: false,
+            error: undefined,
+            wake: ()=>{
+                sleeper.woke = true;
+                bell.quit(sleeper);
+            },
+            fail: error=>{
+                sleeper.failed = true;
+                sleeper.error = error;
+                bell.quit(sleeper);
+            },
+            over: how=>{
+                const { wakes, woke, failed, error } = sleeper;
+                sleeper.wakes = null;
+                sleeper.error = undefined;
+                spareSleepers.push(sleeper);
+                if (wakes !== null)
+                {
+                    stopListening(wakes, sleeper);
+                }
+                if (failed)
+                {
+                    throw error;
+                }
+                return woke ? 'woke' : how;
+            } };
+        sleepers.push(sleeper);
+        return sleeper;
+    };
     /**
      * A wait on the side's bell on the event loop, which a close ends at once: `closed`.
      *
      * @param {number} seen @param {number} [timeoutMs]
      * @param {readonly Promise<unknown>[]} [wakes]
      */
-    const sleepAsync = async(seen, timeoutMs, wakes)=>{
-        const quit = { asleep: false, ended: false };
-        sleepers.add(quit);
-        try
+    const sleepAsync = (seen, timeoutMs, wakes)=>{
+        const sleeper = spareSleepers.pop() ?? newSleeper();
+        sleeper.ended = false;
+        sleeper.woke = false;
+        sleeper.failed = false;
+        if (wakes?.length)
         {
-            const sleeping = bell.waitAsync(seen, timeoutMs, quit);
-            return await (wakes?.length ? waitForWake(sleeping, wakes) : sleeping);
+            sleeper.wakes = wakes;
+            listen(wakes, sleeper);
         }
-        finally
-        {
-            if (quit.asleep)
-            {
-                bell.quit(quit);
-            }
-            sleepers.delete(quit);
-        }
+        return bell.waitAsync(seen, timeoutMs, sleeper);
     };
     /**
      * A close's work past `stop`: the side ended, or where a serve runs, its wait
@@ -4689,7 +4720,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             // Even when the pump already handled a record, observe any
             // rejected host answer. The immediate result takes precedence.
-            return wakes?.length ? waitForWake(result, wakes) : result;
+            if (wakes?.length)
+            {
+                observe(wakes);
+            }
+            return result;
         },
 
         /**
@@ -5264,3 +5299,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 /** A name the other side sent: a target, a method, and its fixed schema if it has one. @typedef {[string, string, FixedSchema?]} Named */
 /** @typedef {import('./bell.js').WaitEnd} WaitEnd */
 /** @typedef {import('./bell.js').WaitQuit} WaitQuit */
+/**
+ * A side's wait on its bell on the event loop, and what else may end it: the host's answers
+ * (`idleAsync`'s `wakes`) it listens to, and which way one ended it.
+ *
+ * @typedef {WaitQuit & import('./wake.js').Listener & { wakes: readonly Promise<unknown>[] | null,
+ *     woke: boolean, failed: boolean, error: unknown }} SideWait
+ */

@@ -41,6 +41,32 @@ function listenersOf(answer){
 }
 
 /**
+ * `listener` told of the first of `answers` that settles, until `stopListening`.
+ *
+ * @param {readonly Promise<unknown>[]} answers @param {Listener} listener
+ */
+export function listen(answers, listener){
+    for (let i = 0; i < answers.length; i++)
+    {
+        listenersOf(answers[i]).add(listener);
+    }
+}
+/** @param {readonly Promise<unknown>[]} answers @param {Listener} listener */
+export function stopListening(answers, listener){
+    for (let i = 0; i < answers.length; i++)
+    {
+        listening.get(answers[i])?.delete(listener);
+    }
+}
+/** Has a rejection of one of `answers` be somebody's. @param {readonly Promise<unknown>[]} answers */
+export function observe(answers){
+    for (let i = 0; i < answers.length; i++)
+    {
+        listenersOf(answers[i]);
+    }
+}
+
+/**
  * A short, one-shot wait alongside longer lived host answers. Drop this
  * wait's subscriptions on any outcome. The caller owns the short wait and
  * cancels it when an answer wins.

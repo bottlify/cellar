@@ -334,3 +334,29 @@ test('a cell stored under the same high word makes no bigint, and a watch of a p
     stamps.close();
     run.close();
 });
+
+test('a wait of a ring\'s reader that watches its writer, and one of a link\'s side, make the wait'
+    + ' alone: no watch, race or frame of their own', async()=>{
+    const run = await createMemory({ memory: { hot: 8 << 20 }, threads: 4 });
+    const memory = createRingMemory({ capacity: 4096 });
+    const reader = openRing(memory, { side: 'reader', identity: run.identity });
+    const writer = openRing(memory, { side: 'writer', identity: run.identities.join() });
+    const rung = await measured(()=>{
+        const wait = reader.waitBellAsync(reader.bell.seen());
+        writer.bell.ring();
+        return wait;
+    });
+    // What the engine makes for a sleep, more of it before its code is compiled well.
+    assert.ok(rung < 900 && !/waitFreed|watchFreed|race|waitBellAsync/.test(allocatedWhere(8)),
+        `${rung.toFixed(1)} bytes a ring's wait: ${allocatedWhere(8)}`);
+    const { a, b } = createLinkMemory({ capacity: 4096 });
+    const link = openLink(a, {});
+    const other = openLink(b, {});
+    const idle = await measured(()=>link.idleAsync(0.01));
+    assert.ok(idle < 900, `${idle.toFixed(1)} bytes a link's: ${allocatedWhere(8)}`);
+    assert.equal(await link.idleAsync(1), 'timed-out');
+    link.close();
+    other.close();
+    reader.close();
+    run.close();
+});

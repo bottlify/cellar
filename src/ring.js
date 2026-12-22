@@ -1502,6 +1502,79 @@ export function openRing(memory, opening){
         return opening?.side === 'reader' ? Math.min(left, GONE_LOOK_MS) : left;
     };
 
+    /**
+     * The writer whose going is watched for this reader's waits on the event loop, and what
+     * ends the watch: one beside all of them while the writer is the same, not one made and
+     * raced a wait.
+     */
+    let watchedWriter = 0;
+    let unwatch = ()=>{};
+    /** The waits made, each used again once it ended. @type {import('./bell.js').WaitQuit[]} */
+    const waits = [];
+    /** @type {import('./bell.js').WaitQuit[]} */
+    const spareWaits = [];
+    const stopWatching = ()=>{
+        watchedWriter = 0;
+        unwatch();
+        unwatch = ()=>{};
+    };
+    const writerFreed = ()=>{
+        watchedWriter = 0;
+        for (const wait of waits)
+        {
+            bell.quit(wait);
+        }
+    };
+    /** Whether `writer` is watched; not where it is gone already. @param {number} writer */
+    const watchWriter = writer=>{
+        if (watchedWriter !== writer)
+        {
+            stopWatching();
+            watchedWriter = writer;
+            unwatch = /** @type {RingOpening} */ (opening).identity.identities
+                .watchFreed(writer, writerFreed);
+        }
+        return watchedWriter === writer;
+    };
+    const newWait = ()=>{
+        /** @type {import('./bell.js').WaitQuit} */
+        const wait = { asleep: false, ended: false, over: end=>{
+            spareWaits.push(wait);
+            if (sides.otherGone() || sides.closed())
+            {
+                stopWatching();
+                return 'closed';
+            }
+            // Ended by the watch, the ring another writer's by now: the reader looks again.
+            return end === 'closed' ? 'woke' : end;
+        } };
+        waits.push(wait);
+        return wait;
+    };
+    /**
+     * `waitBellAsync` where no writer is watched: none has the ring yet, it is gone, or the
+     * opening named no side.
+     *
+     * @param {number} seen @param {number | undefined} timeoutMs
+     * @returns {Promise<import('./bell.js').WaitEnd>}
+     */
+    const waitUnwatched = async(seen, timeoutMs)=>{
+        const deadline = deadlineOf(timeoutMs);
+        while (!sides.closed() && !sides.otherGone())
+        {
+            const end = await bell.waitAsync(seen, bellSlice(deadline));
+            if (end !== 'timed-out' || performance.now() >= deadline)
+            {
+                return end;
+            }
+            if (opening?.side === 'reader' && sides.writer() > 0)
+            {
+                return self.waitBellAsync(seen, Math.max(0, deadline - performance.now()));
+            }
+        }
+        return 'closed';
+    };
+
     const self = {
         capacity,
         maxRecord,
@@ -1533,43 +1606,15 @@ export function openRing(memory, opening){
          * @param {number} seen @param {number} [timeoutMs]
          * @returns {Promise<import('./bell.js').WaitEnd>}
          */
-        async waitBellAsync(seen, timeoutMs){
-            const deadline = deadlineOf(timeoutMs);
-            while (!sides.closed() && !sides.otherGone())
+        waitBellAsync(seen, timeoutMs){
+            const writer = opening?.side === 'reader' ? sides.writer() : 0;
+            if (writer > 0 && !sides.closed() && !sides.otherGone() && watchWriter(writer))
             {
-                const writer = opening?.side === 'reader' ? sides.writer() : 0;
-                if (writer > 0 && opening)
-                {
-                    const gone = opening.identity.identities.waitFreed(writer);
-                    const quit = { asleep: false, ended: false };
-                    try
-                    {
-                        const left = Math.max(0, deadline - performance.now());
-                        const end = await Promise.race([bell.waitAsync(seen, left, quit),
-                            gone.promise]);
-                        if (sides.otherGone() || sides.closed())
-                        {
-                            return 'closed';
-                        }
-                        if (typeof end === 'string')
-                        {
-                            return end;
-                        }
-                    }
-                    finally
-                    {
-                        gone.cancel();
-                        bell.quit(quit);
-                    }
-                    continue;
-                }
-                const end = await bell.waitAsync(seen, bellSlice(deadline));
-                if (end !== 'timed-out' || performance.now() >= deadline)
-                {
-                    return end;
-                }
+                const wait = spareWaits.pop() ?? newWait();
+                wait.ended = false;
+                return bell.waitAsync(seen, timeoutMs, wait);
             }
-            return 'closed';
+            return waitUnwatched(seen, timeoutMs);
         },
         /** What the writer's waits for room learnt of their spin, for diagnostics. */
         roomSpin,
