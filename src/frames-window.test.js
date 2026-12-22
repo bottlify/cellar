@@ -763,3 +763,46 @@ test('two thousand shares, releases, private copies, maps and unmaps in a window
     assert.equal(space.audit().wrong, 0);
     run.close();
 });
+
+test('a source given late in a window: the word rises, a reader inside is waited for, and its'
+    + ' frames are flagged and filled one by one; with no flags it is filled at once', async()=>{
+    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 1024 });
+    const { run, space } = s;
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 1024 * 16);
+    /** @type {number[]} */
+    const filled = [];
+    const source = { writable: ()=>false,
+        fill: (/** @type {number} */ frame, /** @type {Uint8Array} */ bytes)=>{
+            filled.push(frame);
+            bytes.fill(frame & 255);
+            return true;
+        } };
+    const own = s.quiet.join();
+    s.quiet.enter(own);
+    assert.equal(space.source(100 * F, 600 * F, source, { late: true }), 'later');
+    assert.deepEqual([s.state(), s.whole()], [1, 0], 'nothing backed by a call that answers later');
+    s.quiet.leave(own);
+    // More than the RAM holds.
+    assert.equal(space.source(100 * F, 600 * F, source, { late: true }), 'ok');
+    assert.deepEqual(filled, []);
+    assert.equal(flags[100 * 16] & flags[699 * 16 + 15] & AWAY, AWAY);
+    for (let frame = 100; frame < 700; frame += 7)
+    {
+        let said = space.fault(frame);
+        for (let asks = 0; said === 'later' && asks < 100; asks++)
+        {
+            space.settle();
+            said = space.fault(frame);
+        }
+        assert.equal(said, 'ok');
+        assert.deepEqual([flags[frame * 16] & AWAY, s.reads(frame * F + 9)], [0, frame & 255]);
+    }
+    assert.ok(new Set(filled).size === 86 && s.disk.size === 0);
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+    const bare = await windowed();
+    filled.length = 0;
+    assert.equal(bare.space.source(0, 3 * F, source, { late: true }), 'ok');
+    assert.deepEqual([filled, bare.state()], [[0, 1, 2], 0]);
+    bare.run.close();
+});

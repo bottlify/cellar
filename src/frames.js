@@ -1596,19 +1596,23 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     // The frames `[from, from + length)` lies in, left here by `rangeOf`: no array
     // made for a pin or a view.
     let rangeFirst = 0;
+    const spaceBytes = count * FRAME_BYTES;
     let rangeCount = 0;
     /** @param {number} from @param {number} length */
     const rangeOf = (from, length)=>{
         live();
         whole('frames', 'an address', from);
         whole('frames', 'a length', length, 1);
-        if (from + length > count * FRAME_BYTES)
+        const last = from + length - 1;
+        if (last >= spaceBytes)
         {
             throw new RangeError(`frames: ${length} bytes at ${from} in a space of ${count}`
                 + ' frames');
         }
-        rangeFirst = Math.floor(from / FRAME_BYTES);
-        rangeCount = Math.ceil((from + length) / FRAME_BYTES) - rangeFirst;
+        // No division below 4 GiB: its quotient, not whole, is a number made.
+        rangeFirst = from <= 0xffffffff ? from >>> 16 : Math.floor(from / FRAME_BYTES);
+        rangeCount = (last <= 0xffffffff ? last >>> 16 : Math.floor(last / FRAME_BYTES))
+            - rangeFirst + 1;
     };
 
     // takeFor only observes the ceiling. Another opening can publish
@@ -6518,13 +6522,27 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * before any of them maps it again. A frame no source was given for on the
          * thread that touches it is a fill that failed (`fillFailed`).
          *
+         * In a window read by plain accesses the frames are filled before it answers.
+         * `late`: not there either, where its readers have flags: the state word rises to 1
+         * first, `later` while one who does not know is inside a section (this thread too: ask
+         * again once it left), and the frames are flagged until their first access.
+         *
          * @param {number} from @param {number} length @param {FrameSource} source
+         * @param {{ late?: boolean }} [options]
          * @returns {FrameAnswer}
          */
-        source(from, length, source){
+        source(from, length, source, options){
             rangeOf(from, length);
             const first = rangeFirst;
             const end = first + rangeCount;
+            if (options?.late === true && first < homes() && pageFlags !== null)
+            {
+                mayStray();
+                if (!readersKnow())
+                {
+                    return 'later';
+                }
+            }
             let fresh = true;
             let backed = true;
             const made = stateFor(first, end);

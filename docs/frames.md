@@ -96,6 +96,10 @@ rises to 1, those inside are waited for (`share` answers null, a map `later`), a
 away for as long as it is so. `fault(frame)` answers `ok` there and the flag stays: the reader takes that
 access by the table. A private copy, or the frame unmapped and mapped anew, has the home once it is free.
 
+`source(from, length, source, { late: true })` leaves its frames unfilled in a window at 0 too, for a file
+too large to be read whole: the word rises to 1 first (`later` while a reader who does not know is inside,
+the calling thread's own section among them), and each frame is flagged until its first fault fills it.
+
 `window: { flags, starts: 'away' }` begins at 1: a `source` answers with its frames flagged and not
 filled, and each is filled at its first fault or by a host's own in the background. `space.becomeWhole()`
 then puts the word to 0 where every frame mapped lies filled on its page, and answers false, with
