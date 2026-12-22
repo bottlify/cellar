@@ -27,8 +27,8 @@
  * a range reserved there (`reserveRun`) holds addresses and nothing of the account,
  * and its owner charges it a page of the account as each of its pages is reached
  * (`charge`), as a system with virtual memory commits a page of a reservation. A
- * room page's word after the pages' names its charge, so a give finds the charges
- * of its range there and a repair the one a thread stopped placing. A room page's
+ * room page's word after the pages' says whether it is charged, so a give finds the
+ * charges of its range there and a repair counts them again. A room page's
  * bit of the second set says it was charged: a reservation zeroes those as it
  * takes them, and the rest, never written, are zero and held by nothing.
  *
@@ -249,6 +249,9 @@ const higher = (/** @type {number} */ was, /** @type {number} */ by)=>Math.max(w
 const SPACES = 64;
 /** The most spaces an account has words for: the places a frame's page word names. */
 const SPACES_MOST = 1 << 16;
+/** A room page's word (`charges`): charged now; charged ever, so its memory is held. */
+const CHARGED = 1;
+const TOUCHED = 2;
 /** A page's word once its taker placed it. */
 const PLACED = -1;
 /**
@@ -606,9 +609,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free to this thread, the room's not counted,
  *     nor those owed to takers that wait before it (`withRoom`)
- * @property {() => { lockedBy: number, locksBroken: number, reclaimed: number,
+ * @property {() => { touched: number, touchedFree: number, roomTouched: number,
+ *     lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
- *     limit: number, runsGaveWay: number, runsOverdue: number }} figures  the grow
+ *     limit: number, runsGaveWay: number, runsOverdue: number }} figures  the
+ *     pages given ever, so held by the memory for good, and of them those free now, which cost
+ *     nothing to take; the pages of the room charged ever; the grow
  *     lock's holder (0 for none), the locks broken and pages given back for openings gone,
  *     and the pages taken and not placed now - a count `gone` makes again while others may
  *     take pages, so off by the takes made meanwhile until the next `gone`; the spaces'
@@ -782,7 +788,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * owner's mark (-2 or less: whose placed page it is) once placed.
      */
     const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, total);
-    /** Each room page's word: 1 where it is charged (`H_CHARGED`), 0 where not. */
+    /**
+     * Each room page's word: `CHARGED` while it is (`H_CHARGED`), and `TOUCHED` from its first
+     * charge on, for good: the memory never lets go of a page written.
+     */
     const charges = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words + total) * 4,
         room);
     const id = identity.id;
@@ -1634,7 +1643,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             let charged = 0;
             for (let slot = 0; slot < room; slot++)
             {
-                charged += Atomics.load(charges, slot);
+                charged += Atomics.load(charges, slot) & CHARGED;
             }
             Atomics.store(head, H_CHARGED, charged);
             charged > 0 && countLeft();
@@ -2173,7 +2182,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     + ' reserved in the room and placed');
             }
             const slot = index - count;
-            if (Atomics.load(charges, slot) !== 0)
+            if ((Atomics.load(charges, slot) & CHARGED) !== 0)
             {
                 return false;
             }
@@ -2183,7 +2192,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             try
             {
                 // Charged by another meanwhile, with the last page maybe: not refused.
-                if (Atomics.load(charges, slot) !== 0)
+                if ((Atomics.load(charges, slot) & CHARGED) !== 0)
                 {
                     return false;
                 }
@@ -2202,7 +2211,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 // Written from now on: zeroed by the next reservation of it.
                 givenOnce(index);
-                Atomics.store(charges, slot, 1);
+                Atomics.store(charges, slot, CHARGED | TOUCHED);
                 return true;
             }
             finally
@@ -2211,18 +2220,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         charged: page=>page >= first + count && page < first + total
-            && Atomics.load(charges, page - first - count) !== 0,
+            && (Atomics.load(charges, page - first - count) & CHARGED) !== 0,
         uncharge(page){
             check();
             const index = whole('pages', 'a page', page) - first;
             const mark = index >= count && index < total ? Atomics.load(takers, index) : 0;
             const slot = index - count;
-            if (!(mark < 0) || Atomics.load(charges, slot) === 0)
+            if (!(mark < 0) || (Atomics.load(charges, slot) & CHARGED) === 0)
             {
                 return 0;
             }
             lockAccount();
-            const was = Atomics.exchange(charges, slot, 0);
+            const was = Atomics.and(charges, slot, ~CHARGED) & CHARGED;
             if (was !== 0)
             {
                 Atomics.sub(head, H_CHARGED, 1);
@@ -2774,7 +2783,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 open += word > 0 ? 1 : 0;
                 held += word > 0 ? word - 1 : 0;
             }
-            return { lockedBy: Atomics.load(head, H_LOCK),
+            let touched = 0;
+            let touchedFree = 0;
+            for (let word = 0; word << 5 < count; word++)
+            {
+                const past = count - (word << 5);
+                const ever = Atomics.load(once, word) & (past >= 32 ? -1 : (1 << past) - 1);
+                touched += bitsOf(ever);
+                touchedFree += bitsOf(ever & ~Atomics.load(used, word));
+            }
+            let roomTouched = 0;
+            for (let slot = 0; slot < room; slot++)
+            {
+                roomTouched += (Atomics.load(charges, slot) & TOUCHED) !== 0 ? 1 : 0;
+            }
+            return { touched, touchedFree, roomTouched, lockedBy: Atomics.load(head, H_LOCK),
                 locksBroken: Atomics.load(head, H_BROKEN),
                 reclaimed: Atomics.load(head, H_RECLAIMED),
                 unplaced: unplacedNow, demand: Atomics.load(head, H_DEMAND),

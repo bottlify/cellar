@@ -606,7 +606,8 @@ test('a thread that ends holding pages it took and had not placed: gone gives th
     assert.equal(pages.free(), count - 1, 'the page it placed stays its owner\'s');
     assert.equal(pages.taken(said.run), true);
     assert.equal(pages.taken(said.one), false);
-    assert.deepEqual(pages.figures(), { lockedBy: 0, locksBroken: 0, reclaimed: 3,
+    assert.deepEqual(pages.figures(), { touched: 4, touchedFree: 3, roomTouched: 0,
+        lockedBy: 0, locksBroken: 0, reclaimed: 3,
         unplaced: 0, demand: 0, spaces: 0, held: 0, committed: 0, limit: 0,
         runsGaveWay: 0, runsOverdue: 0 });
     assert.throws(()=>pages.gone(pages.id), /not another's/);
@@ -1486,4 +1487,37 @@ test('room for a growing segment does not grow a sparse memory to its limit', ()
     assert.ok(at >= PAGE_BYTES);
     assert.ok(memory.buffer.byteLength < 128 * PAGE_BYTES);
     assert.ok(arena.extend?.(at, PAGE_BYTES, 64 * PAGE_BYTES));
+});
+
+test('the pages given ever are counted, those free again and those charged of the room too: the'
+    + ' most the memory has held, which never falls', ()=>{
+    const memory = memoryOf(41);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 33, room: 8 });
+    const said = ()=>{
+        const { touched, touchedFree, roomTouched } = pages.figures();
+        return [touched, touchedFree, roomTouched];
+    };
+    assert.deepEqual(said(), [0, 0, 0]);
+    // The last page lies in a word of its own.
+    const run = /** @type {{ page: number }} */ (pages.takeRun(33));
+    assert.deepEqual(said(), [33, 0, 0]);
+    pages.give(run.page + 32);
+    pages.give(run.page);
+    assert.deepEqual(said(), [33, 2, 0]);
+    assert.equal(pages.take()?.page, run.page);
+    assert.deepEqual(said(), [33, 1, 0], 'given again: touched once');
+    for (let round = 0; round < 2; round++)
+    {
+        const at = /** @type {number} */ (pages.reserveRun(4));
+        pages.placed(at, 4, -5);
+        assert.equal(pages.charge(at + 1), true);
+        for (let page = at; page < at + 4; page++)
+        {
+            pages.uncharge(page);
+            pages.retake(page, -5);
+            pages.give(page);
+        }
+        assert.deepEqual(said(), [33, 1, 1], 'charged no more, and touched for good');
+        assert.equal(pages.charged(at + 1), false);
+    }
 });
