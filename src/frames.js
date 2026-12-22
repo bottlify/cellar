@@ -552,6 +552,29 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
 };
 
 /**
+ * Views of a window, each from its first byte (`Frames.windowViews`).
+ *
+ * @typedef {Readonly<{ u8: Uint8Array, i8: Int8Array, u16: Uint16Array, i16: Int16Array,
+ *     u32: Uint32Array, i32: Int32Array, f32: Float32Array, f64: Float64Array,
+ *     view: DataView }>} WindowViews
+ */
+
+/**
+ * The views of the `bytes` bytes of `memory` from `at`.
+ *
+ * @param {FramesWhere['memory']} memory @param {number} at @param {number} bytes
+ * @returns {WindowViews}
+ */
+const viewsOf = (memory, at, bytes)=>{
+    const buffer = bufferReaching(memory, at + bytes);
+    return Object.freeze({ u8: new Uint8Array(buffer, at, bytes),
+        i8: new Int8Array(buffer, at, bytes), u16: new Uint16Array(buffer, at, bytes / 2),
+        i16: new Int16Array(buffer, at, bytes / 2), u32: new Uint32Array(buffer, at, bytes / 4),
+        i32: new Int32Array(buffer, at, bytes / 4), f32: new Float32Array(buffer, at, bytes / 4),
+        f64: new Float64Array(buffer, at, bytes / 8), view: new DataView(buffer, at, bytes) });
+};
+
+/**
  * Where the page flags of a window's readers end, in bytes.
  *
  * @param {Int32Array} words @param {number} at
@@ -7182,6 +7205,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         window: Atomics.load(words, WINDOW_AT + W_FRAMES) === 0 ? null
             : { at: homeOf(0) * PAGE_BYTES,
                 bytes: Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES },
+        /**
+         * This thread's views of a window read by a constant, each begun at its first byte and as
+         * long as it: element `address` of `u8` is the byte at guest address `address`, `i32` and
+         * the others by their width. Made at the opening, the same ones always, as the memory has
+         * the window's whole length from then on. Null where `window` is, and for readers of the
+         * table. What `windowStateAt` says holds for them.
+         *
+         * @type {import('./frames.js').WindowViews | null}
+         */
+        windowViews: Atomics.load(words, WINDOW_AT + W_FRAMES) === 0 || byTable ? null
+            : viewsOf(memory, homeOf(0) * PAGE_BYTES,
+                Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES),
         /**
          * The byte of the memory's word that says how the window may be read, an int32 that only
          * rises: 0, a plain access to a home is right; 1, a frame may be away, and an access tests

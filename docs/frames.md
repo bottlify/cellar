@@ -103,6 +103,11 @@ The memory grows to each home as it is taken, where a window read by a constant 
 once. In a run with no window such a space's frames lie at one constant too, a quarter of the RAM up, as
 far as those places are free: a preference, which keeps no page from anybody, and `space.window` is null.
 
+`space.windowViews` holds this thread's views that begin at the window (`u8`, `i32`, `f32`, `view` and
+the rest), made once at the opening and good for the space's life, null for a reader of the table: a
+host's own code indexes them by the guest address. The sum of an address and `window.at` is past 2^30,
+which a browser's engine keeps as a number on its heap wherever it is stored or handed on.
+
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An
 access to a frame not backed is the reader's to stop: no fault comes of it, and the bytes there may be

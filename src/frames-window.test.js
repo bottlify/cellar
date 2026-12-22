@@ -14,6 +14,8 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_CHECK, frameAt, frameBits, isUnmapped, mapFrame }
     from './frame-table.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
 import { openQuiet, quietBytes } from './quiet.js';
@@ -491,5 +493,98 @@ test('in a run with no window a reader of the table has its frames at one consta
     }
     assert.ok(mapped > 500);
     assert.equal(space.audit().wrong, 0);
+    run.close();
+});
+
+test('a window\'s views begin at it, the same ones for good, indexed by the guest address; none for'
+    + ' a reader of the table', async()=>{
+    const s = await windowed();
+    const { space, run } = s;
+    const views = /** @type {NonNullable<typeof space.windowViews>} */ (space.windowViews);
+    assert.equal(space.map(3 * F, F), 'ok');
+    views.i32[(3 * F + 8) / 4] = 0x3f800000;
+    assert.equal(s.reads(3 * F + 11), 0x3f);
+    assert.deepEqual([views.u8[3 * F + 11], views.f32[(3 * F + 8) / 4],
+        views.view.getInt32(3 * F + 8, true)], [0x3f, 1, 0x3f800000]);
+    for (const view of Object.values(views))
+    {
+        assert.deepEqual([view.byteOffset, view.byteLength], [space.window?.at, 64 * MIB]);
+    }
+    assert.equal(space.windowViews, views);
+    run.close();
+    const table = await windowed({ more: { table: true } });
+    assert.equal(table.space.windowViews, null);
+    table.run.close();
+});
+
+test('lends counted from a window past 2 GiB: read in place, stashed by a claim, copied and viewed'
+    + ' by the guest address, a place below the window beside them; and no number made of a place',
+async()=>{
+    const s = await windowed({ hot: 2048 * MIB, count: 4096, window: 256 * MIB });
+    const { run, space } = s;
+    const window = /** @type {{ at: number, bytes: number }} */ (space.window);
+    assert.equal(window.at, 2 ** 31);
+    const pack = { slots: 64, stash: MIB };
+    const lending = createLendingMemory({ memory: run.memory, at: run.place(lendingBytes(pack)),
+        ...pack });
+    const lender = openLender(lending, { window }, { identity: run.identity });
+    const borrower = openBorrower(lending, { window }, { identity: run.identity });
+    assert.equal(space.map(0, 8 * F), 'ok');
+    const { u8 } = /** @type {NonNullable<typeof space.windowViews>} */ (space.windowViews);
+    const low = run.place(F);
+    const all = new Uint8Array(run.memory.buffer);
+    /** @param {number} address */
+    const check = address=>{
+        u8.fill(7, address, address + 300);
+        all.fill(9, low, low + 300);
+        const below = low - window.at + 2 ** 32;
+        for (const [lent, says] of [[address, 7], [below, 9]])
+        {
+            const target = new Uint8Array(300);
+            const plain = lender.lend(lent, 300);
+            borrower.borrow(plain, (view, offset, length)=>{
+                assert.deepEqual([view[offset], view[offset + 299], length], [says, says, 300]);
+                assert.equal(offset, says === 7 ? address : low);
+            });
+            assert.equal(borrower.copyInto(lender.lend(lent, 300), target), true);
+            assert.ok(target.every(one=>one === says));
+            const told = lender.lend(lent, 300);
+            borrower.expect(told);
+            assert.equal(borrower.viewOf(lent, 300)?.[299], says);
+            borrower.finish();
+            borrower.readInto(lent, 300, target.fill(0));
+            assert.ok(target.every(one=>one === says));
+            const stashed = lender.lend(lent, 300);
+            lender.claim(lent, 300);
+            (says === 7 ? u8 : all).fill(1, says === 7 ? address : low,
+                (says === 7 ? address : low) + 300);
+            assert.equal(borrower.copyInto(stashed, target), true);
+            assert.ok(target.every(one=>one === says), 'as it was lent');
+        }
+    };
+    check(2 * F + 100);
+    for (const [address, length] of [[window.bytes - 8, 16], [window.bytes, 16],
+        [2 ** 32 - 8, 16], [2 ** 32 - window.at - 8, 16]])
+    {
+        assert.throws(()=>lender.lend(address, length), /counted from a window/);
+    }
+    assert.throws(()=>openLender(lending, { window, base: 5 }, { identity: run.identity }),
+        /one of them/);
+    let k = 0;
+    const use = ()=>{};
+    /** @type {number[]} */
+    const over = [];
+    const made = await bytesPerCall(()=>{
+        const address = (k++ & 7) * F;
+        const lend = lender.lend(address, 4096);
+        lender.outOver(address, 4096, over);
+        borrower.borrow(lend, use);
+        lender.claim(address, 4096);
+        return undefined;
+    }, { calls: 8000, empty: ()=>{
+        k++;
+        return undefined;
+    } });
+    assert.ok(made < 8, `${made} bytes a lend: ${allocatedWhere()}`);
     run.close();
 });

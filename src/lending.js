@@ -97,7 +97,7 @@
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
-import { WrongLayout, alignUp, placeIn, viewReaching } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, placeIn, viewReaching } from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
@@ -418,10 +418,15 @@ export function lendingMemoryAt(memory, at){
 /**
  * Where a lend's addresses lie: plain memory, an address `base` past a byte of
  * the memory, nothing pinned; or a frame space (`openFrames`), each range
- * pinned while lent.
+ * pinned while lent; or plain memory counted from a window (`Frames.window`, one read by a
+ * constant): an address below its `bytes` lies at `at` plus the address, any other at that sum
+ * less 2^32, so a place below the window has an address too. A range lies whole on one side. For
+ * it the window's bytes are handed on as a view that begins there, their offset the address: a
+ * place past 2^30 is a number an engine makes on its heap each time a call takes it.
  * The host implements it: a minor version adds to it only members that are optional.
  *
- * @typedef {{ base?: number, space?: import('./frames.js').Frames }} LendSource
+ * @typedef {{ base?: number, space?: import('./frames.js').Frames,
+ *     window?: { at: number, bytes: number } }} LendSource
  */
 
 /**
@@ -754,6 +759,29 @@ function openSides(lending, source, identity, side){
     const bitCount = bitWords(slots);
     const space = source.space ?? null;
     const base = source.base ?? 0;
+    const window = source.window ?? null;
+    if (window !== null && (space !== null || base !== 0))
+    {
+        throw new TypeError('lending: a source is a window, a space or a base, one of them');
+    }
+    const windowBytes = window === null ? 0 : window.bytes;
+    const windowAt = window === null ? 0 : window.at;
+    /**
+     * Refuses a range counted from the window that is neither in it nor below it in the memory.
+     *
+     * @param {number} address @param {number} end
+     */
+    const besideWindow = (address, end)=>{
+        if (address < windowBytes ? end > windowBytes
+            : address < 2 ** 32 - windowAt || end > 2 ** 32)
+        {
+            throw new RangeError(`lending: a range from ${address} to ${end} counted from a window`
+                + ` of ${windowBytes} bytes at ${windowAt}: whole in it, or whole below it`);
+        }
+    };
+    /** The window's bytes, the whole of it there from its space's opening on. */
+    const inWindow = window === null ? null : new Uint8Array(bufferReaching(memory,
+        window.at + window.bytes), window.at, window.bytes);
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
     let bytes = new Uint8Array(memory.buffer);
     /**
@@ -771,8 +799,15 @@ function openSides(lending, source, identity, side){
      *
      * @param {number} from @param {number} length @param {Uint8Array} target @param {number} to
      */
-    const copyOut = (from, length, target, to)=>{
-        const all = bytesNow(from + length);
+    const copyOut = (from, length, target, to)=>copyFrom(bytesNow(from + length), from, length,
+        target, to);
+    /**
+     * `copyOut` from the view `all`, the memory's or the window's.
+     *
+     * @param {Uint8Array} all @param {number} from @param {number} length
+     * @param {Uint8Array} target @param {number} to
+     */
+    const copyFrom = (all, from, length, target, to)=>{
         if (length <= SHORT_COPY)
         {
             for (let k = 0; k < length; k++)
@@ -792,10 +827,11 @@ function openSides(lending, source, identity, side){
      * field of a record, which a caller's loop reads as cheaply as a local - not a
      * variable of this closure behind a getter, which cost a read of 64 bytes a fifth.
      */
-    const lastPiece = { length: 0 };
+    const lastPiece = { length: 0, bytes };
     /**
      * Where the bytes from `address` lie in the memory, as one piece, `end` at
-     * most: its length left in `lastPiece`. A frame space's run of pages
+     * most: its length left in `lastPiece`, and the view it is an offset of. A frame
+     * space's run of pages
      * that follow one another - of a lend pinned at `epoch`, where they lay then
      * (`Frames.where`); plain memory is one piece, read without this.
      *
@@ -805,10 +841,25 @@ function openSides(lending, source, identity, side){
         if (space === null)
         {
             lastPiece.length = end - address;
+            if (inWindow !== null)
+            {
+                besideWindow(address, end);
+                if (address < windowBytes)
+                {
+                    lastPiece.bytes = inWindow;
+                    return address;
+                }
+                const below = address + windowAt - 2 ** 32;
+                lastPiece.bytes = bytesNow(below + end - address);
+                return below;
+            }
+            lastPiece.bytes = bytesNow(end - base);
             return address - base;
         }
         lastPiece.length = space.runEnd(address, end, epoch) - address;
-        return space.where(address, epoch);
+        const where = space.where(address, epoch);
+        lastPiece.bytes = bytesNow(where + lastPiece.length);
+        return where;
     };
     /**
      * The slot lend `lend` (what `lend` answered) is in, its words' first:
@@ -948,9 +999,9 @@ function openSides(lending, source, identity, side){
         /** The stash's lists made anew, every room free (`remakeStash`). */
         freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
             fresh: true }),
-        took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space, base,
-        slots, BITS, bitCount,
-        slotOf, slotOfLend, numberOf, moveFrom, finish, bytesNow, copyOut, pieceOf, check, live,
+        took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space,
+        slots, BITS, bitCount, inWindow, besideWindow, slotOf, slotOfLend, numberOf, moveFrom,
+        finish, bytesNow, copyOut, copyFrom, pieceOf, check, live,
         eachPiece,
         stashWords, roomInUse, lastPiece,
         /** @type {() => void} */
@@ -1053,7 +1104,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const sides = openSides(lending, source, identity, LENDER);
     const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, moveFrom, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords, roomInUse, lastPiece } = sides;
+        stashWords, roomInUse, lastPiece, inWindow, besideWindow, copyFrom } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that; then the
     // stash's lists made again from the slots (`remakeStash`, below).
@@ -1601,7 +1652,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 const where = pieceOf(from + done, from + length, stashPiece.epoch);
                 const run = lastPiece.length;
-                bytesNow(where + run).copyWithin(into + done, where, where + run);
+                if (lastPiece.bytes === inWindow)
+                {
+                    copyFrom(inWindow, where, run, bytesNow(into + length), into + done);
+                }
+                else
+                {
+                    lastPiece.bytes.copyWithin(into + done, where, where + run);
+                }
                 done += run;
             }
         },
@@ -1718,6 +1776,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             whole('lending', 'a length', length, 1, own === undefined ? 0x7fffffff : stash);
             endWithin(address, length);
+            inWindow !== null && own === undefined && besideWindow(address, address + length);
             enter();
             try
             {
@@ -2129,8 +2188,8 @@ export function openBorrower(lending, source, { identity }){
     // Its every change is one compareExchange from a word of the lend's own
     // number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
-    const { words, stashAt, space, base, slotOf, slotOfLend, numberOf, moveFrom, pieceOf,
-        bytesNow, copyOut, check, eachPiece, lastPiece } = sides;
+    const { words, stashAt, space, slotOf, slotOfLend, numberOf, moveFrom, pieceOf,
+        bytesNow, copyOut, copyFrom, check, eachPiece, lastPiece } = sides;
     /**
      * A borrow's pieces of the stash handed on: `use` set before each walk, so a
      * borrow makes no closure; and `copyInto`'s `use`, its target and offset set
@@ -2147,7 +2206,7 @@ export function openBorrower(lending, source, { identity }){
         to: 0,
         /** @param {Uint8Array} bytes @param {number} offset @param {number} length @param {number} at */
         copy: (bytes, offset, length, at)=>{
-            copyOut(offset, length, walk.target, walk.to + at);
+            copyFrom(bytes, offset, length, walk.target, walk.to + at);
         },
     };
     /**
@@ -2311,7 +2370,7 @@ export function openBorrower(lending, source, { identity }){
         {
             const from = pieceOf(address + at, address + length, epoch);
             const run = lastPiece.length;
-            copyOut(from, run, target, to + at);
+            copyFrom(lastPiece.bytes, from, run, target, to + at);
             at += run;
         }
     };
@@ -2466,7 +2525,7 @@ export function openBorrower(lending, source, { identity }){
         const from = pieceOf(address, address + length, entry === null ? undefined
             : words[slotOfTold(entry) + EPOCH]);
         return lastPiece.length < length ? null
-            : bytesNow(from + length).subarray(from, from + length);
+            : lastPiece.bytes.subarray(from, from + length);
     };
     /**
      * Lend `number` of slot `s` begun, as `begin` answers: the call that asks checked the
@@ -2574,8 +2633,9 @@ export function openBorrower(lending, source, { identity }){
                 else if (space === null)
                 {
                     // Plain memory: one piece where it was lent.
-                    const from = addressOf(words, s) - base;
-                    use(bytesNow(from + length), from, length, 0);
+                    const address = addressOf(words, s);
+                    const from = pieceOf(address, address + length);
+                    use(lastPiece.bytes, from, length, 0);
                 }
                 else
                 {
@@ -2585,7 +2645,7 @@ export function openBorrower(lending, source, { identity }){
                     {
                         const piece = pieceOf(from + at, from + length, words[s + EPOCH]);
                         const run = lastPiece.length;
-                        use(bytesNow(piece + run), piece, run, at);
+                        use(lastPiece.bytes, piece, run, at);
                         at += run;
                     }
                 }
