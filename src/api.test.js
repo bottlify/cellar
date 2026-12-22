@@ -118,7 +118,8 @@ test('several threads built as one with their code split: each loads the modules
     assert.ok(loaded.worker.has('memory.js') && loaded.worker.has('link.js'));
     assert.ok(!loaded.worker.has('keeper.js') && !loaded.worker.has('frames.js'));
     assert.ok(loaded.space.has('frames.js') && !loaded.space.has('keeper.js'));
-    assert.ok(loaded.keeping.has('keeper.js'));
+    assert.ok(loaded.keeping.has('open-keeper.js') && !loaded.keeping.has('keeper.js'),
+        'a keeper\'s code comes as one is opened');
 });
 
 test('the package names both entries, and docs/api.md lists every name where it is exported',
@@ -268,4 +269,16 @@ test('a ...Bytes of 1.4.3 that took a number refuses one, naming the object it t
         assert.throws(()=>call(8), (/** @type {any} */ e)=>e instanceof TypeError
             && e.message.includes(name) && /\{/.test(e.message), name);
     }
+});
+
+test('the root\'s openKeeper opens by the options of its call, and refuses as the keeper does, by'
+    + ' its promise', async()=>{
+    const options = { budget: 4 << 20, disk: null };
+    const opening = root.openKeeper(options);
+    options.budget = -1;
+    // Refused by the budget it has now: opened by the one it had.
+    const keeper = await opening;
+    assert.equal(keeper.figures().reserved, 0);
+    keeper.close();
+    await assert.rejects(root.openKeeper(options), RangeError);
 });

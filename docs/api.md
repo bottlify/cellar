@@ -8,7 +8,7 @@ Every call that takes an amount, a size, a position or a sequence refuses one ou
 
 ## What a thread loads
 
-A host that builds several threads as one, their code split, loads in each the modules its names need: with esbuild's `splitting`, and with webpack, a thread that only opens a ring loads the ring and what it stands on, 20 to 32 KB minified of about 290. Rollup (5.2.0) kept 197 KB in that thread beside one that opens the frames and a keeper; built apart, a thread keeps only its own with any of them. `run.openKeeper` loads the keeper's file as it is called.
+A host that builds several threads as one, their code split, loads in each the modules its names need: with esbuild's `splitting`, and with webpack, a thread that only opens a ring loads the ring and what it stands on, 20 to 32 KB minified of about 290. Rollup (5.2.0) kept 197 KB in that thread beside one that opens the frames and a keeper; built apart, a thread keeps only its own with any of them. `openKeeper` and `run.openKeeper` load the keeper's file as they are called; where it does not come the open fails, nothing taken, and may be made again.
 
 ## Placing a primitive
 

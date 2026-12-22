@@ -5,4 +5,4 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { openKeeper } from '../keeper.js';
+export { openKeeper } from '../open-keeper.js';
