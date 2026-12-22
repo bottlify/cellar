@@ -1910,6 +1910,21 @@ async function keeperOf(options, taking){
     };
 
     /**
+     * Whether body `id` stays until it is dropped, read or not: an only copy with no disk
+     * to go to, or memory held.
+     *
+     * @param {number} id
+     */
+    const stuck = id=>{
+        const flags = get(id, R_FLAGS);
+        const state = stateOf(stateWordOf(id));
+        return (state === WRITING && (flags & F_HELD) !== 0)
+            || (state === HOT && (flags & F_ONLY_COPY) !== 0
+                && (flags & (F_ON_DISK | F_DROP)) === 0
+                && (disk === null || (flags & F_NO_DISK) !== 0));
+    };
+
+    /**
      * Takes every body out of a block (`canLeave` said each may go), or none:
      * a block that cannot be made whole moves nothing. A reader may enter a
      * hot body between `canLeave` and here, and an only copy's write to the
@@ -2620,6 +2635,8 @@ async function keeperOf(options, taking){
     const answerRun = ({ length, generation })=>{
         /** @type {number[]} */
         const ranges = [];
+        /** Whether a page of it could go, now or once a body is read or written no more. */
+        let may = false;
         for (let at = 0; at < segments.length; at++)
         {
             const one = segments[at];
@@ -2628,7 +2645,9 @@ async function keeperOf(options, taking){
                 continue;
             }
             const inside = ownersOf(at);
-            if (lastStaying(runOwners, inside, -1) < 0)
+            const stays = lastStaying(runOwners, inside, -1);
+            may ||= stays < inside - 1 || inside === 0 || !stuck(runOwners[stays]);
+            if (stays < 0)
             {
                 ranges.push(one.base, one.buddy === null || !reaching ? one.size : one.reach, at);
                 if (one.lists >= 0)
@@ -2640,6 +2659,11 @@ async function keeperOf(options, taking){
         const offset = arena.runOver?.(length, ranges, runSegments) ?? -1;
         if (offset < 0)
         {
+            // Nothing can go, not a page of a segment's end: said, till what it holds changes.
+            if (!may)
+            {
+                spareRefusedAt = segmentStorage();
+            }
             arena.keeperRun?.(generation, 'none');
             return;
         }

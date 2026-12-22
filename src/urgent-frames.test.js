@@ -30,6 +30,7 @@ import { NULL_FRAME, closeTable, keeperFile } from './frames-space.fixture.js';
 import { NoRoom } from './reader.js';
 import { createDoorbell, openDoorbell, serveWhileWaiting } from './bell.js';
 import { bodyOf } from './cache.fixture.js';
+import { reserveFlags } from './shared.js';
 import { placeOf } from './frame-table.js';
 import { RoomRefused, openPages } from './pages.js';
 
@@ -707,4 +708,30 @@ test('an urgent hold and a place asked inside another wait of the keeper\'s own 
         space.release(0, frames * 65536);
         run.close();
     }
+});
+
+test('a run asked of a keeper none of whose bodies can leave, only copies with no disk: it says it'
+    + ' may give nothing, and again what it may once one can', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4, small: 256 * KIB });
+    const keeper = await run.openKeeper({ segmentBytes: 64 * KIB });
+    const reader = run.reader({ ownThread: true, reserve: keeper.reserve,
+        raise: (/** @type {string} */ name)=>keeper.raise(name), raiseLater: ()=>{},
+        drop: (/** @type {string} */ name)=>{
+            keeper.drop(name);
+        } });
+    let bodies = 0;
+    while (run.pages.free() > 4)
+    {
+        assert.equal(reader.put(`copy/${bodies++}`, bodyOf(60 * KIB, 1),
+            reserveFlags({ disk: 'run', onlyCopy: true })), true);
+    }
+    assert.ok(run.pages.spare() > 0);
+    const started = performance.now();
+    assert.throws(()=>run.place(MIB), RoomRefused);
+    assert.ok(performance.now() - started < 500, 'refused at once');
+    assert.equal(run.pages.spare(), 0, 'none of it can leave');
+    keeper.drop('copy/0');
+    assert.equal(reader.put('free', bodyOf(20 * KIB, 1)), true);
+    assert.ok(run.pages.spare() > 0, 'what it holds changed');
+    run.close();
 });
