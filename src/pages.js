@@ -562,11 +562,16 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} step  {@internal} a giver made a step (a page given, a body written):
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
- *     | null) => void} giveBy  {@internal} this opening's way to put out frames of any space
+ *     | null, kind?: ((page: number) => number) | null) => void} giveBy  {@internal} this
+ *     opening's way to put out frames of any space
  *     itself, which `withRoom` uses before it waits (a thread's frames give it):
  *     it puts out what it can for `wanted` pages or the run asked, and answers whether that is
  *     on its way (`ROOM_COMING`), refused for now (`ROOM_AGAIN`) or neither (`ROOM_ASKED`), or
  *     why nothing can go, in words
+ * @property {(page: number) => boolean} frameCanGo  {@internal} whether `page` is a frame that
+ *     can leave, by what a thread with frames open reads in its space's words (`giveBy`'s
+ *     `kind`): not pinned, and not held up by a taker that waits (`seeWaited` first). On a
+ *     thread with none open a pin is not seen
  * @property {(generation: number, why: number, every?: boolean) => void} refuseRun  {@internal} a
  *     space can make no run of `generation`'s length, `why` saying what is in the way
  *     (`RUN_PINNED`, `RUN_APART`): once every space that holds a page refused it, `withRoom`
@@ -806,6 +811,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @type {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null}
      */
     let giver = null;
+    /**
+     * What a page is to a run, as this thread reads it in any space's words (`giveBy`'s second):
+     * a frame that can go at or below 0, one pinned or held up above.
+     *
+     * @type {((page: number) => number) | null}
+     */
+    let kindOf = null;
     /**
      * What answers the want on this thread where the keeper is here (`onWanted`'s `inWait`):
      * a wait asks it itself, as it does this thread's frames (`giver`). The servers of a
@@ -2981,9 +2993,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     ? { space: epoch * spaces + place, at: (headAt - 1) * 4 } : null;
             }
         },
-        giveBy: give=>{
+        giveBy: (give, kind = null)=>{
             giver = give;
+            kindOf = kind;
         },
+        frameCanGo: page=>self.framed(page) && (kindOf === null
+            ? !self.waitedIn(self.framer(page)) : kindOf(page) <= 0),
         free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };
     // Said gone through this thread's table, the pages' repair runs too.
@@ -3159,7 +3174,12 @@ export function pageArena(memory, pages, mark = PLACED){
          */
         taken: offset=>pages.taken(offset / PAGE_BYTES),
         runOver(length, ranges, into){
-            const owner = new Int32Array(pages.count).fill(-1);
+            // Whose each page is: a range's number, no range's, or a frame's that can go, which
+            // its space puts out once the run is chosen. One pinned is told before a body leaves.
+            const none = -1;
+            const frame = -2;
+            const owner = new Int32Array(pages.count).fill(none);
+            pages.seeWaited();
             for (let i = 0; i < ranges.length; i += 3)
             {
                 const from = Math.floor(ranges[i] / PAGE_BYTES) - pages.first;
@@ -3171,16 +3191,20 @@ export function pageArena(memory, pages, mark = PLACED){
             let held = 0;
             for (let index = 0, start = 0; index < pages.count; index++)
             {
-                if (owner[index] < 0 && pages.taken(pages.first + index))
+                if (owner[index] === none && pages.frameCanGo(pages.first + index))
+                {
+                    owner[index] = frame;
+                }
+                if (owner[index] === none && pages.taken(pages.first + index))
                 {
                     start = index + 1;
                     held = 0;
                     continue;
                 }
-                held += owner[index] >= 0 ? 1 : 0;
+                held += owner[index] === none ? 0 : 1;
                 if (index - start + 1 > length)
                 {
-                    held -= owner[start++] >= 0 ? 1 : 0;
+                    held -= owner[start++] === none ? 0 : 1;
                 }
                 if (index - start + 1 === length && held < least)
                 {

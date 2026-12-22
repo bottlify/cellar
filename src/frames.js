@@ -7002,7 +7002,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         || (pageFile !== null && givers.get(pages)?.filed === false)))
     {
         givers.set(pages, { frames, filed: pageFile !== null });
-        pages.giveBy(giveForTake);
+        pages.giveBy(giveForTake, kindAny);
     }
     return frames;
 }

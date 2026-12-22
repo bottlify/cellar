@@ -19,6 +19,9 @@ import { reserveFlags } from './shared.js';
 import { RoomRefused } from './pages.js';
 import { buddyBytes, createBuddy } from './buddy.js';
 import { bodyOf } from './cache.fixture.js';
+import { framesBytes, openFrames } from './frames.js';
+import { NULL_FRAME, closeTable } from './frames-space.fixture.js';
+import { openQuiet, quietBytes } from './quiet.js';
 
 const KIB = 1024;
 const MIB = 1024 * KIB;
@@ -533,3 +536,70 @@ test('a body that needs pages given back: another block of the segment serves wh
     assert.equal(keeper.figures().segmentsMade, segmentsMade, 'no segment made');
     run.close();
 });
+
+for (const pinned of [false, true])
+{
+    test(`every hole given to a frame of a space, ${pinned ? 'all of them pinned: a run is refused'
+        + ' at once, and no body leaves for it' : 'a run of a segment\'s length is made of bodies'
+        + ' and frames together'}`, async()=>{
+        const SEGMENT = 4 * MIB;
+        const FRAMES = 1024;
+        const run = await createMemory({ memory: { hot: 40 * MIB, limit: 120 * MIB }, threads: 2,
+            small: 256 * KIB });
+        assert.equal(run.place(PAGE), NULL_FRAME);
+        const tableAt = run.place(FRAMES * 4);
+        const quietAt = run.place(quietBytes({ slots: 8 }));
+        const framesAt = run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count }));
+        const keeper = await run.openKeeper({ segmentBytes: SEGMENT, budget: 34 * MIB,
+            disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        let bodies = 0;
+        while (keeper.placedBytes() < 32 * MIB)
+        {
+            assert.equal(reader.put(`b/${bodies++}`, bodyOf(PAGE, 1)), true);
+        }
+        while (run.pages.take() !== null)
+        {
+            // The rest another's: the holes are all there is.
+        }
+        const table = new Uint32Array(run.memory.buffer, tableAt, FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: quietAt, slots: 8,
+            identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame: NULL_FRAME,
+            pages: run.pages, quiet, at: framesAt,
+            pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+        let holes = 0;
+        for (let n = 0; n < bodies; n += 2)
+        {
+            keeper.drop(`b/${n}`);
+            holes++;
+        }
+        // Each asked for as a taker's page, given back and mapped: a space short of pages puts
+        // out a frame of its own before the keeper is asked.
+        const asked = Array.from({ length: holes }, ()=>run.pages.withRoom(1,
+            ()=>run.pages.take(), ()=>'no page').page);
+        assert.equal(keeper.freeInsideBytes() + keeper.freeEndBytes(), 0);
+        asked.forEach(page=>run.pages.give(page));
+        for (let frame = 0; run.pages.free() > 0; frame++)
+        {
+            assert.equal(space.map(frame * PAGE, PAGE), 'ok');
+        }
+        assert.ok(run.pages.heldByOthers(-1) >= holes - 1, 'each a frame\'s but its state page');
+        const { hot } = keeper.figures();
+        if (pinned)
+        {
+            assert.equal(space.pin(0, run.pages.heldByOthers(-1) * PAGE), 'ok');
+            const started = performance.now();
+            assert.throws(()=>run.place(SEGMENT), RoomRefused);
+            assert.ok(performance.now() - started < 500);
+            assert.equal(keeper.figures().hot, hot);
+        }
+        else
+        {
+            run.give(run.place(SEGMENT));
+            assert.ok(keeper.figures().hot >= hot - SEGMENT / PAGE);
+        }
+        run.close();
+    });
+}
