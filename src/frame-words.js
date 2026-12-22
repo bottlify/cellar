@@ -9,6 +9,8 @@
  * what is on its way back, and a thread with no frames open that weighs whether one can leave
  * (`runKinds`) - a keeper's. The rest of a space is `frames.js`'s, which such a thread need
  * not load.
+ * `frames.js` binds these as constants of its own: one imported is read at each use, and its hot
+ * paths were a fifth slower for it. A hot reader added here does the same.
  */
 
 import { FRAMES_MOST } from './frame-table.js';

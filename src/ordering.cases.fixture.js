@@ -279,7 +279,7 @@ const SIDES = {
     slotsWriter: { file: 'journal.js',
         line: '            waits = Atomics.load(words, SLEEPS) !== 0;\n' },
     wideCheck: { file: 'frame-table.js',
-        line: '            Atomics.or(words, frame * 2, FRAME_CHECK | FRAME_SEAM);\n' },
+        line: '            Atomics.or(words, frame * 2, CHANGING);\n' },
     guestPublishFirst: { file: 'words-guest.fixture.js', line: 'const PUBLISH_FIRST = false;\n',
         with: 'const PUBLISH_FIRST = true;\n' },
     ringUncleared: { file: 'words.js', line: '                    bytes.fill(0, at, end);\n' },

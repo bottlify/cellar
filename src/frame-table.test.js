@@ -266,3 +266,100 @@ test('an 8-byte entry whose high half changes gets FRAME_CHECK on its low half b
     assert.deepEqual(seen, ['check 0', 'check 5', 'fast 5']);
     assert.equal(placeOf(table, FRAME_BYTES + 2), 6 * G4 + 2);
 });
+
+/**
+ * `run`, with `meddle` called right after each load of the memory's words, as another thread's
+ * writes fall between two of them.
+ *
+ * @template T
+ * @param {() => T} run @param {() => void} meddle @returns {T}
+ */
+const between = (run, meddle)=>{
+    const load = Atomics.load;
+    let inside = false;
+    Atomics.load = /** @type {any} */ ((/** @type {any} */ words, /** @type {number} */ at)=>{
+        const said = load(words, at);
+        if (!inside)
+        {
+            inside = true;
+            meddle();
+            inside = false;
+        }
+        return said;
+    });
+    try
+    {
+        return run();
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+};
+
+for (const width of [4, 8])
+{
+    test(`a frame put out between two looks of a thread without the lock is not unmapped, nor has`
+        + ` a place it never had: ${width}-byte entries`, ()=>{
+        const table = width === 4 ? tableOf(4) : wideOf(4);
+        const at = 5 * FRAME_BYTES;
+        for (const was of [0, FRAME_TRIMMED, FRAME_CLOSED])
+        {
+            const put = ()=>mapFrame(table, NULL, 1, at, was);
+            const out = ()=>mapFrame(table, NULL, 1, -1, FRAME_OUT);
+            put();
+            assert.equal(between(()=>isUnmapped(table, 1, NULL), out), false);
+            put();
+            const place = between(()=>placeOf(table, FRAME_BYTES + 3), out);
+            assert.equal(place, was === 0 ? at + 3 : -1);
+            put();
+            assert.equal(between(()=>readPlace(table, NULL, FRAME_BYTES + 3, ()=>true), out),
+                was === FRAME_TRIMMED ? 'fault' : at + 3);
+        }
+        // And one mapped as it is looked at: what it was, or what it is.
+        mapFrame(table, NULL, 1, -1);
+        assert.equal(between(()=>isUnmapped(table, 1, NULL), ()=>mapFrame(table, NULL, 1, at)),
+            true);
+    });
+}
+
+test('an 8-byte entry whose high half changes asks a reader to call the owner until it is whole:'
+    + ' never a place half of each, nor an unmapped frame', ()=>{
+    const table = wideOf(4);
+    // One 4 GiB past the null frame: its low half with the null frame's high is the null frame.
+    const places = [3 * G4 + 2 * FRAME_BYTES, 7 * G4 + 9 * FRAME_BYTES, NULL + G4];
+    /** @type {[number, number][]} */
+    const steps = [[places[0], 0], [places[1], 0], [places[2], 0], [-1, FRAME_OUT], [places[1], 0],
+        [-1, 0], [places[2], FRAME_CLOSED], [-1, FRAME_OUT], [-1, 0], [places[0], 0]];
+    const store = Atomics.store;
+    for (const [physical, bits] of steps)
+    {
+        /** @type {(number | string)[]} */
+        const read = [];
+        /** @type {boolean[]} */
+        const none = [];
+        const look = ()=>{
+            read.push(readPlace(table, NULL, FRAME_BYTES + 5, ()=>true));
+            none.push(isUnmapped(table, 1, NULL));
+        };
+        const watched = /** @type {any} */ ((/** @type {any[]} */ ...given)=>{
+            const said = /** @type {any} */ (store)(...given);
+            look();
+            return said;
+        });
+        look();
+        Atomics.store = watched;
+        try
+        {
+            mapFrame(table, NULL, 1, physical, bits);
+        }
+        finally
+        {
+            Atomics.store = store;
+        }
+        look();
+        const whole = new Set([read[0], read.at(-1), 'fault']);
+        assert.deepEqual(read.filter(place=>!whole.has(place)), [], `to ${physical}, ${bits}`);
+        assert.ok(none[0] || none.at(-1) || !none.includes(true), `to ${physical}, ${bits}`);
+    }
+});
