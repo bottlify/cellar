@@ -73,7 +73,8 @@ and reads no table. One space has the window at a time, until it ends; `space.wi
 space's life, where another has it or the run has none. Frames past the window lie anywhere, by the
 table, which says the same places for those in it.
 
-The word at `space.windowStateAt` says how the window may be read, and only rises:
+The word at `space.windowStateAt` says how the window may be read. It rises, and falls to 0 by the host's
+word alone (`becomeWhole`):
 
 | State | A plain access to a home | |
 | --- | --- | --- |
@@ -88,6 +89,16 @@ as any space's: the bit is set in the frame's 16 bytes before its entry says it 
 after its bytes are back at the same home. A reader tests the bit before an access, calls
 `fault(frame)` where it is set and accesses again. The other bits are the host's; both sides write by
 atomic `or` and `and`. With no flags, or no page file on any thread, a full RAM refuses.
+
+`window: { flags, starts: 'away' }` begins at 1: a `source` answers with its frames flagged and not
+filled, and each is filled at its first fault or by a host's own in the background. `space.becomeWhole()`
+then puts the word to 0 where every frame mapped lies filled on its page, and answers false, with
+nothing changed, where one does not. The word rises after it as before.
+
+`window: { table: true }` is for readers that read the table at every access and gain by their frames
+lying in order: each frame has its home, and trims, page-outs, deferral, lending and `detach` are as in
+any space. A frame whose home is not to be had yet lies elsewhere, as the table says. The state word is 1
+and no flag is kept: it is not a window to read by a constant.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An

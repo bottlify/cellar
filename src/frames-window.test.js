@@ -29,10 +29,10 @@ const AWAY = 128;
  * same one again; `reads` a byte as code with the constant does, `writes` one.
  *
  * @param {{ hot?: number, window?: number, count?: number, asks?: boolean,
- *     flagged?: boolean }} [shape]
+ *     flagged?: boolean, more?: object }} [shape]
  */
 const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks = true,
-    flagged = false } = {})=>{
+    flagged = false, more = {} } = {})=>{
     const run = await createMemory({ memory: { hot, window, limit: 3 * hot }, threads: 8 });
     const nullFrame = run.place(F);
     /** @param {boolean} wants @param {number} frames */
@@ -51,7 +51,7 @@ const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks =
         const disk = new Map();
         const flags = { at: run.place(frames * 16), bit: AWAY };
         const options = { memory: run.memory, table, at, nullFrame, pages: run.pages, quiet, flags,
-            window: wants && flagged ? { flags } : wants, pageFile: {
+            window: wants && { ...flagged ? { flags } : {}, ...more }, pageFile: {
                 evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
                     disk.set(name, view.slice());
                     return true;
@@ -371,4 +371,78 @@ async()=>{
     assert.equal(flags[flagsAt + 3 * 16] & 1, 1);
     assert.equal(space.trim(10_000), 0, 'for being idle nothing goes still');
     run.close();
+});
+
+test('a window whose readers read the table: every frame at its home, and trims, page-outs,'
+    + ' deferral and a source\'s first access as in any space', async()=>{
+    const s = await windowed({ hot: 16 * MIB, more: { table: true } });
+    const { run, space } = s;
+    assert.deepEqual(space.window, { at: 16 * MIB, bytes: 64 * MIB });
+    assert.equal(space.map(0, 4 * F, { deferred: true }), 'ok');
+    assert.equal(run.pages.heldByOthers(-1), 0, 'no page yet');
+    assert.equal(space.fault(2), 'ok');
+    assert.equal(frameAt(s.table, 2), 16 * MIB + 2 * F);
+    assert.equal(space.trim(10_000), 1);
+    const random = numbers();
+    for (let step = 0; step < 2000; step++)
+    {
+        const frame = random(400);
+        const said = isUnmapped(s.table, frame, s.nullFrame) ? space.map(frame * F, F)
+            : space.fault(frame);
+        assert.ok(['ok', 'later', 'real'].includes(said), said);
+        space.settle();
+        random(20) === 0 && space.unmap(random(400) * F, F);
+        step % 100 === 0 && space.evictCold(3);
+    }
+    let resident = 0;
+    for (let frame = 0; frame < 400; frame++)
+    {
+        if (!isUnmapped(s.table, frame, s.nullFrame) && (frameBits(s.table, frame) & 8) === 0)
+        {
+            resident++;
+            assert.equal(frameAt(s.table, frame), 16 * MIB + frame * F);
+        }
+    }
+    assert.ok(resident > 150 && space.figures().pagesOut > 100);
+    assert.equal(space.becomeWhole(), false, 'not for these readers');
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+});
+
+test('a window that starts away: a source\'s frames flagged until they are filled, whenever; whole'
+    + ' once none is, by its host\'s word, and away again at the first want of RAM', async()=>{
+    const s = await windowed({ hot: 16 * MIB, flagged: true, more: { starts: 'away' } });
+    const flags = new Uint8Array(s.run.memory.buffer, s.options.flags.at, 2048 * 16);
+    assert.equal(s.state(), 1);
+    const source = { writable: ()=>false,
+        fill: (/** @type {number} */ frame, /** @type {Uint8Array} */ bytes)=>{
+            bytes.fill(frame);
+            return true;
+        } };
+    assert.equal(s.space.source(8 * F, 3 * F, source), 'ok');
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    assert.deepEqual([0, 8, 10].map(frame=>flags[frame * 16 + 5] & AWAY), [0, AWAY, AWAY]);
+    assert.equal(s.space.becomeWhole(), false);
+    assert.equal(s.state(), 1);
+    for (const frame of [8, 9, 10])
+    {
+        assert.equal(s.space.fault(frame), 'ok');
+        assert.deepEqual([flags[frame * 16], s.reads(frame * F)], [0, frame]);
+    }
+    assert.equal(s.space.becomeWhole(), true);
+    assert.equal(s.state(), 0);
+    assert.equal(s.space.becomeWhole(), true);
+    assert.equal(s.whole(), 5);
+    assert.equal(s.space.source(20 * F, F, source), 'ok');
+    assert.equal(s.reads(20 * F), 20, 'filled at once now');
+    let next = 30;
+    for (; s.state() === 0; next++)
+    {
+        assert.match(s.space.map(next * F, F), /^(ok|later)$/);
+    }
+    s.space.map(next * F, F);
+    s.space.settle();
+    assert.ok(s.space.figures().pagesOut + s.space.figures().trimmed > 0);
+    await assert.rejects(windowed({ more: { starts: 'away' } }), /names its flags/);
+    s.run.close();
 });

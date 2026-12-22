@@ -1669,8 +1669,8 @@ test('a keeper whose code does not come, its file not fetched, fails to open wit
     assert.equal(same, true, 'no page kept');
 });
 
-test('a window asked for: addresses right after the RAM, as many as a 32-bit memory has left; the'
-    + ' RAM, the room and a place in it as without', async()=>{
+test('a window asked for: addresses right after the RAM, or its last where a 32-bit memory has no'
+    + ' more; the RAM, the room and a place in it as without', async()=>{
     const run = await createMemory({ memory: { hot: 32 * MIB, reserve: 16 * MIB,
         window: 64 * MIB }, threads: 4 });
     assert.deepEqual(run.window, { at: 32 * MIB, bytes: 64 * MIB });
@@ -1692,12 +1692,20 @@ test('a window asked for: addresses right after the RAM, as many as a 32-bit mem
     const plain = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
     assert.equal(plain.window, null);
     plain.close();
-    // Held to what is left of 4 GiB, and none past it.
-    const large = await createMemory({ memory: { hot: 2048 * MIB, window: 4096 * MIB },
+    // The same place for every bottle of 2 to 4 GiB, among the RAM's own where none is past it.
+    for (const hot of [2048, 3072, 4096])
+    {
+        const large = await createMemory({ memory: { hot: hot * MIB, window: 2048 * MIB },
+            threads: 4 });
+        assert.deepEqual(large.window, { at: 2 ** 31, bytes: 2 ** 31 }, `${hot} MiB`);
+        assert.equal(large.address, 'i32');
+        assert.equal(large.pages.ram * 65536, hot * MIB - large.pages.first * 65536);
+        large.close();
+    }
+    const past = await createMemory({ memory: { hot: 4096 * MIB + 65536, window: 64 * MIB },
         threads: 4 });
-    assert.deepEqual(large.window, { at: 2 ** 31, bytes: 2 ** 31 });
-    assert.equal(large.address, 'i32');
-    large.close();
+    assert.equal(past.window, null, 'a 64-bit memory has none');
+    past.close();
 });
 
 test('a window the engine refuses: the run is made without, and says so once', async t=>{

@@ -392,7 +392,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes({ count: 12 }), (614 + 4 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes({ count: 12 }), (615 + 4 * 64 + 2 + 12) * 4,
         'head and binding journal, four words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -697,9 +697,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (614 + 4 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (615 + 4 * 2 + 2 * 1 + 8) * 4);
     assert.equal(pagesAccountBytes({ count: 8, spaces: 2, room: 40 }),
-        (614 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        (615 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
         'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });
@@ -779,7 +779,7 @@ test('a space ending and a commit to it, whatever the order and wherever the end
             ids.fence(ender.id);
             const charged = other.commit(space, 1);
             // The space's word, at its place among the spaces' words.
-            const ended = Atomics.load(words, 36 + space % 64) === 0;
+            const ended = Atomics.load(words, 37 + space % 64) === 0;
             if (ended)
             {
                 assert.deepEqual([charged, other.figures().committed], [false, 0],
@@ -1252,8 +1252,8 @@ for (const race of ['an end of its space', 'a commit of another space'])
                 break;
             }
             const said = `${race} at step ${step}`;
-            const words = new Int32Array(memory.buffer, 0, 36 + 2 * 64);
-            const charge = (/** @type {number} */ space)=>words[36 + 64 + space % 64];
+            const words = new Int32Array(memory.buffer, 0, 37 + 2 * 64);
+            const charge = (/** @type {number} */ space)=>words[37 + 64 + space % 64];
             assert.ok(charge(mine) >= 0 && charge(theirs) >= 0, `${said}: no word below 0`);
             const figures = giving.figures();
             assert.ok(figures.committed <= 9 && peak <= 9, `${said}: the limit kept`);
@@ -1582,7 +1582,8 @@ test('a window: places past the RAM for one space alone, no page more in use for
     const memory = memoryOf(41);
     const where = { memory, at: 0, first: 1, count: 40, window: 24, identity: identity() };
     const pages = openPages(where);
-    assert.deepEqual([pages.count, pages.ram, pages.window, pages.free()], [40, 16, 24, 16]);
+    assert.deepEqual([pages.count, pages.ram, pages.places, pages.window, pages.free()],
+        [40, 16, 16, 24, 16]);
     assert.throws(()=>openPages({ ...where, window: 0 }), /a window of 24 pages, not 0/);
     const space = pages.joinSpace();
     pages.joined(space);
@@ -1652,4 +1653,32 @@ test('a window taken from by threads that end at any point: the pages in use nev
     }
     assert.equal(had, 13);
     assert.equal(mine.takeHome(30), null);
+});
+
+test('a window within the RAM: places for others are fewer than its pages, the pages in use as many'
+    + ' as ever, wherever they lie', ()=>{
+    const memory = memoryOf(41);
+    const where = { memory, at: 0, first: 1, count: 40, window: 24, ram: 36, identity: identity() };
+    const pages = openPages(where);
+    assert.throws(()=>openPages({ ...where, ram: 40 }), /a RAM of 36 pages, not 40/);
+    assert.throws(()=>openPages({ ...where, ram: 15 }), RangeError);
+    const space = pages.joinSpace();
+    pages.joined(space);
+    pages.holdWindow(space);
+    assert.deepEqual([pages.ram, pages.places, pages.free()], [36, 16, 16]);
+    assert.ok(pages.takeHome(17, 22) !== null);
+    assert.equal(pages.free(), 14, 'the RAM\'s number is what is left');
+    assert.equal(pages.takeRun(15), null);
+    assert.equal(pages.takeRun(14)?.page, 1);
+    assert.equal(pages.take(), null);
+    assert.equal(pages.takeHome(39), null);
+    pages.give(17);
+    pages.give(18);
+    pages.give(19);
+    assert.equal(pages.free(), 2, 'two places, three pages');
+    assert.deepEqual([pages.take()?.page, pages.take()?.page, pages.take()?.page],
+        [15, 16, undefined]);
+    assert.equal(pages.free(), 0);
+    assert.equal(pages.takeHome(39)?.page, 39, 'the third in the window');
+    assert.equal(pages.takeHome(40), null);
 });

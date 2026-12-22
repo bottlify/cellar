@@ -37,6 +37,9 @@ Four sizes, each saying one thing:
   has its places. As many as asked for or as a 32-bit memory has left of its 4 GiB; where the engine
   grants no such memory the run is made without, said once with `console.error`, and `run.window` is
   null. The memory grows to the window's end as a space takes it, not before.
+  Where a 32-bit memory has no addresses left past the RAM the window is the RAM's last places, and
+  others keep the first: at least half. A window of 2 GiB is at 2 GiB for a RAM of 2, 3 and 4 GiB. As
+  many pages are in use at most as ever, wherever they lie.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says

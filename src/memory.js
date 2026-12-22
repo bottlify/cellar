@@ -231,10 +231,12 @@ export async function createMemory(options){
             + ' to 1 GiB');
     }
     const hotPages = hot / PAGE_BYTES;
-    // As many as a 32-bit memory has left: past it each access would pay for the addresses.
-    const windowAsked = Math.max(0, Math.min(Math.ceil(whole('memory', 'a window\'s bytes',
-        options.memory.window ?? 0, 0, ADDRESSES_MOST) / PAGE_BYTES), WINDOW_REACH / PAGE_BYTES
-        - hotPages - reserve / PAGE_BYTES));
+    // Within a 32-bit memory: past it each access would pay for the addresses. Where the RAM
+    // leaves too few the window lies in its last places, half its size at least left to others.
+    const reach = (WINDOW_REACH - reserve) / PAGE_BYTES;
+    const windowAsked = hotPages > reach ? 0 : Math.min(Math.ceil(whole('memory',
+        'a window\'s bytes', options.memory.window ?? 0, 0, ADDRESSES_MOST) / PAGE_BYTES),
+    reach - Math.ceil(hotPages / 2));
     const sizes = { hot, reserve, limit, threads, spaces, slots, small };
     if (windowAsked > 0)
     {
@@ -259,6 +261,10 @@ export async function createMemory(options){
  */
 function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, windowPages }){
     const hotPages = hot / PAGE_BYTES;
+    const roomPages = reserve / PAGE_BYTES;
+    // The window past the RAM as far as there are addresses, the rest of it among its places.
+    const placePages = Math.min(hotPages + windowPages, Math.max(hotPages,
+        WINDOW_REACH / PAGE_BYTES - roomPages));
     // The head's parts, each on a line, the pages' account sized for every page.
     let at = PARTS_AT;
     /** @param {number} bytes */
@@ -268,8 +274,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
         return here;
     };
     const identitiesAt = part(identitiesBytes({ count: threads }));
-    const roomPages = reserve / PAGE_BYTES;
-    const pagesAt = part(pagesAccountBytes({ count: hotPages + windowPages, spaces,
+    const pagesAt = part(pagesAccountBytes({ count: placePages, spaces,
         room: roomPages }));
     /** @type {Record<string, { at: number, kinds: string[] }>} */
     const accounts = {};
@@ -280,26 +285,26 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const smallAt = part(spansHeadBytes(small));
     // A record a page, the head's own pages counted too: they are fewer than the
     // records' bytes cost, and the count is known before the head's length is.
-    const runPages = hotPages + windowPages + roomPages;
+    const runPages = placePages + roomPages;
     const runsAt = part(runPages * RUN_WORDS * 4);
     const bellsAt = part(threads * doorbellBytes());
     const headPages = Math.ceil(at / PAGE_BYTES);
-    if (headPages + small / PAGE_BYTES >= hotPages)
+    if (headPages + small / PAGE_BYTES >= Math.min(hotPages, placePages - windowPages))
     {
         throw new RangeError(`memory: hot RAM of ${hot} bytes leaves no pages past its head`
             + ` (${headPages} pages) and its small ranges (${small} bytes)`);
     }
     // The one place the memory's kind is chosen, by its addresses: a 64-bit memory past 4 GiB.
     const { memory, kind } = newMemory({ bytes: headPages * PAGE_BYTES,
-        most: (hotPages + windowPages) * PAGE_BYTES + reserve });
+        most: placePages * PAGE_BYTES + reserve });
     for (const [name, shape] of Object.entries(options.accounts ?? {}))
     {
         accounts[name].kinds = createAccountMemory({ ...shape, memory,
             at: accounts[name].at }).kinds;
     }
     const directory = { identities: { at: identitiesAt, count: threads },
-        pages: { at: pagesAt, first: headPages, count: hotPages + windowPages - headPages, spaces,
-            room: roomPages, window: windowPages },
+        pages: { at: pagesAt, first: headPages, count: placePages - headPages, spaces,
+            room: roomPages, window: windowPages, ram: hotPages - headPages },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
@@ -307,8 +312,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     // before any other may take one.
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
-    const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages
-        + windowPages - headPages, identity, spaces, room: roomPages, window: windowPages });
+    const pages = openPages({ memory, at: pagesAt, first: headPages, count: placePages - headPages,
+        identity, spaces, room: roomPages, window: windowPages, ram: hotPages - headPages });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -329,7 +334,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     }
     writeSpansHead(memory.buffer, smallAt, small);
     head[H_ADDRESS] = kind === 'i64' ? 64 : 32;
-    head[H_ENTRY_BYTES] = entryBytesFor({ address: kind, pagesEnd: hot });
+    head[H_ENTRY_BYTES] = entryBytesFor({ address: kind, pagesEnd: placePages * PAGE_BYTES });
     head[H_DIRECTORY] = written;
     head[H_HOT] = hotPages;
     head[H_LIMIT] = limit / PAGE_BYTES;
@@ -384,7 +389,8 @@ export function openMemory(memory, { id } = {}){
     {
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
-            room: directory.pages.room, window: directory.pages.window });
+            room: directory.pages.room, window: directory.pages.window,
+            ram: directory.pages.ram });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
@@ -1110,7 +1116,7 @@ function handleOf(memory, directory, identities, identity, pages){
          *
          * @type {{ at: number, bytes: number } | null}
          */
-        window: pages.window === 0 ? null : { at: (pages.first + pages.ram) * PAGE_BYTES,
+        window: pages.window === 0 ? null : { at: (pages.first + pages.places) * PAGE_BYTES,
             bytes: pages.window * PAGE_BYTES },
         /**
          * The memory's address type in WebAssembly's words, 'i64' past 4 GiB: what a
