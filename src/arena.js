@@ -50,7 +50,8 @@ export const RANGE_UNIT = 4096;
  * it (the run's memory's demand and run asked: `pages.js`), how many; `gave(pages)` says
  * that many given for it; `spare(pages)` how many its user may give the next time, `step()`
  * that it wrote a part of what it gives, so those that wait know it works still;
- * `wantedRun()` the run asked that nobody makes yet, `runOver(length, ranges, into)` where one
+ * `taken(offset)` whether anyone holds the page there; `wantedRun()` the run asked that nobody
+ * makes yet, `runOver(length, ranges, into)` where one
  * lies among pages free and ranges its user can give back, `keeperRun(generation, says)` that
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
  * `onWanted(answer, inWait)` runs `answer` on its user's thread's event loop each time that
@@ -66,6 +67,7 @@ export const RANGE_UNIT = 4096;
  *     step?: () => void,
  *     wantedRun?: () => { length: number, generation: number } | null,
  *     runOver?: (length: number, ranges: number[], into: Set<number>) => number,
+ *     taken?: (offset: number) => boolean,
  *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done') => void,
  *     chooseRun?: (generation: number, offset: number) => boolean,
  *     onWanted?: (answer: () => void, inWait?: () => void) => () => void,

@@ -576,11 +576,13 @@ async function keeperOf(options, taking){
      * from its start, grown as it fills (`widen`). `away`: how many pages of the arena
      * below its reach were given back while no body lay in them (`giveFree`), marked in its
      * lists, neither the budget's nor the memory's the segment holds until taken again
-     * (`recall`): another's by then, maybe.
+     * (`recall`): another's by then, maybe. `recallAt`: the tick none could be, `recallOn` the
+     * first page that was another's then.
      *
      * @type {({ base: number, size: number,
      *     lists: number, cover: number, buddy: import('./buddy.js').Buddy | null,
      *     emptySince: number, length: number, reach: number, away: number, recallAt: number,
+     *     recallOn: number,
      *     owner: number } | null)[]}
      */
     const segments = [];
@@ -1324,7 +1326,8 @@ async function keeperOf(options, taking){
         const buddy = lists < 0 ? null : openLists(lists, firstCover, true);
         const at = segments.length;
         segments.push({ base, size, lists, cover: firstCover, buddy, emptySince: tick(),
-            length: 0, reach: 0, away: 0, recallAt: -1, owner: -1 });
+            length: 0, reach: 0, away: 0, recallAt: -1, recallOn: -1,
+            owner: -1 });
         if (buddy === null)
         {
             ownHeld.add(at);
@@ -2231,11 +2234,13 @@ async function keeperOf(options, taking){
             }
             if (!take(holdUnit))
             {
+                recallStopped = -1;
                 return false;
             }
             // Taken in place, zeroed as any page the arena gives.
             if (arena.extend?.(one.base, page, page + holdUnit) !== true)
             {
+                recallStopped = page;
                 heldBytes -= holdUnit;
                 account.give(holdUnit, kind);
                 return false;
@@ -2246,28 +2251,40 @@ async function keeperOf(options, taking){
         }
         return true;
     };
+    /** The page `recall` stopped at last, another's by then; -1 where the budget had none. */
+    let recallStopped = -1;
     /**
      * A block for `length` bytes made in shared segment `at` of pages it gave back, taken
      * again: whether one was. A segment whose pages others hold is looked at once a tick, not
-     * at every body placed.
+     * at every body placed, or once the page that stopped it is free: one load.
      *
      * @param {number} at @param {number} length
      */
     const recallFor = (at, length)=>{
         const one = segmentAt(at);
-        if (one.away === 0 || one.recallAt === tick())
+        if (one.away === 0 || (one.recallAt === tick()
+            && (one.recallOn < 0 || arena.taken?.(one.base + one.recallOn) !== false)))
         {
             return false;
         }
-        const from = buddyOf(at).formable(length, holdUnit, one.reach);
-        if (from >= 0 && recall(at, from, blockOf(length)))
+        const block = blockOf(length);
+        one.recallOn = -1;
+        for (let from = buddyOf(at).formable(length, holdUnit, one.reach); from >= 0;
+            from = buddyOf(at).formable(length, holdUnit, one.reach, from + block))
         {
-            return true;
+            if (recall(at, from, block))
+            {
+                return true;
+            }
+            if (recallStopped < 0)
+            {
+                break;
+            }
+            one.recallOn = one.recallOn < 0 ? recallStopped : one.recallOn;
         }
         one.recallAt = tick();
         return false;
     };
-
     /** What `room` knows of the budget the bodies that can leave give back. */
     const BUDGET_UNASKED = 0;
     const BUDGET_YES = 1;

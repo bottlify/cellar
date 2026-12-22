@@ -633,13 +633,13 @@ export function createBuddy(bytes, store){
         /**
          * The first block for `length` bytes below `below` that is all free or withdrawn, some
          * of it withdrawn (in spans of `span`), so a body fits once those are restored: its
-         * offset, or -1.
+         * offset, or -1. `past`: of those from that offset on, a block's own.
          *
-         * @param {number} length @param {number} span @param {number} below
+         * @param {number} length @param {number} span @param {number} below @param {number} [past]
          */
-        formable(length, span, below){
+        formable(length, span, below, past = 0){
             const size = Math.max(blockOf(length), span) / GRAIN;
-            for (let block = 0; block * GRAIN + length <= below; block += size)
+            for (let block = past / GRAIN; block * GRAIN + length <= below; block += size)
             {
                 let some = false;
                 let at = block;

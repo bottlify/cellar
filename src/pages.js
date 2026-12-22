@@ -3156,6 +3156,7 @@ export function pageArena(memory, pages, mark = PLACED){
          * be: the run's offset, and in `into` the numbers of the ranges it takes. -1 where
          * there is none.
          */
+        taken: offset=>pages.taken(offset / PAGE_BYTES),
         runOver(length, ranges, into){
             const owner = new Int32Array(pages.count).fill(-1);
             for (let i = 0; i < ranges.length; i += 3)

@@ -397,3 +397,71 @@ test('bodies of a block as large as a segment\'s first lists cover fill segments
     assert.equal(e.keeper.figures().metadataBytes, buddyBytes(2 * MIB));
     e.run.close();
 });
+
+for (const every of [2, 4, 8])
+{
+    test(`one body in ${every} gone, each hole given to address room reached: runs of a quarter`
+        + ' and of a whole segment are made still', async()=>{
+        const SEGMENT = 4 * MIB;
+        const run = await createMemory({ memory: { hot: 40 * MIB, limit: 120 * MIB,
+            reserve: 32 * MIB }, threads: 2 });
+        const keeper = await run.openKeeper({ segmentBytes: SEGMENT, budget: 34 * MIB,
+            disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        let bodies = 0;
+        while (keeper.placedBytes() < 32 * MIB)
+        {
+            assert.equal(reader.put(`b/${bodies++}`, bodyOf(PAGE, 1)), true);
+        }
+        while (run.pages.take() !== null)
+        {
+            // The rest another's: the holes are all there is.
+        }
+        let holes = 0;
+        for (let n = 0; n < bodies; n += every)
+        {
+            keeper.drop(`b/${n}`);
+            holes++;
+        }
+        run.reach(run.place(holes * PAGE, { reaching: true }), 0, holes * PAGE);
+        assert.equal(keeper.freeInsideBytes() + keeper.freeEndBytes(), 0, 'every hole given');
+        for (const length of [SEGMENT / 4, SEGMENT])
+        {
+            run.give(run.place(length));
+        }
+        run.close();
+    });
+}
+
+test('a body that needs pages given back: another block of the segment serves where the first is'
+    + ' another\'s, and one whose page came free is looked at again in the same tick', async()=>{
+    const c = await cacheOver({ now: ()=>0, budget: 3 * MIB });
+    const { run, keeper, reader } = c;
+    const stays = reserveFlags({ onlyCopy: true, disk: 'never' });
+    const put = (/** @type {string} */ name)=>reader.put(name, bodyOf(PAGE, 7), stays);
+    // None can leave but as it is dropped: a body goes where a page is free, or nowhere.
+    for (let n = 0; n < 48; n++)
+    {
+        assert.equal(put(`b/${n}`), true);
+    }
+    for (let n = 0; n < 48; n += 2)
+    {
+        keeper.drop(`b/${n}`);
+    }
+    while (run.pages.take() !== null)
+    {
+        // The rest another's: the holes are all there is.
+    }
+    const taken = Array.from({ length: 24 }, ()=>run.pages.withRoom(1, ()=>run.pages.take(),
+        ()=>'no page').page).sort((a, b)=>a - b);
+    const { segmentsMade, hot } = keeper.figures();
+    // The one hole free again is the highest, not the first looked at.
+    run.pages.give(/** @type {number} */ (taken.pop()));
+    assert.equal(put('one'), true);
+    assert.equal(put('none'), false, 'the look of this tick: every hole another\'s');
+    run.pages.give(/** @type {number} */ (taken.shift()));
+    assert.equal(put('two'), true, 'the first hole free since');
+    assert.equal(keeper.figures().hot, hot + 2);
+    assert.equal(keeper.figures().segmentsMade, segmentsMade, 'no segment made');
+    run.close();
+});
