@@ -44,7 +44,7 @@ while (Atomics.load(words, stopAt / 4) === 0)
         said[state === 0 ? 'plain' : 'tested']++;
         if (read !== wrote[frame])
         {
-            said.first ||= `frame ${frame} read ${read}, ${wrote[frame]} written, in state ${state}`;
+            said.first ||= `frame ${frame} read ${read}, ${wrote[frame]} written, state ${state}`;
             said.wrong++;
         }
         wrote[frame] = read + 1;
