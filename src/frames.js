@@ -209,6 +209,11 @@ const F_GEN = 1;
  */
 const NOT_READ = 2 ** 32;
 const NOT_THROWN = Symbol('no error');
+/**
+ * Frames resident on one page of the RAM in so many, or fewer: the clock keeps their pages
+ * (`findFew`), where its hand would turn far to meet one.
+ */
+const FEW_IN = 64;
 const F_PAGE = 2;
 /**
  * In a frame's page word, above its page: the frame was detached and an entry of
@@ -2199,6 +2204,44 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
 
+    /** The pages of the few frames resident, as `findFew` last found them, and the last looked at. */
+    /** @type {number[]} */
+    const fewPages = [];
+    let fewHand = 0;
+    /** Whether a frame of this space is resident on page `page`, pinned or not. @param {number} page */
+    const residentOn = page=>{
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        const its = frame < 0 ? -1 : fw(frame, 0);
+        return its >= 0 && (Atomics.load(all, its + F_STATE) & KIND) === RESIDENT;
+    };
+    /**
+     * Where the few frames resident lie (`fewPages`): those found before while they are all still
+     * there and as many as the space counts, else found again by a walk of the RAM's pages, which
+     * ends at the last of them. How many pages it looked at. So a space whose frames are nearly all
+     * out, asked for room in a RAM others hold, does not walk it at each fault.
+     */
+    const findFew = ()=>{
+        const resident = inState(RESIDENT);
+        let looked = 0;
+        if (fewPages.length === resident)
+        {
+            looked = resident;
+            if (fewPages.every(residentOn))
+            {
+                return looked;
+            }
+        }
+        fewPages.length = 0;
+        for (let page = pages.first; fewPages.length < resident && page < pages.first + ram; page++)
+        {
+            looked++;
+            if (residentOn(page))
+            {
+                fewPages.push(page);
+            }
+        }
+        return looked;
+    };
     /**
      * The clock: from its hand, `most` pages of the RAM looked at at most, each under
      * the lock alone. A resident frame not pinned is trimmed where it is not - a
@@ -2216,7 +2259,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         let looked = 0;
         // A trim looks at all it was given; room, until it is begun.
         const enough = wanted === 0 ? Infinity : wanted;
-        for (; looked < looks && begun < enough; looked++)
+        // The few this space has resident looked at where they lie, as many times round.
+        const few = wanted > 0 && inState(RESIDENT) * FEW_IN <= ram;
+        if (few)
+        {
+            looked = findFew();
+            for (let left = Math.ceil(looks / ram) * fewPages.length; left > 0 && begun < enough;
+                left--)
+            {
+                fewHand = (fewHand + 1) % fewPages.length;
+                const page = fewPages[fewHand];
+                const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+                looked++;
+                begun += frame < 0 ? 0 : locked(clockLook, page, frame, fw(frame, 0));
+            }
+        }
+        for (const turns = few ? 0 : looks; looked < turns && begun < enough; looked++)
         {
             // The hand counts every look, so a long run passes 2^31, where its word reads
             // negative: taken as unsigned, its page stays the RAM's (at 2^32 it skips on).
@@ -2235,7 +2293,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // early takes no more lent frames than it took pages to look at.
         if (inState(LENT) > 0)
         {
-            sweepLent(looked);
+            sweepLent(few && begun < enough ? looks : looked);
         }
         return begun;
     };

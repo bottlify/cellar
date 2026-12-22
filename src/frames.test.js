@@ -367,6 +367,62 @@ test('the clock, trims and evictions look at the RAM\'s pages, not the space\'s 
     assert.equal(figures.resident + figures.giving, account - s.pages.free() - figures.statePages);
 });
 
+test('a space with few frames resident, or none, in a RAM others hold finds them once: asked for'
+    + ' room again and again it looks at those alone, and evicts them as any', async()=>{
+    const s = await spaceOf(8, 512);
+    const looked = ()=>s.space.figures().looked;
+    /** What a map with no room looks at. */
+    const refused = ()=>{
+        const before = looked();
+        assert.notEqual(s.space.map(7 * F, F), 'ok');
+        return looked() - before;
+    };
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    assert.equal(s.space.pin(0, 2 * F), 'ok');
+    /** The rest of the RAM, another's. @type {number[]} */
+    const others = [];
+    for (let got = s.pages.take(); got !== null; got = s.pages.take())
+    {
+        others.push(got.page);
+    }
+    refused();
+    assert.ok(refused() <= 3 * 2 * 2, 'both pinned: looked at where they lie');
+    // One more resident, on a page the thread did not find it on: found again, then known.
+    s.pages.give(/** @type {number} */ (others.pop()));
+    assert.equal(s.space.map(2 * F, F), 'ok');
+    assert.equal(s.space.pin(2 * F, F), 'ok');
+    refused();
+    assert.ok(refused() <= 3 * 2 * 3);
+    // As many as before, one of them elsewhere: found there, and put out.
+    assert.equal(s.space.release(2 * F, F), true);
+    s.space.unmap(2 * F, F);
+    s.space.settle();
+    const was = /** @type {{ page: number }} */ (s.pages.take()).page;
+    s.pages.give(/** @type {number} */ (others.pop()));
+    others.push(was);
+    assert.equal(s.space.map(2 * F, F), 'ok');
+    assert.equal(s.space.map(6 * F, F), 'ok', 'the page of frame 2');
+    assert.equal(s.space.pin(6 * F, F), 'ok');
+    // Let go of, they leave as any frame does: each map has the page of one.
+    assert.equal(s.space.release(0, 2 * F), true);
+    assert.equal(s.space.release(6 * F, F), true);
+    const before = looked();
+    for (const frame of [3, 4, 5])
+    {
+        assert.equal(s.space.map(frame * F, F), 'ok');
+    }
+    assert.ok(looked() - before < 512, `${looked() - before} pages looked at`);
+    assert.equal(s.space.figures().resident, 3);
+    // None resident: none to look for.
+    s.space.unmap(0, 8 * F);
+    s.space.settle();
+    for (let got = s.pages.take(); got !== null; got = s.pages.take())
+    {
+        others.push(got.page);
+    }
+    assert.equal(refused(), 0);
+});
+
 test('a frame pinned as often as its state word holds refuses one pin more, pinning none of'
     + ' its range; every pin released, it is freed', async()=>{
     const s = await spaceOf(4, 4);
