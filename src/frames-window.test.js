@@ -970,6 +970,8 @@ test('a cache filled before the program is there, and the run\'s own ranges: the
         assert.equal(reader.put(`b/${n}`, new Uint8Array(MIB)), true);
         n % 9 === 0 && run.place(2 * MIB);
     }
+    // A host's tables for a process, one long range: below the homes all the same.
+    assert.ok(run.place(85 * MIB) < 128 * MIB);
     const count = 8192;
     const nullFrame = run.place(F);
     const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);

@@ -277,7 +277,7 @@ const HOMES_LEAST = 2048;
 const EDGE_STEP = 64;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
 const GROW_LEAST = 64;
-/** The pages below the homes the cache leaves for what never moves: 16 MiB of them. */
+/** The pages below a program's homes the cache leaves for what never moves: 16 MiB of them. */
 const LOW_KEPT = 256;
 /** A place wanted in one word: the page and 1 more in the low bits, the length above. */
 const PLACE_SHIFT = 18;
@@ -1935,7 +1935,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      */
     const besideRun = (length, unit)=>{
         const low = highestIn(0, homesLo, length, unit);
-        if (low >= 0 && freeBelow() - length >= Math.min(LOW_KEPT, homesLo >>> 1))
+        // Before a program is there most of it: what never moves comes with one, in long ranges.
+        const kept = Atomics.load(head, H_WINDOW) === 0 ? homesLo - (homesLo >>> 2)
+            : Math.min(LOW_KEPT, homesLo >>> 1);
+        if (low >= 0 && freeBelow() - length >= kept)
         {
             return low;
         }
