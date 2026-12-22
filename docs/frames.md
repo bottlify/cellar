@@ -64,6 +64,28 @@ The reasons stay in the entry so a slow path tells them apart where it is, with 
 
 `mapFrame(table, nullFrame, frame, physical, bits)` maps a frame (or unmaps it, `physical` -1) in the order readers rely on: the frame before it and the entry itself carry `FRAME_SEAM` while it changes, and the entry is stored last. `markSeams`, `markFrameClosed`, `deltaOf` (a 4-byte entry's, or an 8-byte one's low half), `frameBits`, `frameDelta`, `frameAt`, `isUnmapped(table, frame, nullFrame)`, `readPlace` and `placeOf` (where an address lies, or -1 where its entry has `FRAME_CHECK`) complete the format, at either width. Without the writers' lock use `isUnmapped`, `readPlace` and `placeOf`, which weigh an entry's bits and place of one read: the bits of one call and the place of another may be of two mappings. Writers of one table are serialized: `openFrames` writes under its lock, and a caller mapping a frame itself (a cached body mapped into the space) does so inside `frames.locked(work, a, b, c)` (`work(a, b, c)` under the lock, let go of however it ends; a hot caller passes its values as arguments to a function made once, and makes no closure). Every section of the frames goes through it, so a throw inside - the account's lock held by a live thread, `LockHeld` - never leaves the frames' lock held; a test refuses a bare `lock()` past it.
 
+## A window: every frame at one constant
+
+A space opened with `window: true` over a run that has one (`createMemory`'s `window`,
+[Memory](memory.md)) has a home for each of its frames below `space.window.bytes`: guest address `a`
+lies at `space.window.at + a`, or its frame is not backed. Code that reads the space adds the constant
+and reads no table. One space has the window at a time, until it ends; `space.window` is null, for the
+space's life, where another has it or the run has none. Frames past the window lie anywhere, by the
+table, which says the same places for those in it.
+
+The word at `space.windowStateAt` says how the window may be read, and only rises:
+
+| State | A plain access to a home | |
+| --- | --- | --- |
+| 0 | right | nothing of the space goes from its page: no trim, no page-out, no frame lent or with no page. `map` gives the pages at once (`deferred` is not taken), `source` fills its frames before it answers (`later`: ask again), `discard` clears in place, and a full RAM refuses a map |
+| 2 | wrong | the window is given up, for good: a page of the space was given a second address (`share` of a handle), or its home was another's still. The table alone says where a frame lies |
+
+A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
+before a frame leaves its home the word has risen and every section entered before has ended. An
+access to a frame not backed is the reader's to stop: no fault comes of it, and the bytes there may be
+what was freed. A frame freed and mapped again has its home at once, zeroed, with no wait for the readers
+of the old bytes. `detach` is refused for a frame with a home.
+
 ## Reading a run with one delta
 
 `space.layoutEpoch()` loads a signed 32-bit word at byte `space.layoutEpochAt`
