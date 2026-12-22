@@ -253,7 +253,22 @@ back - none is put out for a run another space's pin then refuses. Once chosen, 
 kept for it: given back they are free, but no take takes them - not a single page (a fault's), not
 an adjacent take, not a run of another length - but a run of exactly them, which lets the ask go;
 `free()` does not count them. So a taker asks for what it takes in one range: a keeper's shared
-segment whose first body is past a page is one, its room lists then its pages. An ask is let go of by that take, by its asker (`dropRun`, as
+segment whose first body is past a page is one, its room lists then its pages. The slot passes at once, in one
+step, to a taker that waits (`withRoom`) from an ask nobody waits for; the one that gave way asks
+again. `figures()` counts those (`runsGaveWay`), and the asks let go of past their bound, 0 in a
+sound run (`runsOverdue`).
+
+**No two that wait wait for each other.** A frame leaves once the threads inside a section of its
+space have left it, and one that waits for pages in there does not leave. So a taker that waits says
+which space it is inside a section of, and nothing is put out for another's want there: neither a
+page nor a run is chosen over its frames, and what is on its way there is not counted on. Where
+nothing else is left, a taker outside every section waits, as nobody waits for it, and lets those
+inside ask first. One inside waits too, for as long as any of those inside has pages coming: that one gets
+them, leaves, and lets the others go on. Where none has, they wait for each other in a circle, and
+only its bound would end it: a run's asker is refused at once (`apart`), and a page's (`pinned`) but
+the oldest, which has the frames the others leave.
+
+An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask
 where its asker does not wait for it, by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
 on the one clock every thread reads (`Date.now()`), so an asker that does not take its run (an index

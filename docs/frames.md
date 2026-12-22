@@ -244,6 +244,8 @@ its first page. Call the survivor's `settle()` after quiet or after making
 room. The range keeps its physical addresses throughout. A new live view
 cancels the pending return. With no remaining view the page returns after
 quiet. Call `settle()` on the retiring space to drain old readers' tickets.
+Called by a thread inside its own section with frames waiting for quiet, `close({ end: true })` throws,
+the end under way: leave the section and close again.
 If `close({ end: true })` returned false before the end started, repeat the
 close after quiet.
 

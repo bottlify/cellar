@@ -47,8 +47,8 @@ import { CannotWait, deadlineOf, mayBlock, serveTurn, sharedOnly, waitFor, wake,
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
-    ROOM_COMING, RUN_APART, RUN_PINNED, SETTLE_MS, SPACE_GIVING, SPACE_KINDS, bindingJournal,
-    framedBy, pagesAccountBytes } from './pages.js';
+    ROOM_COMING, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
+    SPACE_KINDS, bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { WrongLayout, bytesOptions, reaches, viewReaching, zero } from './bytes.js';
@@ -1912,6 +1912,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {{ length: number, page: number, generation: number, floor: number }} run
      */
     const answerRun = run=>{
+        pages.seeWaited();
         let page = run.page;
         if (page < 0)
         {
@@ -1920,6 +1921,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return 0;
             }
             page = runFor(run.length, run.floor);
+            // Only frames held up by takers that wait: its asker's to weigh (`answerRunAny`).
+            if (page === -RUN_WAITED)
+            {
+                return 0;
+            }
             if (page < 0)
             {
                 runRefused = run.generation;
@@ -1938,9 +1944,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             for (let next = page; next < page + run.length; next++)
             {
-                if (runKindOf(next) > 0)
+                const kind = runKindOf(next);
+                if (kind > 0)
                 {
-                    pages.unchooseRun(run.generation, page, next + 1);
+                    pages.unchooseRun(run.generation, page, kind === RUN_WAITED ? pages.first
+                        : next + 1);
                     return 0;
                 }
             }
@@ -2002,14 +2010,21 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * -1 a frame that can leave - this space's resident and not pinned, or any other
      * space's (`pages.framed`: that space puts it out, or finds it cannot and steers the
      * choice past it); `RUN_PINNED` this space's frame pinned there; `RUN_APART` a page
-     * that cannot leave. Read as it is: the run's look checks again under the lock.
+     * that cannot leave; `RUN_WAITED` a frame or a page on its way that waits for a thread
+     * that waits for pages itself (`Pages.waitedIn`). Read as it is: the run's
+     * look checks again under the lock.
      *
      * @param {number} page
      */
     const runKindOf = page=>{
-        if (!pages.taken(page) || returning(page))
+        if (!pages.taken(page))
         {
             return 0;
+        }
+        const waited = pages.waitedIn(place) ? RUN_WAITED : 0;
+        if (returning(page))
+        {
+            return waited;
         }
         const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
         if (frame < 0)
@@ -2021,7 +2036,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const kind = state & KIND;
         if (kind === EVICTING || kind === WRITING)
         {
-            return 0;
+            return waited;
         }
         if (kind !== RESIDENT)
         {
@@ -2031,7 +2046,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return RUN_PINNED;
         }
-        return pageFile === null && !clean(state) ? RUN_APART : -1;
+        return pageFile === null && !clean(state) ? RUN_APART : waited || -1;
     };
     /**
      * Where a run of `length` pages is made, as this space sees it: the first page of
@@ -2039,7 +2054,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * frame that can leave (`runKindOf`) - the lowest, so a floor raised past a page in
      * the way passes over no run that could be made. Where none is, the refusal,
      * negated: `RUN_PINNED` where a run would be but for frames pinned (this space's,
-     * or another's below the floor), else `RUN_APART`. One walk of the RAM's pages.
+     * or another's below the floor), `RUN_WAITED` where but for frames held up by takers
+     * that wait, else `RUN_APART`. One walk of the RAM's pages.
      *
      * @param {number} length @param {number} floor
      * @param {(page: number) => number} [kindOf]  what a page is to the run: this space's
@@ -2050,6 +2066,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // A window contains a blocker exactly while its last occurrence is in it.
         let lastPinned = -1;
         let lastHeld = -1;
+        let lastWaited = -1;
+        let waitedOnly = false;
         for (let k = 0; k < ram; k++)
         {
             const kind = kindOf(pages.first + k);
@@ -2061,6 +2079,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 lastHeld = k;
             }
+            else if (kind === RUN_WAITED)
+            {
+                lastWaited = k;
+            }
             const first = k - length + 1;
             if (first >= 0 && lastHeld < first)
             {
@@ -2069,13 +2091,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     pinnedOnly = true;
                 }
+                else if (lastWaited >= first)
+                {
+                    waitedOnly = true;
+                }
                 else
                 {
                     return start;
                 }
             }
         }
-        return pinnedOnly ? -RUN_PINNED : -RUN_APART;
+        return waitedOnly ? -RUN_WAITED : pinnedOnly ? -RUN_PINNED : -RUN_APART;
     };
     /** The room bell's count when this space last answered `later` for want of pages. */
     let roomSeen = 0;
@@ -2520,6 +2546,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const putOutAny = (wanted, skip, mine = false)=>{
         anyFound = 0;
         anyRefused = 0;
+        passedOver = false;
+        pages.seeWaited();
         let begun = lapAny(wanted, skip, 2 * ram, false, mine);
         if (begun < wanted)
         {
@@ -2531,6 +2559,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             settleOthers();
         }
         return begun;
+    };
+    /** Whether the run's clock passed over frames held up by another taker that waits. */
+    let passedOver = false;
+    /**
+     * Whether the frames of the space at `there` wait for a taker (`Pages.waitedIn`).
+     *
+     * @param {number} there
+     */
+    const passed = there=>{
+        const waited = pages.waitedIn(there);
+        passedOver ||= waited && !pages.heldHere(there);
+        return waited;
     };
     /**
      * One lap of the run's clock, `looks` pages at most (`putOutAny`).
@@ -2544,7 +2584,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             const page = pages.first + pages.hand() % ram;
             const there = pages.framer(page);
-            const other = there < 0 || there === skip || (mine && pages.heldHere(there)) ? null
+            const other = there < 0 || there === skip || (mine && passed(there)) ? null
                 : otherAt(there);
             const found = other === null ? 0 : other.look(page, force);
             if (found === LOOK_BEGUN)
@@ -2578,8 +2618,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
     /** The last run this thread refused for every space. */
     let runRefusedAny = 0;
-    /** Whether the run `answerRunAny` answers is this thread's own, which it waits for. */
-    let runIsMine = false;
     /**
      * What page `page` is to a run, read from the words of the space whose frame it holds
      * (`Pages.framer`, its `runKindOf`), or from this space's view where none's does.
@@ -2588,10 +2626,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const kindAny = page=>{
         const there = pages.framer(page);
-        // Put out for this thread's own wait, one of a space it is inside a section of
-        // would wait for this thread.
-        const other = there < 0 || (runIsMine && pages.heldHere(there)) ? null : otherAt(there);
-        return there < 0 ? runKindOf(page) : other === null ? RUN_APART : other.runKind(page);
+        // One of a space a taker waits in, this thread too, would wait for that taker.
+        const other = there < 0 || pages.waitedIn(there) ? null : otherAt(there);
+        return there < 0 ? runKindOf(page) : other !== null ? other.runKind(page)
+            : pages.waitedIn(there) ? RUN_WAITED : RUN_APART;
     };
     /**
      * Run `run` made by this thread from every space's frames at once: where none chose
@@ -2603,7 +2641,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {{ length: number, page: number, generation: number, floor: number }} run
      */
     const answerRunAny = run=>{
-        runIsMine = pages.runAsks(run.generation);
+        pages.seeWaited();
         let first = run.page;
         // Without a page file of its own this thread sees dirty frames as ones that stay; one
         // that has a file may put them out, so the run is not refused here for them.
@@ -2617,7 +2655,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return;
             }
             first = runFor(run.length, run.floor, kindAny);
-            if (first < 0 && leftToFile)
+            // Held up by takers that wait, it is refused only of a circle, by its own asker.
+            if (first === -RUN_WAITED ? !pages.runAsks(run.generation) || !pages.heldUp(false)
+                : first < 0 && leftToFile)
             {
                 return;
             }
@@ -2635,11 +2675,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         for (let page = first; page < first + run.length; page++)
         {
-            if (kindAny(page) > 0)
+            const kind = kindAny(page);
+            if (kind > 0)
             {
-                if (!leftToFile)
+                if (kind === RUN_WAITED || !leftToFile)
                 {
-                    pages.unchooseRun(run.generation, first, page + 1);
+                    pages.unchooseRun(run.generation, first, kind === RUN_WAITED ? pages.first
+                        : page + 1);
                 }
                 return;
             }
@@ -2738,8 +2780,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return pages.filed() ? ROOM_ASKED : 'every frame that could be put out must be written,'
                 + ' and the run has no page file';
         }
+        // Held up by takers that wait: one that is not has its pages, and lets them go.
+        if (passedOver && !pages.heldUp(true))
+        {
+            return ROOM_ASKED;
+        }
         return 'no frame of any space can be put out (every one pinned, busy or of a space this'
-            + ' thread is inside a section of) and no giver that is no space said it may give';
+            + ' thread, or another that waits for pages, is inside a section of) and no giver'
+            + ' that is no space said it may give';
     };
 
     /**
@@ -6785,6 +6833,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * frames' state and table lie in given back.
          * After repair, mapped bodies and pending leaves require a matching
          * cache reader. Release any pins before ending the space.
+         * Inside this thread's own section, with frames that wait for quiet, it throws, the
+         * end under way: leave the section and close again.
          * If a nonblocking thread still needs quiet, a transfer blocks a leave
          * or the reader becomes unavailable with leaves pending, close returns
          * false with the end under way. The next settle or close that finishes
@@ -6858,6 +6908,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             transferBusy = false;
             while (settle() + Atomics.load(words, H_LEAVING) > 0)
             {
+                // It would wait for itself. Thrown, not `false`: a host that gives back the
+                // pages under the space as it closes must not get past this.
+                if (quiet.mine())
+                {
+                    throw new Error('frames: the end of the space waits for this thread\'s own'
+                        + ' section of it: leave the section, then close again');
+                }
                 // Another space may need its own gone before its stripe clears.
                 if (transferBusy || !mayBlock()
                     || (Atomics.load(words, H_LEAVING) > 0 && !cacheIsTheSpaces()))
