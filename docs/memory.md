@@ -266,7 +266,8 @@ nothing else is left, a taker outside every section waits, as nobody waits for i
 inside ask first. One inside waits too, for as long as any of those inside has pages coming: that one gets
 them, leaves, and lets the others go on. Where none has, they wait for each other in a circle, and
 only its bound would end it: a run's asker is refused at once (`apart`), and a page's (`pinned`) but
-the oldest, which has the frames the others leave.
+the oldest, which has the frames the others leave. `withRoom` throws a refusal once and does not ask
+again: a host refused inside a section leaves it, where it may, and asks again.
 
 An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask
