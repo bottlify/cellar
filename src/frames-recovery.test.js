@@ -10,6 +10,7 @@ import { serveWhileWaiting } from './bell.js';
 import { FRAME_BYTES as F, placeOf } from './frame-table.js';
 import { NULL_FRAME, closeTable, fileSource, keeperFile, layoutOf, openSpace,
     spaceOf } from './frames.fixture.js';
+import { memoryFor, readByte, writeByte } from './frames-space.fixture.js';
 import { RoomRefused } from './pages.js';
 import { openFrames } from './frames.js';
 import { endingAfter } from './frames-stop.fixture.js';
@@ -229,4 +230,85 @@ test('the run clock waits for a stale writer after its frame moves', async()=>{
     assert.equal(s.pages.free(), 1);
     s.space.release(0, F);
     s.keeper.close();
+});
+
+test('a frame read back whose page file refuses, throws, or lets it change meanwhile, and one read'
+    + ' while another holds the lock: where it was, its page given back, its bytes read next',
+()=>{
+    /** @type {Map<string, Uint8Array>} */
+    const out = new Map();
+    /** @type {((view: Uint8Array) => boolean) | null} */
+    let instead = null;
+    /** @type {import('./frames.js').PageFile} */
+    const file = { evict(name, view){
+        out.set(name, view.slice());
+        return true;
+    }, restore(name, view){
+        if (instead !== null)
+        {
+            return instead(view);
+        }
+        view.set(/** @type {Uint8Array} */ (out.get(name)));
+        return true;
+    }, drop: name=>out.delete(name) };
+    const memory = memoryFor(16, 8);
+    const s = openSpace(memory, 16, 8, file);
+    closeTable(s.table);
+    /** Frame 0 with byte `value`, put out. @param {number} value */
+    const away = value=>{
+        writeByte(memory, s.table, s.space, 5, value);
+        s.space.evictNow(0, F);
+        s.space.settle();
+        assert.equal(s.space.figures().onDisk, 1);
+    };
+    assert.equal(s.space.map(0, F), 'ok');
+    const free = s.pages.free() + 1;
+    for (const [refuse, value] of /** @type {[() => boolean, number][]} */ ([[()=>false, 11],
+        [()=>{
+            throw new Error('the disk');
+        }, 12]]))
+    {
+        away(value);
+        const failed = s.space.figures().restoreFailed;
+        instead = refuse;
+        assert.equal(s.space.fault(0), 'failed');
+        assert.equal(s.space.figures().restoreFailed, failed + 1);
+        assert.deepEqual([s.pages.free(), s.space.figures().onDisk], [free, 1]);
+        instead = null;
+        assert.equal(readByte(memory, s.table, s.space, 5), value, 'whole at the next');
+    }
+    // Discarded while it is read: a zero frame, the read for nothing.
+    away(13);
+    instead = ()=>{
+        s.space.discard(0, F);
+        return true;
+    };
+    assert.equal(s.space.fault(0), 'later');
+    instead = null;
+    assert.equal(s.pages.free(), free);
+    assert.equal(readByte(memory, s.table, s.space, 5), 0);
+    // The lock held as the read ends: the way that waits for it goes on with what was read.
+    away(14);
+    const other = openSpace(memory, 16, 8, file);
+    const words = new Int32Array(memory.buffer);
+    // The second word of the space's state.
+    const lockAt = layoutOf(16, 8).stateAt / 4 + 1;
+    let waited = false;
+    instead = view=>{
+        view.set(/** @type {Uint8Array} */ ([...out.values()].at(-1)));
+        Atomics.store(words, lockAt, other.identity.id);
+        assert.equal(s.space.figures().lockedBy, other.identity.id);
+        const unserve = serveWhileWaiting(()=>{
+            Atomics.store(words, lockAt, 0);
+            Atomics.notify(words, lockAt);
+            waited = true;
+            unserve();
+        });
+        return true;
+    };
+    assert.equal(s.space.fault(0), 'ok');
+    instead = null;
+    assert.ok(waited, 'it waited for the lock');
+    assert.equal(readByte(memory, s.table, s.space, 5), 14);
+    assert.deepEqual([s.space.figures().restoring, out.size], [0, 0]);
 });

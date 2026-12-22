@@ -3151,6 +3151,179 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * A frame its program wrote claimed to be read back from the page file, where it is there
+     * still. Under the lock; made once.
+     *
+     * @param {number} frame @param {number} generation
+     */
+    const claimDisk = (frame, generation)=>{
+        const state = stateOf(frame);
+        if ((state & KIND) !== ON_DISK || clean(state) || pageFile === null || rollback !== null
+            || !sameGeneration(frame, generation))
+        {
+            return false;
+        }
+        claimRead(frame, state);
+        return true;
+    };
+    /** What `publishRead` answers; 0 is the lock not had. */
+    const READ_STALE = 1;
+    const READ_LATER = 2;
+    const READ_FAILED = 3;
+    const READ_DONE = 4;
+    const READ_THREW = 5;
+    /** What it is told of the read, or-ed: it came; its bytes are on their way; its program may write it. */
+    const HOW_READ = 1;
+    const HOW_LATER = 2;
+    const HOW_DIRTY = 4;
+    /** What a charge threw in `publishRead` (the account's lock held), for its caller. @type {unknown} */
+    let chargeThrew = NOT_THROWN;
+    /**
+     * Frame `frame`, claimed to be read, resident on `page` where it was, else where its
+     * contents are kept still, its page given back: the publication of `restoreRun` for one
+     * frame. Under the lock; made once.
+     *
+     * @param {number} frame @param {number} generation @param {number} page @param {number} how
+     */
+    const publishRead = (frame, generation, page, how)=>{
+        const state = restoreState(frame, generation, NOT_THROWN);
+        if (!state)
+        {
+            pages.give(page);
+            count1('stale');
+            return READ_STALE;
+        }
+        const filling = clean(state);
+        // Its program's own from its first fill where it may write it, or made its own while
+        // it was filled; charged in the step that makes it so.
+        const filledAs = (state & ~KIND) | RESIDENT
+            | ((how & HOW_DIRTY) !== 0 || (state & OWN) !== 0 ? DIRTY : 0);
+        const full = (how & HOW_READ) !== 0 && !fits(1);
+        let threw = false;
+        let read = (how & HOW_READ) !== 0 && !full;
+        if (read && charged(filledAs) && !charged(state))
+        {
+            try
+            {
+                read = chargeFor(1);
+            }
+            catch (e){
+                chargeThrew = e;
+                threw = true;
+            }
+        }
+        if (!read || threw)
+        {
+            pages.give(page);
+            unread(frame);
+            if (threw)
+            {
+                return READ_THREW;
+            }
+            const later = filling && (how & HOW_LATER) !== 0;
+            if (!full)
+            {
+                count1(later ? 'fillLater' : filling ? 'fillFailed' : 'restoreFailed');
+            }
+            return full || later ? READ_LATER : READ_FAILED;
+        }
+        setPage(frame, page);
+        own(page, frame);
+        pages.placed(page, 1, framed);
+        mapTo(frame, page, frameBits(table, frame) & FRAME_CLOSED);
+        setState(frame, filledAs);
+        // A generation of its own: the next eviction's copy is not the one
+        // this thread drops below, after the lock is let go.
+        advanceGeneration(frame);
+        count1(filling ? 'filled' : 'pagesIn');
+        return READ_DONE;
+    };
+    /**
+     * Frame `frame`, claimed (`claimDisk`, `claimOne`), read back from the page file or filled
+     * by its source: what a machine short of memory does at each fault, so made with no closure
+     * or list. Where no page is at hand or the lock is not, `restoreRun` goes on from the
+     * claim, with what was read.
+     *
+     * @param {number} frame @param {number} generation
+     * @param {{ waited: number }} [budget] @returns {FrameAnswer}
+     */
+    const readBack = (frame, generation, budget)=>{
+        const filling = clean(stateOf(frame));
+        /** @type {{ page: number, given: boolean }[]} */
+        let got = [];
+        /** @type {unknown} */
+        let threw = NOT_THROWN;
+        try
+        {
+            got = takeFor(frame, 1);
+        }
+        catch (e){
+            threw = e;
+        }
+        if (got.length === 0)
+        {
+            return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
+                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got,
+                read: false, dirty: false });
+        }
+        const page = got[0].page;
+        const name = filling ? '' : nameOf(frame, generation);
+        /** @type {boolean | 'later'} */
+        let read = false;
+        let dirty = false;
+        try
+        {
+            // Stale meanwhile: left unread, released below.
+            if (!sameGeneration(frame, generation))
+            {
+                read = false;
+            }
+            else if (!filling)
+            {
+                read = /** @type {PageFile} */ (pageFile).restore(name, bytesOfPage(page));
+            }
+            else
+            {
+                // `writable` before the fill, as in `restoreRun`.
+                const source = sourcedAt(frame)?.source ?? null;
+                dirty = source !== null && sameGeneration(frame, generation)
+                    && source.writable(frame);
+                if (source !== null && sameGeneration(frame, generation))
+                {
+                    read = source.fill(frame, bytesOfPage(page));
+                }
+            }
+        }
+        catch {
+            // Not read: said below.
+        }
+        const how = (read === true ? HOW_READ : read === 'later' ? HOW_LATER : 0)
+            | (dirty ? HOW_DIRTY : 0);
+        const done = rollback !== null ? 0
+            : locked(publishRead, frame, generation, page, how, 0);
+        if (done === 0)
+        {
+            return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
+                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got, read,
+                dirty });
+        }
+        if (done === READ_THREW)
+        {
+            throw chargeThrew;
+        }
+        if (done !== READ_DONE)
+        {
+            return done === READ_FAILED ? 'failed' : 'later';
+        }
+        if (!filling)
+        {
+            // The copy on the disk is of no use now: the frame is in memory.
+            /** @type {PageFile} */ (pageFile).drop(name);
+        }
+        return 'ok';
+    };
+
+    /**
      * Frames read back and mapped, those of the `length` from `first` whose contents
      * are kept elsewhere (`elsewhere`): read from the page file, or filled by this
      * opening's source - the one way a frame's page comes from outside the memory.
@@ -3160,6 +3333,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {{ waited: number }} [budget] @returns {FrameAnswer}
      */
     const restore = (first, length, budget)=>{
+        if (length === 1 && rollback === null)
+        {
+            const generation = get(first, F_GEN);
+            // A source's frame a cache may lend is looked up there first, below.
+            const claim = !clean(stateOf(first)) ? claimDisk : cache === null ? claimOne : null;
+            // The lock taken where it is free: contended, the way below waits for it.
+            if (claim !== null && locked(claim, first, generation, undefined, undefined, false))
+            {
+                return readBack(first, generation, budget);
+            }
+        }
         // Keep the ticket from lookup through a fallback fill. Only a
         // miss, contention or an exception needs the full restore run.
         if (length === 1 && cache !== null)
@@ -3194,8 +3378,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 catch (e){
                     error = e;
                 }
+                // Nothing of the cache's to lend: filled.
+                if (candidate === null && error === NOT_THROWN)
+                {
+                    return readBack(first, generation, budget);
+                }
                 return restoreRun(first, { expected: [generation], budget: budget ?? { waited: 0 },
-                    countedRefusal: false }, { candidate, error });
+                    countedRefusal: false }, { candidate, error, threw: NOT_THROWN, got: null,
+                    read: false, dirty: false });
             }
             return restoreRun(first, { expected: [generation], budget: budget ?? { waited: 0 },
                 countedRefusal: false });
@@ -3223,7 +3413,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /** @param {number} first
      * @param {{ expected: number[], budget: { waited: number }, countedRefusal: boolean }} run
-     * @param {{ candidate: ReturnType<typeof prepareOne>, error: unknown }} [resume]
+     * @param {{ candidate: ReturnType<typeof prepareOne>, error: unknown,
+     *     threw: unknown, got: { page: number, given: boolean }[] | null,
+     *     read: boolean | 'later', dirty: boolean }} [resume]
+     *     a frame claimed already: what a lookup found for it, or what taking its page `threw`,
+     *     or the page taken for it (`got`, empty where none was at hand), whether it was `read`
+     *     into it, and `dirty`
      * @returns {FrameAnswer} */
     const restoreRun = (first, run, resume)=>{
         const { expected, budget } = run;
@@ -3381,7 +3576,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         };
         // A lookup can serve a nested fault. Keep the same ticket from
         // before the first callback through a lend or its fallback fill.
-        if (cache !== null)
+        if (cache !== null && !resume?.got)
         {
             let lent;
             try
@@ -3424,7 +3619,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         try
         {
-            got = takeFor(first, wanted);
+            if (resume && resume.threw !== NOT_THROWN)
+            {
+                throw resume.threw;
+            }
+            got = resume?.got ?? takeFor(first, wanted);
         }
         catch (e){
             // A take that throws (the account's lock held) gave back what it took.
@@ -3470,6 +3669,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 if (!sameGeneration(frame, generation))
                 {
                     // Leave a stale read for finish to release.
+                }
+                else if (resume?.got)
+                {
+                    ({ read, dirty } = resume);
                 }
                 else if (filling)
                 {

@@ -225,8 +225,8 @@ test('a page taken and given back, and an account\'s take and give, make nothing
         + ` ${allocatedWhere()}`);
 });
 
-test('a frame put out makes its name in the page file and the view of its page, which the page file'
-    + ' is given, and nothing of its own', async()=>{
+test('a frame put out and read back makes its name in the page file and the view of its page, which'
+    + ' the page file is given, and no closure', async()=>{
     const run = await createMemory({ memory: { hot: 16 << 20, limit: 48 << 20 }, threads: 4,
         small: 256 << 10 });
     const nullFrame = run.place(65536);
@@ -249,6 +249,8 @@ test('a frame put out makes its name in the page file and the view of its page, 
     // Named by the profile: the name and the view, no closure of `writeOut`'s.
     const own = /\bwriteOut frames\.js:\d+ ([\d.]+) B/.exec(allocatedWhere(Infinity))?.[1] ?? '0';
     assert.ok(Number(own) < 60, `${own} bytes in writeOut a frame: ${allocatedWhere(12)}`);
+    // Nor its read back: no closure or list of a restore of many.
+    assert.ok(!/\b(restoreRun|restore|finish) frames/.test(allocatedWhere(8)), allocatedWhere(12));
     run.close();
 });
 
