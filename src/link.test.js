@@ -2309,3 +2309,25 @@ test('a handler that closes its own link: the close is finished by its pump as i
         await asked;
     }
 });
+
+test('the calls of the other side are counted by method, with the bytes of their records: a value'
+    + ' call, one told and one in place', ()=>{
+    const { a, b } = createLinkMemory({ words: 8 });
+    const serving = openLink(b, { sum: { add: (/** @type {number} */ x,
+        /** @type {number} */ y)=>x + y }, log: { say: ()=>{} } });
+    const methods = /** @type {any} */ ({ sum: { add: { args: ['i32', 'f64'], answer: 'f64' } } });
+    const calling = openLink(a, {}, { methods });
+    calling.tell('log', 'say', ['twelve bytes']);
+    calling.tell('log', 'say', ['x'.repeat(5000)]);
+    assert.equal(calling.ask('sum', 'add', [1, 2]), 3);
+    const handed = ()=>Object.fromEntries(serving.figures().handed.map(one=>[one.name, one]));
+    const now = handed();
+    assert.deepEqual([now['log.say'].count, now['sum.add'].count], [2, 1]);
+    const { bytes } = now['log.say'];
+    assert.ok(bytes > 5000 && bytes < 5200, `${bytes}`);
+    assert.equal(now['sum.add'].bytes, 12, 'an i32 and an f64');
+    assert.equal(serving.figures().handed[0].name, 'log.say', 'the most bytes first');
+    assert.deepEqual(calling.figures().handed, [], 'nothing was called there');
+    calling.close();
+    serving.close();
+});

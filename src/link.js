@@ -2745,6 +2745,33 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      */
     const names = [];
     /**
+     * How often the other side called each method and the bytes of its calls' records, by the
+     * number its name has now (`tallies`) and by the name, kept past a reset (`handedOf`).
+     * Found once, as its name comes, so a call only adds.
+     *
+     * @type {{ count: number, bytes: number }[]}
+     */
+    const tallies = [];
+    /** @type {Map<string, Map<string, { count: number, bytes: number }>>} */
+    const handedOf = new Map();
+    /** The tally of `target`'s `method`. @param {string} target @param {string} method */
+    const tallyOf = (target, method)=>{
+        const ofTarget = handedOf.get(target) ?? new Map();
+        handedOf.set(target, ofTarget);
+        const tally = ofTarget.get(method) ?? { count: 0, bytes: 0 };
+        ofTarget.set(method, tally);
+        return tally;
+    };
+    /** A call of name `number`, `bytes` of it, counted. @param {number} number @param {number} bytes */
+    const tallied = (number, bytes)=>{
+        const tally = tallies[number];
+        if (tally !== undefined)
+        {
+            tally.count++;
+            tally.bytes += bytes;
+        }
+    };
+    /**
      * A record read where it lies: its head's words, and its value decoded;
      * a name kept at once, as the calls after it in the ring name it.
      *
@@ -2767,6 +2794,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         const first = wordAt(bytes, at + 1);
         const second = wordAt(bytes, at + 5);
+        if (kind === CALL || kind === TELL)
+        {
+            tallied(second, length);
+        }
         // A call's bytes lent are its handler's while it runs; any other's copied out.
         copying = kind !== CALL && kind !== TELL;
         takenLends = null;
@@ -2807,6 +2838,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         if (kind === NAME)
         {
+            tallies[first] = tallyOf(value[0], value[1]);
             if (value.length > 2)
             {
                 names[first] = [value[0], value[1], schemaOf(value[2])];
@@ -2822,6 +2854,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             recordsIn = 0;
             slotFloor = second;
             names.length = 0;
+            tallies.length = 0;
             nameNumbers.clear();
             namesSent = 0;
             nameEpoch++;
@@ -3180,8 +3213,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw new Error(`link: a call in place names ${number}, no method of a fixed`
                     + ' schema');
             }
-            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0,
-                words[slot.at + REQUEST_BYTES]));
+            const length = words[slot.at + REQUEST_BYTES];
+            tallied(number, length);
+            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0, length));
         }
         catch (e){
             args = new Unread(e);
@@ -5045,7 +5079,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * opening before (`staleTells`); the failures of its handlers
          * of calls told (`tell`); the records it placed in its arena and their bytes; its
          * records given up after they waited, their senders told (`sendFailures`); and
-         * what it asked with values, the most waited on first.
+         * what it asked with values, the most waited on first; and what the other side called
+         * here by method, with the bytes of those calls as they crossed (bytes lent through
+         * the stash not among them), the most bytes first.
          *
          * @returns {{ sent: number, woke: number, slept: number, afterSendFailures: number,
          *     unsentBytesPeak: number, waitingPeak: number, refused: number, lent: number,
@@ -5054,7 +5090,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          *     placedBytes: number, sendFailures: number,
          *     calls: number, promiseCalls: number,
          *     waitedMs: number,
-         *     asked: { name: string, count: number, waitedMs: number }[] }}
+         *     asked: { name: string, count: number, waitedMs: number }[],
+         *     handed: { name: string, count: number, bytes: number }[] }}
          */
         figures(){
             const rows = [...askedOf].flatMap(([target, ofTarget])=>[...ofTarget]
@@ -5068,6 +5105,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 calls: rows.reduce((sum, row)=>sum + row.count, 0),
                 waitedMs: rows.reduce((sum, row)=>sum + row.waitedMs, 0),
                 asked: rows.slice(0, 16),
+                handed: [...handedOf].flatMap(([target, ofTarget])=>[...ofTarget]
+                    .map(([method, tally])=>({ name: callName(target, method), ...tally })))
+                    .filter(({ count })=>count > 0)
+                    .sort((x, y)=>y.bytes - x.bytes || y.count - x.count).slice(0, 32),
             };
         },
 
