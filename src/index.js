@@ -26,7 +26,7 @@ export { PAGE_BYTES, RoomRefused, openPages, pageArena, pagesAccountBytes } from
 export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
     FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
     mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
-export { DETACHED_MOST, MOST_PINS, framesBytes, openFrames } from './frames.js';
+export { DETACHED_MOST, MOST_PINS, frameName, framesBytes, openFrames } from './frames.js';
 export { openQuiet, quietBytes } from './quiet.js';
 export { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openIdentities,
     unlockOwned } from './identity.js';
@@ -68,6 +68,7 @@ export { IN_PIECES, IN_PLACE, LendTimedOut, MOST_PIECES, createLendingMemory,
 /** @typedef {import('./frames.js').Frames} Frames */
 /** @typedef {import('./frames.js').FrameAnswer} FrameAnswer */
 /** @typedef {import('./frames.js').PageFile} PageFile */
+/** @typedef {import('./frames.js').PageFileByFrame} PageFileByFrame */
 /** @typedef {import('./frames.js').FrameSource} FrameSource */
 /** @typedef {import('./frame-table.js').FrameTable} FrameTable */
 /** @typedef {import('./quiet.js').Quiet} Quiet */

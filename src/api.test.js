@@ -21,7 +21,7 @@ const ROOT = [
     'ACCOUNT_UNIT', 'ChannelClosed', 'ChannelFailed', 'ChannelNotAnswered', 'ChannelNotSent',
     'FRAME_BYTES', 'FRAME_CHECK', 'FRAME_CLOSED', 'FRAME_ENTRY_BITS', 'FRAME_OUT', 'FRAME_SEAM',
     'FRAME_TRIMMED', 'FRAMES_MOST', 'MOST_PINS', 'DETACHED_MOST', 'deltaOf', 'entryBytesFor',
-    'frameAt', 'frameBits', 'frameDelta', 'framesBytes', 'isUnmapped', 'mapFrame',
+    'frameAt', 'frameBits', 'frameDelta', 'frameName', 'framesBytes', 'isUnmapped', 'mapFrame',
     'markFrameClosed',
     'markSeams', 'openFrames', 'openQuiet', 'placeOf', 'quietBytes', 'readPlace',
     'LinkAnswersNotSent', 'LinkClosed', 'LinkFailureCut', 'LinkNotAnswered', 'LinkNotSent',

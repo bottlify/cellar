@@ -388,10 +388,33 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  * length)` called with the view's place).
  * The host implements it: a minor version adds to it only members that are optional.
  *
+ * `byFrame`, where it is given, is called in place of the three: a frame by its space's
+ * `prefix`, its number and generation, its page by the byte of the memory it lies at and its
+ * length, so putting out and reading back make no name and no view. A disk that needs the
+ * name makes it (`frameName`): the same one, as another thread's page file may take names.
+ *
  * @typedef {{ evict: (name: string, view: Uint8Array) => boolean,
  *     restore: (name: string, view: Uint8Array) => boolean,
- *     drop: (name: string) => unknown }} PageFile
+ *     drop: (name: string) => unknown, byFrame?: PageFileByFrame }} PageFile
  */
+
+/**
+ * A page file told its frames by numbers (`PageFile.byFrame`): each answers as the call of
+ * `PageFile` it stands for.
+ *
+ * @typedef {{ evict: (prefix: string, frame: number, generation: number, offset: number,
+ *     length: number) => boolean,
+ *     restore: (prefix: string, frame: number, generation: number, offset: number,
+ *     length: number) => boolean,
+ *     drop: (prefix: string, frame: number, generation: number) => unknown }} PageFileByFrame
+ */
+
+/**
+ * The page file's name of a frame: what `PageFile.evict` is given for it.
+ *
+ * @param {string} prefix @param {number} frame @param {number} generation
+ */
+export const frameName = (prefix, frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;
 
 /**
  * What a range of frames is made from (`Frames.source`): a file mapped as it
@@ -1117,8 +1140,48 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** @param {number} page */
     const bytesOfPage = page=>bytesTo((page + 1) * FRAME_BYTES).subarray(page * FRAME_BYTES,
         (page + 1) * FRAME_BYTES);
+    /**
+     * The page file's three calls for a frame, by numbers where it takes them.
+     *
+     * @param {number} frame @param {number} generation @param {number} page
+     */
+    const evictToFile = (frame, generation, page)=>{
+        const file = /** @type {PageFile} */ (pageFile);
+        return file.byFrame ? file.byFrame.evict(prefix, frame, generation >>> 0,
+            page * FRAME_BYTES, FRAME_BYTES)
+            : file.evict(frameName(prefix, frame, generation), bytesOfPage(page));
+    };
+    /** @param {number} frame @param {number} generation @param {number} page */
+    const restoreFromFile = (frame, generation, page)=>{
+        const file = /** @type {PageFile} */ (pageFile);
+        return file.byFrame ? file.byFrame.restore(prefix, frame, generation >>> 0,
+            page * FRAME_BYTES, FRAME_BYTES)
+            : file.restore(frameName(prefix, frame, generation), bytesOfPage(page));
+    };
     /** @param {number} frame @param {number} generation */
-    const nameOf = (frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;
+    const dropFromFile = (frame, generation)=>{
+        const file = /** @type {PageFile} */ (pageFile);
+        return file.byFrame ? file.byFrame.drop(prefix, frame, generation >>> 0)
+            : file.drop(frameName(prefix, frame, generation));
+    };
+    /**
+     * The copies of frames let go of dropped, counted where this thread has no page file.
+     *
+     * @param {number[]} dropped  each frame and its generation, in turn
+     */
+    const dropAll = dropped=>{
+        for (let i = 0; i < dropped.length; i += 2)
+        {
+            if (pageFile === null)
+            {
+                count1('undropped');
+            }
+            else
+            {
+                dropFromFile(dropped[i], dropped[i + 1]);
+            }
+        }
+    };
 
     // Held around a few stores of one frame's words and entries: never over a wait,
     // the disk or a scan. A spin with no pause: the holder only stores words. A
@@ -1628,7 +1691,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * is let go of too: a write going on is stale and drops what it wrote, a read
      * going on is stale, a copy on the disk is dropped (named in `dropped`).
      *
-     * @param {number} frame @param {boolean} [write] @param {string[]} [dropped]
+     * @param {number} frame @param {boolean} [write] @param {number[]} [dropped]
      */
     const evictOne = (frame, write = true, dropped = [])=>locked(()=>{
         let begun = beginEvict(frame, write);
@@ -1659,7 +1722,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else if (kind === ON_DISK || (kind === RESTORING && !clean(state)))
                 {
-                    dropped.push(nameOf(frame, generation));
+                    dropped.push(frame, generation);
                 }
                 // WRITING: its writer finds its generation gone, gives the page back
                 // and drops what it wrote; RESTORING: its reader (or filler) finds it
@@ -1743,11 +1806,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         const generation = writeGeneration;
         const page = writePage;
-        const name = nameOf(frame, generation);
         let written = false;
         try
         {
-            written = /** @type {PageFile} */ (pageFile).evict(name, bytesOfPage(page));
+            written = evictToFile(frame, generation, page);
         }
         catch {
             // Said below: the frame stays in memory.
@@ -1757,7 +1819,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             count1('stale');
             if (written)
             {
-                pageFile?.drop(name);
+                dropFromFile(frame, generation);
             }
         }
     };
@@ -2878,7 +2940,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * backing until restored, discarded or unmapped.
      *
      * @param {number} first @param {number} end @param {FrameSource | null} source
-     * @param {string[]} dropped
+     * @param {number[]} dropped
      */
     const changeSources = (first, end, source, dropped)=>{
         for (let frame = first; frame < end; frame++)
@@ -2918,7 +2980,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             else if (kind === ON_DISK || (kind === RESTORING && !clean(state)))
             {
-                dropped.push(nameOf(frame, generation));
+                dropped.push(frame, generation);
             }
             // WRITING: its writer gives the page back and drops what it wrote.
             setState(frame, FREE);
@@ -3267,7 +3329,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 read: false, dirty: false });
         }
         const page = got[0].page;
-        const name = filling ? '' : nameOf(frame, generation);
         /** @type {boolean | 'later'} */
         let read = false;
         let dirty = false;
@@ -3280,7 +3341,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             else if (!filling)
             {
-                read = /** @type {PageFile} */ (pageFile).restore(name, bytesOfPage(page));
+                read = restoreFromFile(frame, generation, page);
             }
             else
             {
@@ -3318,7 +3379,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (!filling)
         {
             // The copy on the disk is of no use now: the frame is in memory.
-            /** @type {PageFile} */ (pageFile).drop(name);
+            dropFromFile(frame, generation);
         }
         return 'ok';
     };
@@ -3660,7 +3721,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // Its flags do not change while it is read: a frame stale meanwhile is read
             // for nothing, whichever way.
             const filling = clean(stateOf(frame));
-            const name = filling ? '' : nameOf(frame, generation);
             /** @type {boolean | 'later'} */
             let read = false;
             let dirty = false;
@@ -3690,7 +3750,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else
                 {
-                    read = /** @type {PageFile} */ (pageFile).restore(name, bytesOfPage(page));
+                    read = restoreFromFile(frame, generation, page);
                 }
             }
             catch {
@@ -3792,7 +3852,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 // The copy on the disk is of no use now: the frame is in memory.
                 try
                 {
-                    /** @type {PageFile} */ (pageFile).drop(name);
+                    dropFromFile(frame, generation);
                 }
                 catch (e){
                     if (next < got.length)
@@ -6117,7 +6177,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             rangeOf(from, length);
             const first = rangeFirst;
             const end = first + rangeCount;
-            /** @type {string[]} */
+            /** @type {number[]} */
             const dropped = [];
             const done = locked(()=>{
                 let pinned = false;
@@ -6139,17 +6199,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             // Given back now where no thread is inside a section.
             settle();
-            for (const name of dropped)
-            {
-                if (pageFile === null)
-                {
-                    count1('undropped');
-                }
-                else
-                {
-                    pageFile.drop(name);
-                }
-            }
+            dropAll(dropped);
             return true;
         },
 
@@ -6456,7 +6506,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          */
         discard(from, length, write = false){
             rangeOf(from, length);
-            /** @type {string[]} */
+            /** @type {number[]} */
             const dropped = [];
             let started = 0;
             for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
@@ -6470,17 +6520,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 started += evictOne(frame, write, dropped) ? 1 : 0;
             }
             settle();
-            for (const name of dropped)
-            {
-                if (pageFile === null)
-                {
-                    count1('undropped');
-                }
-                else
-                {
-                    pageFile.drop(name);
-                }
-            }
+            dropAll(dropped);
             return started;
         },
 

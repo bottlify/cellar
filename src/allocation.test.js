@@ -226,7 +226,7 @@ test('a page taken and given back, and an account\'s take and give, make nothing
 });
 
 test('a frame put out and read back makes its name in the page file and the view of its page, which'
-    + ' the page file is given, and no closure', async()=>{
+    + ' the page file is given, and no closure; by numbers, neither', async()=>{
     const run = await createMemory({ memory: { hot: 16 << 20, limit: 48 << 20 }, threads: 4,
         small: 256 << 10 });
     const nullFrame = run.place(65536);
@@ -234,23 +234,30 @@ test('a frame put out and read back makes its name in the page file and the view
     closeTable(table);
     const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
         slots: 8, identity: run.identity });
-    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
-        at: run.place(framesBytes({ count: 1024, pageCount: run.pages.count })),
-        pageFile: { evict: ()=>true, restore: ()=>true, drop: ()=>true } });
+    const parts = { memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count: 1024, pageCount: run.pages.count })) };
+    const yes = { evict: ()=>true, restore: ()=>true, drop: ()=>true };
+    const space = openFrames({ ...parts, pageFile: yes });
     space.map(0, 65536);
     let out = 0;
-    await measured(()=>{
-        space.evictNow(0, 65536);
-        out += space.settle() === 0 ? 1 : 0;
-        space.fault(0);
+    /** @param {typeof space} from */
+    const outAndBack = from=>measured(()=>{
+        from.evictNow(0, 65536);
+        out += from.settle() === 0 ? 1 : 0;
+        from.fault(0);
         return undefined;
     });
+    const byName = await outAndBack(space);
     assert.ok(out > 2000);
     // Named by the profile: the name and the view, no closure of `writeOut`'s.
     const own = /\bwriteOut frames\.js:\d+ ([\d.]+) B/.exec(allocatedWhere(Infinity))?.[1] ?? '0';
     assert.ok(Number(own) < 60, `${own} bytes in writeOut a frame: ${allocatedWhere(12)}`);
     // Nor its read back: no closure or list of a restore of many.
     assert.ok(!/\b(restoreRun|restore|finish) frames/.test(allocatedWhere(8)), allocatedWhere(12));
+    const numbers = openFrames({ ...parts, pageFile: { ...yes, byFrame: yes } });
+    const byNumbers = await outAndBack(numbers);
+    assert.ok(byName - byNumbers > 200, `${byName} by name, ${byNumbers} by numbers`);
+    assert.ok(!/subarray|frameName/.test(allocatedWhere(8)), allocatedWhere(12));
     run.close();
 });
 

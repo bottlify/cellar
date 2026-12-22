@@ -22,7 +22,7 @@ import { memoryDisk } from './disk.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { BINDING_LOCK, openPages, pageArena } from './pages.js';
-import { MOST_PINS, framesBytes, openFrames } from './frames.js';
+import { MOST_PINS, frameName, framesBytes, openFrames } from './frames.js';
 import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
@@ -2898,4 +2898,61 @@ test('a ticket added at a full ceiling still drains after its reader leaves', as
     b.space.unmap(2 * F, F);
     assert.equal(b.space.settle(), 0);
     assert.equal(b.space.figures().shared, 0);
+});
+
+test('a page file by numbers: put out, read back and dropped with no call by name, its frames the'
+    + ' same as another opening\'s by name', async()=>{
+    const s = await spaceOf(8, 4);
+    const byName = ()=>{
+        throw new Error('called by name');
+    };
+    /** @type {string[]} */
+    const calls = [];
+    /** @param {number} offset @param {number} length */
+    const bytes = (offset, length)=>new Uint8Array(s.memory.buffer, offset, length);
+    const numbers = openSpace(s.memory, 8, 4, { evict: byName, restore: byName, drop: byName,
+        byFrame: {
+            evict: (prefix, frame, generation, offset, length)=>{
+                calls.push(`evict ${frame}`);
+                return s.keeper.evict(frameName(prefix, frame, generation), bytes(offset, length));
+            },
+            restore: (prefix, frame, generation, offset, length)=>{
+                calls.push(`restore ${frame}`);
+                return s.keeper.restore(frameName(prefix, frame, generation),
+                    bytes(offset, length));
+            },
+            drop: (prefix, frame, generation)=>{
+                calls.push(`drop ${frame}`);
+                return s.keeper.drop(frameName(prefix, frame, generation));
+            },
+        } });
+    const out = (/** @type {import('./frames.js').Frames} */ space)=>{
+        assert.equal(space.evictNow(0, 2 * F), 2);
+        assert.equal(space.settle(), 0);
+        assert.equal(s.space.figures().onDisk, 2);
+    };
+    assert.equal(s.space.map(0, 2 * F), 'ok');
+    writeByte(s.memory, s.table, s.space, 5, 41);
+    writeByte(s.memory, s.table, s.space, F + 5, 42);
+    // By numbers and back by name, then by name and back by numbers.
+    out(numbers.space);
+    assert.equal(readByte(s.memory, s.table, s.space, 5), 41);
+    assert.equal(readByte(s.memory, s.table, s.space, F + 5), 42);
+    assert.deepEqual(calls.splice(0), ['evict 0', 'evict 1']);
+    out(s.space);
+    assert.equal(readByte(s.memory, s.table, numbers.space, 5), 41);
+    // A run read back by the other way of `restore`: one frame of it is out.
+    numbers.space.view(0, 2 * F);
+    numbers.space.release(0, 2 * F);
+    assert.equal(readByte(s.memory, s.table, numbers.space, F + 5), 42);
+    assert.deepEqual(calls.splice(0), ['restore 0', 'drop 0', 'restore 1', 'drop 1']);
+    // A frame out unmapped, one discarded: their copies dropped.
+    out(numbers.space);
+    calls.length = 0;
+    assert.equal(numbers.space.unmap(0, F), true);
+    numbers.space.discard(F, F);
+    assert.deepEqual(calls, ['drop 0', 'drop 1']);
+    assert.equal(s.keeper.under('frames/').bodies, 0, 'no copy left');
+    numbers.space.close();
+    s.keeper.close();
 });
