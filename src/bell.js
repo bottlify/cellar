@@ -106,14 +106,14 @@ export const nextLooks = spin=>(++spin.waits % PROBE_EVERY === 0 ? spin.most
     : Math.min(spin.looks, spin.most));
 
 /**
- * `spin`, looking at most `spinMs` from this wait on, what it learnt kept - a
- * spin that looked its whole way still does: what a side that keeps a spin
- * waits with when a wait names how long it looks. More threads than cores
- * make a wait that looks as long as it was told hold, at every wait, a core
- * the thread it waits for wants (one waker and 15 sleepers
- * on 4 cores took 2.1 times as long a round as bare `Atomics.wait` with a fixed
- * look of 50 us, 1.1 times learnt under it: `scripts/bench-bell.mjs`); learnt,
- * it looks that long only where the word moves within it.
+ * `spin`, looking at most `spinMs` from this wait on, what it learnt kept, in looks: one that
+ * looked its whole way under a shorter most found that long enough, and grows past it only by a
+ * wait that shows it is not. One that served no wait yet, or none that looked, begins with its
+ * whole. What a side that keeps a spin waits with when a wait names how long it looks. More
+ * threads than cores make a wait that looks as long as it was told hold, at every wait, a core
+ * the thread it waits for wants (one waker and 15 sleepers on 4 cores took 2.1 times as long a
+ * round as bare `Atomics.wait` with a fixed look of 50 us, 1.1 times learnt under it:
+ * `scripts/bench-bell.mjs`); learnt, it looks that long only where the word moves within it.
  *
  * @param {Spin} spin @param {number} spinMs
  * @returns {Spin}
@@ -121,7 +121,7 @@ export const nextLooks = spin=>(++spin.waits % PROBE_EVERY === 0 ? spin.most
 export const spinUpTo = (spin, spinMs)=>{
     checkTimes(Infinity, spinMs);
     const most = spinMs > 0 ? looksFor(spinMs) : 0;
-    if (spin.looks === spin.most)
+    if (spin.waits === 0 || spin.looks === 0)
     {
         spin.looks = most;
     }

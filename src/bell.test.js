@@ -253,13 +253,23 @@ test('a side whose waits always end asleep learns to look little, the one in six
     assert.equal(spin.waits, 40);
 });
 
-test('a spin named longer or shorter keeps what it learnt: one at its whole looks its new whole,'
-    + ' one that learnt less looks no more than named and learns from what it looks', ()=>{
+test('a spin named longer or shorter keeps what it learnt: one that served no wait begins with its'
+    + ' whole, one that learnt looks no more than named and learns from what it looks', ()=>{
     const spin = createSpin(0.05);
     assert.equal(spinUpTo(spin, 1), spin);
     assert.deepEqual([spin.most, spin.looks], [100_000, 100_000], 'its whole, named longer');
     spinUpTo(spin, 0.05);
     assert.deepEqual([spin.most, spin.looks], [5000, 5000], 'and shorter');
+    // Its waits ended within 5000 looks: named longer it looks no longer for it, but the one
+    // in sixteen that looks the whole way, and grows by what that one needed.
+    assert.equal(nextLooks(spin), 5000);
+    spin.looks = learnt(spin, 4000, false);
+    spinUpTo(spin, 1);
+    assert.deepEqual([spin.most, spin.looks], [100_000, 5000], 'no jump to its new whole');
+    assert.deepEqual(Array.from({ length: 15 }, ()=>nextLooks(spin)),
+        [...new Array(14).fill(5000), 100_000]);
+    assert.equal(learnt(spin, 30_000, false), 60_000);
+    spinUpTo(spin, 0.05);
     spin.looks = learnt(spin, 5000, true);
     spinUpTo(spin, 1);
     assert.deepEqual([spin.most, spin.looks], [100_000, 4375], 'what it learnt kept');
@@ -270,6 +280,10 @@ test('a spin named longer or shorter keeps what it learnt: one at its whole look
     assert.equal(learnt(spin, 100, false), 5000, 'up to its most');
     spinUpTo(spin, 0);
     assert.equal(nextLooks({ ...spin, waits: 0 }), 0, 'none named is none');
+    // Named none first: it learnt nothing from waits that looked at nothing.
+    const none = spinUpTo(createSpin(), 0);
+    nextLooks(none);
+    assert.equal(spinUpTo(none, 0.05).looks, 5000);
     assert.throws(()=>spinUpTo(spin, NaN), RangeError);
     assert.throws(()=>spinUpTo(spin, 1001), RangeError);
 });
