@@ -2842,9 +2842,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * A function of its own, not `own`'s closure: one would make `own`'s bindings a
      * context of their own, a cost every `own` with nothing to do would pay.
      *
-     * @param {number} first @param {number} end @param {boolean} past
+     * @param {number} first @param {number} end @param {boolean} past @param {number} refused
+     *     the answer where the commit limit has no room
      */
-    const ownFrames = (first, end, past)=>{
+    const ownFrames = (first, end, past, refused)=>{
         let owning = 0;
         for (let frame = toOwn(first, end); frame < end; frame = toOwn(frame + 1, end))
         {
@@ -2853,7 +2854,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // Each one charged from now: its program's bytes alone.
         if (!chargeFor(owning, past))
         {
-            return 0;
+            return refused;
         }
         let owned = 0;
         for (let frame = toOwn(first, end); frame < end; frame = toOwn(frame + 1, end))
@@ -6199,10 +6200,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * contents went (`discard`), is filled as its own, until it is unmapped. A
          * frame that is its program's alone already, or no source's, is left as it
          * is. How many were made so (`owned`): none where the commit limit has no room
-         * for their charge (`overCommit`), but with `past`, for a write that is made
-         * whatever is answered, charged past it.
+         * for their charge (`overCommit`) - -1 then with `refusal`, told apart from
+         * nothing to do - but with `past`, for a write that is made whatever is
+         * answered, charged past it.
          *
-         * @param {number} from @param {number} length @param {{ past?: boolean }} [options]
+         * @param {number} from @param {number} length @param {{ past?: boolean,
+         *     refusal?: boolean }} [options]
          */
         own(from, length, options){
             rangeOf(from, length);
@@ -6217,8 +6220,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return 0;
             }
             // The option read only here: with nothing to do it costs nothing.
-            const owned = locked(ownFrames, first, end, options?.past === true);
-            count1('owned', owned);
+            const owned = locked(ownFrames, first, end, options?.past === true,
+                options?.refusal === true ? -1 : 0);
+            count1('owned', Math.max(0, owned));
             return owned;
         },
 

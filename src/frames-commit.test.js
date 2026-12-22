@@ -488,9 +488,12 @@ test('own past the commit limit: refused, counted and the frame still its source
     assert.equal(s.space.map(0, 3 * F, { deferred: true }), 'ok', 'the limit reached');
     assert.equal(s.space.own(8 * F, 1), 0);
     assert.equal(s.space.figures().overCommit, 1);
+    assert.equal(s.space.own(8 * F, 1, { refusal: true }), -1, 'told apart, where asked');
+    assert.equal(s.space.own(0, F, { refusal: true }), 0, 'from nothing to do');
+    assert.equal(s.space.figures().owned, 0);
     assert.equal(s.space.figures().uncharged, 2, 'both the source\'s still');
     assert.equal(s.space.own(8 * F, 1, { past: true }), 1);
-    assert.equal(s.space.figures().overCommit, 2, 'told');
+    assert.equal(s.space.figures().overCommit, 3, 'told');
     assert.equal(s.space.figures().pages.committed, 4, 'one over the three');
     s.write(8 * F, 0x5a);
     assert.equal(s.space.evictNow(8 * F, F), 1);
