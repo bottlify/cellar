@@ -31,6 +31,12 @@ Four sizes, each saying one thing:
   (a place in grains of 512 bytes; a page's number, an account's units and a frame's page reach
   further), and up to what the engine makes of a memory64 ([The engine's bound](#the-engines-bound)).
   Room nothing reached costs addresses only: no page of the account and nothing resident.
+- **`window`** - addresses right after the RAM, 0 by default, where one space's frames lie each at
+  its own place, `run.window.at` plus its guest address: code that reads that space adds a constant and
+  looks nothing up. Addresses, not RAM: a page in it is of the RAM's number as any, and no other taker
+  has its places. As many as asked for or as a 32-bit memory has left of its 4 GiB; where the engine
+  grants no such memory the run is made without, said once with `console.error`, and `run.window` is
+  null. The memory grows to the window's end as a space takes it, not before.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says

@@ -180,7 +180,7 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
         assert.throws(()=>openMemory(run.memory), e=>e instanceof WrongLayout
-            && /layout 0, 32-bit, and this Cellar reads layout 4/.test(e.message));
+            && /layout 0, 32-bit, and this Cellar reads layout 5/.test(e.message));
         head[1] = 1;
         other.close();
         run.close();
@@ -1667,4 +1667,56 @@ test('a keeper whose code does not come, its file not fetched, fails to open wit
     assert.equal(said.length, 2);
     assert.ok(said.every((/** @type {string} */ one)=>/not fetched/.test(one)), said.join('; '));
     assert.equal(same, true, 'no page kept');
+});
+
+test('a window asked for: addresses right after the RAM, as many as a 32-bit memory has left; the'
+    + ' RAM, the room and a place in it as without', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB, reserve: 16 * MIB,
+        window: 64 * MIB }, threads: 4 });
+    assert.deepEqual(run.window, { at: 32 * MIB, bytes: 64 * MIB });
+    assert.deepEqual([run.hot, run.reserve, run.address], [32 * MIB, 16 * MIB, 'i32']);
+    assert.equal(run.figures().pages.count, run.pages.ram);
+    assert.ok(run.memory.buffer.byteLength < 32 * MIB, 'none made until a space has it');
+    const reached = run.place(4 * MIB, { reaching: true });
+    assert.ok(reached >= 96 * MIB, 'the room lies past it');
+    run.reach(reached, 0, 1);
+    const free = run.pages.free();
+    run.give(reached);
+    assert.equal(run.pages.free(), free + 1);
+    // Another thread's opening reads it from the head.
+    const other = openMemory(run.memory);
+    assert.deepEqual(other.window, run.window);
+    assert.equal(other.pages.free(), run.pages.free());
+    other.close();
+    run.close();
+    const plain = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    assert.equal(plain.window, null);
+    plain.close();
+    // Held to what is left of 4 GiB, and none past it.
+    const large = await createMemory({ memory: { hot: 2048 * MIB, window: 4096 * MIB },
+        threads: 4 });
+    assert.deepEqual(large.window, { at: 2 ** 31, bytes: 2 ** 31 });
+    assert.equal(large.address, 'i32');
+    large.close();
+});
+
+test('a window the engine refuses: the run is made without, and says so once', async t=>{
+    const said = t.mock.method(console, 'error', ()=>{});
+    const { Memory } = WebAssembly;
+    t.mock.method(WebAssembly, 'Memory', class extends Memory {
+        /** @param {any} shape */
+        constructor(shape){
+            if (shape.maximum > 1024)
+            {
+                throw new RangeError('no room for it here');
+            }
+            super(shape);
+        }
+    });
+    const run = await createMemory({ memory: { hot: 32 << 20, window: 64 << 20 }, threads: 4 });
+    assert.equal(run.window, null);
+    assert.equal(run.pages.window, 0);
+    assert.equal(said.mock.callCount(), 1);
+    assert.match(String(said.mock.calls[0].arguments[0]), /no window of 0.06 GiB.*no room for it/);
+    run.close();
 });

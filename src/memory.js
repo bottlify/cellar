@@ -59,7 +59,9 @@ import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
 
 const MAGIC = RUN_MAGIC;
-const LAYOUT = 4;
+const LAYOUT = 5;
+/** The addresses of a 32-bit memory: a window lies within them. */
+const WINDOW_REACH = 2 ** 32;
 const H_MAGIC = 0;
 const H_LAYOUT = 1;
 const H_ADDRESS = 2;
@@ -109,14 +111,17 @@ const KIND_SPANS = 1;
  * What `createMemory` is asked for.
  *
  * @typedef {Object} MemoryOptions
- * @property {{ hot: number, limit?: number, reserve?: number }} memory  hot: the RAM, the
- *     shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
+ * @property {{ hot: number, limit?: number, reserve?: number, window?: number }} memory  hot: the
+ *     RAM, the shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
  *     the page file's room on the disk, `hot` to `hot + min(2 * hot, the disk's room)`, that
  *     most by default; one out of it is switched to the nearest allowed, said on the console;
  *     reserve: the address room past the RAM that places charged as they are reached lie
  *     in (`place`'s `reaching`), 0 by default, rounded up to whole 64 KiB pages - the
  *     memory's addresses, hot and reserve together, up to 2 TiB (Cellar's words) and what
- *     the engine makes, a memory64 past 4 GiB
+ *     the engine makes, a memory64 past 4 GiB; window: addresses right after the RAM where one
+ *     space's frames lie each at its own place (`openFrames`' `window`), 0 by default: as many of
+ *     them as a 32-bit memory has left, or none where the engine grants no such memory - then the
+ *     run is made without (`run.window` null)
  * @property {number} [threads]  the identities, a thread each (64)
  * @property {number} [spaces]  the spaces of frames the pages' account has words for (64)
  * @property {{ slots?: number }} [readers]  each thread's long holds of the keeper's
@@ -226,6 +231,34 @@ export async function createMemory(options){
             + ' to 1 GiB');
     }
     const hotPages = hot / PAGE_BYTES;
+    // As many as a 32-bit memory has left: past it each access would pay for the addresses.
+    const windowAsked = Math.max(0, Math.min(Math.ceil(whole('memory', 'a window\'s bytes',
+        options.memory.window ?? 0, 0, ADDRESSES_MOST) / PAGE_BYTES), WINDOW_REACH / PAGE_BYTES
+        - hotPages - reserve / PAGE_BYTES));
+    const sizes = { hot, reserve, limit, threads, spaces, slots, small };
+    if (windowAsked > 0)
+    {
+        try
+        {
+            return makeRun(options, { ...sizes, windowPages: windowAsked });
+        }
+        catch (e){
+            // A run without is a run: what else is wrong with the options it says below.
+            console.error(`memory: no window of ${gib(windowAsked * PAGE_BYTES)}: ${messageOf(e)}`);
+        }
+    }
+    return makeRun(options, { ...sizes, windowPages: 0 });
+}
+
+/**
+ * The run's memory made and its head written, of sizes `createMemory` has checked.
+ *
+ * @param {MemoryOptions} options
+ * @param {{ hot: number, reserve: number, limit: number, threads: number, spaces: number,
+ *     slots: number, small: number, windowPages: number }} sizes
+ */
+function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, windowPages }){
+    const hotPages = hot / PAGE_BYTES;
     // The head's parts, each on a line, the pages' account sized for every page.
     let at = PARTS_AT;
     /** @param {number} bytes */
@@ -236,7 +269,8 @@ export async function createMemory(options){
     };
     const identitiesAt = part(identitiesBytes({ count: threads }));
     const roomPages = reserve / PAGE_BYTES;
-    const pagesAt = part(pagesAccountBytes({ count: hotPages, spaces, room: roomPages }));
+    const pagesAt = part(pagesAccountBytes({ count: hotPages + windowPages, spaces,
+        room: roomPages }));
     /** @type {Record<string, { at: number, kinds: string[] }>} */
     const accounts = {};
     for (const name of Object.keys(options.accounts ?? {}))
@@ -246,7 +280,8 @@ export async function createMemory(options){
     const smallAt = part(spansHeadBytes(small));
     // A record a page, the head's own pages counted too: they are fewer than the
     // records' bytes cost, and the count is known before the head's length is.
-    const runsAt = part((hotPages + roomPages) * RUN_WORDS * 4);
+    const runPages = hotPages + windowPages + roomPages;
+    const runsAt = part(runPages * RUN_WORDS * 4);
     const bellsAt = part(threads * doorbellBytes());
     const headPages = Math.ceil(at / PAGE_BYTES);
     if (headPages + small / PAGE_BYTES >= hotPages)
@@ -255,24 +290,25 @@ export async function createMemory(options){
             + ` (${headPages} pages) and its small ranges (${small} bytes)`);
     }
     // The one place the memory's kind is chosen, by its addresses: a 64-bit memory past 4 GiB.
-    const { memory, kind } = newMemory({ bytes: headPages * PAGE_BYTES, most: hot + reserve });
+    const { memory, kind } = newMemory({ bytes: headPages * PAGE_BYTES,
+        most: (hotPages + windowPages) * PAGE_BYTES + reserve });
     for (const [name, shape] of Object.entries(options.accounts ?? {}))
     {
         accounts[name].kinds = createAccountMemory({ ...shape, memory,
             at: accounts[name].at }).kinds;
     }
     const directory = { identities: { at: identitiesAt, count: threads },
-        pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
-            room: roomPages },
+        pages: { at: pagesAt, first: headPages, count: hotPages + windowPages - headPages, spaces,
+            room: roomPages, window: windowPages },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
-        runs: { at: runsAt, count: hotPages + roomPages }, bells: { at: bellsAt } };
+        runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
     // The small ranges' segment: pages of the account, taken by this thread
     // before any other may take one.
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages
-        - headPages, identity, spaces, room: roomPages });
+        + windowPages - headPages, identity, spaces, room: roomPages, window: windowPages });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -348,7 +384,7 @@ export function openMemory(memory, { id } = {}){
     {
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
-            room: directory.pages.room });
+            room: directory.pages.room, window: directory.pages.window });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
@@ -1068,6 +1104,15 @@ function handleOf(memory, directory, identities, identity, pages){
         /** The address room past the RAM that places charged as reached lie in, in bytes. */
         reserve: directory.pages.room * PAGE_BYTES,
         /**
+         * The addresses right after the RAM that one space of frames may have as its window
+         * (`openFrames`' `window`): where they begin, and how many. Null where none was asked
+         * for, or the engine granted none.
+         *
+         * @type {{ at: number, bytes: number } | null}
+         */
+        window: pages.window === 0 ? null : { at: (pages.first + pages.ram) * PAGE_BYTES,
+            bytes: pages.window * PAGE_BYTES },
+        /**
          * The memory's address type in WebAssembly's words, 'i64' past 4 GiB: what a
          * module that imports it declares, and so which loads and stores a translator
          * emits over it (an i64 address, or an i32).
@@ -1721,7 +1766,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 hot: self.hot, limit: self.limit, address: self.address,
                 entryBytes: self.entryBytes,
                 head: directory.pages.first * PAGE_BYTES,
-                pages: { count: directory.pages.count, free: pages.free(), ...pagesNow },
+                pages: { count: pages.ram, free: pages.free(), ...pagesNow },
                 // Committed is the pages' account's to count (frames charge it).
                 commit: { limit: self.limit,
                     committed: typeof committed === 'number' ? committed * PAGE_BYTES : null,

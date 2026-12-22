@@ -135,7 +135,7 @@ export const runFor = (pages, length, floor, kindOf)=>{
     let lastHeld = -1;
     let lastWaited = -1;
     let waitedOnly = false;
-    for (let k = 0; k < pages.count; k++)
+    for (let k = 0; k < pages.ram; k++)
     {
         const kind = kindOf(pages.first + k);
         if (kind === RUN_PINNED)
