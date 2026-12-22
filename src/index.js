@@ -16,45 +16,39 @@
  * many writers, by one contract for both;
  * and the account that budget is, which counts the memory others hold
  * beside it, any thread taking from it and giving back.
+ *
+ * What it exports of each module is a file of its own (`exports/`), and it names them all
+ * with `export *`. Named here directly, one list for every module, a bundler that splits
+ * the code of several threads (esbuild's `splitting`) kept every module of the list in
+ * each thread that imports one name: 310 KB in a worker that reads a journal.
  */
 
-export { ACCOUNT_UNIT, RUN_HOLDER, accountBytes, createAccountMemory, openAccount,
-    openCharge } from './account.js';
-export { createArena } from './arena.js';
-export { WrongLayout, bufferReaching, reaches, viewReaching, zero } from './bytes.js';
-export { PAGE_BYTES, RoomRefused, openPages, pageArena, pagesAccountBytes } from './pages.js';
-export { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_ENTRY_BITS, FRAME_OUT,
-    FRAME_SEAM, FRAME_TRIMMED, deltaOf, entryBytesFor, frameAt, frameBits, frameDelta, isUnmapped,
-    mapFrame, markFrameClosed, markSeams, placeOf, readPlace } from './frame-table.js';
-export { DETACHED_MOST, MOST_PINS, frameName, framesBytes, openFrames } from './frames.js';
-export { openQuiet, quietBytes } from './quiet.js';
-export { Fenced, GONE_BOUND_MS, LockHeld, breakOwned, identitiesBytes, lockOwned, openIdentities,
-    unlockOwned } from './identity.js';
-export { openKeeper } from './keeper.js';
-export { grainsOf } from './buddy.js';
-export { NoRoom, createReader } from './reader.js';
-export { reserveFlags } from './shared.js';
-export { RunBroken, createMemory, joined, openMemory } from './memory.js';
-export { copyWithinRun } from './same-memory.js';
-export { ChannelClosed, ChannelFailed, ChannelNotAnswered, ChannelNotSent, channelBytes,
-    createChannel, openClient, openServer } from './channel.js';
-export { CannotWait, SPIN_MS, createDoorbell, deadlineOf, doorbellBytes, mayWait, openDoorbell,
-    serveWhileWaiting } from './bell.js';
-export { GatherRefused, RingClosed, createRingMemory, openByteRing, openRing, ringBytes,
-    ringMemoryAt } from './ring.js';
-export { LinkAnswersNotSent, LinkClosed, LinkFailureCut, LinkNotAnswered, LinkNotSent,
-    LinkRecordRefused, createLinkMemory, linkBytes, linkMemoryAt, openLink } from './link.js';
-export { answerKeeper, keeperWords, linkCarrier, openKeeperClient,
-    serveKeeperChannel } from './remote.js';
-export { createJournalMemory, journalBytes, openJournal } from './journal.js';
-export { createDictionaryMemory, dictionaryBytes, openDictionary } from './dictionary.js';
-export { createSpansMemory, openSpans, spansBytes } from './spans.js';
-export { createTableMemory, openTable, tableBytes } from './table.js';
-export { WriteUnderWay, createSeqlockMemory, openSeqlock, seqlockBytes } from './seqlock.js';
-export { LOCK_FREE, LOCK_HELD, LOCK_SLEEPERS, openWords, openWritersRing, wordsBytes }
-    from './words.js';
-export { IN_PIECES, IN_PLACE, LendTimedOut, MOST_PIECES, createLendingMemory,
-    lendingBytes, openBorrower, openLender } from './lending.js';
+export * from './exports/account.js';
+export * from './exports/arena.js';
+export * from './exports/bytes.js';
+export * from './exports/pages.js';
+export * from './exports/frame-table.js';
+export * from './exports/frames.js';
+export * from './exports/quiet.js';
+export * from './exports/identity.js';
+export * from './exports/keeper.js';
+export * from './exports/buddy.js';
+export * from './exports/reader.js';
+export * from './exports/shared.js';
+export * from './exports/memory.js';
+export * from './exports/same-memory.js';
+export * from './exports/channel.js';
+export * from './exports/bell.js';
+export * from './exports/ring.js';
+export * from './exports/link.js';
+export * from './exports/remote.js';
+export * from './exports/journal.js';
+export * from './exports/dictionary.js';
+export * from './exports/spans.js';
+export * from './exports/table.js';
+export * from './exports/seqlock.js';
+export * from './exports/words.js';
+export * from './exports/lending.js';
 
 /** @typedef {import('./dictionary.js').Dictionary} Dictionary */
 /** @typedef {import('./spans.js').Spans} Spans */

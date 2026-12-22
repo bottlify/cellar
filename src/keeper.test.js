@@ -9,7 +9,8 @@ import assert from 'node:assert/strict';
 import { buddyBytes, createBuddy, GRAIN, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
 import { serveWhileWaiting } from './bell.js';
-import { INDEX_FILES, openKeeper, readSaved } from './keeper.js';
+import { openKeeper } from './keeper.js';
+import { INDEX_FILES, readSaved } from './saved-index.js';
 import { NoRoom, createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { bodyOf, cacheOf, openTestKeeper, placeOf, readElsewhere } from './cache.fixture.js';
@@ -2124,7 +2125,7 @@ test('a save with nothing changed writes nothing, and one after a change writes 
 
 test('what a saved index names is read without a keeper as a keeper opening it reads it, a torn '
     + 'newest one leaving the one before', async()=>{
-    const { packFile } = await import('./keeper.js');
+    const { packFile } = await import('./saved-index.js');
     const disk = memoryDisk();
     const { reader, keeper, step } = await cacheOf({ disk });
     for (let i = 0; i < 6; i++)

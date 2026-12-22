@@ -7,6 +7,8 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import * as root from './index.js';
 import * as advanced from './advanced.js';
 import { cacheOf } from './cache.fixture.js';
@@ -60,6 +62,63 @@ const ADVANCED = [
 test('the root and the advanced entry export what the API says, each name in one of them', ()=>{
     assert.deepEqual(Object.keys(root).sort(), [...ROOT].sort());
     assert.deepEqual(Object.keys(advanced).sort(), [...ADVANCED].sort());
+});
+
+/**
+ * The modules of `src/` each thread of a build loads as it starts, the threads bundled
+ * together with their code split, as a host builds them: by the names each imports.
+ *
+ * @param {Record<string, string>} threads
+ * @returns {Promise<Record<string, Set<string>>>}
+ */
+const loadedBy = async threads=>{
+    const { metafile } = await build({ entryPoints: Object.keys(threads).map(name=>({
+        in: `thread:${name}`, out: name })), bundle: true, splitting: true, format: 'esm',
+    platform: 'neutral', write: false, outdir: '/built', metafile: true, plugins: [{
+        name: 'threads', setup(on){
+            on.onResolve({ filter: /^thread:/ }, ({ path })=>({ path, namespace: 'thread' }));
+            on.onLoad({ filter: /.*/, namespace: 'thread' }, ({ path })=>({
+                contents: threads[path.slice('thread:'.length)],
+                resolveDir: fileURLToPath(new URL('.', import.meta.url)) }));
+        } }] });
+    const outputs = /** @type {NonNullable<typeof metafile>} */ (metafile).outputs;
+    return Object.fromEntries(Object.keys(outputs).filter(path=>outputs[path].entryPoint
+        ?.startsWith('thread:')).map(path=>{
+        const files = new Set([path]);
+        for (const file of files)
+        {
+            for (const { path: next, kind } of outputs[file].imports)
+            {
+                // What `import()` loads is not loaded as the thread starts.
+                kind === 'dynamic-import' || files.add(next);
+            }
+        }
+        return [path.replace(/^.*\//, '').replace('.js', ''),
+            new Set([...files].flatMap(file=>Object.entries(outputs[file].inputs)
+                .filter(([, { bytesInOutput }])=>bytesInOutput > 0)
+                .map(([input])=>/** @type {string} */ (input.split('/').at(-1)))))];
+    }));
+};
+
+test('several threads built as one with their code split: each loads the modules it uses, not'
+    + ' all that the root exports, and one that joins no keeper', async()=>{
+    /** @param {string} names @param {string} [entry] */
+    const using = (names, entry = 'index')=>`import { ${names} } from './${entry}.js';`
+        + ` console.log(${names});`;
+    const loaded = await loadedBy({ sound: using('openRing'), log: using('openJournal'),
+        worker: using('joined'), space: using('openFrames'), stamped: using('createStamps',
+            'advanced'), keeping: using('openKeeper, createMemory') });
+    const heavy = ['frames.js', 'keeper.js', 'pages.js', 'link.js', 'reader.js', 'memory.js'];
+    for (const thread of ['sound', 'log', 'stamped'])
+    {
+        assert.deepEqual(heavy.filter(file=>loaded[thread].has(file)), [], thread);
+    }
+    assert.ok(loaded.sound.has('ring.js') && !loaded.sound.has('journal.js'));
+    assert.ok(loaded.log.has('journal.js') && loaded.stamped.has('stamps.js'));
+    assert.ok(loaded.worker.has('memory.js') && loaded.worker.has('link.js'));
+    assert.ok(!loaded.worker.has('keeper.js') && !loaded.worker.has('frames.js'));
+    assert.ok(loaded.space.has('frames.js') && !loaded.space.has('keeper.js'));
+    assert.ok(loaded.keeping.has('keeper.js'));
 });
 
 test('the package names both entries, and docs/api.md lists every name where it is exported',

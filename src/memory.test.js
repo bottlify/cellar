@@ -13,6 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { test } from './test.fixture.js';
 import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
@@ -1627,4 +1628,43 @@ test('a run without a growable buffer renews its view only when short', async()=
     assert.notEqual(grown, view);
     assert.equal(run.bytes(grown.length), grown);
     await run.close();
+});
+
+test('a keeper whose code does not come, its file not fetched, fails to open with its claim and'
+    + ' its pages given back: the next open, here or on another thread, succeeds', ()=>{
+    // In a process of its own, where no other test loaded the keeper before.
+    const answered = execFileSync(process.execPath, ['--input-type=module', '-e', `
+        import { registerHooks } from 'node:module';
+        import { createMemory, openMemory } from ${JSON.stringify(
+        new URL('./memory.js', import.meta.url).href)};
+        let refuse = true;
+        registerHooks({ load(url, context, next){
+            if (refuse && url.endsWith('/keeper.js'))
+            {
+                throw new Error('not fetched');
+            }
+            return next(url, context);
+        } });
+        const run = await createMemory({ memory: { hot: 4 << 20 }, threads: 4 });
+        const free = run.pages.free();
+        const said = [];
+        for (let n = 0; n < 2; n++)
+        {
+            await run.openKeeper().catch(e=>said.push(e.message));
+        }
+        const same = run.pages.free() === free;
+        refuse = false;
+        const other = openMemory(run.memory);
+        const keeper = await other.openKeeper();
+        keeper.close();
+        const again = await run.openKeeper();
+        again.close();
+        other.close();
+        run.close();
+        console.log(JSON.stringify({ said, same }));
+    `], { encoding: 'utf8' });
+    const { said, same } = JSON.parse(answered);
+    assert.equal(said.length, 2);
+    assert.ok(said.every((/** @type {string} */ one)=>/not fetched/.test(one)), said.join('; '));
+    assert.equal(same, true, 'no page kept');
 });

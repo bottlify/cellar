@@ -16,13 +16,12 @@
  * @module
  */
 
-export { INDEX_FILES, packFile, readSaved } from './keeper.js';
-export { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, placeWord, wordPlace }
-    from './shared.js';
-export { decodeValue, encodeInto, encodeValue } from './codec.js';
-export { textOf } from './text.js';
-export { mergeByteChanges } from './merge.js';
-export { createSectionStore } from './sections.js';
-export { createStamps } from './stamps.js';
-export { createSpin, publish, ring, timerAt, wake, waitFor, waitForAsync } from './bell.js';
-export { waitForWake } from './wake.js';
+export * from './exports/advanced-saved-index.js';
+export * from './exports/advanced-shared.js';
+export * from './exports/advanced-codec.js';
+export * from './exports/advanced-text.js';
+export * from './exports/advanced-merge.js';
+export * from './exports/advanced-sections.js';
+export * from './exports/advanced-stamps.js';
+export * from './exports/advanced-bell.js';
+export * from './exports/advanced-wake.js';

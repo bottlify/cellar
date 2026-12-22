@@ -51,7 +51,6 @@ import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
 import { spansBytes, spansHeadBytes, spansOver, writeSpansHead } from './spans.js';
 import { GRAIN } from './buddy.js';
-import { openKeeper } from './keeper.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
 import { doorbellBytes, openDoorbell, whole } from './bell.js';
@@ -1301,7 +1300,7 @@ function handleOf(memory, directory, identities, identity, pages){
             // reads them whole, and a thread that stops between them is waited out
             // before its lock is broken, never writing over a later keeper's.
             const mark = claimKeeper();
-            /** @type {Awaited<ReturnType<typeof openKeeper>>} */
+            /** @type {import('./keeper.js').Keeper} */
             let keeper;
             /** The keeper's own close, once it opened. @type {(() => boolean) | null} */
             let closeKeeper = null;
@@ -1351,6 +1350,15 @@ function handleOf(memory, directory, identities, identity, pages){
             // root that led to it is cleared and nothing reaches it any more.
             try
             {
+                // Loaded by the thread that opens it alone: the others join with no keeper's
+                // code. After the claim, which the rollback below gives back where its
+                // file does not come.
+                const { openKeeper } = await import('./keeper.js');
+                if (closed)
+                {
+                    throw new Error('memory: closed while its keeper was being opened');
+                }
+                identity.check();
                 const own = pageArena(memory, pages, mark);
                 keeper = await openKeeper({ budget: self.hot, diskBytes: self.limit - self.hot,
                     ...options, memory: own, readers: { places: directory.identities.count,

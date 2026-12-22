@@ -8,7 +8,7 @@
  * Builds what a page loads Cellar from, into dist/:
  *
  *   cellar.js       the root entry, readable; cellar-advanced.js the other, both over
- *                   one shared chunk (cellar-shared-*.js)
+ *                   shared chunks (cellar-shared-*.js), the keeper's loaded as it is opened
  *   cellar.min.js   the same, minified
  *   types/          the declarations of src/, from its JSDoc, its members marked
  *                   internal left out (internal-members.mjs)
@@ -39,7 +39,7 @@ const BANNER = `/*
 
 await rm(DIST, { recursive: true, force: true });
 // The root and the advanced entry for a page that loads them by URL, their modules in
-// one shared chunk: a thread's state (the servers its waits run, the bell's spin) is
+// shared chunks: a thread's state (the servers its waits run, the bell's spin) is
 // one, whichever entry a call came through.
 for (const minify of [false, true])
 {
