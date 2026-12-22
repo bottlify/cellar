@@ -5406,6 +5406,38 @@ async function keeperOf(options, taking){
         },
 
         /**
+         * The bytes the bodies in memory take there, their blocks' and own segments' whole
+         * (`figures().placedBytes`): a walk of the segments alone, making nothing, for a
+         * caller that asks on a timer or a frame.
+         */
+        placedBytes(){
+            let bytes = 0;
+            for (let at = 0; at < segments.length; at++)
+            {
+                const one = segments[at];
+                if (one)
+                {
+                    bytes += one.buddy === null ? one.size : buddyOf(at).used();
+                }
+            }
+            return bytes;
+        },
+
+        /** Of `placedBytes`, those the bodies do not fill (`figures().roundingBytes`). */
+        roundingBytes(){
+            let bytes = 0;
+            for (let at = 0; at < segments.length; at++)
+            {
+                const one = segments[at];
+                if (one)
+                {
+                    bytes += one.buddy === null ? one.size - one.length : buddyOf(at).wasted();
+                }
+            }
+            return bytes;
+        },
+
+        /**
          * Hot bytes, segments, cold bytes and what was done, for the report:
          * `segments` and `segmentBytes` those holding memory, `segmentsMade`
          * and `segmentsLetGo` every one taken and given back.
@@ -5453,7 +5485,6 @@ async function keeperOf(options, taking){
             const shares = sharedOnes.map(buddyOf);
             const ownSegments = /** @type {NonNullable<typeof segments[0]>[]} */ (
                 segments.filter(one=>one?.buddy === null));
-            const ownBytes = ownSegments.reduce((sum, one)=>sum + one.size, 0);
             return {
                 records: header[H_COUNT], names: named, freeRecords: free.length, hot, hotBytes,
                 // Bodies a reader is in now: read, or kept (`Reader.keep`) - one kept and
@@ -5464,9 +5495,8 @@ async function keeperOf(options, taking){
                 // Every one held holds memory of the budget's: none is taken ahead.
                 segments: sharedOnes.length + ownSegments.length,
                 segmentBytes: heldBytes,
-                placedBytes: shares.reduce((sum, one)=>sum + one.used(), ownBytes),
-                roundingBytes: shares.reduce((sum, one)=>sum + one.wasted(),
-                    ownSegments.reduce((sum, one)=>sum + one.size - one.length, 0)),
+                placedBytes: keeper.placedBytes(),
+                roundingBytes: keeper.roundingBytes(),
                 // The root, the chunks of records and of names, the table, the disk's
                 // piece, the room lists and the account, as the memory holds them.
                 indexBytes: controlTaken,

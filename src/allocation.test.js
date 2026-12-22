@@ -14,7 +14,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
+import { cacheOf } from './cache.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createRingMemory, openRing } from './ring.js';
 import { createJournalMemory, openJournal } from './journal.js';
@@ -370,4 +371,45 @@ test('a wait of a ring\'s reader that watches its writer, and one of a link\'s s
     other.close();
     reader.close();
     run.close();
+});
+
+test('what the bodies take in memory, and what of it they do not fill, asked as numbers: as the'
+    + ' report has them, over shared segments, their own and held memory, nothing made', async()=>{
+    // A memory of one thread's too, whose growth detaches the views of its segments' lists.
+    for (const shared of [true, false])
+    {
+        const opened = ()=>cacheOf({ budget: 16 << 20, segmentBytes: 1 << 20 });
+        const { keeper, reader } = await (shared ? opened()
+            : replacing(globalThis, 'SharedArrayBuffer', undefined, opened));
+        const same = ()=>{
+            // The numbers first: the report opens again the lists a grow detached.
+            const numbers = [keeper.placedBytes(), keeper.roundingBytes()];
+            const { placedBytes, roundingBytes } = keeper.figures();
+            assert.deepEqual(numbers, [placedBytes, roundingBytes]);
+            return placedBytes;
+        };
+        assert.equal(same(), 0);
+        for (let n = 0; n < 200; n++)
+        {
+            assert.equal(reader.put(`body/${n}`, new Uint8Array(100 + 37 * n)), true);
+        }
+        // Past a segment: one of its own.
+        assert.equal(reader.put('large', new Uint8Array((3 << 20) + 5)), true);
+        assert.ok(reader.hold('held', 5000));
+        const all = same();
+        assert.ok(all > 3 << 20 && keeper.roundingBytes() > 0);
+        for (let n = 0; n < 200; n += 2)
+        {
+            keeper.drop(`body/${n}`);
+        }
+        keeper.drop('large');
+        assert.ok(same() < all);
+        let sum = 0;
+        const made = await measured(()=>{
+            sum = keeper.placedBytes() + keeper.roundingBytes();
+            return undefined;
+        });
+        assert.ok(sum > 0 && made < 1, `${made} bytes: ${allocatedWhere()}`);
+        keeper.close();
+    }
 });
