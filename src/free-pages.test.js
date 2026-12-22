@@ -111,6 +111,28 @@ test('pages wanted of a full memory while the cache holds free ones: those are g
     run.close();
 });
 
+test('a run asked of a full cache takes the segments that hold the least, not those of whose pages'
+    + ' it meets the fewest: their lists lie together, a page of each, and each goes whole',
+async()=>{
+    const { run, keeper, reader } = await cacheOver({ segmentBytes: MIB }, 64 * MIB);
+    for (let n = 0; keeper.placedBytes() < 40 * MIB; n++)
+    {
+        assert.equal(reader.put(`b/${n}`, bodyOf(PAGE, n)), true);
+    }
+    const taken = [];
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        taken.push(page.page);
+    }
+    const { hot } = keeper.figures();
+    const at = run.place(MIB / 2);
+    const gone = hot - keeper.figures().hot;
+    assert.ok(gone > 0 && gone <= MIB / PAGE, `${gone} bodies for a run of ${MIB / 2 / PAGE} pages`);
+    run.give(at);
+    taken.forEach(page=>run.pages.give(page));
+    run.close();
+});
+
 test('a segment weighed with no page to give is weighed again once it grew: the pages its next body'
     + ' leaves before it are given, and no body goes', async()=>{
     const { run, keeper, reader } = await cacheOver();

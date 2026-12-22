@@ -3213,11 +3213,10 @@ export function pageArena(memory, pages, mark = PLACED){
         chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES) >= 0,
         /**
          * Where `length` pages lie one after another, each free or in one of `ranges` (a byte
-         * offset, a length and a number each), as few of the ranges' pages among them as can
-         * be: the run's offset, and in `into` the numbers of the ranges it takes. -1 where
-         * there is none.
+         * offset, a length and a number each), what goes for it as little as can be: a range
+         * goes whole, all of its number's with it, however few of its pages the run takes. The
+         * run's offset, and in `into` the numbers it takes. -1 where there is none.
          */
-        taken: offset=>pages.taken(offset / PAGE_BYTES),
         runOver(length, ranges, into){
             // Whose each page is: a range's number, no range's, or a frame's that can go, which
             // its space puts out once the run is chosen. One pinned is told before a body leaves.
@@ -3226,15 +3225,24 @@ export function pageArena(memory, pages, mark = PLACED){
             const owner = new Int32Array(pages.count).fill(none);
             const kindOf = runKinds(pages);
             pages.seeWaited();
+            let most = -1;
             for (let i = 0; i < ranges.length; i += 3)
             {
                 const from = Math.floor(ranges[i] / PAGE_BYTES) - pages.first;
                 const to = Math.ceil((ranges[i] + ranges[i + 1]) / PAGE_BYTES) - pages.first;
                 owner.fill(ranges[i + 2], Math.max(0, from), Math.max(0, to));
+                most = Math.max(most, ranges[i + 2]);
+            }
+            // The pages that go with each number, and how many of them the run weighed holds.
+            const weighs = new Int32Array(most + 1);
+            const inside = new Int32Array(most + 1);
+            for (let i = 0; i < ranges.length; i += 3)
+            {
+                weighs[ranges[i + 2]] += Math.ceil(ranges[i + 1] / PAGE_BYTES);
             }
             let best = -1;
             let least = Infinity;
-            let held = 0;
+            let goes = 0;
             for (let index = 0, start = 0; index < pages.count; index++)
             {
                 const kind = owner[index] === none && pages.taken(pages.first + index)
@@ -3243,21 +3251,23 @@ export function pageArena(memory, pages, mark = PLACED){
                 {
                     owner[index] = frame;
                 }
+                // A page in the way ends every run over it.
+                const past = kind > 0 ? index : index - length;
+                for (; start <= past; start++)
+                {
+                    const its = start < index ? owner[start] : none;
+                    goes -= its === frame ? 1 : its >= 0 && --inside[its] === 0 ? weighs[its] : 0;
+                }
                 if (kind > 0)
                 {
-                    start = index + 1;
-                    held = 0;
                     continue;
                 }
-                held += owner[index] === none ? 0 : 1;
-                if (index - start + 1 > length)
-                {
-                    held -= owner[start++] === none ? 0 : 1;
-                }
-                if (index - start + 1 === length && held < least)
+                const its = owner[index];
+                goes += its === frame ? 1 : its >= 0 && inside[its]++ === 0 ? weighs[its] : 0;
+                if (index - start + 1 === length && goes < least)
                 {
                     best = start;
-                    least = held;
+                    least = goes;
                 }
             }
             into.clear();
@@ -3271,6 +3281,7 @@ export function pageArena(memory, pages, mark = PLACED){
             }
             return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
         },
+        taken: offset=>pages.taken(offset / PAGE_BYTES),
         gave(given){
             pages.met(given);
             pages.ringRoom();
