@@ -48,10 +48,13 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
-    SPACE_KINDS, bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
+    bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
+import { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
+    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_OWNER, RESIDENT, SOURCE, chunksOf,
+    frameCount } from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
-import { WrongLayout, bytesOptions, reaches, viewReaching, zero } from './bytes.js';
+import { bytesOptions, reaches, viewReaching, zero } from './bytes.js';
 import { R_LENGTH, R_OFFSET, R_STATE, TRANSFER, viewIndex, wordPlace } from './shared.js';
 import { NoRoom } from './reader.js';
 import { openQuiet } from './quiet.js';
@@ -76,7 +79,6 @@ const handles = new WeakMap();
 
 /** A frame's state, the low bits of its state word; the pins on it above them. */
 const FREE = 0;
-const RESIDENT = 1;
 /** Unmapped for eviction, its page still its own, written out once quiet. */
 const EVICTING = KIND_EVICTING;
 const WRITING = KIND_WRITING;
@@ -91,24 +93,9 @@ const ZERO = 6;
 // A section's page: resident outside the space's clock. Only the binding
 // that placed it can detach it. Other openings see the same state word.
 const ALIAS = 7;
-/**
- * A source's frame mapped onto a page of a body of the cache (`FrameSource.body`), not
- * one of its own: clean, outside the space's clock, the body held while any frame of
- * the space maps it, let go of once quiet (`P_LENT`).
- */
-const LENT = 8;
-const KIND = 15;
 /** Offered (`offer`), and lost once its contents went while offered: in the state word. */
 const OFFERED = 16;
 const LOST = 32;
-/**
- * Backed by a source (`source`) until unmapped: with no page it is filled from the
- * source, not zeroed. Without DIRTY it is clean - its contents the source's, made
- * again by a fill - so it leaves with nothing written.
- */
-const SOURCE = 64;
-/** A source's frame its program may write, filled: its own from then on, a frame like any. */
-const DIRTY = 128;
 /**
  * A source's frame its program made its own (`own`): DIRTY from its fill on, whatever
  * the source's `writable` says - one not filled yet, or being filled, as one filled
@@ -116,8 +103,6 @@ const DIRTY = 128;
  */
 const OWN = 256;
 const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
-/** One pin; the pins on a frame are its state word from this bit up. */
-const PIN = 512;
 const PIN_SHIFT = 9;
 /** The most pins a frame holds: one more would reach the word's sign. */
 export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
@@ -130,24 +115,6 @@ export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
  * kept until the space ends, so an opening reads its place once: the state is as
  * large as the chunks used, not the space.
  */
-const H_COUNT = 0;
-// Publish the version and the count in one store. Older readers cannot
-// mistake the negative tagged value for a count, even by account place.
-const FRAME_LAYOUT = -0x4a000000;
-/** @param {Int32Array} words */
-function frameCount(words){
-    const tag = Atomics.load(words, H_COUNT);
-    if (tag === 0)
-    {
-        return 0;
-    }
-    const count = tag - FRAME_LAYOUT;
-    if (count < 1 || count > FRAMES_MOST)
-    {
-        throw new WrongLayout('frames', { at: words.byteOffset });
-    }
-    return count;
-}
 
 const H_LOCK = 1;
 const H_SLEEPS = 2;
@@ -226,29 +193,11 @@ const H_CACHE_HIGH = H_CACHE_LOW + 1;
 const H_TRANSFER = H_CACHE_HIGH + 1;
 const H_TRANSFER_PAGE = H_TRANSFER + 1;
 const H_UNCHARGED = H_TRANSFER_PAGE + 1;
-/** The frames in each state, `K_AT + state`: right after `H_UNCHARGED`, where the pages read it. */
-const K_AT = SPACE_KINDS;
-const COUNTERS = /** @type {const} */ ([
-    'mapped', 'freed', 'pins', 'releases', 'badReleases', 'trimmed', 'touched', 'evictions',
-    'pagesOut', 'pagesIn', 'cancelled', 'stale', 'evictFailed', 'restoreFailed', 'refused',
-    'realFaults', 'later', 'undropped', 'waitTimedOut', 'looked', 'recovered',
-    'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
-    'sourced', 'filled', 'fillFailed', 'fillLater', 'owned', 'gaveForDemand', 'gaveForRun',
-    'wantedOfOthers', 'othersPutOut', 'noPageFile',
-    'ceilingRefused', 'pinsRefused', 'putOutRefused', 'wantsWithdrawn',
-    'overCommit', 'detached', 'detachRefused', 'movedLooks', 'aliasesLost',
-    'lent', 'copiedOnWrite', 'lendNoRoom', 'lentEvicted',
-    'zeroFaults', 'fallbackPages', 'alternatePages',
-]);
-const C_AT = K_AT + LENT + 1;
-/** The directory: for each chunk the page its frames' words lie in, 0 for none. */
-const D_AT = C_AT + COUNTERS.length;
 const EXTENT = 256;
 const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>counterAt[name];
 
-const F_STATE = 0;
 const F_GEN = 1;
 /**
  * No generation: a word holds any int32, -1 too once a frame passed 2^32 - 1 of
@@ -273,19 +222,7 @@ const NO_PAGE = PAGE_MASK;
  * word, so a frame made busy names its owner in that step, page or not.
  */
 const F_TICKET = 3;
-const FRAME_WORDS = 4;
-/** The frames whose words one page holds: 4096, 256 MiB of the space. */
-const CHUNK_FRAMES = PAGE_BYTES / 4 / FRAME_WORDS;
-/** A frame's chunk is its number shifted by this: a count's bits, not a position's. */
-const CHUNK_SHIFT = Math.log2(CHUNK_FRAMES);
-/** The chunks of a space of `count` frames. @param {number} count */
-const chunksOf = count=>Math.ceil(count / CHUNK_FRAMES);
 
-/**
- * The frame a page holds, plus one; 0 for none; -(chunk + 1) for a state page,
- * the words of chunk `chunk`'s frames.
- */
-const P_OWNER = 0;
 /** A positive return ticket, the negative id of an active writer, or zero. */
 const P_GIVE = 1;
 /**
@@ -309,7 +246,6 @@ const LOST_GROUP = 1 << 22;
 const P_LENT = 3;
 /** A lent page being counted again by a repair, its frames added below it. */
 const LEAVE_RECOUNT = 1 << 28;
-const PAGE_WORDS = 4;
 const RECOUNT = 1 << 22;
 
 /** `pinLook`'s answers where no frame blocked the pin. */
@@ -7002,7 +6938,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         || (pageFile !== null && givers.get(pages)?.filed === false)))
     {
         givers.set(pages, { frames, filed: pageFile !== null });
-        pages.giveBy(giveForTake, kindAny);
+        pages.giveBy(giveForTake);
     }
     return frames;
 }

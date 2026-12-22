@@ -48,6 +48,8 @@
  */
 
 import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS, frameLook }
+    from './frame-words.js';
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
@@ -296,15 +298,8 @@ const RUN_MS = 5000;
 /** How long a taker sleeps at most before it looks again, and where its own put-outs wait. */
 const LOOK_MS = 50;
 export const SETTLE_MS = 5;
-/**
- * The words of a space's head that say what is on its way back to the account: the pages
- * given once quiet, and the counts of its frames by kind, of which those being put out
- * (`KIND_EVICTING`, `KIND_WRITING`). Named here for `Pages.coming`, which reads them.
- */
-export const SPACE_GIVING = 5;
-export const SPACE_KINDS = 63;
-export const KIND_EVICTING = 2;
-export const KIND_WRITING = 3;
+export { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS };
+
 /** What a thread's way to put frames out answers (`giveBy`), beside why nothing can go. */
 export const ROOM_ASKED = 0;
 /** Put-outs are on their way: this thread settles them once quiet. */
@@ -562,16 +557,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} step  {@internal} a giver made a step (a page given, a body written):
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
- *     | null, kind?: ((page: number) => number) | null) => void} giveBy  {@internal} this
+ *     | null) => void} giveBy  {@internal} this
  *     opening's way to put out frames of any space
  *     itself, which `withRoom` uses before it waits (a thread's frames give it):
  *     it puts out what it can for `wanted` pages or the run asked, and answers whether that is
  *     on its way (`ROOM_COMING`), refused for now (`ROOM_AGAIN`) or neither (`ROOM_ASKED`), or
  *     why nothing can go, in words
- * @property {(page: number) => boolean} frameCanGo  {@internal} whether `page` is a frame that
- *     can leave, by what a thread with frames open reads in its space's words (`giveBy`'s
- *     `kind`): not pinned, and not held up by a taker that waits (`seeWaited` first). On a
- *     thread with none open a pin is not seen
  * @property {(generation: number, why: number, every?: boolean) => void} refuseRun  {@internal} a
  *     space can make no run of `generation`'s length, `why` saying what is in the way
  *     (`RUN_PINNED`, `RUN_APART`): once every space that holds a page refused it, `withRoom`
@@ -811,13 +802,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @type {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null}
      */
     let giver = null;
-    /**
-     * What a page is to a run, as this thread reads it in any space's words (`giveBy`'s second):
-     * a frame that can go at or below 0, one pinned or held up above.
-     *
-     * @type {((page: number) => number) | null}
-     */
-    let kindOf = null;
     /**
      * What answers the want on this thread where the keeper is here (`onWanted`'s `inWait`):
      * a wait asks it itself, as it does this thread's frames (`giver`). The servers of a
@@ -2993,12 +2977,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     ? { space: epoch * spaces + place, at: (headAt - 1) * 4 } : null;
             }
         },
-        giveBy: (give, kind = null)=>{
+        giveBy: give=>{
             giver = give;
-            kindOf = kind;
         },
-        frameCanGo: page=>self.framed(page) && (kindOf === null
-            ? !self.waitedIn(self.framer(page)) : kindOf(page) <= 0),
         free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };
     // Said gone through this thread's table, the pages' repair runs too.
@@ -3179,6 +3160,17 @@ export function pageArena(memory, pages, mark = PLACED){
             const none = -1;
             const frame = -2;
             const owner = new Int32Array(pages.count).fill(none);
+            /** Each space's look, made at its first page; none where a taker waits in it. */
+            const looks = new Map();
+            const lookAt = (/** @type {number} */ place)=>{
+                let look = looks.get(place);
+                if (look === undefined)
+                {
+                    look = pages.waitedIn(place) ? null : frameLook(pages, place);
+                    looks.set(place, look);
+                }
+                return look;
+            };
             pages.seeWaited();
             for (let i = 0; i < ranges.length; i += 3)
             {
@@ -3191,7 +3183,8 @@ export function pageArena(memory, pages, mark = PLACED){
             let held = 0;
             for (let index = 0, start = 0; index < pages.count; index++)
             {
-                if (owner[index] === none && pages.frameCanGo(pages.first + index))
+                const place = owner[index] === none ? pages.framer(pages.first + index) : -1;
+                if (place >= 0 && lookAt(place)?.(pages.first + index))
                 {
                     owner[index] = frame;
                 }

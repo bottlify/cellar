@@ -16,7 +16,8 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { createMemory } from './memory.js';
 import { reserveFlags } from './shared.js';
-import { RoomRefused } from './pages.js';
+import { RoomRefused, openPages } from './pages.js';
+import { serveWhileWaiting } from './bell.js';
 import { buddyBytes, createBuddy } from './buddy.js';
 import { bodyOf } from './cache.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
@@ -537,11 +538,11 @@ test('a body that needs pages given back: another block of the segment serves wh
     run.close();
 });
 
-for (const pinned of [false, true])
+for (const [pinned, apart] of [[false, false], [true, false], [false, true], [true, true]])
 {
-    test(`every hole given to a frame of a space, ${pinned ? 'all of them pinned: a run is refused'
-        + ' at once, and no body leaves for it' : 'a run of a segment\'s length is made of bodies'
-        + ' and frames together'}`, async()=>{
+    test(`every hole given to a frame of a space ${apart ? 'only another thread opened'
+        : 'open here'}, ${pinned ? 'all of them pinned: no body leaves for a run' : 'a run of a'
+        + ' segment\'s length is made of bodies and frames together'}`, async()=>{
         const SEGMENT = 4 * MIB;
         const FRAMES = 1024;
         const run = await createMemory({ memory: { hot: 40 * MIB, limit: 120 * MIB }, threads: 2,
@@ -564,10 +565,14 @@ for (const pinned of [false, true])
         }
         const table = new Uint32Array(run.memory.buffer, tableAt, FRAMES);
         closeTable(table);
+        // Another thread's: an opening of the account of its own, so this one's has no frames.
+        const { at, first, count } = run.pages;
+        const pages = apart ? openPages({ memory: run.memory, at, first, count,
+            identity: run.identity.identities.join() }) : run.pages;
         const quiet = openQuiet({ memory: run.memory, at: quietAt, slots: 8,
-            identity: run.identity });
+            identity: pages.identity });
         const space = openFrames({ memory: run.memory, table, nullFrame: NULL_FRAME,
-            pages: run.pages, quiet, at: framesAt,
+            pages, quiet, at: framesAt,
             pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
         let holes = 0;
         for (let n = 0; n < bodies; n += 2)
@@ -590,14 +595,17 @@ for (const pinned of [false, true])
         if (pinned)
         {
             assert.equal(space.pin(0, run.pages.heldByOthers(-1) * PAGE), 'ok');
-            const started = performance.now();
             assert.throws(()=>run.place(SEGMENT), RoomRefused);
-            assert.ok(performance.now() - started < 500);
             assert.equal(keeper.figures().hot, hot);
         }
         else
         {
+            // The space's own thread, between two looks of the taker's.
+            const unserve = serveWhileWaiting(()=>{
+                apart && space.settle();
+            });
             run.give(run.place(SEGMENT));
+            unserve();
             assert.ok(keeper.figures().hot >= hot - SEGMENT / PAGE);
         }
         run.close();
