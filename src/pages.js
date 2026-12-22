@@ -48,8 +48,8 @@
  */
 
 import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
-import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS, frameLook }
-    from './frame-words.js';
+import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
+    SPACE_KINDS, runFor, runKinds } from './frame-words.js';
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
@@ -229,18 +229,9 @@ const H_GAVE_WAY = 30;
  * being returned. A negative one names a wait being published, with
  * its space and operation in the next word. @param {number} spaces */
 export const bindingJournal = spaces=>H_SPACE_AT + 4 * spaces;
-/** A space refuses a run: every run of its length crosses a frame pinned there. */
-export const RUN_PINNED = 1;
-/**
- * A space refuses a run: every run of its length crosses a page that cannot leave - one
- * placed by another than a space's frames, or a frame with nowhere to go.
- */
-export const RUN_APART = 2;
 /** Beside the spaces' causes, the keeper's: it can make no such run, and it is making it now. */
 const RUN_NOT_KEPT = 4;
 const RUN_KEEPING = 8;
-/** A run crosses a frame of a space whose thread waits for pages in its section (`waitedIn`). */
-export const RUN_WAITED = 16;
 /**
  * The words that answer an ask - why it was refused, by how many, its floor - hold the ask's
  * generation above these bits: an answer that comes late changes no ask after it (`sayRun`).
@@ -298,7 +289,8 @@ const RUN_MS = 5000;
 /** How long a taker sleeps at most before it looks again, and where its own put-outs wait. */
 const LOOK_MS = 50;
 export const SETTLE_MS = 5;
-export { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS };
+export { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
+    SPACE_KINDS };
 
 /** What a thread's way to put frames out answers (`giveBy`), beside why nothing can go. */
 export const ROOM_ASKED = 0;
@@ -1795,6 +1787,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 heldNow = false;
                 let held = false;
                 let lack = 0;
+                let none = 0;
                 try
                 {
                     self.seeWaited();
@@ -1820,6 +1813,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     {
                         coming = giver(lack, null);
                     }
+                    none = row ? whyNoRun(wanted, generation) : 0;
                     // Another's run has the slot: nothing can come before it is let go of.
                     heldNow ||= row && generation === 0;
                     held = heldNow;
@@ -1849,9 +1843,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 {
                     throw new RoomRefused(`${refused(a, b)}; ${coming}`, 'pinned');
                 }
-                if (row)
+                if (none !== 0)
                 {
-                    refuseNoRun(wanted, generation, refused, a, b);
+                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}`,
+                        (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
                 const comingHere = self.coming(-1, true);
                 // Held up by takers that wait: they are at it, or refused.
@@ -1934,27 +1929,36 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
     };
     /**
-     * Throws where nobody can make the run of `generation`: no page of it chosen, the spaces
-     * refused it or hold no frame, and the keeper said it can make none or has nothing.
+     * Why nobody can make the run of `generation`, 0 while somebody may: no page of it chosen,
+     * the keeper said it can make none or has nothing, and the spaces refused it, hold no
+     * frame, or as their words say have none to make it of. So a space whose thread sleeps on
+     * its pins is not waited for. Held up by takers that wait, only a circle is refused.
      *
      * @param {number} wanted @param {number} generation
-     * @param {(a: any, b: any) => string} refused @param {any} a @param {any} b
      */
-    const refuseNoRun = (wanted, generation, refused, a, b)=>{
-        if (generation === 0 || !self.runAsks(generation) || (self.run()?.page ?? -1) >= 0)
+    const whyNoRun = (wanted, generation)=>{
+        const run = generation === 0 || !self.runAsks(generation) ? null : self.run();
+        if (run === null || run.page >= 0 || (self.spare() > 0
+            && (Atomics.load(head, H_RUN_WHY) & RUN_NOT_KEPT) === 0))
         {
-            return;
+            return 0;
         }
-        const why = runRefusal(generation);
-        const spacesNone = why !== 0 || self.heldByOthers(-1) === 0;
-        const keeperNone = self.spare() === 0
-            || (Atomics.load(head, H_RUN_WHY) & RUN_NOT_KEPT) !== 0;
+        const refusal = runRefusal(generation);
         // Nothing of the spaces' and the keeper's any more: said as such by the wait.
-        if (spacesNone && keeperNone && (why !== 0 || self.spare() > 0))
+        if (refusal !== 0 || self.heldByOthers(-1) === 0)
         {
-            throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, why || RUN_APART)}`,
-                (why & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
+            return refusal || (self.spare() > 0 ? RUN_APART : 0);
         }
+        // One that said no place for its words answers for itself.
+        for (let place = 0; place < spaces; place++)
+        {
+            if (Atomics.load(head, H_SPACE_AT + place) > 1 && self.spaceAt(place) === null)
+            {
+                return 0;
+            }
+        }
+        const why = Math.max(0, -runFor(self, wanted, run.floor, runKinds(self)));
+        return why === RUN_WAITED && !self.heldUp() ? 0 : why;
     };
     /**
      * Whether somebody is making the run of `generation`: its pages chosen and some of them
@@ -3160,17 +3164,7 @@ export function pageArena(memory, pages, mark = PLACED){
             const none = -1;
             const frame = -2;
             const owner = new Int32Array(pages.count).fill(none);
-            /** Each space's look, made at its first page; none where a taker waits in it. */
-            const looks = new Map();
-            const lookAt = (/** @type {number} */ place)=>{
-                let look = looks.get(place);
-                if (look === undefined)
-                {
-                    look = pages.waitedIn(place) ? null : frameLook(pages, place);
-                    looks.set(place, look);
-                }
-                return look;
-            };
+            const kindOf = runKinds(pages);
             pages.seeWaited();
             for (let i = 0; i < ranges.length; i += 3)
             {
@@ -3183,12 +3177,13 @@ export function pageArena(memory, pages, mark = PLACED){
             let held = 0;
             for (let index = 0, start = 0; index < pages.count; index++)
             {
-                const place = owner[index] === none ? pages.framer(pages.first + index) : -1;
-                if (place >= 0 && lookAt(place)?.(pages.first + index))
+                const kind = owner[index] === none && pages.taken(pages.first + index)
+                    ? kindOf(pages.first + index) : 0;
+                if (kind <= 0 && owner[index] === none && pages.taken(pages.first + index))
                 {
                     owner[index] = frame;
                 }
-                if (owner[index] === none && pages.taken(pages.first + index))
+                if (kind > 0)
                 {
                     start = index + 1;
                     held = 0;

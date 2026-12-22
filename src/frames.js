@@ -50,8 +50,8 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
     ROOM_COMING, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
 import { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
-    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_OWNER, RESIDENT, SOURCE, chunksOf,
-    frameCount } from './frame-words.js';
+    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
+    chunksOf, frameCount, runFor } from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { bytesOptions, reaches, viewReaching, zero } from './bytes.js';
@@ -223,8 +223,6 @@ const NO_PAGE = PAGE_MASK;
  */
 const F_TICKET = 3;
 
-/** A positive return ticket, the negative id of an active writer, or zero. */
-const P_GIVE = 1;
 /**
  * The pass its frame was trimmed at: a page's, as a stamp means something only
  * while the frame is trimmed, resident on it.
@@ -1856,7 +1854,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return 0;
             }
-            page = runFor(run.length, run.floor);
+            page = runFor(pages, run.length, run.floor, runKindOf);
             // Only frames held up by takers that wait: its asker's to weigh (`answerRunAny`).
             if (page === -RUN_WAITED)
             {
@@ -1983,61 +1981,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return RUN_PINNED;
         }
         return pageFile === null && !clean(state) ? RUN_APART : waited || -1;
-    };
-    /**
-     * Where a run of `length` pages is made, as this space sees it: the first page of
-     * the lowest run from `floor` on whose every page is free, on its way back, or a
-     * frame that can leave (`runKindOf`) - the lowest, so a floor raised past a page in
-     * the way passes over no run that could be made. Where none is, the refusal,
-     * negated: `RUN_PINNED` where a run would be but for frames pinned (this space's,
-     * or another's below the floor), `RUN_WAITED` where but for frames held up by takers
-     * that wait, else `RUN_APART`. One walk of the RAM's pages.
-     *
-     * @param {number} length @param {number} floor
-     * @param {(page: number) => number} [kindOf]  what a page is to the run: this space's
-     *     view (`runKindOf`), or the run's clock's, which reads every space's words
-     */
-    const runFor = (length, floor, kindOf = runKindOf)=>{
-        let pinnedOnly = false;
-        // A window contains a blocker exactly while its last occurrence is in it.
-        let lastPinned = -1;
-        let lastHeld = -1;
-        let lastWaited = -1;
-        let waitedOnly = false;
-        for (let k = 0; k < ram; k++)
-        {
-            const kind = kindOf(pages.first + k);
-            if (kind === RUN_PINNED)
-            {
-                lastPinned = k;
-            }
-            else if (kind === RUN_APART)
-            {
-                lastHeld = k;
-            }
-            else if (kind === RUN_WAITED)
-            {
-                lastWaited = k;
-            }
-            const first = k - length + 1;
-            if (first >= 0 && lastHeld < first)
-            {
-                const start = pages.first + first;
-                if (lastPinned >= first || start < floor)
-                {
-                    pinnedOnly = true;
-                }
-                else if (lastWaited >= first)
-                {
-                    waitedOnly = true;
-                }
-                else
-                {
-                    return start;
-                }
-            }
-        }
-        return waitedOnly ? -RUN_WAITED : pinnedOnly ? -RUN_PINNED : -RUN_APART;
     };
     /** The room bell's count when this space last answered `later` for want of pages. */
     let roomSeen = 0;
@@ -2590,7 +2533,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return;
             }
-            first = runFor(run.length, run.floor, kindAny);
+            first = runFor(pages, run.length, run.floor, kindAny);
             // Held up by takers that wait, it is refused only of a circle, by its own asker.
             if (first === -RUN_WAITED ? !pages.runAsks(run.generation) || !pages.heldUp()
                 : first < 0 && leftToFile)

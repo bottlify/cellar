@@ -7,7 +7,7 @@
 /**
  * Where the words of a space of frames lie that others read: the pages' account, which sums
  * what is on its way back, and a thread with no frames open that weighs whether one can leave
- * (`frameLook`) - a keeper's. The rest of a space is `frames.js`'s, which such a thread need
+ * (`runKinds`) - a keeper's. The rest of a space is `frames.js`'s, which such a thread need
  * not load.
  */
 
@@ -26,6 +26,16 @@ export const SPACE_GIVING = 5;
 export const SPACE_KINDS = 63;
 export const KIND_EVICTING = 2;
 export const KIND_WRITING = 3;
+
+/** A space refuses a run: every run of its length crosses a frame pinned there. */
+export const RUN_PINNED = 1;
+/**
+ * A space refuses a run: every run of its length crosses a page that cannot leave - one
+ * placed by another than a space's frames, or a frame with nowhere to go.
+ */
+export const RUN_APART = 2;
+/** A run crosses a frame of a space whose thread waits for pages in its section (`waitedIn`). */
+export const RUN_WAITED = 16;
 
 /** A frame's state, the low bits of its state word (`KIND`): on its page. */
 export const RESIDENT = 1;
@@ -79,6 +89,8 @@ export const chunksOf = count=>Math.ceil(count / CHUNK_FRAMES);
  * the words of chunk `chunk`'s frames.
  */
 export const P_OWNER = 0;
+/** A positive return ticket, the negative id of an active writer, or zero. */
+export const P_GIVE = 1;
 export const PAGE_WORDS = 4;
 
 /** The head's first word: its frames, under the tag of how its words lie. */
@@ -102,15 +114,71 @@ export function frameCount(words){
 }
 
 /**
- * How the frames of the space at `place` are weighed by a thread that has none open: whether
- * the one on a page can leave it, as the space's words say now - on its page or on its way
- * out, not pinned, and with somewhere to go. Read with no lock: its space looks again as it
- * puts it out. Null where no space is there. Its views are made once, for one look at many.
+ * Where a run of `length` pages is made, as `kindOf` sees its pages: the first page of
+ * the lowest run from `floor` on whose every page is free, on its way back, or a
+ * frame that can leave (`runKindOf`) - the lowest, so a floor raised past a page in
+ * the way passes over no run that could be made. Where none is, the refusal,
+ * negated: `RUN_PINNED` where a run would be but for frames pinned (or one
+ * passed over below the floor), `RUN_WAITED` where but for frames held up by takers
+ * that wait, else `RUN_APART`. One walk of the RAM's pages.
+ *
+ * @param {import('./pages.js').Pages} pages @param {number} length @param {number} floor
+ * @param {(page: number) => number} kindOf  what a page is to the run: a space's own view,
+ *     or one that reads every space's words
+ */
+export const runFor = (pages, length, floor, kindOf)=>{
+    let pinnedOnly = false;
+    // A window contains a blocker exactly while its last occurrence is in it.
+    let lastPinned = -1;
+    let lastHeld = -1;
+    let lastWaited = -1;
+    let waitedOnly = false;
+    for (let k = 0; k < pages.count; k++)
+    {
+        const kind = kindOf(pages.first + k);
+        if (kind === RUN_PINNED)
+        {
+            lastPinned = k;
+        }
+        else if (kind === RUN_APART)
+        {
+            lastHeld = k;
+        }
+        else if (kind === RUN_WAITED)
+        {
+            lastWaited = k;
+        }
+        const first = k - length + 1;
+        if (first >= 0 && lastHeld < first)
+        {
+            const start = pages.first + first;
+            if (lastPinned >= first || start < floor)
+            {
+                pinnedOnly = true;
+            }
+            else if (lastWaited >= first)
+            {
+                waitedOnly = true;
+            }
+            else
+            {
+                return start;
+            }
+        }
+    }
+    return waitedOnly ? -RUN_WAITED : pinnedOnly ? -RUN_PINNED : -RUN_APART;
+};
+
+/**
+ * What a frame's page is to a run, read in the words of the space at `place` by a thread that
+ * need have no frames open: 0 on its way back or out, -1 a frame that can leave, `RUN_PINNED`,
+ * or `RUN_APART` where it cannot. Read with no lock: its space looks again as it puts it out.
+ * Null where no space is there. Its views are made once, for one look at many.
  *
  * @param {import('./pages.js').Pages} pages @param {number} place
- * @returns {((page: number) => boolean) | null}
+ * @returns {((page: number) => number) | null}
  */
-export const frameLook = (pages, place)=>{
+const frameLook = (pages, place)=>{
     const space = pages.spaceAt(place);
     const { buffer } = pages.memory;
     const count = space === null ? 0 : frameCount(new Int32Array(buffer, space.at, 1));
@@ -118,21 +186,61 @@ export const frameLook = (pages, place)=>{
     {
         return null;
     }
-    const owners = D_AT + chunksOf(count) - pages.first * PAGE_WORDS + P_OWNER;
+    const at = D_AT + chunksOf(count) - pages.first * PAGE_WORDS;
     const head = new Int32Array(buffer, space.at, D_AT + chunksOf(count)
         + pages.count * PAGE_WORDS);
     const all = new Int32Array(buffer);
     return page=>{
-        const frame = Atomics.load(head, owners + page * PAGE_WORDS) - 1;
-        const states = frame < 0 ? 0 : Atomics.load(head, D_AT + (frame >>> CHUNK_SHIFT));
+        if (Atomics.load(head, at + page * PAGE_WORDS + P_GIVE) !== 0)
+        {
+            return 0;
+        }
+        const owner = Atomics.load(head, at + page * PAGE_WORDS + P_OWNER);
+        const states = owner <= 0 ? 0 : Atomics.load(head, D_AT + (owner - 1 >>> CHUNK_SHIFT));
         if (states === 0)
         {
-            return false;
+            // Taken and not named yet: a frame's soon.
+            return owner === 0 ? -1 : RUN_APART;
         }
         const state = Atomics.load(all, states * (PAGE_BYTES / 4)
-            + (frame & CHUNK_FRAMES - 1) * FRAME_WORDS + F_STATE);
+            + (owner - 1 & CHUNK_FRAMES - 1) * FRAME_WORDS + F_STATE);
         const kind = state & KIND;
-        return kind === KIND_EVICTING || kind === KIND_WRITING || (kind === RESIDENT
-            && state < PIN && (pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE));
+        if (kind === KIND_EVICTING || kind === KIND_WRITING)
+        {
+            return 0;
+        }
+        return kind !== RESIDENT ? RUN_APART : state >= PIN ? RUN_PINNED
+            : pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE ? -1 : RUN_APART;
+    };
+};
+
+/**
+ * What each page of the account is to a run, as any thread reads it (`runFor`'s `kindOf`): 0
+ * free or on its way, -1 a frame that can leave, else what is in the way - `RUN_WAITED` for one
+ * that could leave but for a taker that waits in its space (`Pages.seeWaited` first).
+ *
+ * @param {import('./pages.js').Pages} pages @returns {(page: number) => number}
+ */
+export const runKinds = pages=>{
+    /** @type {Map<number, ReturnType<typeof frameLook>>} */
+    const looks = new Map();
+    return page=>{
+        if (!pages.taken(page))
+        {
+            return 0;
+        }
+        const place = pages.framer(page);
+        if (place < 0)
+        {
+            return RUN_APART;
+        }
+        let look = looks.get(place);
+        if (look === undefined)
+        {
+            look = frameLook(pages, place);
+            looks.set(place, look);
+        }
+        const kind = look === null ? RUN_APART : look(page);
+        return kind <= 0 && pages.waitedIn(place) ? RUN_WAITED : kind;
     };
 };

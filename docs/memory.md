@@ -111,7 +111,9 @@ frames out itself by the run's clock (below), and where no frame of any space ca
 that is no space said it may give, it is refused at once (`'pinned'`). A thread whose spaces have no
 page file puts out clean frames alone, which their source makes again; where only frames that must
 be written are left, it is refused at once if no thread of the run has a page file (the account
-says so), else it waits for one that has. On a thread with no space, the
+says so), else it waits for one that has. A run of pages is refused at once on any thread, with frames open
+or none, where the spaces' words show no run without a page that cannot leave and the keeper said it
+can make none: no space's thread has to wake to say so. On a thread with no space, the
 pages come at a space's own next slow path, as a space's giving for the demand does, or from the
 keeper (below). Refused - no space holds a page and the keeper says none, the thread may not wait, nothing can go, or
 no giver made a step in time - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says

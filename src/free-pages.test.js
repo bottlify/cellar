@@ -595,7 +595,10 @@ for (const [pinned, apart] of [[false, false], [true, false], [false, true], [tr
         if (pinned)
         {
             assert.equal(space.pin(0, run.pages.heldByOthers(-1) * PAGE), 'ok');
+            // At once, though the thread of the space says nothing: its words do.
+            const started = performance.now();
             assert.throws(()=>run.place(SEGMENT), RoomRefused);
+            assert.ok(performance.now() - started < 400);
             assert.equal(keeper.figures().hot, hot);
         }
         else
