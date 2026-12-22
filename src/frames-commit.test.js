@@ -14,6 +14,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { asOnAPage, test } from './test.fixture.js';
 import { FRAME_BYTES, isUnmapped } from './frame-table.js';
 import { NULL_FRAME, fileByte, fileSource, keeperFile, layoutOf, openSpace, spaceOf,
@@ -502,4 +503,36 @@ test('own past the commit limit: refused, counted and the frame still its source
     assert.equal(s.space.map(3 * F, F), 'failed', 'what can be refused is, all the more');
     assert.equal(s.space.unmap(8 * F, 2 * F), true);
     assert.equal(s.space.figures().pages.committed, 3);
+});
+
+test('the frames not charged asked as a number: the report\'s, on every opening, as a source\'s'
+    + ' frames are mapped, filled, made the program\'s own and unmapped; nothing made', async()=>{
+    const s = await spaceOf(8, 6);
+    const peer = openSpace(s.memory, 8, 6, keeperFile(s.keeper));
+    /** @param {number} expected @param {string} when */
+    const are = (expected, when)=>{
+        for (const { space } of [s, peer])
+        {
+            assert.equal(space.uncharged(), expected, when);
+            assert.equal(space.figures().uncharged, expected, when);
+        }
+    };
+    are(0, 'none');
+    assert.equal(s.space.map(0, F), 'ok');
+    are(0, 'a program\'s own frame is charged');
+    assert.equal(s.space.source(F, 4 * F, { writable: ()=>false, fill: ()=>true }), 'ok');
+    are(4, 'a source\'s frames');
+    assert.equal(s.space.fault(1), 'ok');
+    are(4, 'one filled is clean still');
+    assert.equal(peer.space.own(F, 2 * F), 2);
+    are(2, 'two made the program\'s own');
+    assert.equal(s.space.unmap(2 * F, 2 * F), true);
+    are(1, 'one of each unmapped');
+    const made = await bytesPerCall(()=>{
+        s.space.uncharged();
+        return undefined;
+    }, { empty: ()=>undefined });
+    assert.ok(made < 1, `${made} bytes a call: ${allocatedWhere()}`);
+    peer.space.close();
+    s.keeper.close();
 });

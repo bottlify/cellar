@@ -6887,6 +6887,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         locked: (work, a, b, c, d)=>locked(work, a, b, c, d, undefined, undefined, true),
 
         /**
+         * The frames backed and not charged, a source's still clean (`figures().uncharged`):
+         * one word read, for a caller that asks as it maps and unmaps.
+         */
+        uncharged: ()=>Atomics.load(words, H_UNCHARGED),
+
+        /**
          * What the frames are now and what was done, read from counters in the
          * memory: every thread's figures are the same. `pinned` frames and `pinsNow`
          * on them (one taken and never released stays here), `looked` the pages the
@@ -6908,7 +6914,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 takeableNow: Atomics.load(words, H_TAKEABLE), pinned: Atomics.load(words, H_PINNED),
                 pinsNow: Atomics.load(words, H_PINS), giving: Atomics.load(words, H_GIVING),
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
-                backed: 0 - inState(FREE), uncharged: Atomics.load(words, H_UNCHARGED),
+                backed: 0 - inState(FREE), uncharged: frames.uncharged(),
                 shared: aliases(),
                 statePages, ending: Atomics.load(words, H_ENDING) === 1,
                 heldBy: heldBy(), held: pages.heldBy(space),

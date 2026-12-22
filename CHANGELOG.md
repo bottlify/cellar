@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **The frames not charged, as a number.** `frames.uncharged()` answers that one of `figures()`, one word read: a host that asked before and after each part of a file it unmapped had two whole reports made, 13 KB each.
 - **What the bodies take, as a number.** `keeper.placedBytes()` and `keeper.roundingBytes()` answer those two of `figures()` alone, making nothing: a host that kept their peak on a timer had the whole report made at each tick, every record walked for it.
 - **A thread loads the part of Cellar it uses.** A build that splits the code of several threads kept every module the root exports in each: 310 KB minified in a worker that reads a journal, 320 in every other. What the root exports of each module is a file of its own now, and such a build keeps in each thread the modules it names; nothing changes for who imports. `run.openKeeper` and `openKeeper` load the keeper as they are called, so a thread that joins, or only names them, loads none; where its file does not come, the open fails, its claim given back, and may be made again.
 - **A watch of write stamps takes into the caller's array.** `watcher.take(from, bytes, into)` writes the pages into `into` and answers their count: the list each take made was 2 KB a frame in one game's draws.
