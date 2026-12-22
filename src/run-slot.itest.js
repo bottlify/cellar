@@ -33,15 +33,17 @@ const heard = worker=>new Promise((resolve, reject)=>{
  * A run of 24 MiB and a worker of the fixture for each of `each`, what it is told by; `work`
  * done with them, and all of it closed.
  *
- * @param {Record<string, number>[]} each
+ * @param {Record<string, number>[]} each @param {number} charged  pages of the address room
+ *     reached first, as many of the RAM's owed for them
  * @param {(all: { run: any, told: (n: number, what: string) => Promise<any>, workers: Worker[],
  *     gate: Int32Array, fill: () => Promise<void>, inside: (n: number) => Promise<void>,
  *     go: () => void }) => Promise<void>} work
  */
-const withThreads = async(each, work)=>{
-    const run = await createMemory({ memory: { hot: 24 * MIB, limit: 72 * MIB }, threads: 6,
-        small: 256 * 1024 });
+const withThreads = async(each, charged, work)=>{
+    const run = await createMemory({ memory: { hot: 24 * MIB, limit: 72 * MIB, reserve: 16 * MIB },
+        threads: 6, small: 256 * 1024 });
     const nullFrame = run.place(F);
+    charged > 0 && run.reach(run.place(charged * F, { reaching: true }), 0, charged * F);
     const gate = new Int32Array(new SharedArrayBuffer(8));
     /** @type {Worker[]} */
     const workers = [];
@@ -92,37 +94,38 @@ const withThreads = async(each, work)=>{
 /** More than the RAM has: a share of it is what is left. */
 const FRAMES = 1024;
 
-for (const threads of [2, 3])
+/** Threads, pages wanted, pages charged. @type {[number, number, number][]} */
+const circles = [[2, 1, 0], [2, 8, 0], [3, 1, 0], [3, 8, 0], [2, 1, 40], [2, 8, 40], [3, 1, 40],
+    [3, 8, 40]];
+for (const [threads, wanted, charged] of circles)
 {
-    for (const wanted of [1, 8])
-    {
-        test(`${threads} threads inside sections of their own spaces want ${wanted === 1 ? 'a page'
-            : 'a run'} of each other's frames at once: one or more has it, the others are`
-            + ' refused, none held', async()=>{
-            const share = Math.ceil(384 / threads);
-            await withThreads(Array.from({ length: threads }, ()=>({ wanted, share })),
-                async({ run, told, fill, inside, go })=>{
-                    await fill();
-                    const answers = Array.from({ length: threads }, (_, n)=>told(n, 'ask'));
-                    await inside(threads);
-                    go();
-                    const all = await Promise.all(answers);
-                    const said = JSON.stringify(all);
-                    assert.ok(all.every(({ ms })=>ms < 800), said);
-                    assert.ok(all.some(({ why })=>why === ''), said);
-                    assert.ok(all.every(({ why })=>['', 'pinned', 'apart'].includes(why)), said);
-                    assert.ok(all.every(({ again })=>again === ''), `served in the end: ${said}`);
-                    assert.equal(run.pages.figures().runsOverdue, 0);
-                    assert.deepEqual([run.pages.demand(), run.pages.run()], [0, null]);
-                });
-        });
-    }
+    test(`${charged} pages charged, ${threads} threads inside sections of their own spaces want`
+        + ` ${wanted === 1 ? 'a page' : 'a run'} of each other's frames at once: one or more has`
+        + ' it, the others are'
+        + ' refused, none held', async()=>{
+        const share = Math.ceil(384 / threads);
+        await withThreads(Array.from({ length: threads }, ()=>({ wanted, share })), charged,
+            async({ run, told, fill, inside, go })=>{
+                await fill();
+                const answers = Array.from({ length: threads }, (_, n)=>told(n, 'ask'));
+                await inside(threads);
+                go();
+                const all = await Promise.all(answers);
+                const said = JSON.stringify(all);
+                assert.ok(all.every(({ ms })=>ms < 800), said);
+                assert.ok(all.some(({ why })=>why === ''), said);
+                assert.ok(all.every(({ why })=>['', 'pinned', 'apart'].includes(why)), said);
+                assert.ok(all.every(({ again })=>again === ''), `served in the end: ${said}`);
+                assert.equal(run.pages.figures().runsOverdue, 0);
+                assert.deepEqual([run.pages.demand(), run.pages.run()], [0, null]);
+            });
+    });
 }
 
 test('two threads, each inside a section of its own space, map a frame of the other\'s, every page'
     + ' the two spaces\': neither is held, and each has its frame in the end', async()=>{
     // The spaces join in the order the threads are made: the first at place 0.
-    await withThreads([{ share: 180, into: 1 }, { share: 200, into: 0 }],
+    await withThreads([{ share: 180, into: 1 }, { share: 200, into: 0 }], 40,
         async({ run, told, fill, inside, go })=>{
             await fill();
             const answers = [told(0, 'across'), told(1, 'across')];
@@ -142,7 +145,7 @@ test('a run held up by a thread whose own page is on its way is waited for, not 
         // The last has one frame, slow to write: the second's page. The first's run is of the
         // second's frames, which come once it has that page and leaves.
         await withThreads([{ share: 4, wanted: 8 }, { share: 500, wanted: 1, writeMs: 400 },
-            { share: 1 }], async({ told, workers, gate, inside, go })=>{
+            { share: 1 }], 0, async({ told, workers, gate, inside, go })=>{
             await told(2, 'fill');
             await told(0, 'fill');
             await told(1, 'fill');
@@ -159,7 +162,7 @@ test('a run held up by a thread whose own page is on its way is waited for, not 
 
 test('a thread that ends as it waits inside its section marks its space no more: its frames go'
     + ' for the next want', async()=>{
-    await withThreads([{ share: 300 }, { share: 500 }], async({ run, told, workers, gate, fill,
+    await withThreads([{ share: 300 }, { share: 500 }], 40, async({ run, told, workers, gate, fill,
         inside, go })=>{
         await fill();
         // The first waits for the second's frames, whose thread sits inside its section.
@@ -181,12 +184,14 @@ test('a thread that ends as it waits inside its section marks its space no more:
     });
 });
 
-for (const seed of [1, 2, 3])
+for (const [seed, charged] of [[1, 0], [2, 40], [3, 40]])
 {
-    test(`seed ${seed}: 4 threads inside sections and out, runs and single pages asked at random,`
+    test(`seed ${seed}, ${charged} pages charged: 4 threads inside sections and out, runs and`
+        + ' single pages asked at random,'
         + ' the RAM full: every ask answered by its pages or at once, and no page lost',
     async()=>{
         await withThreads(Array.from({ length: 4 }, (_, n)=>({ share: 96, seed: seed * 16 + n })),
+            charged,
             async({ run, told, inside, go })=>{
                 const free = run.pages.free();
                 for (let n = 0; n < 4; n++)

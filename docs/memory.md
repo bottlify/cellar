@@ -72,14 +72,16 @@ regions of its space. Placed as any range, all of it is the account's from the p
 `reaching`, it is a run of the address room past the RAM, as a system with virtual memory reserves
 addresses: its bytes read as zeros and the memory reaches all of it, but it holds no page of the
 account until its holder says a part of it is about to be written (`reach(at, from, to)`). Then
-each page of that part not reached before is charged one page of the RAM's account, placed with the
-range's own mark and held until the range is given back, by `give`, the thread's `close` or its
-`gone`. A page reached once is not charged again, on whatever thread; two threads reaching one page
-at once charge it once, and one that finds no free page as the other charges it with the last is not
-refused. Each page of the room names in the pages' account the page that pays for it, written before
-that page is placed: a thread stopped inside a reach leaves a charge its `gone` places for the page
-or gives back, never one held for nothing, and a give takes back the charges of its own range's
-pages, in a time that follows the range, not the RAM. So such a table costs what its writes reach, it stays one range of direct
+each page of that part not reached before is charged one page of the RAM's account, till the range
+is given back, by `give`, the thread's `close` or its `gone`. A page reached once is not charged
+again, on whatever thread; two threads reaching one page at once charge it once, and one that finds
+no free page as the other charges it with the last is not refused. A charge is a number, no page is
+named by it: as many of the account's pages may not be taken, whichever they are, so it stands in no
+run's way, wherever it was made. What may be taken yet is one word, lowered by a take and raised by
+a give with no lock, never too high, and counted again from the pages where it runs out (`H_LEFT`);
+with nothing charged it is not read. A run whose pages are free already, but owed to charges, has as
+many others put out for it. A charge is made and given back under the account's lock, and a thread
+stopped inside either is made good by its `gone`, which counts the charges again. So such a table costs what its writes reach, it stays one range of direct
 addresses, and an access looks nothing up: the reach is its holder's, at the moment it maps a
 region, not at each access.
 

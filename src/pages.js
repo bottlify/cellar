@@ -65,7 +65,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x504e0000;
+const PAGES_LAYOUT = -0x504f0000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -161,7 +161,8 @@ const H_WANTS = 23;
  * way for (`late`); then 1 where it found nothing at its last look but frames of others that
  * wait, or waits for the slot of a run (`heldUp`); then the spaces it is inside sections of as
  * it waits (`INSIDE_MOST` places, each 1 more, 0 after the last): no frame of them leaves
- * before it does, so no other's want is met there (`waitedIn`).
+ * before it does, so no other's want is met there (`waitedIn`); then what it lacks beside its
+ * run (`H_LACK`).
  * `H_WAITERS` counts the takers there in its low bits - the one load a take makes to
  * know that nobody waits - and its own changes above them, so no late count replaces a
  * newer one; `H_TICKET` is the last ticket handed out: the older one goes first.
@@ -170,7 +171,7 @@ const H_WAITERS = 24;
 const H_TICKET = 25;
 const WAITERS_MASK = 0xff;
 const HERE = 64;
-const HERE_WORDS = 8;
+const HERE_WORDS = 9;
 /**
  * The spaces a waiting taker names as those it is inside sections of: a thread that serves
  * several processes may be inside one's as it works in another's. One inside more of them
@@ -179,6 +180,8 @@ const HERE_WORDS = 8;
 const INSIDE_MOST = 3;
 const H_HELD = 4;
 const H_INSIDE = 5;
+/** How many pages a run's taker lacks beside its run, wanted as single ones (`lacks`). */
+const H_LACK = 8;
 /**
  * Moved on at each step of a giver: a page given back, a frame or a body written. What
  * a taker that waits tells a slow giver from one that stopped by.
@@ -195,7 +198,25 @@ const H_FILED = 28;
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 31;
+const H_SPACE_AT = 34;
+/**
+ * How many pages of the room are charged: as many of the account's may not be taken, whichever
+ * they are, so a charge stands in no run's way. Changed with the room pages' words under the
+ * account's lock, and counted again from them by a repair.
+ */
+const H_CHARGED = 31;
+/**
+ * With any charged: how many pages may be taken yet, signed, in the low bits (`leftBits`), below
+ * the round of the count that made it. A take lowers it after its claim; a give raises it after,
+ * only in the round it read before its page was free. So it is low where they cross a count,
+ * never high, and one that finds it below 0 has it counted again (`countLeft`).
+ */
+const H_LEFT = 32;
+/**
+ * The counts made, whole: a give that slept through half the rounds the word tells apart raises
+ * nothing. It could else find its round come again, and one page too many be taken.
+ */
+const H_ROUNDS = 33;
 /**
  * The asks let go of past their bound (`overdue`), which no sound run meets, and those that
  * gave way to another (`askRun`).
@@ -305,6 +326,13 @@ export const pagesAccountBytes = options=>{
         '{ count, spaces, room }', options);
     return (bindingJournal(spaces) + 2 + HERE * HERE_WORDS + 2 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
+};
+
+/** How many bits of `word` are set. @param {number} word */
+const bitsOf = word=>{
+    const pairs = word - (word >>> 1 & 0x55555555);
+    const fours = (pairs & 0x33333333) + (pairs >>> 2 & 0x33333333);
+    return Math.imul(fours + (fours >>> 4) & 0x0f0f0f0f, 0x01010101) >>> 24;
 };
 
 /**
@@ -512,9 +540,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(place: number) => boolean} waitedIn  {@internal} whether a thread waits for pages
  *     inside a section of the space at `place`, as `seeWaited` last found, this thread
  *     while it waits among them: no frame of it leaves before that thread has its pages
- * @property {(oldest: boolean) => boolean} heldUp  {@internal} says that this thread, which
- *     waits, found nothing but such frames: whether it is refused, as it waits inside a
- *     section and so do all it waits for, each held up too - but the oldest of them (`oldest`)
+ * @property {() => boolean} heldUp  {@internal} says that this thread, which waits, found
+ *     nothing but such frames: whether it is refused, as it waits inside a section and so do all
+ *     it waits for, each held up too - but the oldest of those that want a page
  * @property {() => boolean} filed  {@internal} whether any thread of the run opened frames with
  *     a page file (`haveFile`)
  * @property {() => void} haveFile  {@internal} this one did
@@ -639,6 +667,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const total = count + room;
     /** The bits a page's index, or the count, takes in the word of a run's floor. */
     const floorBits = 32 - Math.clz32(count);
+    /** The bits of `H_LEFT` below its round: a count of pages and its sign, `leftZero` for none. */
+    const leftBits = floorBits + 1;
+    const leftZero = 1 << floorBits;
+    const roundsTold = 2 ** (31 - leftBits);
     const words = Math.ceil(total / 32);
     const accountEnd = at + pagesAccountBytes({ count, spaces, room });
     // The binding guard admits just one journal entry at a time.
@@ -762,12 +794,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * owner's mark (-2 or less: whose placed page it is) once placed.
      */
     const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, total);
-    /**
-     * Each room page's charge: 0 none, else 1 more than the index of the page of the
-     * account that pays for it, placed with the room page's own word (its range's
-     * mark). Written before that page is placed, so a repair that finds the page
-     * still its taker's knows whose it is.
-     */
+    /** Each room page's word: 1 where it is charged (`H_CHARGED`), 0 where not. */
     const charges = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words + total) * 4,
         room);
     const id = identity.id;
@@ -883,11 +910,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         setBit(index);
         return true;
     };
-    /** A page this opening claimed, free again. @param {number} index */
-    const unclaim = index=>{
+    /**
+     * A page this opening claimed, free again. What is left is raised for it only where it was
+     * lowered (`counted`, by `mayKeep`): a run given up part way claimed pages it had not.
+     *
+     * @param {number} index @param {boolean} counted
+     */
+    const unclaim = (index, counted)=>{
+        noteLeft();
         if (Atomics.compareExchange(takers, index, id, 0) === id)
         {
             clearBit(index);
+            counted && raiseLeft();
         }
     };
     /** Marks `index` given once (charged, in the room): whether it was before. @param {number} index */
@@ -941,7 +975,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         {
             const wants = Atomics.load(head, hereAt(place) + 1) === 0 ? 0
                 : Atomics.load(head, hereAt(place) + 2);
-            waiting += (one ? wants === 1 : wants > 0) ? 1 : 0;
+            waiting += one && wants > 1 ? Atomics.load(head, hereAt(place) + H_LACK)
+                : (one ? wants === 1 : wants > 0) ? 1 : 0;
         }
         return waiting;
     };
@@ -976,6 +1011,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 Atomics.store(head, entry + 2, wants);
                 Atomics.store(head, entry + 3, 0);
                 Atomics.store(head, entry + H_HELD, 0);
+                Atomics.store(head, entry + H_LACK, 0);
                 sayInside(entry);
                 let ticket = 0;
                 while (ticket === 0)
@@ -1121,6 +1157,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     let herePlace = -1;
     /** Whether the look under way found nothing but frames held up by takers that wait. */
     let heldNow = false;
+    /** Whether it is of a taker of a run. */
+    let rowNow = false;
     /**
      * This thread's taker said held up or not: the others look again where it is newly.
      *
@@ -1136,12 +1174,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * Whether nothing any taker inside a section waits for can come: each of them is held up
      * by the others. Where one is not, it has its pages, leaves, and lets the others go on.
-     * Of a circle each is refused but the oldest (`oldest`), which has what they leave.
-     *
-     * @param {boolean} oldest  whether to spare the oldest
+     * Of a circle each is refused but the oldest, which has what they leave; the taker of a run
+     * always, as others may wait for the one slot it has.
      */
-    const circled = oldest=>{
-        let older = !oldest;
+    const circled = ()=>{
+        let older = rowNow;
         // Only this thread's own frames in the way: nobody else's end lets them go.
         let others = waitedCount === 0;
         for (let place = 0; place < HERE; place++)
@@ -1196,24 +1233,116 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         for (let index = run.page - first; index < run.page - first + length; index++)
         {
-            unclaim(index);
+            unclaim(index, true);
         }
         self.ringRoom();
         return null;
     };
-    /** The pages free now, the run kept not counted. */
+    /** What a give read before it freed a page: whether any was charged, the word, the counts made. */
+    let leftNoted = false;
+    let leftWas = 0;
+    let roundsWas = 0;
+    const noteLeft = ()=>{
+        leftNoted = Atomics.load(head, H_CHARGED) !== 0;
+        if (leftNoted)
+        {
+            leftWas = Atomics.load(head, H_LEFT);
+            roundsWas = Atomics.load(head, H_ROUNDS);
+        }
+    };
+    /** What may be taken yet, of a word of `H_LEFT`. @param {number} word */
+    const leftOf = word=>(word & (1 << leftBits) - 1) - leftZero;
+    /** The page given since `noteLeft` may be taken again: said in the round read there alone. */
+    const raiseLeft = ()=>{
+        if (!leftNoted)
+        {
+            return;
+        }
+        for (;;)
+        {
+            const was = Atomics.load(head, H_LEFT);
+            if (was >>> leftBits !== leftWas >>> leftBits
+                || (Atomics.load(head, H_ROUNDS) - roundsWas | 0) >= roundsTold
+                || Atomics.compareExchange(head, H_LEFT, was, was + 1) === was)
+            {
+                return;
+            }
+        }
+    };
+    /** `H_LEFT` lowered by `by` pages: what is left. @param {number} by */
+    const lowerLeft = by=>{
+        for (;;)
+        {
+            const was = Atomics.load(head, H_LEFT);
+            const left = Math.max(-leftZero, leftOf(was) - by);
+            if (Atomics.compareExchange(head, H_LEFT, was, was - leftOf(was) + left) === was)
+            {
+                return left;
+            }
+        }
+    };
+    /**
+     * What may be taken yet counted from the pages' words, for the next round: made again where
+     * a take or a give changed the word meanwhile, as it may have seen the page of the one or
+     * the other and not. Under the account's lock.
+     */
+    const countLeft = ()=>{
+        for (;;)
+        {
+            const was = Atomics.load(head, H_LEFT);
+            readKept();
+            let kept = 0;
+            for (let index = keptFrom; index < keptTo; index++)
+            {
+                kept += Atomics.load(takers, index) === 0 ? 1 : 0;
+            }
+            const left = freeNow() + kept;
+            Atomics.add(head, H_ROUNDS, 1);
+            if (Atomics.compareExchange(head, H_LEFT, was,
+                ((was >>> leftBits) + 1 << leftBits) + leftZero + left) === was)
+            {
+                return left;
+            }
+        }
+    };
+    /**
+     * Whether the `length` pages just claimed may be kept: no charge needs one. Where the word
+     * says no, by a count: one made since by another serves.
+     *
+     * @param {number} length
+     */
+    const mayKeep = length=>{
+        if (Atomics.load(head, H_CHARGED) === 0 || lowerLeft(length) >= 0)
+        {
+            return true;
+        }
+        lockAccount();
+        try
+        {
+            return leftOf(Atomics.load(head, H_LEFT)) >= 0 || countLeft() >= 0;
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+    };
+    /**
+     * Whether charges leave fewer than `length` pages, asked before any is claimed: only where
+     * the word says so, or a run is kept, whose pages it counts too.
+     *
+     * @param {number} length
+     */
+    const chargesNeed = length=>Atomics.load(head, H_CHARGED) !== 0
+        && (keptTo > keptFrom || leftOf(Atomics.load(head, H_LEFT)) < length)
+        && freeNow() < length;
+    /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
     const freeNow = ()=>{
-        let taken = 0;
+        let taken = Atomics.load(head, H_CHARGED);
         // The pages' words only: the room after them is no take's.
         for (let word = 0; word << 5 < count; word++)
         {
             const past = count - (word << 5);
-            let value = Atomics.load(used, word) & (past >= 32 ? -1 : (1 << past) - 1);
-            while (value !== 0)
-            {
-                value &= value - 1;
-                taken++;
-            }
+            taken += bitsOf(Atomics.load(used, word) & (past >= 32 ? -1 : (1 << past) - 1));
         }
         // The run kept is free for its asker alone.
         readKept();
@@ -1380,7 +1509,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * The `length` pages from index `start` claimed whole, the memory grown to them: the
      * run; null where one was taken (another thread's, meanwhile), false where the memory
-     * would not grow, those claimed given back either way.
+     * would not grow or charges need them, those claimed given back either way.
      *
      * @param {number} start @param {number} length
      */
@@ -1393,6 +1522,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
          * @type {{ page: number, given: number[] } | null}
          */
         let run = null;
+        let counted = false;
         try
         {
             while (claimed < length && claim(start + claimed))
@@ -1402,6 +1532,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             if (!(claimed === length && holding(start + length)))
             {
                 return claimed === length ? false : null;
+            }
+            counted = start < count;
+            if (counted && !mayKeep(length))
+            {
+                return false;
             }
             /** @type {number[]} */
             const given = [];
@@ -1433,7 +1568,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 for (let index = start; index < start + claimed; index++)
                 {
-                    unclaim(index);
+                    unclaim(index, counted);
                 }
             }
         }
@@ -1477,26 +1612,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         // An end gives back what the thread held, here and in what is built on the pages.
         self.step();
         self.ringRoom();
-        // A charge recorded and not placed yet, by `charge` or taken back by
-        // `uncharge`: the room page's again. Its range's word is a mark while the
-        // record is set: a give clears the record before it takes the page back.
-        for (let slot = 0; slot < room; slot++)
-        {
-            const charge = Atomics.load(charges, slot) - 1;
-            if (charge >= 0 && Atomics.load(takers, charge) === opening)
-            {
-                const mark = Atomics.load(takers, count + slot);
-                if (mark < 0)
-                {
-                    Atomics.compareExchange(takers, charge, opening, mark);
-                }
-                // A record no range holds: let go of, its page given back below.
-                else
-                {
-                    Atomics.compareExchange(charges, slot, charge + 1, 0);
-                }
-            }
-        }
         let reclaimed = 0;
         for (let index = 0; index < total; index++)
         {
@@ -1522,6 +1637,20 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 mend(index);
             }
         }
+        // One that ended as it charged or took: the charges from their words, what they leave
+        // from the pages'.
+        if (room > 0)
+        {
+            lockAccount();
+            let charged = 0;
+            for (let slot = 0; slot < room; slot++)
+            {
+                charged += Atomics.load(charges, slot);
+            }
+            Atomics.store(head, H_CHARGED, charged);
+            charged > 0 && countLeft();
+            unlockOwned(head, H_LOCK, identity);
+        }
         Atomics.add(head, H_RECLAIMED, reclaimed);
         return reclaimed;
     };
@@ -1540,6 +1669,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         readKept();
         const exact = keptTo - keptFrom === length;
+        if (lo < count && !exact && chargesNeed(length))
+        {
+            return null;
+        }
         // `[start, index)` is free so far; a run starts only where it is aligned.
         let start = aligned(lo, unit, first);
         let index = start;
@@ -1658,10 +1791,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const outer = turn;
                 const outerPlace = herePlace;
                 const outerHeld = heldNow;
+                const outerRow = rowNow;
+                rowNow = row;
                 turn = ticket;
                 herePlace = place;
                 heldNow = false;
                 let held = false;
+                let lack = 0;
                 try
                 {
                     self.seeWaited();
@@ -1677,6 +1813,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     {
                         coming = giver(wanted, row ? self.run() : null);
                     }
+                    lack = row ? lacks(wanted, generation) : 0;
+                    if (row && place >= 0
+                        && Atomics.exchange(head, hereAt(place) + H_LACK, lack) !== lack)
+                    {
+                        lack > 0 ? wantStill() : wantNoMore();
+                    }
+                    if (lack > 0 && giver !== null)
+                    {
+                        coming = giver(lack, null);
+                    }
                     // Another's run has the slot: nothing can come before it is let go of.
                     heldNow ||= row && generation === 0;
                     held = heldNow;
@@ -1688,6 +1834,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     turn = outer;
                     herePlace = outerPlace;
                     heldNow = outerHeld;
+                    rowNow = outerRow;
                 }
                 if (again !== null)
                 {
@@ -1711,7 +1858,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 const comingHere = self.coming(-1, true);
                 // Held up by takers that wait: they are at it, or refused.
-                const atIt = held || (row ? runMoves(generation)
+                const atIt = held || (row && lack === 0 ? runMoves(generation)
                     : coming === ROOM_COMING || self.spare() > 0 || comingHere > 0);
                 // What could give when it was asked holds nothing any more.
                 if (!atIt && self.heldByOthers(-1) === 0 && self.spare() === 0
@@ -1725,7 +1872,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const now = performance.now();
                 // What was on its way failed, went elsewhere or did not come by a look's
                 // time: the keeper, which left the want to it, is asked.
-                const late = !row && now - asked >= LOOK_MS;
+                const late = (!row || lack > 0) && now - asked >= LOOK_MS;
                 if (late && place >= 0)
                 {
                     Atomics.store(head, hereAt(place) + 3, wanted);
@@ -1734,7 +1881,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 {
                     wanting();
                 }
-                const stepsNow = row ? runSteps(generation) : Atomics.load(head, H_STEPS);
+                const stepsNow = row && lack === 0 ? runSteps(generation)
+                    : Atomics.load(head, H_STEPS);
                 if (stepsNow !== steps)
                 {
                     steps = stepsNow;
@@ -1825,6 +1973,26 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 : (Atomics.load(head, H_RUN_WHY) & RUN_KEEPING) !== 0 && self.spare() > 0));
     };
     /**
+     * How many pages a run chosen lacks beside those on their way in it: its pages may all be
+     * free and as many be needed by charges, so others are wanted for them, as single ones.
+     *
+     * @param {number} wanted @param {number} generation
+     */
+    const lacks = (wanted, generation)=>{
+        const run = Atomics.load(head, H_CHARGED) !== 0 && generation !== 0 ? self.run() : null;
+        if (run === null || run.page < 0 || !self.runAsks(generation))
+        {
+            return 0;
+        }
+        let taken = 0;
+        for (let page = run.page; page < run.page + run.length; page++)
+        {
+            taken += self.taken(page) ? 1 : 0;
+        }
+        // `freeNow` leaves the run's own free pages out.
+        return Math.max(0, wanted - (freeNow() + run.length - taken) - taken);
+    };
+    /**
      * A number that changes with each step towards the run of `generation` and with no other:
      * the pages chosen and how many of them are taken still, or, while the keeper empties its
      * own for it, its writes.
@@ -1866,6 +2034,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return null;
             }
             readKept();
+            if (chargesNeed(1))
+            {
+                return null;
+            }
             // The words past which nothing is kept: read bare, as with no run kept.
             const keptLo = keptTo > keptFrom ? keptFrom >>> 5 : words;
             const keptHi = keptTo > keptFrom ? (keptTo + 31) >>> 5 : 0;
@@ -1885,15 +2057,17 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     {
                         // Given back however the grow ends, a throw included.
                         let held = false;
+                        let counted = false;
                         try
                         {
-                            held = holding(free + 1);
+                            counted = holding(free + 1);
+                            held = counted && mayKeep(1);
                         }
                         finally
                         {
                             if (!held)
                             {
-                                unclaim(free);
+                                unclaim(free, counted);
                             }
                         }
                         const got = held ? { page: first + free, given: givenOnce(free) } : null;
@@ -1911,7 +2085,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             readKept();
             // The run kept is no adjacent take's: only a run of exactly it takes it.
             if (!(start >= 0 && start + length <= count) || intoKept(start, length)
-                || (waited && !spared(length)))
+                || (waited && !spared(length)) || chargesNeed(length))
             {
                 return null;
             }
@@ -2002,33 +2176,38 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return false;
             }
-            const taken = self.take();
-            if (taken === null)
+            readKept();
+            const none = (anyWaits() && !spared(1)) || (keptTo > keptFrom && freeNow() < 1);
+            lockAccount();
+            try
             {
-                // Charged by another meanwhile, it took the last free page: not refused.
-                return Atomics.load(charges, slot) !== 0 ? false : null;
+                // Charged by another meanwhile, with the last page maybe: not refused.
+                if (Atomics.load(charges, slot) !== 0)
+                {
+                    return false;
+                }
+                if (none)
+                {
+                    return null;
+                }
+                // The number first, as a take's claim: of a take and a charge at once one
+                // sees the other. One that ends between leaves it high till its repair.
+                const alone = Atomics.add(head, H_CHARGED, 1) === 0;
+                if (!((!alone && lowerLeft(1) >= 0) || countLeft() >= 0))
+                {
+                    Atomics.sub(head, H_CHARGED, 1);
+                    countLeft();
+                    return null;
+                }
+                // Written from now on: zeroed by the next reservation of it.
+                givenOnce(index);
+                Atomics.store(charges, slot, 1);
+                return true;
             }
-            // Written from the record on: zeroed by the next reservation of it. Marked
-            // before the record, so no page another may write lacks it; a charge
-            // refused marks none.
-            givenOnce(index);
-            // Recorded before it is placed: a repair that finds it still this
-            // opening's places it for the room page (`reclaim`).
-            const charge = taken.page - first;
-            if (Atomics.compareExchange(charges, slot, 0, charge + 1) !== 0)
+            finally
             {
-                self.give(taken.page);
-                return false;
+                unlockOwned(head, H_LOCK, identity);
             }
-            const was = Atomics.compareExchange(takers, charge, id, mark);
-            // Neither this opening's nor placed for the page: a repair gave it back
-            // while this thread, fenced, was in here - so is the record.
-            if (was !== id && was !== mark)
-            {
-                Atomics.compareExchange(charges, slot, charge + 1, 0);
-                check();
-            }
-            return true;
         },
         charged: page=>page >= first + count && page < first + total
             && Atomics.load(charges, page - first - count) !== 0,
@@ -2037,21 +2216,23 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const index = whole('pages', 'a page', page) - first;
             const mark = index >= count && index < total ? Atomics.load(takers, index) : 0;
             const slot = index - count;
-            const charge = mark < 0 ? Atomics.load(charges, slot) - 1 : -1;
-            if (charge < 0)
+            if (!(mark < 0) || Atomics.load(charges, slot) === 0)
             {
                 return 0;
             }
-            // Taken again before its record is cleared: one that ends between leaves
-            // it the room page's again (`reclaim`), after, its own to give back.
-            const ours = Atomics.compareExchange(takers, charge, mark, id) === mark;
-            Atomics.store(charges, slot, 0);
-            if (!ours)
+            lockAccount();
+            const was = Atomics.exchange(charges, slot, 0);
+            if (was !== 0)
             {
-                return -1;
+                Atomics.sub(head, H_CHARGED, 1);
+                lowerLeft(-1);
             }
-            self.give(first + charge);
-            return 1;
+            unlockOwned(head, H_LOCK, identity);
+            if (was !== 0 && turn === 0 && anyWaits())
+            {
+                self.ringRoom();
+            }
+            return was;
         },
         marked(mark){
             markWord(mark);
@@ -2109,6 +2290,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         give(page){
             check();
             const index = whole('pages', 'a page', page) - first;
+            noteLeft();
             const was = index >= 0 && index < total ? Atomics.exchange(takers, index, 0) : 0;
             if (was === 0)
             {
@@ -2117,6 +2299,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
             }
             clearBit(index);
+            index < count && raiseLeft();
             // Nobody else says a page came back to a taker that waits. One it gives
             // back itself in its look is no news to it: it would wake itself for ever.
             if (turn === 0 && anyWaits())
@@ -2735,11 +2918,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return waits > 0 && self.heldHere(place);
         },
-        heldUp(oldest){
+        heldUp(){
             heldNow = true;
             // Said first, the others' word read after: the last of a circle to say it sees it.
             sayHeld(1);
-            return insideAny() && circled(oldest);
+            return insideAny() && circled();
         },
         filed: ()=>Atomics.load(head, H_FILED) !== 0,
         haveFile(){
@@ -2800,7 +2983,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         giveBy: give=>{
             giver = give;
         },
-        free: ()=>(anyWaits() ? Math.max(0, freeNow() - before(false)) : freeNow()),
+        free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };
     // Said gone through this thread's table, the pages' repair runs too.
     const unrepair = identity.identities.onGone(id, opening=>{

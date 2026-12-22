@@ -71,7 +71,8 @@ test('the room after the pages: no take reaches it, a reservation takes a run of
     assert.throws(()=>pages.charge(1), /no page of a range reserved/, 'a page of the account');
     assert.deepEqual([pages.charge(at + 2), pages.charge(at + 2)], [true, false], 'charged once');
     assert.deepEqual([pages.charged(at + 2), pages.charged(at + 3)], [true, false]);
-    assert.deepEqual([pages.free(), pages.markOf(29)], [1, -5], 'the charge: the range\'s');
+    assert.deepEqual([pages.free(), pages.taken(29), pages.taken(30)], [1, false, false],
+        'one page fewer, and none named');
     assert.equal(pages.charge(at + 4), true);
     assert.equal(pages.charge(at + 5), null, 'no page of the account left');
     assert.equal(pages.charged(at + 5), false);
@@ -125,85 +126,44 @@ test('a charge refused for want of a page leaves its room page as it was: the ne
     }
 });
 
-test('a charge another opening makes as the last page of the account goes is not refused:'
-    + ' the page is charged once, by it', ()=>{
-    const memory = memoryOf(4);
-    const one = openPages({ identity: identity(), memory, at: 0, first: 1, count: 2, room: 2 });
-    const two = openPages({ identity: identity(), memory, at: 0, first: 1, count: 2, room: 2 });
-    assert.equal(one.take()?.page, 1);
-    const at = one.reserveRun(2);
-    assert.equal(at, 3);
-    one.placed(at, 2, -7);
-    // The other looked, found it uncharged, and found no free page: this one took the last.
-    const take = two.take;
-    two.take = ()=>{
-        assert.equal(one.charge(at), true);
-        return take();
-    };
-    assert.equal(two.charge(at), false, 'charged already: not refused');
-    assert.equal(one.free(), 0, 'one page for it');
-    two.take = take;
-    two.close();
-    one.close();
-});
-
-test('two openings charging one page at once, each with a page of its own taken: one charge is'
-    + ' recorded, the other page given back', ()=>{
-    const memory = memoryOf(8);
-    const one = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4, room: 4 });
-    const two = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4, room: 4 });
-    const at = /** @type {number} */ (one.reserveRun(2));
-    one.placed(at, 2, -7);
-    // The other took its page, looked at the record and found none: this one charges
-    // the page between that look and its write.
-    const take = two.take;
-    let taken = false;
-    two.take = ()=>{
-        taken = true;
-        return take();
-    };
-    const { load, compareExchange } = Atomics;
-    /**
-     * The record's view, by its length (the room's 4 pages): the memory grew to the
-     * page taken, so its buffer is no longer the one `memory.buffer` was.
-     *
-     * @param {Int32Array} words
-     */
-    const between = words=>{
-        if (taken && words.length === 4)
+for (const [what, count] of /** @type {[string, number][]} */ ([['the last page there', 1],
+    ['pages for both', 4]]))
+{
+    test(`two openings charging one page at once, ${what}: charged once, by the one between the`
+        + ' other\'s look and its lock, and the other not refused', ()=>{
+        const memory = memoryOf(8);
+        const one = openPages({ identity: identity(), memory, at: 0, first: 1, count, room: 4 });
+        const two = openPages({ identity: identity(), memory, at: 0, first: 1, count, room: 4 });
+        const at = /** @type {number} */ (one.reserveRun(2));
+        one.placed(at, 2, -7);
+        const { compareExchange } = Atomics;
+        let between = 0;
+        /** @type {any} */ (Atomics).compareExchange = (/** @type {Int32Array} */ words,
+            /** @type {number} */ index, /** @type {number} */ was, /** @type {number} */ next)=>
         {
-            taken = false;
-            assert.equal(one.charge(at), true);
+            // The account's lock, about to be the other's.
+            if (index === 0 && was === 0 && next === two.id && between++ === 0)
+            {
+                assert.equal(one.charge(at), true);
+            }
+            return compareExchange(words, index, was, next);
+        };
+        try
+        {
+            assert.equal(two.charge(at), false, 'charged already');
         }
-    };
-    /** @param {Int32Array} words @param {number} index */
-    const looked = (words, index)=>{
-        const answer = load(words, index);
-        between(words);
-        return answer;
-    };
-    /** @param {Int32Array} words @param {number} index @param {number} was @param {number} next */
-    const wrote = (words, index, was, next)=>{
-        between(words);
-        return compareExchange(words, index, was, next);
-    };
-    Atomics.load = /** @type {any} */ (looked);
-    Atomics.compareExchange = /** @type {any} */ (wrote);
-    try
-    {
-        assert.equal(two.charge(at), false, 'charged already: its page given back');
-    }
-    finally
-    {
-        Object.assign(Atomics, { load, compareExchange });
-        two.take = take;
-    }
-    assert.equal(one.free(), 3, 'one page for it');
-    assert.equal(one.uncharge(at), 1);
-    assert.equal(one.free(), 4, 'and none left behind');
-    two.close();
-    one.close();
-});
+        finally
+        {
+            Atomics.compareExchange = compareExchange;
+        }
+        assert.ok(between > 0);
+        assert.equal(one.free(), count - 1, 'one page for it');
+        assert.equal(one.uncharge(at), 1);
+        assert.equal(one.free(), count, 'and none left behind');
+        two.close();
+        one.close();
+    });
+}
 
 test('an opening stopped at any step of a charge, said gone: the room page charged once or not'
     + ' at all, no page of the account held for nothing, and its give leaves none taken', ()=>{
@@ -432,7 +392,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes({ count: 12 }), (545 + 4 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes({ count: 12 }), (612 + 4 * 64 + 2 + 12) * 4,
         'head and binding journal, four words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -736,9 +696,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (545 + 4 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (612 + 4 * 2 + 2 * 1 + 8) * 4);
     assert.equal(pagesAccountBytes({ count: 8, spaces: 2, room: 40 }),
-        (545 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        (612 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
         'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });
@@ -818,7 +778,7 @@ test('a space ending and a commit to it, whatever the order and wherever the end
             ids.fence(ender.id);
             const charged = other.commit(space, 1);
             // The space's word, at its place among the spaces' words.
-            const ended = Atomics.load(words, 31 + space % 64) === 0;
+            const ended = Atomics.load(words, 34 + space % 64) === 0;
             if (ended)
             {
                 assert.deepEqual([charged, other.figures().committed], [false, 0],
@@ -1291,8 +1251,8 @@ for (const race of ['an end of its space', 'a commit of another space'])
                 break;
             }
             const said = `${race} at step ${step}`;
-            const words = new Int32Array(memory.buffer, 0, 31 + 2 * 64);
-            const charge = (/** @type {number} */ space)=>words[31 + 64 + space % 64];
+            const words = new Int32Array(memory.buffer, 0, 34 + 2 * 64);
+            const charge = (/** @type {number} */ space)=>words[34 + 64 + space % 64];
             assert.ok(charge(mine) >= 0 && charge(theirs) >= 0, `${said}: no word below 0`);
             const figures = giving.figures();
             assert.ok(figures.committed <= 9 && peak <= 9, `${said}: the limit kept`);

@@ -176,6 +176,34 @@ test('a run asked while the thread of a space waits for pages inside its section
     run.close();
 });
 
+test('a run whose pages are free already, each owed to a charge: others go for it, and it is taken',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 24 * MIB, limit: 72 * MIB,
+            reserve: 16 * MIB }, threads: 4, small: 256 * KIB });
+        const nullFrame = run.place(F);
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+            slots: 8, identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+            at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+            pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+        const hole = run.place(16 * F);
+        const room = run.place(16 * F, { reaching: true });
+        for (let frame = 0; run.pages.free() > 0; frame++)
+        {
+            assert.equal(space.map(frame * F, F), 'ok');
+        }
+        run.give(hole);
+        run.reach(room, 0, 16 * F);
+        assert.equal(run.pages.free(), 0, '16 pages in a row nobody has, and none to take');
+        const ms = placed(run);
+        assert.ok(ms < 500, `${ms} ms`);
+        assert.equal(run.pages.demand(), 0);
+        run.give(room);
+        run.close();
+    });
+
 test('of two takers held up by each other the younger alone is refused; one that has its pages and'
     + ' is gone since the look is no circle, but looked at again', async()=>{
     const { run, other: a, leave } = await fullRun(0);
@@ -185,31 +213,36 @@ test('of two takers held up by each other the younger alone is refused; one that
     b.insideBy(b, 41, ()=>true);
     /** @type {Record<string, boolean>} */
     const refused = {};
-    let looks = 0;
-    a.giveBy(()=>{
-        looks++;
-        if (looks === 1)
-        {
-            // Alone inside a section: it waits for none that waits.
-            a.heldUp(true);
-        }
-        if (looks === 2)
-        {
-            b.giveBy(()=>{
-                b.seeWaited();
-                a.seeWaited();
-                refused.younger = b.heldUp(true);
-                refused.oldest = a.heldUp(true);
-                return 'told';
-            });
-            assert.throws(()=>b.withRoom(1, ()=>null, ()=>'b'), /told/);
-            // As `a` saw it before `b` went, and as one that asks for a run.
-            refused.gone = a.heldUp(false);
-        }
-        return looks < 3 ? 0 : 'over';
-    });
-    assert.throws(()=>a.withRoom(1, ()=>null, ()=>'a'), /over/);
-    assert.deepEqual(refused, { younger: true, oldest: false, gone: false });
+    // One that wants a page, then one that wants a run, which is not spared as the oldest.
+    for (const wanted of [1, 4])
+    {
+        let looks = 0;
+        a.giveBy(()=>{
+            looks++;
+            if (looks === 1)
+            {
+                // Alone inside a section: it waits for none that waits.
+                a.heldUp();
+            }
+            if (looks === 2)
+            {
+                b.giveBy(()=>{
+                    b.seeWaited();
+                    a.seeWaited();
+                    refused[`younger of ${wanted}`] = b.heldUp();
+                    refused[`oldest of ${wanted}`] = a.heldUp();
+                    return 'told';
+                });
+                assert.throws(()=>b.withRoom(1, ()=>null, ()=>'b'), /told/);
+                // As `a` saw it before `b` went.
+                refused[`gone of ${wanted}`] = a.heldUp();
+            }
+            return looks < 3 ? 0 : 'over';
+        });
+        assert.throws(()=>a.withRoom(wanted, ()=>null, ()=>'a'), /over/);
+    }
+    assert.deepEqual(refused, { 'younger of 1': true, 'oldest of 1': false, 'gone of 1': false,
+        'younger of 4': true, 'oldest of 4': true, 'gone of 4': false });
     leave();
     run.close();
 });

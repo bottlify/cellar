@@ -2656,7 +2656,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             first = runFor(run.length, run.floor, kindAny);
             // Held up by takers that wait, it is refused only of a circle, by its own asker.
-            if (first === -RUN_WAITED ? !pages.runAsks(run.generation) || !pages.heldUp(false)
+            if (first === -RUN_WAITED ? !pages.runAsks(run.generation) || !pages.heldUp()
                 : first < 0 && leftToFile)
             {
                 return;
@@ -2781,7 +2781,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 + ' and the run has no page file';
         }
         // Held up by takers that wait: one that is not has its pages, and lets them go.
-        if (passedOver && !pages.heldUp(true))
+        if (passedOver && !pages.heldUp())
         {
             return ROOM_ASKED;
         }
