@@ -433,3 +433,57 @@ test('a worker\'s end made inside a handler of its own link gives the link\'s ra
     await one.worker.terminate();
     run.close();
 });
+
+test('two workers ended at once, one of them inside the memory\'s lock, its end told after the'
+    + ' other\'s: neither end waits for the dead one, and both are done', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+    const holder = started();
+    const other = started();
+    // Its end reaches this thread's event loop after the other's.
+    let told = false;
+    const late = { postMessage: (/** @type {any[]} */ ...said)=>/** @type {any} */ (
+        holder.worker).postMessage(...said), on(/** @type {string} */ name,
+        /** @type {(...said: any[]) => void} */ take)
+    {
+        holder.worker.on(name, name !== 'exit' ? take : (...said)=>setTimeout(()=>{
+            take(...said);
+            told = true;
+        }, 300));
+        return late;
+    }, off: ()=>late };
+    const { link } = await run.attach(/** @type {any} */ (late));
+    await run.attach(other.worker);
+    const free = run.pages.free();
+    /** @type {unknown[]} */
+    const failed = [];
+    const error = console.error;
+    console.error = (...said)=>failed.push(...said);
+    // The longest this thread's event loop stood.
+    let longest = 0;
+    let last = performance.now();
+    const beat = setInterval(()=>{
+        longest = Math.max(longest, performance.now() - last);
+        last = performance.now();
+    }, 5);
+    try
+    {
+        link.call('worker', 'stopHolding', []).catch(()=>{});
+        await until(()=>holder.said.includes('holding'), 'the lock held');
+        last = performance.now();
+        holder.worker.terminate();
+        other.worker.terminate();
+        // Asked before, the figures would meet the lock themselves.
+        await until(()=>told, 'the holder\'s end');
+        await until(()=>run.figures().workers === 0, 'both ends done');
+        assert.deepEqual(failed.map(String), []);
+        assert.ok(longest < 250, `the host stood ${longest} ms`);
+        run.give(run.place(65536));
+        assert.ok(run.pages.free() >= free);
+    }
+    finally
+    {
+        clearInterval(beat);
+        console.error = error;
+        run.close();
+    }
+});
