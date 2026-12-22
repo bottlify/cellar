@@ -255,6 +255,13 @@ export function openTable(memory){
             words[2 * cell + 1] = Math.floor(value / 2 ** 32);
             return;
         }
+        // The high word as it is, mostly: the low one alone is stored whole, and a reader's
+        // load of the two finds the value before or after. A bigint is garbage at each store.
+        if (words[2 * cell + 1] === Math.floor(value / 2 ** 32) >>> 0)
+        {
+            Atomics.store(words, 2 * cell, value >>> 0);
+            return;
+        }
         Atomics.store(cells, cell, BigInt(value));
     };
     /** The writer's: the cell at `cell` holds `value`. @param {number} cell @param {number} value */

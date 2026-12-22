@@ -89,3 +89,40 @@ test('changed takes as take does and answers the count, making nothing a call', 
     stamps.close();
     run.close();
 });
+
+test('a watch taken in parts of any place and length, over and beside each other, lists what a'
+    + ' model that keeps every page apart does', async()=>{
+    const run = await createMemory({ memory: { hot: 8 << 20 } });
+    const pages = 600;
+    for (let seed = 1; seed <= 40; seed++)
+    {
+        let state = seed;
+        /** @param {number} most */
+        const next = most=>(state = Math.imul(state, 1103515245) + 12345 >>> 0) % 65521 % most;
+        const stamps = advanced.createStamps(run);
+        const watch = stamps.watch(0, pages * 4096);
+        /** @type {Set<number>} */
+        const marked = new Set();
+        for (let step = 0; step < 300; step++)
+        {
+            const first = next(pages);
+            const count = 1 + next(Math.min(next(2) ? 12 : 300, pages - first));
+            if (next(3) === 0)
+            {
+                stamps.mark(first * 4096, count * 4096);
+                for (let page = first; page < first + count; page++)
+                {
+                    marked.add(page);
+                }
+                continue;
+            }
+            const expected = [...marked].filter(page=>page >= first && page < first + count)
+                .sort((a, b)=>a - b);
+            assert.deepEqual(watch.take(first * 4096, count * 4096), expected,
+                `seed ${seed}, step ${step}`);
+            expected.forEach(page=>marked.delete(page));
+        }
+        stamps.close();
+    }
+    run.close();
+});

@@ -28,6 +28,8 @@ import { framesBytes, openFrames } from './frames.js';
 import { closeTable } from './frames-space.fixture.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { readUnits } from './text.js';
+import { createStamps } from './stamps.js';
+import { createTableMemory, openTable } from './table.js';
 
 const empty = ()=>undefined;
 /** @param {() => unknown} body */
@@ -306,4 +308,29 @@ test('a name read from its bytes makes its string and nothing else, of either wi
         const own = /\breadUnits text\.js:\d+ ([\d.]+) B/.exec(sites)?.[1] ?? '0';
         assert.ok(Number(own) < NOISE_BYTES && !/subarray/.test(sites), sites);
     }
+});
+
+test('a cell stored under the same high word makes no bigint, and a watch of a part of its range'
+    + ' taken again makes its list and nothing for its intervals', async()=>{
+    const table = openTable(createTableMemory({ rows: 2, columns: ['level'] }));
+    let level = 0;
+    const stored = await measured(()=>{
+        level = level + 1 & 0xffff;
+        table.set(1, 0, level);
+        return undefined;
+    });
+    assert.ok(stored < 1, `${stored} bytes a store: ${allocatedWhere()}`);
+    const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 2 });
+    const stamps = createStamps(run);
+    stamps.mark(0, 1 << 20);
+    const watch = stamps.watch(0, 1 << 20);
+    let part = 0;
+    // Parts of other lengths, so that each take cuts intervals and joins them.
+    const taken = await measured(()=>{
+        part++;
+        return watch.changed((part * 7 % 200) * 4096, (1 + part % 50) * 4096);
+    });
+    assert.ok(taken < 8, `${taken} bytes a take: ${allocatedWhere()}`);
+    stamps.close();
+    run.close();
 });

@@ -505,11 +505,23 @@ export function openStampsTable({ memory, at }){
  *
  * @typedef {{first: number, last: number, since: number, windows: number}} Interval
  */
+/**
+ * @param {Interval} one @param {number} first @param {number} last @param {number} since
+ * @param {number} windows
+ */
+const set = (one, first, last, since, windows)=>{
+    one.first = first;
+    one.last = last;
+    one.since = since;
+    one.windows = windows;
+};
 class PartialWatch {
     /** @param {Levels} levels @param {number} pages */
     constructor(levels, pages){
         this.levels = levels;
         this.parts = [{ first: 0, last: pages - 1, since: 1, windows: 0 }];
+        /** Intervals not in use, taken again before one is made. @type {Interval[]} */
+        this.spare = [];
     }
 
     /**
@@ -549,25 +561,63 @@ class PartialWatch {
                 }
             }
         }
+        this.#seen(start, end, first, last, ((was + 1) | 0) || 1, windows);
+        return n;
+    }
+
+    /**
+     * The intervals `[start, end)`, which `[first, last]` meets, made one of it looked at
+     * `since`, and what is left of the outer two on either side. In place: a take is made
+     * for every draw, and makes nothing but an interval never had before.
+     *
+     * @param {number} start @param {number} end @param {number} first @param {number} last
+     * @param {number} since @param {number} windows
+     */
+    #seen(start, end, first, last, since, windows){
+        const { parts, spare } = this;
         const left = parts[start];
         const right = parts[end - 1];
-        const since = ((was + 1) | 0) || 1;
-        if (end === start + 1 && left.first === first && left.last === last)
+        const before = left.first < first ? 1 : 0;
+        const after = right.last > last ? 1 : 0;
+        const { first: leftFirst, since: leftSince, windows: leftWindows } = left;
+        const { last: rightLast, since: rightSince, windows: rightWindows } = right;
+        const more = before + 1 + after - (end - start);
+        for (let k = more; k < 0; k++)
         {
-            left.since = since;
-            left.windows = windows;
-            return n;
+            spare.push(parts[start - k - 1]);
         }
-        parts.splice(start, end - start, { first, last, since, windows });
-        if (right.last > last)
+        if (more > 0)
         {
-            parts.splice(start + 1, 0, { ...right, first: last + 1 });
+            const length = parts.length;
+            for (let k = 0; k < more; k++)
+            {
+                parts.push(spare.pop() ?? { first: 0, last: 0, since: 0, windows: 0 });
+            }
+            // Those past them moved up, the ones just had put in their place.
+            for (let at = length - 1; at >= end; at--)
+            {
+                const moved = parts[at];
+                parts[at] = parts[at + more];
+                parts[at + more] = moved;
+            }
         }
-        if (left.first < first)
+        else if (more < 0)
         {
-            parts.splice(start, 0, { ...left, last: first - 1 });
+            for (let at = start - more; at < parts.length; at++)
+            {
+                parts[at + more] = parts[at];
+            }
+            parts.length += more;
         }
-        return n;
+        if (before)
+        {
+            set(parts[start], leftFirst, first - 1, leftSince, leftWindows);
+        }
+        set(parts[start + before], first, last, since, windows);
+        if (after)
+        {
+            set(parts[start + before + 1], last + 1, rightLast, rightSince, rightWindows);
+        }
     }
 }
 
