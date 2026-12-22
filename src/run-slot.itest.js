@@ -44,7 +44,8 @@ const withThreads = async(each, charged, work)=>{
         threads: 6, small: 256 * 1024 });
     const nullFrame = run.place(F);
     charged > 0 && run.reach(run.place(charged * F, { reaching: true }), 0, charged * F);
-    const gate = new Int32Array(new SharedArrayBuffer(8));
+    // Whether they go, how many are inside, and how many frames the next to fill maps.
+    const gate = new Int32Array(new SharedArrayBuffer(12));
     /** @type {Worker[]} */
     const workers = [];
     const told = (/** @type {number} */ n, /** @type {string} */ what)=>{
@@ -59,14 +60,16 @@ const withThreads = async(each, charged, work)=>{
             const worker = new Worker(new URL('./run-slot.worker.fixture.js', import.meta.url));
             workers.push(worker);
             const ready = heard(worker);
-            await run.attach(worker, { extra: { share: FRAMES, wanted: 1, nullFrame,
-                gate: gate.buffer, ...one } });
+            await run.attach(worker, { extra: { wanted: 1, nullFrame, gate: gate.buffer,
+                ...one } });
             assert.equal(await ready, 'ready');
         }
         await work({ run, told, workers, gate,
             async fill(){
+                // As much for each, of what their links left: one with no frame is in no circle.
                 for (let n = 0; n < each.length; n++)
                 {
+                    Atomics.store(gate, 2, Math.ceil(run.pages.free() / (each.length - n)));
                     await told(n, 'fill');
                 }
                 while (run.pages.take() !== null)
@@ -91,8 +94,6 @@ const withThreads = async(each, charged, work)=>{
         run.close();
     }
 };
-/** More than the RAM has: a share of it is what is left. */
-const FRAMES = 1024;
 
 /** Threads, pages wanted, pages charged. @type {[number, number, number][]} */
 const circles = [[2, 1, 0], [2, 8, 0], [3, 1, 0], [3, 8, 0], [2, 1, 40], [2, 8, 40], [3, 1, 40],
@@ -103,8 +104,7 @@ for (const [threads, wanted, charged] of circles)
         + ` ${wanted === 1 ? 'a page' : 'a run'} of each other's frames at once: one or more has`
         + ' it, the others are'
         + ' refused, none held', async()=>{
-        const share = Math.ceil(384 / threads);
-        await withThreads(Array.from({ length: threads }, ()=>({ wanted, share })), charged,
+        await withThreads(Array.from({ length: threads }, ()=>({ wanted })), charged,
             async({ run, told, fill, inside, go })=>{
                 await fill();
                 const answers = Array.from({ length: threads }, (_, n)=>told(n, 'ask'));
@@ -125,7 +125,7 @@ for (const [threads, wanted, charged] of circles)
 test('two threads, each inside a section of its own space, map a frame of the other\'s, every page'
     + ' the two spaces\': neither is held, and each has its frame in the end', async()=>{
     // The spaces join in the order the threads are made: the first at place 0.
-    await withThreads([{ share: 180, into: 1 }, { share: 200, into: 0 }], 40,
+    await withThreads([{ into: 1 }, { into: 0 }], 40,
         async({ run, told, fill, inside, go })=>{
             await fill();
             const answers = [told(0, 'across'), told(1, 'across')];
@@ -162,7 +162,7 @@ test('a run held up by a thread whose own page is on its way is waited for, not 
 
 test('a thread that ends as it waits inside its section marks its space no more: its frames go'
     + ' for the next want', async()=>{
-    await withThreads([{ share: 300 }, { share: 500 }], 40, async({ run, told, workers, gate, fill,
+    await withThreads([{}, {}], 40, async({ run, told, workers, gate, fill,
         inside, go })=>{
         await fill();
         // The first waits for the second's frames, whose thread sits inside its section.

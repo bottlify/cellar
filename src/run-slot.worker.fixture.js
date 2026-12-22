@@ -20,7 +20,7 @@ const F = 65536;
 const FRAMES = 1024;
 const port = /** @type {import('node:worker_threads').MessagePort} */ (parentPort);
 const run = await joined();
-const { share, wanted, nullFrame, gate, writeMs = 0, seed = 1, into = -1 } = run.extra;
+const { share = 0, wanted, nullFrame, gate, writeMs = 0, seed = 1, into = -1 } = run.extra;
 const word = new Int32Array(gate);
 const asleep = new Int32Array(new SharedArrayBuffer(4));
 /** @param {number} ms */
@@ -74,7 +74,8 @@ const given = (page, length)=>{
 
 const does = {
     fill(){
-        for (let frame = 0; frame < share && run.pages.free() > 0; frame++)
+        const its = share > 0 ? share : Atomics.load(word, 2);
+        for (let frame = 0; frame < its && run.pages.free() > 0; frame++)
         {
             space.map(frame * F, F);
         }
@@ -155,7 +156,7 @@ const does = {
             // Its frames come back, so the RAM stays full.
             for (let n = 0; n < length; n++)
             {
-                space.fault(next(share));
+                space.fault(next(share > 0 ? share : Atomics.load(word, 2)));
             }
         }
         // Till every one is done: a space ended gives nothing for another's want.
