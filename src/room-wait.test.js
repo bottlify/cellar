@@ -227,16 +227,18 @@ for (const insideMs of [150, 1300])
     test(`a taker's own put-outs wait ${insideMs} ms for another thread's section: the page comes`
         + ' as the section ends, no page more put out meanwhile', async()=>{
         const { run, space, quiet } = await framesOf(()=>true);
-        // A reader of the space, inside its section as the taker asks.
-        const slot = quiet.join();
-        quiet.enter(slot);
+        // A reader of the space on another thread, inside its section as the taker asks.
+        const reader = openQuiet({ memory: run.memory, at: quiet.at, slots: 8,
+            identity: run.identity.identities.join() });
+        const slot = reader.join();
+        reader.enter(slot);
         const began = performance.now();
         let left = 0;
         const unserve = serveWhileWaiting(()=>{
             if (left === 0 && performance.now() - began > insideMs)
             {
                 left = performance.now();
-                quiet.leave(slot);
+                reader.leave(slot);
             }
         });
         try
@@ -515,6 +517,208 @@ test('a giver whose put-out fails after a while and is then said gone is waited 
     finally
     {
         unserve();
+        run.close();
+    }
+});
+
+/**
+ * A run of 8 MiB whose RAM a keeper's bodies and pages that cannot leave fill, `segment`
+ * bytes a segment; with `apart`, such a page after each body, so no two bodies' pages lie
+ * side by side.
+ *
+ * @param {number} segment @param {boolean} apart
+ */
+const bodiesOf = async(segment, apart)=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * KIB });
+    assert.equal(run.place(F), F);
+    const keeper = await run.openKeeper({ segmentBytes: segment, disk: memoryDisk() });
+    await keeper.ready();
+    const reader = run.reader(keeper.calls);
+    /** @param {number} left */
+    const fill = left=>{
+        let bodies = 0;
+        for (; run.pages.free() > left && reader.put(`b/${bodies}`, bodyOf(60 * KIB,
+            bodies & 255)); bodies++)
+        {
+            const got = apart ? run.pages.take() : null;
+            if (got !== null)
+            {
+                run.pages.placed(got.page);
+            }
+        }
+        for (let got = run.pages.take(); got !== null; got = run.pages.take())
+        {
+            run.pages.placed(got.page);
+        }
+        keeper.sweep();
+        return bodies;
+    };
+    return { run, keeper, fill };
+};
+
+test('a run the keeper cannot make, its bodies a page each with pages between, is refused at once'
+    + ' and no body goes for it', async()=>{
+    const { run, keeper, fill } = await bodiesOf(64 * KIB, true);
+    try
+    {
+        const bodies = fill(4);
+        assert.ok(run.pages.spare() >= 40, `it may give ${run.pages.spare()} pages, apart`);
+        const { refused, ms } = ended(()=>run.place(8 * F));
+        assert.equal(refused?.why, 'apart');
+        assert.ok(ms < 300, `${ms} ms`);
+        assert.deepEqual([keeper.figures().hot, keeper.figures().gaveForDemand], [bodies, 0]);
+        assert.equal(run.pages.run(), null);
+        // A page of it is another matter.
+        assert.ok(ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'')).got !== null);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a run the keeper can make is made of its segments in a row, no more of them than it needs',
+    async()=>{
+        const { run, keeper, fill } = await bodiesOf(MIB, false);
+        try
+        {
+            const bodies = fill(20);
+            const { got, refused, ms } = ended(()=>run.place(8 * F));
+            assert.equal(refused, undefined, refused?.message);
+            assert.ok(got > 0 && ms < 500, `${ms} ms`);
+            const went = bodies - keeper.figures().hot;
+            assert.ok(went >= 7 && went <= 16, `${went} bodies went: a segment's`);
+            assert.equal(run.pages.run(), null);
+        }
+        finally
+        {
+            run.close();
+        }
+    });
+
+test('the frames of a range need no run: mapped on the keeper\'s pages apart', async()=>{
+    const { run, fill } = await bodiesOf(64 * KIB, true);
+    try
+    {
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })),
+            slots: 8, identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+            quiet, pageFile: null,
+            at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })) });
+        assert.equal(space.map(0, F), 'ok');
+        fill(4);
+        const map = ()=>{
+            const answer = space.map(F, 16 * F);
+            return answer === 'later' ? null : answer;
+        };
+        const { got, refused, ms } = ended(()=>run.pages.withRoom(16, map, ()=>'no pages'));
+        assert.equal(refused, undefined, refused?.message);
+        assert.equal(got, 'ok');
+        assert.ok(ms < 1000, `${ms} ms`);
+        assert.equal(run.pages.demand(), 0);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a thread inside its own section of a space waits for none of that space\'s put-outs, which'
+    + ' wait for it: a page and a run are refused at once', async()=>{
+    const { run, quiet } = await framesOf(()=>true);
+    quiet.enter(quiet.join());
+    try
+    {
+        const page = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page'));
+        assert.equal(page.refused?.why, 'pinned');
+        assert.match(page.refused?.message ?? '', /inside a section of/);
+        const row = ended(()=>run.place(8 * F));
+        assert.equal(row.refused?.why, 'apart');
+        assert.ok(page.ms < 300 && row.ms < 300, `${page.ms} and ${row.ms} ms`);
+        assert.equal(run.pages.coming(), 0, 'nothing put out for them');
+        assert.deepEqual([run.pages.demand(), run.pages.run()], [0, null]);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+for (const mine of [true, false])
+{
+    test(`a put-out held back by ${mine ? 'this thread\'s own' : 'another thread\'s long'} section`
+        + ' does not keep the keeper from being asked: its page comes', async()=>{
+        const { run, fill } = await bodiesOf(64 * KIB, true);
+        try
+        {
+            const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+            closeTable(table);
+            const at = run.place(quietBytes({ slots: 8 }));
+            const quiet = openQuiet({ memory: run.memory, at, slots: 8, identity: run.identity });
+            const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+                quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+                pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+            assert.equal(space.map(0, 4 * F), 'ok');
+            fill(4);
+            const reader = mine ? quiet : openQuiet({ memory: run.memory, at, slots: 8,
+                identity: run.identity.identities.join() });
+            reader.enter(reader.join());
+            space.evictNow(0, 4 * F);
+            assert.equal(run.pages.coming(), 4, 'on their way, and held back');
+            const { got, refused, ms } = ended(()=>run.pages.withRoom(1, ()=>run.pages.take(),
+                ()=>'no page'));
+            assert.equal(refused, undefined, refused?.message);
+            assert.ok(got.page > 0 && ms < 500, `${ms} ms`);
+        }
+        finally
+        {
+            run.close();
+        }
+    });
+}
+
+test('pages given apart are no step towards a run: its wait ends a second after its ask, whatever'
+    + ' else is given meanwhile', ()=>{
+    const { mine, other } = account();
+    const began = performance.now();
+    const unserve = serveWhileWaiting(()=>{
+        // Steps for others, for longer than the wait may take.
+        if (performance.now() - began < 4000)
+        {
+            other.step();
+        }
+    });
+    try
+    {
+        const { refused, ms } = ended(()=>mine.withRoom(3, ()=>mine.takeRun(3), ()=>'no run'));
+        assert.equal(refused?.why, 'timed-out');
+        assert.ok(ms > 900 && ms < 1500, `${ms} ms`);
+        assert.match(refused?.message ?? '', /not made in 1000 ms \(/);
+    }
+    finally
+    {
+        unserve();
+    }
+});
+
+test('a run chosen whose pages never come ends in 5 s, never a fault\'s 30', async()=>{
+    // The run's pages on their way, held back by another thread's section for good.
+    const { run, quiet } = await framesOf(()=>true);
+    const reader = openQuiet({ memory: run.memory, at: quiet.at, slots: 8,
+        identity: run.identity.identities.join() });
+    reader.enter(reader.join());
+    try
+    {
+        const { refused, ms } = ended(()=>run.place(8 * F));
+        assert.equal(refused?.why, 'timed-out');
+        assert.ok(ms > 4500 && ms < 5800, `${ms} ms`);
+        assert.equal(run.pages.run(), null);
+    }
+    finally
+    {
         run.close();
     }
 });

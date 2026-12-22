@@ -197,6 +197,14 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
             // One step: a repair that parted the slot meanwhile is not undone.
             Atomics.compareExchange(words, word, now, now & ~1);
         },
+        /**
+         * Whether the thread of this opening is inside a section of these words, whichever
+         * opening of them it entered with: a ticket taken now would wait on itself.
+         *
+         * @internal
+         */
+        mine: ()=>identity.place <= slots
+            && (Atomics.load(words, HEAD_WORDS + identity.place - 1) & 1) !== 0,
         /** Whether `slot` is inside a section now. @internal @param {number} slot */
         inside: slot=>(Atomics.load(words, wordOf(slot)) & 1) !== 0,
         /**

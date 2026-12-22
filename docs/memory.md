@@ -136,6 +136,18 @@ thread wait for it.
   nothing from then on. The refusal is `'timed-out'`, and its words
   say how long it waited, when a giver last made a step, and the pages wanted, on their way and that
   the keeper may give at that moment.
+- **What waits for this thread does not come to it.** A put-out waits for every section entered
+  before it. A thread that asks from inside a section of a space would wait for itself, so its own
+  look puts out no frame of that space and counts none that is on its way there: with nothing else
+  to give it is refused at once. And a want is left to what is on its way for one look, 50 ms: past
+  it the keeper is asked all the same (`Pages.late`), so a long section holds up no page the
+  keeper has.
+- **More than a page is told no sooner.** A fault has nothing but its page to go on with. A run's
+  asker, or a heap's growth, is told no and goes on another way, on a thread that may draw frames:
+  its bound is 5 s, not 30, and a run's whole wait ends in it. A run counts only the steps towards
+  itself - its pages chosen and given back, the keeper's writes while it empties segments for it -
+  so pages given apart keep no such wait going; with nobody at it, it ends in a second. The frames
+  of a space's map lie in no row and are no run (`Pages.apart`): they are waited for as pages.
 - **None is an answer.** A keeper that finds nothing to give says so and rings: the taker is refused
   then (`'none'`, `'pinned'`), not when a time is over. One whose first pack is still opening has
   not said it; it answers the want once the pack is open.
@@ -229,10 +241,14 @@ Where a space can make no run of that length it refuses the ask, once, saying wh
 every run crosses a frame pinned there (its own, or a page another space's pin raised the floor
 past); `RUN_APART`, every one crosses a page that cannot leave (a page placed by another than the
 frames - a place, the keeper's index, a space's state page - or a dirty frame with no page file).
-Once every space that holds a page refused it, `withRoom` throws at once (`'pinned'` or `'apart'`,
-the causes in its words) - unless the keeper says it may give as many pages (`pages.spare()`): a
-segment it lets go is pages in a row, the spaces count its pages as ones that cannot leave, and it
-answers a run no space chose as it answers the demand, so the taker waits for it; where the pages free, the frames' and the keeper's together are fewer than the run, at
+The spaces count the keeper's pages as ones that cannot leave, so the keeper answers a run no space
+chose for itself: it looks for pages in a row that are free or of segments whose every body can
+leave (`Arena.runOver`), as few of its own as can be, lets those segments go and chooses the run for
+its asker. Where there is no such row it says so for that run and lets nothing go: bodies a page
+each, with others' pages between, would empty the cache and make none. A row partly of frames and
+partly of the keeper's segments is made by neither. Once every space that holds a page refused the
+run and the keeper has nothing or said it can make none, `withRoom` throws at once (`'pinned'` or
+`'apart'`, the causes in its words); where the pages free, the frames' and the keeper's together are fewer than the run, at
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
 run is made, or refused, once every space that holds a page answers: a space whose threads all sleep
 answers nothing, and the run ends at its bound. A run asked while another's is waits for that one to

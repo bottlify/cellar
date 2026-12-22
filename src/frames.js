@@ -2191,6 +2191,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const leave = ()=>{
         unrepair();
         closed = true;
+        pages.insideBy(frames, place, null);
         for (const other of others.values())
         {
             if (other.open())
@@ -2432,14 +2433,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * (`settleOthers`). How many began; what else it met in `anyFound`.
      *
      * @param {number} wanted @param {number} skip
+     * @param {boolean} [mine]  for a wait of this thread's: no frame of a space it is inside
+     *     a section of, whose put-out would wait for this thread
      */
-    const putOutAny = (wanted, skip)=>{
+    const putOutAny = (wanted, skip, mine = false)=>{
         anyFound = 0;
         anyRefused = 0;
-        let begun = lapAny(wanted, skip, 2 * ram, false);
+        let begun = lapAny(wanted, skip, 2 * ram, false, mine);
         if (begun < wanted)
         {
-            begun += lapAny(wanted - begun, skip, ram, true);
+            begun += lapAny(wanted - begun, skip, ram, true, mine);
         }
         if (begun > 0)
         {
@@ -2452,15 +2455,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * One lap of the run's clock, `looks` pages at most (`putOutAny`).
      *
      * @param {number} wanted @param {number} skip @param {number} looks
-     * @param {boolean} force
+     * @param {boolean} force @param {boolean} mine
      */
-    const lapAny = (wanted, skip, looks, force)=>{
+    const lapAny = (wanted, skip, looks, force, mine)=>{
         let begun = 0;
         for (let looked = 0; looked < looks && begun < wanted; looked++)
         {
             const page = pages.first + pages.hand() % ram;
             const there = pages.framer(page);
-            const other = there < 0 || there === skip ? null : otherAt(there);
+            const other = there < 0 || there === skip || (mine && pages.heldHere(there)) ? null
+                : otherAt(there);
             const found = other === null ? 0 : other.look(page, force);
             if (found === LOOK_BEGUN)
             {
@@ -2491,6 +2495,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
     };
+    /** Whether the run `answerRunAny` answers is this thread's own, which it waits for. */
+    let runIsMine = false;
     /**
      * What page `page` is to a run, read from the words of the space whose frame it holds
      * (`Pages.framer`, its `runKindOf`), or from this space's view where none's does.
@@ -2499,7 +2505,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const kindAny = page=>{
         const there = pages.framer(page);
-        const other = there < 0 ? null : otherAt(there);
+        // Put out for this thread's own wait, one of a space it is inside a section of
+        // would wait for this thread.
+        const other = there < 0 || (runIsMine && pages.heldHere(there)) ? null : otherAt(there);
         return there < 0 ? runKindOf(page) : other === null ? RUN_APART : other.runKind(page);
     };
     /**
@@ -2512,6 +2520,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {{ length: number, page: number, generation: number, floor: number }} run
      */
     const answerRunAny = run=>{
+        runIsMine = pages.runAsks(run.generation);
         let first = run.page;
         if (first < 0)
         {
@@ -2603,16 +2612,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return ROOM_ASKED;
         }
         // As many on their way, of any space, as are wanted: none more put out for it.
-        const onWay = pages.coming();
-        if (onWay > 0 && onWay >= pages.demand())
+        const onWay = pages.coming(-1, true);
+        if (onWay > 0 && onWay >= Math.max(wanted, pages.demand()))
         {
             settleFor();
             return ROOM_COMING;
         }
-        const begun = putOutAny(wanted, -1);
+        const begun = putOutAny(wanted, -1, true);
         if (begun > 0)
         {
-            return othersOut.size > 0 ? ROOM_COMING
+            return pages.coming(-1, true) > 0 ? ROOM_COMING
                 : anyRefused >= begun && pages.spare() === 0 ? ROOM_AGAIN : ROOM_ASKED;
         }
         if ((anyFound & 1 << LOOK_ON_WAY) !== 0)
@@ -2624,8 +2633,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return ROOM_ASKED;
         }
-        return 'no frame of any space can be put out (every one pinned or busy) and no giver'
-            + ' that is no space said it may give';
+        return 'no frame of any space can be put out (every one pinned, busy or of a space this'
+            + ' thread is inside a section of) and no giver that is no space said it may give';
     };
 
     /**
@@ -2716,6 +2725,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             || (pageFile !== null && inState(EVICTING) > 0)
             || inState(WRITING) > 0 || inState(RESTORING) > 0)
         {
+            pages.apart();
             count1('later');
             return 'later';
         }
@@ -2756,6 +2766,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             || pages.spare() > 0)
         {
             roomSeen = pages.roomSeen();
+            pages.apart();
             const need = wanted - Math.max(0, pages.free()) - pages.demand();
             if (need > 0)
             {
@@ -6622,6 +6633,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
         refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed });
+    // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
+    pages.insideBy(frames, place, ()=>quiet.mine());
     // The thread's way to put out frames for a take that is no space's (a place, a reach):
     // the first opening its host gave a page file, on that opening of the account.
     if (pageFile !== null && opened === null && !givers.has(pages))

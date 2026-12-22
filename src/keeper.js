@@ -2595,6 +2595,74 @@ async function keeperOf(options, taking){
             arena.step?.();
         }
     };
+    /** The segments a run is made of, and the bodies of one. @type {Set<number>} */
+    const runSegments = new Set();
+    /** @type {number[]} */
+    const runOwners = [];
+    /** How many bodies are in segment `at`, in `runOwners`. @param {number} at */
+    const ownersOf = at=>{
+        const one = segmentAt(at);
+        if (one.buddy === null)
+        {
+            runOwners[0] = one.owner;
+            return 1;
+        }
+        return buddyOf(at).ownersInto(0, one.cover, runOwners);
+    };
+    /**
+     * The run asked of the run's memory made of whole segments whose every body can leave and
+     * pages free beside them, as few of the segments' pages as can be; chosen for its asker
+     * once they went. Said none where there is no such run: pages given apart would empty the
+     * cache and make none.
+     *
+     * @param {{ length: number, generation: number }} run
+     */
+    const answerRun = ({ length, generation })=>{
+        /** @type {number[]} */
+        const ranges = [];
+        for (let at = 0; at < segments.length; at++)
+        {
+            const one = segments[at];
+            if (one === null || one === undefined)
+            {
+                continue;
+            }
+            const inside = ownersOf(at);
+            if (lastStaying(runOwners, inside, -1) < 0)
+            {
+                ranges.push(one.base, one.buddy === null || !reaching ? one.size : one.reach, at);
+                if (one.lists >= 0)
+                {
+                    ranges.push(one.lists, buddyBytes(one.cover), at);
+                }
+            }
+        }
+        const offset = arena.runOver?.(length, ranges, runSegments) ?? -1;
+        if (offset < 0)
+        {
+            arena.keeperRun?.(generation, 'none');
+            return;
+        }
+        arena.keeperRun?.(generation, 'making');
+        const notOpenWas = counts.packNotOpen;
+        let made = true;
+        for (const at of runSegments)
+        {
+            const inside = ownersOf(at);
+            made &&= segmentAt(at).buddy === null ? cool(runOwners[0])
+                : vacate(runOwners, inside);
+        }
+        letGoEmpty(0);
+        if (made && arena.chooseRun?.(generation, offset))
+        {
+            counts.gaveForDemand += length;
+            arena.keeperRun?.(generation, 'done');
+            return;
+        }
+        // Short for want of a pack still opening: asked again as it opens.
+        wantWaitsForPack ||= counts.packNotOpen !== notOpenWas && nextPack !== null;
+        arena.keeperRun?.(generation, wantWaitsForPack ? 'done' : 'none');
+    };
     /**
      * The run's memory's demand answered from the cold bodies, a giver beside the spaces
      * of frames (`Arena.wanted`, the pages a space short of them or a taker that is no
@@ -2626,6 +2694,11 @@ async function keeperOf(options, taking){
             wantWaitsForPack = given < wanted && counts.packNotOpen !== notOpenWas
                 && nextPack !== null;
             spareRefusedAt = given < wanted && !wantWaitsForPack ? segmentStorage() : -1;
+        }
+        const run = unit > 0 ? arena.wantedRun?.() ?? null : null;
+        if (run !== null)
+        {
+            answerRun(run);
         }
         if (unit > 0 && arena.spare !== undefined)
         {

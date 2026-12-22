@@ -50,6 +50,9 @@ export const RANGE_UNIT = 4096;
  * it (the run's memory's demand and run asked: `pages.js`), how many; `gave(pages)` says
  * that many given for it; `spare(pages)` how many its user may give the next time, `step()`
  * that it wrote a part of what it gives, so those that wait know it works still;
+ * `wantedRun()` the run asked that nobody makes yet, `runOver(length, ranges, into)` where one
+ * lies among pages free and ranges its user can give back, `keeperRun(generation, says)` that
+ * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
  * `onWanted(answer)` runs `answer` on its user's thread's event loop each time that want
  * rises, and `wantsAt()` is the word that moves then, for a wait of that thread to watch.
  *
@@ -60,6 +63,10 @@ export const RANGE_UNIT = 4096;
  *     ask?: (bytes: number) => string | null, wanted?: () => number,
  *     gave?: (pages: number) => void, spare?: (pages: number) => void,
  *     step?: () => void,
+ *     wantedRun?: () => { length: number, generation: number } | null,
+ *     runOver?: (length: number, ranges: number[], into: Set<number>) => number,
+ *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done') => void,
+ *     chooseRun?: (generation: number, offset: number) => boolean,
  *     onWanted?: (answer: () => void) => () => void,
  *     wantsAt?: () => import('./bell.js').DoorbellMemory }} Arena
  */
