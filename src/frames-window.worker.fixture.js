@@ -16,7 +16,8 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { openMemory } from './memory.js';
 import { openQuiet } from './quiet.js';
 
-const { memory, quietAt, at, stateAt, flagsAt, frames, stopAt, mine } = workerData;
+const { memory, quietAt, at, stateAt, flagsAt, frames, stopAt, mine,
+    readingAt } = workerData;
 /** What it wrote last to its word of each frame. */
 const wrote = new Int32Array(frames);
 const run = openMemory(memory);
@@ -26,6 +27,7 @@ const words = new Int32Array(memory.buffer);
 const flags = new Uint8Array(memory.buffer);
 const said = { plain: 0, tested: 0, away: 0, wrong: 0, first: '' };
 let seed = 77;
+let slices = 0;
 while (Atomics.load(words, stopAt / 4) === 0)
 {
     quiet.enter(slot);
@@ -51,6 +53,7 @@ while (Atomics.load(words, stopAt / 4) === 0)
         Atomics.store(words, (at + address) / 4, read + 1);
     }
     quiet.leave(slot);
+    slices++ === 100 && Atomics.add(words, readingAt / 4, 1);
 }
 quiet.part(slot);
 run.close();

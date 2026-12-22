@@ -34,6 +34,7 @@ test('threads that read a window by plain accesses, then by its flags, while its
     const at = run.place(framesBytes({ count: COUNT, pageCount: run.pages.count }));
     const flagsAt = run.place(COUNT * 16);
     const stopAt = run.place(4);
+    const readingAt = run.place(4);
     const table = new Uint32Array(run.memory.buffer, tableAt, COUNT);
     for (let frame = 0; frame < COUNT; frame++)
     {
@@ -77,7 +78,7 @@ test('threads that read a window by plain accesses, then by its flags, while its
     const workers = [4096 * 3, 4096 * 12].map(mine=>new Worker(new URL(
         './frames-window.worker.fixture.js', import.meta.url), { workerData: { memory: run.memory,
         quietAt, at: window.at, stateAt: space.windowStateAt, flagsAt, frames: FRAMES, stopAt,
-        mine } }));
+        mine, readingAt } }));
     /** @type {any[]} */
     let said;
     try
@@ -87,7 +88,10 @@ test('threads that read a window by plain accesses, then by its flags, while its
             worker.on('error', reject);
         }));
         // Read by plain accesses first; then more is mapped than the RAM holds, round after round.
-        await new Promise(resolve=>setTimeout(resolve, 300));
+        while (Atomics.load(new Int32Array(run.memory.buffer), readingAt / 4) < workers.length)
+        {
+            await new Promise(resolve=>setTimeout(resolve, 5));
+        }
         const until = performance.now() + 4000;
         for (let next = FRAMES; performance.now() < until;
             next = next === LAST ? FRAMES : next + 1)
