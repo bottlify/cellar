@@ -21,14 +21,18 @@ import { bodyOf } from './cache.fixture.js';
 
 const F = FRAME_BYTES;
 const MIB = 1 << 20;
+/** The bit of a page's flag byte that says it is away. */
+const AWAY = 128;
 
 /**
  * A run with a window and a space of `count` frames in it, `open` opening another space or the
  * same one again; `reads` a byte as code with the constant does, `writes` one.
  *
- * @param {{ hot?: number, window?: number, count?: number, asks?: boolean }} [shape]
+ * @param {{ hot?: number, window?: number, count?: number, asks?: boolean,
+ *     flagged?: boolean }} [shape]
  */
-const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks = true } = {})=>{
+const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks = true,
+    flagged = false } = {})=>{
     const run = await createMemory({ memory: { hot, window, limit: 3 * hot }, threads: 8 });
     const nullFrame = run.place(F);
     /** @param {boolean} wants @param {number} frames */
@@ -45,8 +49,9 @@ const windowed = async({ hot = 32 * MIB, window = 64 * MIB, count = 2048, asks =
             identity: run.identity });
         /** @type {Map<string, Uint8Array>} */
         const disk = new Map();
-        const options = { memory: run.memory, table, at, nullFrame, pages: run.pages, quiet,
-            window: wants, pageFile: {
+        const flags = { at: run.place(frames * 16), bit: AWAY };
+        const options = { memory: run.memory, table, at, nullFrame, pages: run.pages, quiet, flags,
+            window: wants && flagged ? { flags } : wants, pageFile: {
                 evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
                     disk.set(name, view.slice());
                     return true;
@@ -280,4 +285,90 @@ test('a page at a second address of the space ends its window for good: said, an
     assert.equal(s.reads(2 * F), 42, 'those there stay');
     assert.ok(s.space.trim(10_000) > 0, 'and may go');
     s.run.close();
+});
+
+test('short of RAM a window\'s frames go, once its readers know: the word rises, those inside are'
+    + ' waited for, and from then on a page away is flagged before it goes and until it is back',
+async()=>{
+    const s = await windowed({ hot: 16 * MIB, flagged: true });
+    const { run, space } = s;
+    const flags = new Uint8Array(run.memory.buffer);
+    const flagsAt = s.options.flags.at;
+    /** A program's access as its code makes it once the word says 1. @param {number} address */
+    const access = address=>{
+        for (let asks = 0; (flags[flagsAt + (address >>> 12)] & AWAY) !== 0; asks++)
+        {
+            const said = space.fault(Math.floor(address / F));
+            assert.ok(said === 'ok' || said === 'later', said);
+            assert.ok(asks < 1000);
+            space.settle();
+        }
+        assert.equal(frameAt(s.table, Math.floor(address / F)), 16 * MIB + address - address % F);
+    };
+    let mapped = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(space.map(mapped * F, F), 'ok');
+        s.writes(mapped * F + 5, 1 + mapped % 200);
+        mapped++;
+    }
+    assert.equal(s.state(), 0);
+    // Another bit of the byte is its owner's.
+    flags[flagsAt + 3 * 16] = 1;
+    const other = openQuiet({ memory: run.memory, at: s.quiet.at, slots: 8,
+        identity: run.identity.identities.join() });
+    const slot = other.join();
+    other.enter(slot);
+    assert.equal(space.map(mapped * F, F), 'later', 'a reader who does not know is inside');
+    assert.equal(s.state(), 1);
+    assert.equal(s.disk.size, 0);
+    assert.ok(flags.subarray(flagsAt, flagsAt + mapped * 16).every(one=>(one & AWAY) === 0));
+    other.leave(slot);
+    const random = numbers();
+    /** @type {Map<number, number>} */
+    const holds = new Map(Array.from({ length: mapped }, (_, k)=>[k, 1 + k % 200]));
+    for (let step = 0; step < 3000; step++)
+    {
+        const frame = random(400);
+        if (!holds.has(frame))
+        {
+            let said = space.map(frame * F, F);
+            for (let asks = 0; said === 'later' && asks < 1000; asks++)
+            {
+                space.settle();
+                said = space.map(frame * F, F);
+            }
+            assert.equal(said, 'ok');
+            assert.equal(s.reads(frame * F + 5), 0);
+        }
+        else if (random(6) === 0)
+        {
+            assert.equal(space.unmap(frame * F, F), true);
+            holds.delete(frame);
+            continue;
+        }
+        else
+        {
+            access(frame * F + 5);
+            assert.equal(s.reads(frame * F + 5), holds.get(frame), `frame ${frame} at ${step}`);
+        }
+        access(frame * F + 5);
+        const value = 1 + random(250);
+        s.writes(frame * F + 5, value);
+        holds.set(frame, value);
+        assert.ok(run.pages.free() >= 0);
+    }
+    assert.ok(space.figures().pagesOut > 100 && space.figures().pagesIn > 100);
+    assert.equal(space.audit().wrong, 0);
+    for (const [frame, value] of holds)
+    {
+        access(frame * F + 5);
+        assert.equal(s.reads(frame * F + 5), value);
+        // The flag as the entry says it, on each page of the frame; its owner's bit as it was.
+        const asks = (frameBits(s.table, frame) & FRAME_CHECK) !== 0;
+        assert.equal((flags[flagsAt + frame * 16 + 15] & AWAY) !== 0, asks);
+    }
+    assert.equal(flags[flagsAt + 3 * 16] & 1, 1);
+    assert.equal(space.trim(10_000), 0, 'for being idle nothing goes still');
+    run.close();
 });

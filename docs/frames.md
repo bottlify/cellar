@@ -77,8 +77,17 @@ The word at `space.windowStateAt` says how the window may be read, and only rise
 
 | State | A plain access to a home | |
 | --- | --- | --- |
-| 0 | right | nothing of the space goes from its page: no trim, no page-out, no frame lent or with no page. `map` gives the pages at once (`deferred` is not taken), `source` fills its frames before it answers (`later`: ask again), `discard` clears in place, and a full RAM refuses a map |
+| 0 | right | nothing of the space goes from its page: no trim, no page-out, no frame lent or with no page. `map` gives the pages at once (`deferred` is not taken), `source` fills its frames before it answers (`later`: ask again), `discard` clears in place, and a full RAM refuses a map, but with flags (below) |
+| 1 | right where the page's flag is clear | the RAM ran short: frames may be away, on the disk or trimmed. Nothing goes for being idle still |
 | 2 | wrong | the window is given up, for good: a page of the space was given a second address (`share` of a handle), or its home was another's still. The table alone says where a frame lies |
+
+A window's frames go for want of RAM only where its readers can tell: `window: { flags: { at, bit } }`
+names a byte a 4 KiB page of the space, in the run's memory, and one bit of it for Cellar. At the first
+want no other page answers the word rises to 1, those inside a section are waited for, and frames go then
+as any space's: the bit is set in the frame's 16 bytes before its entry says it is out, and cleared
+after its bytes are back at the same home. A reader tests the bit before an access, calls
+`fault(frame)` where it is set and accesses again. The other bits are the host's; both sides write by
+atomic `or` and `and`. With no flags, or no page file on any thread, a full RAM refuses.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An

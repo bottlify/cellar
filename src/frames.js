@@ -52,7 +52,7 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
-import { bytesOptions, reaches, viewReaching, zero } from './bytes.js';
+import { bufferReaching, bytesOptions, reaches, viewReaching, zero } from './bytes.js';
 import { R_LENGTH, R_OFFSET, R_STATE, TRANSFER, viewIndex, wordPlace } from './shared.js';
 import { NoRoom } from './reader.js';
 import { openQuiet } from './quiet.js';
@@ -297,14 +297,22 @@ const DETACHED_WORDS = 2 + 3 * DETACHED_SLOTS;
 /**
  * The space's window (`openFrames`' `window`), the state's last words: how it may be read
  * (`WINDOW_WHOLE` and after, a state that only rises), how many frames have a home in it (0: the
- * space has none), and the quiet ticket of its last rise.
+ * space has none), the quiet ticket of its last rise (below 0 where its thread ended before it had
+ * one), and its readers' page flags: the memory's word they begin at, and the bit that says a page
+ * is away (0: they have none, and nothing of the window goes).
  */
 const W_STATE = 0;
 const W_FRAMES = 1;
 const W_TICKET = 2;
-const WINDOW_WORDS = 3;
+const W_FLAGS = 3;
+const W_BIT = 4;
+const WINDOW_WORDS = 5;
 /** No frame of the window is away from its home: a plain access to one is right. */
 const WINDOW_WHOLE = 0;
+/** A frame may be away: its pages' flags say so, tested before each access. */
+const WINDOW_AWAY = 1;
+/** The flag words of a frame: a byte a 4 KiB page. */
+const FRAME_FLAGS = 4;
 /** The window is given up, for good: its frames lie anywhere, as the table says. */
 const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
@@ -475,7 +483,8 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
  * @param {Int32Array} words @param {import('./pages.js').Pages} pages
  * @param {number} most @param {number} count @param {number} at  the head's byte
  * @param {number[]} where  the words of `H_TABLE` on (`whereOf`), recorded before the count
- * @param {boolean} window  whether it asks for the run's window, had where no other space has it
+ * @param {FramesWhere['window']} window  whether it asks for the run's window, had where no other
+ *     space has it
  */
 const makeHead = (words, pages, most, count, at, where, window)=>{
     const { identities } = pages.identity;
@@ -507,6 +516,10 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
             pages.joined(space);
             if (window && pages.holdWindow(space))
             {
+                const flags = typeof window === 'object' ? window.flags : null;
+                Atomics.store(words, words.length - WINDOW_WORDS + W_FLAGS,
+                    (flags?.at ?? 0) / 4 | 0);
+                Atomics.store(words, words.length - WINDOW_WORDS + W_BIT, flags?.bit ?? 0);
                 Atomics.store(words, words.length - WINDOW_WORDS + W_FRAMES,
                     Math.min(pages.window, count));
             }
@@ -519,6 +532,14 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
         Atomics.compareExchange(words, H_MAKING, pages.id, 0);
     }
 };
+
+/**
+ * Where the page flags of a window's readers end, in bytes.
+ *
+ * @param {Int32Array} words @param {number} at
+ */
+const flagsEnd = (words, at)=>((Atomics.load(words, at + W_FLAGS) >>> 0)
+    + Atomics.load(words, at + W_FRAMES) * FRAME_FLAGS) * 4;
 
 /**
  * The words a head records of where the space's parts lie (`H_TABLE` to the prefix's
@@ -682,10 +703,14 @@ export function openFrames(options){
  * @property {string} [prefix]  the page file's names for this space's frames
  * @property {number} [most]  the most pages this space's frames may hold, its
  *     host's ceiling for a process it keeps small; none by default (the share alone)
- * @property {boolean} [window]  the space asks for the run's window (`createMemory`'s `window`) as
+ * @property {boolean | { flags: { at: number, bit: number } }} [window]  the space asks for the
+ *     run's window (`createMemory`'s `window`) as
  *     it is made: each of its frames from 0 on then lies at its home there, or is not backed, and
- *     nothing of the space goes from its page while that is so. What it got is `Frames.window`; an
- *     opening after the first reads it from the space's head
+ *     nothing of the space goes from its page while that is so. `flags`: its readers' page flags,
+ *     a byte a 4 KiB page of the space from byte `at` of the memory (a multiple of 4), `bit` the
+ *     one of a byte's bits that says its page is away: with them a frame may go for want of RAM,
+ *     without none does. What it got is `Frames.window`; an opening after the first reads it from
+ *     the space's head
  * @property {boolean} [debug]  views revoked at `release`, so a use after it throws
  */
 
@@ -741,9 +766,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** How many frames, from 0 on, lie at their homes or are not backed: 0 with no window. */
     const homes = ()=>(Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_LEFT ? 0
         : Atomics.load(words, WINDOW_AT + W_FRAMES));
-    /** Whether the window is read by plain accesses: then nothing of the space may go. */
+    /** Whether every section entered before the window's last rise has ended. */
+    const windowRead = ()=>{
+        const ticket = Atomics.load(words, WINDOW_AT + W_TICKET);
+        return ticket > 0 && quiet.passed(ticket);
+    };
+    /** Whether a thread may read the window by plain accesses: then nothing of the space may go. */
     const windowWhole = ()=>homes() > 0
-        && Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_WHOLE;
+        && (Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_WHOLE || !windowRead());
     /**
      * Page `page` waits for quiet: its bit set, then its word's. Set where it
      * starts to (given back, its frame put out), taken off by the walk that finds
@@ -857,6 +887,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 + ' same, as any thread opens it by what its head records');
         }
     });
+    const awayBit = Atomics.load(words, WINDOW_AT + W_BIT);
+    /** The page flags of the window's readers, four words a frame. @type {Int32Array | null} */
+    const pageFlags = awayBit === 0 ? null : new Int32Array(bufferReaching(memory,
+        flagsEnd(words, WINDOW_AT)), (Atomics.load(words, WINDOW_AT + W_FLAGS) >>> 0) * 4,
+    Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_FLAGS);
     // Its word on the account, one more than its place: recorded before the count.
     const space = Atomics.load(words, H_SPACE) - 1;
     /** Its place on the account, which its frames' pages name (`Pages.framer`). */
@@ -1308,7 +1343,39 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** @param {number} frame @param {number} page @param {number} [bits] */
     const writeEntry = (frame, page, bits = 0)=>{
         changing();
+        const away = (bits & (FRAME_OUT | FRAME_TRIMMED)) !== 0;
+        if (away && pageFlags !== null && frame < homes()
+            && Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_AWAY)
+        {
+            flagAway(frame, true);
+        }
         mapFrame(table, nullFrame, frame, page, bits);
+        // There again, or no frame: its reader finds the bytes, or what its host says of the page.
+        if (!away && pageFlags !== null && frame * FRAME_FLAGS < pageFlags.length)
+        {
+            flagAway(frame, false);
+        }
+    };
+    /**
+     * The pages of frame `frame` said away to the window's readers, or there: before its entry
+     * says so, or after.
+     *
+     * @param {number} frame @param {boolean} away
+     */
+    const flagAway = (frame, away)=>{
+        const flags = /** @type {Int32Array} */ (pageFlags);
+        const mask = Math.imul(awayBit, 0x01010101);
+        for (let k = frame * FRAME_FLAGS, end = k + FRAME_FLAGS; k < end; k++)
+        {
+            if (away)
+            {
+                Atomics.or(flags, k, mask);
+            }
+            else if ((Atomics.load(flags, k) & mask) !== 0)
+            {
+                Atomics.and(flags, k, ~mask);
+            }
+        }
     };
     /** @param {number} frame @param {number} page @param {number} bits */
     const mapTo = (frame, page, bits)=>{
@@ -1495,6 +1562,46 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * The window's state raised to `state`, with the ticket its readers' sections are waited by,
+     * taken after the state is stored: who enters later reads it. One whose thread ended between
+     * is given its ticket by the next. Under the lock; made once.
+     *
+     * @param {number} state
+     */
+    const raiseWindow = state=>{
+        if (Atomics.load(words, WINDOW_AT + W_STATE) < state)
+        {
+            Atomics.store(words, WINDOW_AT + W_TICKET, -1);
+            Atomics.store(words, WINDOW_AT + W_STATE, state);
+        }
+        if (Atomics.load(words, WINDOW_AT + W_TICKET) < 0)
+        {
+            Atomics.store(words, WINDOW_AT + W_TICKET, quiet.ticket());
+        }
+    };
+    /**
+     * Whether a frame of the space may go now for want of RAM: one with a window has its readers
+     * told first, once and for good, and waits for those inside. Never where they have no flags.
+     */
+    const mayGo = ()=>{
+        if (!windowWhole())
+        {
+            return true;
+        }
+        // Nor where no thread has a page file to put one out to.
+        if (awayBit === 0 || !pages.filed())
+        {
+            return false;
+        }
+        locked(raiseWindow, WINDOW_AWAY);
+        return windowRead();
+    };
+    /**
+     * After `mayGo` said no: whether it will say yes, its readers told and some inside then. Not
+     * asked of them again, as the last may have left since.
+     */
+    const goingSoon = ()=>Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_AWAY;
+    /**
      * Whether a window given up is read by nobody any more, waited for a slice of the readers'
      * where this thread may wait: true too where the space gave none up.
      */
@@ -1503,14 +1610,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return true;
         }
-        const ticket = Atomics.load(words, WINDOW_AT + W_TICKET);
-        for (const until = performance.now() + WINDOW_LEFT_MS; !quiet.passed(ticket);)
+        for (const until = performance.now() + WINDOW_LEFT_MS; !windowRead();)
         {
             if (!mayBlock() || performance.now() >= until)
             {
                 return false;
             }
-            waitFor(words, WINDOW_AT + W_TICKET, ticket, -1, performance.now() + SETTLE_MS, 0);
+            waitFor(words, WINDOW_AT + W_STATE, WINDOW_LEFT, -1, performance.now() + SETTLE_MS, 0);
         }
         return true;
     };
@@ -1521,13 +1627,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * so a frame may lie elsewhere. Asked again till it is so.
      */
     const windowLeft = ()=>{
-        if (Atomics.load(words, WINDOW_AT + W_STATE) !== WINDOW_LEFT)
-        {
-            Atomics.store(words, WINDOW_AT + W_STATE, WINDOW_LEFT);
-            // After the word: who enters later reads it.
-            Atomics.store(words, WINDOW_AT + W_TICKET, quiet.ticket());
-        }
-        const passed = quiet.passed(Atomics.load(words, WINDOW_AT + W_TICKET));
+        locked(raiseWindow, WINDOW_LEFT);
+        const passed = windowRead();
         homeBusy ||= !passed;
         return passed;
     };
@@ -2431,7 +2532,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} wanted @param {number} looks @param {boolean} [force]
      */
     const clock = (wanted, looks, force = false)=>{
-        if (windowWhole())
+        // A trim is for being idle, which nothing of a window goes for.
+        if (homes() > 0 && (wanted === 0 || !mayGo()))
         {
             return 0;
         }
@@ -2591,9 +2693,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return 0;
         }
-        if (state >= PIN || windowWhole())
+        if (state >= PIN)
         {
             return LOOK_PINNED;
+        }
+        if (!mayGo())
+        {
+            return goingSoon() ? LOOK_ON_WAY : LOOK_PINNED;
         }
         if (pageFile === null && !clean(state))
         {
@@ -2936,6 +3042,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         };
         let free = roomNow();
         let begun = 0;
+        /** The readers of its window told only now that its frames go: they do once those inside left. */
+        let toldNow = false;
         // The frames offered first, their contents let go of with nothing written: as
         // many as can be taken looked for, and no further.
         let takeable = Atomics.load(words, H_TAKEABLE);
@@ -2965,6 +3073,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const onWay = Atomics.load(words, H_GIVING)
                 + (pageFile === null ? 0 : inState(EVICTING));
             const due = Math.min(wanted - free, Math.max(wanted, pages.demand()) - free - onWay);
+            toldNow = homes() > 0 && !mayGo() && goingSoon();
             if (due > 0)
             {
                 const laps = clock(due, 2 * ram);
@@ -3000,7 +3109,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // frame's state.
         else if (begun > 0 || Atomics.load(words, H_GIVING) > 0
             || (pageFile !== null && inState(EVICTING) > 0)
-            || inState(WRITING) > 0 || inState(RESTORING) > 0)
+            || inState(WRITING) > 0 || inState(RESTORING) > 0 || toldNow)
         {
             pages.apart();
             count1('later');
@@ -6862,7 +6971,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * @param {number} limit  pages looked at
          */
         trim(limit){
-            if (windowWhole())
+            if (homes() > 0)
             {
                 return 0;
             }
@@ -6880,7 +6989,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * @param {number} limit
          */
         evictCold(limit){
-            if (windowWhole())
+            if (homes() > 0)
             {
                 return 0;
             }
@@ -6966,7 +7075,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 bytes: Atomics.load(words, WINDOW_AT + W_FRAMES) * FRAME_BYTES },
         /**
          * The byte of the memory's word that says how the window may be read, an int32 that only
-         * rises: 0, a plain access to a home is right; 2, the window is given up, for good, and
+         * rises: 0, a plain access to a home is right; 1, a frame may be away, and an access tests
+         * its page's flag first (`flags`); 2, the window is given up, for good, and
          * the frame table alone says where a frame lies. Read it after entering `quiet`, once a
          * section: what it says holds until that section is left.
          */
