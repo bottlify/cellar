@@ -1243,7 +1243,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     let leftWas = 0;
     let roundsWas = 0;
     const noteLeft = ()=>{
-        leftNoted = Atomics.load(head, H_CHARGED) !== 0;
+        // A bare read: one charged since is not seen, and raised for by its own count.
+        leftNoted = head[H_CHARGED] !== 0;
         if (leftNoted)
         {
             leftWas = Atomics.load(head, H_LEFT);
@@ -1332,7 +1333,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      *
      * @param {number} length
      */
-    const chargesNeed = length=>Atomics.load(head, H_CHARGED) !== 0
+    const chargesNeed = length=>head[H_CHARGED] !== 0
         && (keptTo > keptFrom || leftOf(Atomics.load(head, H_LEFT)) < length)
         && freeNow() < length;
     /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
@@ -2034,7 +2035,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return null;
             }
             readKept();
-            if (chargesNeed(1))
+            if (room > 0 && chargesNeed(1))
             {
                 return null;
             }
@@ -2061,7 +2062,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                         try
                         {
                             counted = holding(free + 1);
-                            held = counted && mayKeep(1);
+                            held = counted && (room === 0 || mayKeep(1));
                         }
                         finally
                         {
@@ -2290,7 +2291,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         give(page){
             check();
             const index = whole('pages', 'a page', page) - first;
-            noteLeft();
+            room > 0 && noteLeft();
             const was = index >= 0 && index < total ? Atomics.exchange(takers, index, 0) : 0;
             if (was === 0)
             {
@@ -2299,7 +2300,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 throw new Error(`pages: 0x${page.toString(16)} is not taken`);
             }
             clearBit(index);
-            index < count && raiseLeft();
+            room > 0 && index < count && leftNoted && raiseLeft();
             // Nobody else says a page came back to a taker that waits. One it gives
             // back itself in its look is no news to it: it would wake itself for ever.
             if (turn === 0 && anyWaits())
