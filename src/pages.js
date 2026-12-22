@@ -67,7 +67,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50600000;
+const PAGES_LAYOUT = -0x50700000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -201,11 +201,13 @@ const H_WINDOW_PAGES = 34;
 const H_WINDOW = 35;
 /** The pages in use at most, one more: fewer than the places where a window lies past the RAM. */
 const H_RAM = 36;
+/** Counts the takers refused as nothing could give (`refusedAlone`), so two are not for each other. */
+const H_REFUSALS = 37;
 /**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 37;
+const H_SPACE_AT = 38;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -1870,6 +1872,32 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         let generation = 0;
         let place = -1;
+        /**
+         * Whether this taker is refused, as its look at `refusals` found nothing that could give.
+         * It waits no more first; another refused since that look waited then, and its frames may
+         * be what this one needs: it looks again. Of two short of each other's one goes on so.
+         *
+         * @param {number} refusals
+         */
+        const refusedAlone = refusals=>{
+            if (place >= 0)
+            {
+                leaveHere(place, id);
+                place = -1;
+            }
+            if (Atomics.compareExchange(head, H_REFUSALS, refusals, (refusals + 1) | 0)
+                === refusals)
+            {
+                return true;
+            }
+            // The spaces said no to this ask: asked anew.
+            if (generation !== 0 && self.runAsks(generation))
+            {
+                letGoRun(generation);
+            }
+            generation = 0;
+            return false;
+        };
         // The clock runs from the last step of a giver, never from the ask alone: a
         // giver is slow for as long as its disk is, and gives all the same.
         const asked = performance.now();
@@ -1883,6 +1911,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 // The bell read before the take: a page given between is seen by it.
                 let seen = Atomics.load(head, H_ROOM);
+                const refusals = Atomics.load(head, H_REFUSALS);
                 const rungWas = rungHere;
                 // Every place taken: this taker waits too, in no order, and looks often.
                 if (place < 0)
@@ -1955,6 +1984,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if ((heard - seen | 0) === (rungHere - rungWas | 0))
                 {
                     seen = heard;
+                }
+                if ((typeof coming === 'string' || none !== 0) && !refusedAlone(refusals))
+                {
+                    continue;
                 }
                 if (typeof coming === 'string')
                 {
