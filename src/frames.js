@@ -1398,9 +1398,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** @param {number} frame @param {number} page @param {number} [bits] */
     const writeEntry = (frame, page, bits = 0)=>{
         changing();
-        const away = (bits & (FRAME_OUT | FRAME_TRIMMED)) !== 0;
-        if (away && pageFlags !== null && frame < homes()
-            && Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_AWAY)
+        // On a page other than its home it is away too: only the table says where it lies.
+        const away = pageFlags !== null && frame < homes()
+            && Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_AWAY
+            && ((bits & (FRAME_OUT | FRAME_TRIMMED)) !== 0
+                || (page >= 0 && page !== physicalOf(homeOf(frame))));
+        if (away)
         {
             flagAway(frame, true);
         }
@@ -1657,21 +1660,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const goingSoon = ()=>Atomics.load(words, WINDOW_AT + W_STATE) === WINDOW_AWAY;
     /**
-     * Whether a window given up is read by nobody any more, waited for a slice of the readers'
-     * where this thread may wait: true too where the space gave none up.
+     * Whether every reader of the window knows its state, waited for a slice of theirs where this
+     * thread may wait.
      */
-    const leftSettled = ()=>{
-        if (Atomics.load(words, WINDOW_AT + W_STATE) !== WINDOW_LEFT)
-        {
-            return true;
-        }
+    const readersKnow = ()=>{
         for (const until = performance.now() + WINDOW_LEFT_MS; !windowRead();)
         {
             if (!mayBlock() || performance.now() >= until)
             {
                 return false;
             }
-            waitFor(words, WINDOW_AT + W_STATE, WINDOW_LEFT, -1, performance.now() + SETTLE_MS, 0);
+            waitFor(words, WINDOW_AT + W_STATE, Atomics.load(words, WINDOW_AT + W_STATE), -1,
+                performance.now() + SETTLE_MS, 0);
         }
         return true;
     };
@@ -1683,7 +1683,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const end = homes();
         const there = (/** @type {number} */ frame)=>{
             const kind = stateOf(frame) & KIND;
-            return kind === FREE || kind === RESIDENT || kind === ALIAS;
+            return kind === FREE || ((kind === RESIDENT || kind === ALIAS)
+                && pageOf(frame) === homeOf(frame));
         };
         for (let frame = 0; frame < end; frame++)
         {
@@ -1707,12 +1708,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
     /** Whether the last `takeFor` stopped at a home that comes free by itself, not for want of RAM. */
     let homeBusy = false;
+    /** Whether the home it stopped at is another's for as long as that one likes: a page shared. */
+    let homeLost = false;
     /**
-     * The window given up, for good: whether every section entered while it was not has ended,
-     * so a frame may lie elsewhere. Asked again till it is so.
+     * A frame of the window may lie on another page than its home: its readers told to test its
+     * pages' flags, or, where they have none, the window given up for good. Whether every section
+     * entered before that has ended, so it may now. Asked again till it is so.
      */
-    const windowLeft = ()=>{
-        locked(raiseWindow, WINDOW_LEFT);
+    const mayStray = ()=>{
+        locked(raiseWindow, awayBit === 0 ? WINDOW_LEFT : WINDOW_AWAY);
         const passed = windowRead();
         homeBusy ||= !passed;
         return passed;
@@ -1739,7 +1743,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /**
      * The homes of the `length` frames from `first`, taken: as many from the first on as are to
      * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
-     * A home that is another's now, a page shared and still held there, ends the window.
+     * `homeLost` where that one is another's now, a page shared and still held there.
      *
      * @param {number} first @param {number} length
      * @returns {{ page: number, given: boolean }[]}
@@ -1769,13 +1773,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else
                 {
+                    // Placed by its taker, or left by one that ended; one on its way is waited for.
+                    const taker = pages.takerOf(page);
                     const lost = pages.taken(page) && pages.framer(page) !== place
-                        && !identity.identities.live(pages.takerOf(page));
+                        && (taker === 0 || !identity.identities.live(taker));
                     homeBusy = pages.taken(page);
-                    if (lost && got.length === 0 && !byTable)
-                    {
-                        windowLeft();
-                    }
+                    homeLost = lost && got.length === 0;
                     break;
                 }
             }
@@ -1834,22 +1837,24 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const takeFor = (first, wanted)=>{
         // No more than this space's ceiling lets it hold: the rest is room to make.
         const ceiling = Atomics.load(words, H_MOST);
-        const length = ceiling === 0 ? wanted
+        let length = ceiling === 0 ? wanted
             : Math.max(0, Math.min(wanted, ceiling - pages.heldBy(space)));
         if (length === 0)
         {
             return [];
         }
         homeBusy = false;
+        homeLost = false;
         if (first < homes())
         {
             const got = takeHomes(first, length);
-            // Given up meanwhile, a home another's: anywhere from now on, once nobody reads it. And
-            // anywhere at once for readers of the table, where the home is not to be had now.
-            if (got.length > 0 || (!byTable && (homes() > 0 || !windowLeft())))
+            // Its home another's: anywhere, that frame alone, once its readers know. And anywhere
+            // at once for readers of the table, where the home is not to be had now.
+            if (got.length > 0 || (!byTable && !(homeLost && mayStray())))
             {
                 return got;
             }
+            length = byTable ? length : 1;
             homeBusy = false;
         }
         if (oneHome >= 0)
@@ -6157,6 +6162,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const got = takeFor(first, total);
         try
         {
+            // Homes and other pages in turn, where some are another's.
+            for (let more = got; homes() > 0 && more.length > 0 && got.length < total;)
+            {
+                more = takeFor(first + got.length, total - got.length);
+                got.push(...more);
+            }
             if (got.length !== total)
             {
                 return false;
@@ -6315,13 +6326,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return null;
             }
-            // A page at a second address lies at one home at most: the window is given up, and
-            // the frames are joined once nobody reads it.
+            // A page at a second address lies at one home at most: the frames are joined once
+            // the window's readers know that some lie elsewhere.
             if (existing && first < homes() && !byTable)
             {
-                windowLeft();
+                mayStray();
             }
-            if (existing && !leftSettled())
+            if (existing && !byTable && !readersKnow())
             {
                 return null;
             }
@@ -7382,7 +7393,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     return false;
                 }
                 // Nobody reads it any more: its frames may go.
-                homes() > 0 && windowLeft();
+                homes() > 0 && locked(raiseWindow, WINDOW_LEFT);
                 frames.discard(0, count * FRAME_BYTES);
                 Atomics.compareExchange(words, H_ENDING, 0, 1);
             }

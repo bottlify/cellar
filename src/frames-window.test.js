@@ -264,8 +264,8 @@ test('one space has the window: another asks and has none, and lies in the RAM; 
     s.run.close();
 });
 
-test('a page at a second address of the space ends its window for good: said, and the frames lie'
-    + ' anywhere after; a reader inside meanwhile is waited for', async()=>{
+test('with no flags a page at a second address of the space ends its window for good: said, and'
+    + ' the frames lie anywhere after; a reader inside meanwhile is waited for', async()=>{
     const s = await windowed();
     assert.equal(s.space.map(0, 8 * F), 'ok');
     s.writes(2 * F, 42);
@@ -586,5 +586,180 @@ async()=>{
         return undefined;
     } });
     assert.ok(made < 8, `${made} bytes a lend: ${allocatedWhere()}`);
+    run.close();
+});
+
+test('with flags a page at a second address keeps the window: that address flagged away and read by'
+    + ' the table, every other at its home; and flagged no more once it has its own', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space, table } = s;
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 2048 * 16);
+    /** The frames whose pages all say away; none says so in part. */
+    const away = ()=>Array.from({ length: 2048 }, (_, frame)=>frame).filter(frame=>{
+        const said = flags.subarray(frame * 16, frame * 16 + 16).filter(one=>one & AWAY).length;
+        assert.ok(said === 0 || said === 16);
+        return said === 16;
+    });
+    const home = (/** @type {number} */ frame)=>frameAt(table, frame) === 32 * MIB + frame * F;
+    assert.equal(space.map(0, 12 * F), 'ok');
+    s.writes(2 * F, 42);
+    const first = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
+        space.share(2 * F, 2 * F));
+    const other = openQuiet({ memory: run.memory, at: s.quiet.at, slots: 8,
+        identity: run.identity.identities.join() });
+    const slot = other.join();
+    other.enter(slot);
+    assert.equal(space.share(6 * F, 2 * F, first), null, 'a reader is inside');
+    assert.deepEqual([s.state(), away()], [1, []]);
+    other.leave(slot);
+    const second = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
+        space.share(6 * F, 2 * F, first));
+    assert.ok(second !== null);
+    assert.deepEqual([s.state(), away()], [1, [6, 7]]);
+    assert.equal(frameAt(table, 6), frameAt(table, 2));
+    assert.ok([0, 1, 2, 3, 4, 5, 8, 11].every(home));
+    assert.equal(space.fault(6), 'ok');
+    assert.deepEqual(away(), [6, 7], 'there by the table alone');
+    assert.equal(space.map(40 * F, 4 * F), 'ok');
+    assert.ok([40, 41, 42, 43].every(home), 'the window goes on');
+    assert.equal(space.becomeWhole(), false);
+    // Its own again: a private copy, at its home.
+    space.settle();
+    assert.equal(second.makePrivate(), true);
+    assert.ok(home(6) && home(7));
+    assert.equal(s.reads(6 * F), 42);
+    assert.deepEqual(away(), []);
+    assert.equal(space.becomeWhole(), true);
+    assert.equal(s.state(), 0);
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+});
+
+test('a home another space holds still, a page shared with it: its frame mapped anew lies'
+    + ' elsewhere, flagged, and those around it at theirs', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space, table } = s;
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 2048 * 16);
+    const child = s.make(false, 256);
+    assert.equal(space.map(0, 8 * F), 'ok');
+    s.writes(3 * F, 42);
+    const mine = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
+        space.share(3 * F, F));
+    assert.equal(child.space.map(9 * F, F), 'ok');
+    const theirs = child.space.share(9 * F, F, mine);
+    assert.ok(theirs !== null);
+    assert.deepEqual([s.state(), flags[3 * 16] & AWAY], [0, 0], 'the first address is at its home');
+    assert.equal(mine.release(), true);
+    space.unmap(2 * F, 3 * F);
+    space.settle();
+    let said = space.map(2 * F, 3 * F);
+    for (let asks = 0; said === 'later' && asks < 100; asks++)
+    {
+        space.settle();
+        said = space.map(2 * F, 3 * F);
+    }
+    assert.equal(said, 'ok');
+    assert.equal(s.state(), 1);
+    assert.deepEqual([2, 3, 4].map(frame=>flags[frame * 16] & AWAY), [0, AWAY, 0]);
+    assert.ok(frameAt(table, 3) < 32 * MIB && frameAt(table, 4) === 32 * MIB + 4 * F);
+    assert.equal(new Uint8Array(run.memory.buffer)[frameAt(table, 3)], 0, 'a page of its own');
+    assert.equal(new Uint8Array(run.memory.buffer)[frameAt(child.table, 9)], 42);
+    assert.equal(space.audit().wrong, 0);
+    // Let go of by the other: the next map has the home.
+    assert.equal(theirs.release(), true);
+    space.unmap(3 * F, F);
+    space.settle();
+    assert.equal(space.map(3 * F, F), 'ok');
+    assert.equal(frameAt(table, 3), 32 * MIB + 3 * F);
+    assert.equal(flags[3 * 16] & AWAY, 0);
+    run.close();
+});
+
+test('two thousand shares, releases, private copies, maps and unmaps in a window with flags: each'
+    + ' frame reads its own bytes, by the constant where its flag is clear', async()=>{
+    const s = await windowed({ hot: 16 * MIB, flagged: true, count: 256, window: 16 * MIB });
+    const { run, space, table } = s;
+    const memory = new Uint8Array(run.memory.buffer);
+    const flagsAt = s.options.flags.at;
+    const random = numbers();
+    const FRAMES = 40;
+    /** What a frame reads: a cell, one with every frame its page is shared by. @type {Map<number,
+     *     { value: number }>} */
+    const cells = new Map();
+    /** @type {Map<number, NonNullable<ReturnType<typeof space.share>>>} */
+    const views = new Map();
+    let shared = 0;
+    let anew = 0;
+    for (let step = 0; step < 2000; step++)
+    {
+        const frame = random(FRAMES);
+        const cell = cells.get(frame);
+        const view = views.get(frame);
+        const what = random(4);
+        space.settle();
+        if (cell === undefined)
+        {
+            if (space.map(frame * F, F) === 'ok')
+            {
+                cells.set(frame, { value: 0 });
+            }
+        }
+        else if (view !== undefined && what === 0)
+        {
+            if (view.release())
+            {
+                // Its frame is backed still, zeroed at its first access.
+                views.delete(frame);
+                cells.delete(frame);
+                space.unmap(frame * F, F);
+            }
+        }
+        else if (view !== undefined && what === 1)
+        {
+            if (view.makePrivate())
+            {
+                views.delete(frame);
+                cells.set(frame, { value: cell.value });
+            }
+        }
+        else if (view === undefined && what === 0)
+        {
+            space.unmap(frame * F, F);
+            cells.delete(frame);
+        }
+        else if (view === undefined && what === 1)
+        {
+            const mine = space.share(frame * F, F);
+            mine !== null && views.set(frame, mine);
+        }
+        else if (view === undefined && what === 2 && views.size > 0)
+        {
+            const from = [...views.keys()][random(views.size)];
+            const joined = space.share(frame * F, F, views.get(from));
+            if (joined !== null)
+            {
+                views.set(frame, joined);
+                cells.set(frame, /** @type {{ value: number }} */ (cells.get(from)));
+                shared++;
+            }
+        }
+        for (const [one, holds] of cells)
+        {
+            const flagged = (memory[flagsAt + one * 16 + 7] & AWAY) !== 0;
+            flagged && assert.equal(space.fault(one), 'ok');
+            const at = flagged ? frameAt(table, one) : 16 * MIB + one * F;
+            assert.equal(memory[at + 9], holds.value, `frame ${one} at ${step}, ${flagged}`);
+            assert.ok(!flagged || s.state() === 1);
+            anew += flagged && !views.has(one) ? 1 : 0;
+        }
+        const written = cells.get(frame);
+        if (written !== undefined)
+        {
+            written.value = 1 + random(250);
+            memory[frameAt(table, frame) + 9] = written.value;
+        }
+    }
+    assert.ok(shared > 100 && anew > 100, `${shared} shared, ${anew} alone and elsewhere`);
+    assert.equal(space.audit().wrong, 0);
     run.close();
 });

@@ -79,8 +79,8 @@ word alone (`becomeWhole`):
 | State | A plain access to a home | |
 | --- | --- | --- |
 | 0 | right | nothing of the space goes from its page: no trim, no page-out, no frame lent or with no page. `map` gives the pages at once (`deferred` is not taken), `source` fills its frames before it answers (`later`: ask again), `discard` clears in place, and a full RAM refuses a map, but with flags (below) |
-| 1 | right where the page's flag is clear | the RAM ran short: frames may be away, on the disk or trimmed. Nothing goes for being idle still |
-| 2 | wrong | the window is given up, for good: a page of the space was given a second address (`share` of a handle), or its home was another's still. The table alone says where a frame lies |
+| 1 | right where the page's flag is clear | the RAM ran short, so frames may be away, on the disk or trimmed; or a frame lies on another page than its home, as below. Nothing goes for being idle still |
+| 2 | wrong | the space ends; or, without flags, the window is given up for good where a frame cannot have its home. The table alone says where a frame lies |
 
 A window's frames go for want of RAM only where its readers can tell: `window: { flags: { at, bit } }`
 names a byte a 4 KiB page of the space, in the run's memory, and one bit of it for Cellar. At the first
@@ -89,6 +89,12 @@ as any space's: the bit is set in the frame's 16 bytes before its entry says it 
 after its bytes are back at the same home. A reader tests the bit before an access, calls
 `fault(frame)` where it is set and accesses again. The other bits are the host's; both sides write by
 atomic `or` and `and`. With no flags, or no page file on any thread, a full RAM refuses.
+
+A page has one home. The first `share` of a range leaves it there; a frame given that page as its second
+address (`share` of a handle), and one whose own home another space still holds, lie elsewhere: the word
+rises to 1, those inside are waited for (`share` answers null, a map `later`), and the frame's flag says
+away for as long as it is so. `fault(frame)` answers `ok` there and the flag stays: the reader takes that
+access by the table. A private copy, or the frame unmapped and mapped anew, has the home once it is free.
 
 `window: { flags, starts: 'away' }` begins at 1: a `source` answers with its frames flagged and not
 filled, and each is filled at its first fault or by a host's own in the background. `space.becomeWhole()`
