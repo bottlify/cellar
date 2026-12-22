@@ -322,8 +322,8 @@ const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
 const WINDOW_LEFT_MS = 200;
 /**
- * The homes past half as many more than the program has that others keep out of: 64 MiB of them, an
- * eighth of all where those are few.
+ * The homes past those the program has that others keep out of: 64 MiB of them, an eighth of all
+ * where those are few. More would leave pages touched before to lie free there.
  *
  * @param {import('./pages.js').Pages} pages
  */
@@ -846,12 +846,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /**
      * Whether the memory reaches the homes of the first `frames` frames of the window, grown to
      * them where it does not; the top said after, as far as the memory is by then: a plain access
-     * below it never traps. Others keep out of the homes from here on, and of half as many more.
+     * below it never traps. Others keep out of the homes from here on, and of some past them.
      *
      * @param {number} frames
      */
     const topOver = frames=>{
-        pages.homesFor(frames + (frames >>> 1) + homesAhead(pages));
+        pages.homesFor(frames + homesAhead(pages));
         let was = Atomics.load(words, WINDOW_AT + W_TOP);
         if (was >= frames)
         {

@@ -1658,3 +1658,35 @@ test('homes wanted that the cache has a page of: asked of the keeper in one word
     assert.deepEqual(asked.filter(one=>one !== null), [{ page: 40, length: 7 }]);
     assert.equal(pages.placeWanted(), null);
 });
+
+test('a range that grows is laid over pages given before, those the fewest of which are new; with'
+    + ' homes held, beside the program', ()=>{
+    for (const homes of [undefined, { at: 21, count: 580 }])
+    {
+        const memory = memoryOf(601);
+        const pages = openPages({ memory, at: 0, first: 1, count: 600, homes,
+            identity: identity() });
+        if (homes !== undefined)
+        {
+            const space = pages.joinSpace();
+            pages.joined(space);
+            pages.holdHomes(space);
+            pages.homesFor(64);
+        }
+        const arena = pageArena(memory, pages);
+        /** @type {number[]} */
+        const taken = [];
+        for (let k = 0; k < 4; k++)
+        {
+            const at = arena.take(100 * PAGE_BYTES, PAGE_BYTES, 101 * PAGE_BYTES);
+            taken.push(at / PAGE_BYTES);
+        }
+        const { touched } = pages.figures();
+        arena.give(taken[1] * PAGE_BYTES, 100 * PAGE_BYTES);
+        arena.give(taken[2] * PAGE_BYTES, 60 * PAGE_BYTES);
+        const again = arena.take(10 * PAGE_BYTES, PAGE_BYTES, 101 * PAGE_BYTES) / PAGE_BYTES;
+        assert.ok(again >= taken[1] - 1 && again <= taken[1] + 1, `${again} of ${taken}`);
+        const more = pages.figures().touched - touched;
+        assert.ok(more <= 1, `${more} new pages`);
+    }
+});
