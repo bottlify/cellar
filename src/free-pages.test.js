@@ -689,3 +689,37 @@ for (const [pinned, apart] of [[false, false], [true, false], [false, true], [tr
         run.close();
     });
 }
+
+test('memory held of a full run, the budget with room for it: the least read body goes and its page'
+    + ' serves; more than a page of it has a segment\'s run', async()=>{
+    const c = await cacheOver();
+    const { run, keeper, reader } = c;
+    for (let n = 0; n < 40; n++)
+    {
+        assert.equal(reader.put(`b/${n}`, bodyOf(PAGE, n)), true);
+    }
+    reader.with('b/0', ()=>undefined);
+    /** @type {number[]} */
+    const others = [];
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        others.push(page.page);
+    }
+    const { cooled, gone } = keeper.figures();
+    const left = ()=>keeper.figures().cooled + keeper.figures().gone - cooled - gone;
+    const small = reader.hold('w/0', 512);
+    assert.ok(small !== null, 'a page for it');
+    assert.ok(left() >= 1 && left() <= 3, `${left()} bodies went`);
+    // More of the same page need nobody's.
+    const was = left();
+    assert.ok(reader.hold('w/1', 512) !== null);
+    assert.equal(left(), was);
+    for (let n = 2; n < 6; n++)
+    {
+        assert.ok(reader.hold(`w/${n}`, 200 * KIB) !== null, `held ${n}`);
+    }
+    splitAdds(keeper);
+    others.forEach(page=>run.pages.give(page));
+    await keeper.close();
+    run.close();
+});

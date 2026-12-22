@@ -3355,9 +3355,10 @@ export function pageArena(memory, pages, mark = PLACED){
          * Where `length` pages lie one after another, each free or in one of `ranges` (a byte
          * offset, a length and a number each), what goes for it as little as can be: a range
          * goes whole, all of its number's with it, however few of its pages the run takes. The
-         * run's offset, and in `into` the numbers it takes. -1 where there is none.
+         * run's offset, and in `into` the numbers it takes. -1 where there is none. Not `frames`:
+         * a page of a space is in the way, for a run its asker takes at once.
          */
-        runOver(length, ranges, into){
+        runOver(length, ranges, into, frames = true){
             // Whose each page is: a range's number, no range's, or a frame's that can go, which
             // its space puts out once the run is chosen. One pinned is told before a body leaves.
             const none = -1;
@@ -3386,7 +3387,7 @@ export function pageArena(memory, pages, mark = PLACED){
             for (let index = 0, start = 0; index < pages.places; index++)
             {
                 const kind = owner[index] === none && pages.taken(pages.first + index)
-                    ? kindOf(pages.first + index) : 0;
+                    ? (frames ? kindOf(pages.first + index) : 1) : 0;
                 if (kind <= 0 && owner[index] === none && pages.taken(pages.first + index))
                 {
                     owner[index] = frame;

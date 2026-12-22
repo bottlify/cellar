@@ -2440,9 +2440,11 @@ async function keeperOf(options, taking){
         roomRemembered = false;
         if (ownSegment || memory)
         {
-            // The budget had the pages and the memory refused the range: a body leaving
-            // gives back budget, not the memory's room.
-            if (account.fits(need, kind) || budgetMakes(need, spare) === BUDGET_NO)
+            // The budget had the pages and the memory refused the range: pages given back one
+            // by one are the memory's too, but no run of them for a segment of its own.
+            const unplaced = account.fits(need, kind);
+            if (unplaced ? ownSegment || freeable(spare) < need
+                : budgetMakes(need, spare) === BUDGET_NO)
             {
                 return -1;
             }
@@ -2452,7 +2454,14 @@ async function keeperOf(options, taking){
                 roomRemembered = true;
                 return -1;
             }
-            coolFor(budgetFits, need, spare);
+            if (unplaced)
+            {
+                makePlace(need, spare);
+            }
+            else
+            {
+                coolFor(budgetFits, need, spare);
+            }
             found = placeNow(length, flags);
             found < 0 && fruitless.add(asked);
             return found;
@@ -2858,9 +2867,9 @@ async function keeperOf(options, taking){
     const segmentStorage = ()=>heldBytes + listsHeld(liveSegments) + listsHeld(heldSegments);
     /** The storage held when the run's memory last found the keeper could give less than it said. */
     let spareRefusedAt = -1;
-    /** The keeper gave back `bytes` since `answerDemand` began: its. @type {Enough} */
+    /** The keeper gave back `bytes` since `heldAt` was noted. @type {Enough} */
     const gaveBack = (bytes, given)=>heldAt - segmentStorage() + given >= bytes;
-    /** The storage held as `answerDemand` began. */
+    /** The storage held as `answerDemand` began, or `room` for memory the run refused. */
     let heldAt = 0;
     /** Whether the want was left for the pack now opening. */
     let wantWaitsForPack = false;
@@ -2908,18 +2917,17 @@ async function keeperOf(options, taking){
         }
     };
     /**
-     * The run asked of the run's memory made of whole segments whose every body can leave and
-     * pages free beside them, as few of the segments' pages as can be; chosen for its asker
-     * once they went. Said none where there is no such run: pages given apart would empty the
-     * cache and make none.
+     * Whole segments chosen in `runSegments`, every body of each able to leave (never `spare`),
+     * that with the pages free beside them are a run of `length` pages, as few of the segments'
+     * pages as can be: where it is, or -1 where there is none. With `frames`, pages the spaces'
+     * frames put out once it is chosen are of it too.
      *
-     * @param {{ length: number, generation: number }} run
+     * @param {number} length @param {boolean} frames @param {number} [spare]
      */
-    const answerRun = ({ length, generation })=>{
+    const chooseSegments = (length, frames, spare = -1)=>{
         /** @type {number[]} */
         const ranges = [];
-        /** Whether a page of it could go, now or once a body is read or written no more. */
-        let may = false;
+        runMay = false;
         for (let at = 0; at < segments.length; at++)
         {
             const one = segments[at];
@@ -2928,8 +2936,8 @@ async function keeperOf(options, taking){
                 continue;
             }
             const inside = ownersOf(at);
-            may ||= inside === 0 || !allStuck(runOwners, inside);
-            if (allCanLeave(runOwners, inside, -1))
+            runMay ||= inside === 0 || !allStuck(runOwners, inside);
+            if (allCanLeave(runOwners, inside, spare))
             {
                 rangesOf(at, ranges);
                 if (one.lists >= 0)
@@ -2938,19 +2946,12 @@ async function keeperOf(options, taking){
                 }
             }
         }
-        const offset = arena.runOver?.(length, ranges, runSegments) ?? -1;
-        if (offset < 0)
-        {
-            // Nothing can go, not a page of a segment's end: said, till what it holds changes.
-            if (!may)
-            {
-                spareRefusedAt = segmentStorage();
-            }
-            arena.keeperRun?.(generation, 'none');
-            return;
-        }
-        arena.keeperRun?.(generation, 'making');
-        const notOpenWas = counts.packNotOpen;
+        return arena.runOver?.(length, ranges, runSegments, frames) ?? -1;
+    };
+    /** Whether a page of what `chooseSegments` read could go, now or once a body is in use no more. */
+    let runMay = false;
+    /** The segments chosen let go of with their bodies: whether every one went. */
+    const emptyChosen = ()=>{
         let made = true;
         for (const at of runSegments)
         {
@@ -2959,7 +2960,50 @@ async function keeperOf(options, taking){
                 : vacate(runOwners, inside);
         }
         letGoEmpty(0);
-        if (made && arena.chooseRun?.(generation, offset))
+        return made;
+    };
+    /**
+     * Place in the run's memory for `need` bytes of a shared segment that it refused though the
+     * budget holds them, and for the lists of a segment more: bodies cooled for the pages apart,
+     * or a run of them where the bytes are more than one page's.
+     *
+     * @param {number} need @param {number} spare
+     */
+    const makePlace = (need, spare)=>{
+        const bytes = need + listsOf(firstCover);
+        if (reaching && need > holdUnit)
+        {
+            chooseSegments(bytes / holdUnit, false, spare) >= 0 && emptyChosen();
+            return;
+        }
+        const was = heldAt;
+        heldAt = segmentStorage();
+        coolFor(gaveBack, bytes, spare);
+        heldAt = was;
+    };
+    /**
+     * The run asked of the run's memory made of whole segments whose every body can leave and
+     * pages free beside them, as few of the segments' pages as can be; chosen for its asker
+     * once they went. Said none where there is no such run: pages given apart would empty the
+     * cache and make none.
+     *
+     * @param {{ length: number, generation: number }} run
+     */
+    const answerRun = ({ length, generation })=>{
+        const offset = chooseSegments(length, true);
+        if (offset < 0)
+        {
+            // Nothing can go, not a page of a segment's end: said, till what it holds changes.
+            if (!runMay)
+            {
+                spareRefusedAt = segmentStorage();
+            }
+            arena.keeperRun?.(generation, 'none');
+            return;
+        }
+        arena.keeperRun?.(generation, 'making');
+        const notOpenWas = counts.packNotOpen;
+        if (emptyChosen() && arena.chooseRun?.(generation, offset))
         {
             counts.gaveForDemand += length;
             arena.keeperRun?.(generation, 'done');
