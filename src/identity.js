@@ -376,7 +376,12 @@ function contended(words, index, identity, repair, name){
                 seen = holder;
                 since = now;
             }
-            else if (now - since > GONE_BOUND_MS)
+            // One whose end this very thread is to be told of: waited for here, it never would.
+            if (identity.identities.awaited(holder))
+            {
+                throw new LockHeld(name, holder, now - since);
+            }
+            if (now - since > GONE_BOUND_MS)
             {
                 throw new LockHeld(name, holder, now - since);
             }
@@ -466,6 +471,44 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
      * @type {Map<number, Set<[number, (id: number) => void]>>}
      */
     const cutShort = new Map();
+    /** How the gone under way was told (`gone`'s `ended`, `awaits`). */
+    let ended = false;
+    /** @type {((holder: number) => boolean) | null} */
+    let awaits = null;
+    /** `gone`'s work. @param {number} id */
+    const goneNow = id=>{
+        // Fenced now, or gone before: the repairs run again either way (each
+        // is the same made twice), so a host that says it again mends what
+        // a zombie still did after the first.
+        const fenced = self.fence(id);
+        // Each repair run once a gone: one that threw (`LockHeld`) leaves those run
+        // before it done, and the gone said again goes on from it.
+        const ran = cutShort.get(id) ?? new Set();
+        cutShort.set(id, ran);
+        // Over the repairs as the gone began: one taken off meanwhile (its opening
+        // closed by another's repair) shifts none past, and is not run.
+        for (const entry of repairsInOrder())
+        {
+            if (entry[0] !== id && !ran.has(entry)
+                && (repairs.has(entry) || firstRepairs.has(entry)))
+            {
+                entry[1](id);
+                ran.add(entry);
+            }
+        }
+        cutShort.delete(id);
+        // Its own openings here are finished with it: their repairs would
+        // refuse at their fence when another id is said gone after.
+        dropRepairsOf(id);
+        const word = placeOf(id);
+        const was = Atomics.load(words, word);
+        if (ofId(was, id) && (was & STATES) === FENCED)
+        {
+            Atomics.compareExchange(words, word, was, (was & ~STATES) | FREE);
+            Atomics.notify(words, word);
+        }
+        return fenced;
+    };
     const self = {
         count,
         /**
@@ -546,7 +589,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          * @internal
          * @param {() => boolean} holds @param {number} [boundMs]
          */
-        left(holds, boundMs = bound){
+        left(holds, boundMs = ended ? 0 : bound){
             const until = performance.now() + boundMs;
             const pauses = mayBlock();
             while (holds())
@@ -618,40 +661,34 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          * repairs it had not run, none of those it had twice.
          *
          * @param {number} id
+         * @param {{ ended?: boolean, awaits?: ((holder: number) => boolean) | null }} [how]
+         *     `ended`: its thread is known to run no more, so no repair waits for it to leave
+         *     a call; `awaits`: of a live thread that holds a lock a repair needs, whether its
+         *     end comes by this thread's event loop, which stands meanwhile: `LockHeld` is
+         *     thrown then with no wait, and the gone said again once that end was told
          */
-        gone(id){
-            // Fenced now, or gone before: the repairs run again either way (each
-            // is the same made twice), so a host that says it again mends what
-            // a zombie still did after the first.
-            const fenced = self.fence(id);
-            // Each repair run once a gone: one that threw (`LockHeld`) leaves those run
-            // before it done, and the gone said again goes on from it.
-            const ran = cutShort.get(id) ?? new Set();
-            cutShort.set(id, ran);
-            // Over the repairs as the gone began: one taken off meanwhile (its opening
-            // closed by another's repair) shifts none past, and is not run.
-            for (const entry of repairsInOrder())
+        gone(id, { ended: itEnded = false, awaits: itAwaits = null } = {}){
+            const endedWas = ended;
+            const awaitsWas = awaits;
+            ended = itEnded;
+            awaits = itAwaits;
+            try
             {
-                if (entry[0] !== id && !ran.has(entry)
-                    && (repairs.has(entry) || firstRepairs.has(entry)))
-                {
-                    entry[1](id);
-                    ran.add(entry);
-                }
+                return goneNow(id);
             }
-            cutShort.delete(id);
-            // Its own openings here are finished with it: their repairs would
-            // refuse at their fence when another id is said gone after.
-            dropRepairsOf(id);
-            const word = placeOf(id);
-            const was = Atomics.load(words, word);
-            if (ofId(was, id) && (was & STATES) === FENCED)
+            finally
             {
-                Atomics.compareExchange(words, word, was, (was & ~STATES) | FREE);
-                Atomics.notify(words, word);
+                ended = endedWas;
+                awaits = awaitsWas;
             }
-            return fenced;
         },
+        /**
+         * Whether `holder`'s end is awaited by the gone under way (`gone`'s `awaits`).
+         *
+         * @internal
+         * @param {number} holder
+         */
+        awaited: holder=>awaits !== null && awaits(holder),
         /**
          * Whether `id`'s place is another thread's now - joined again since `id`
          * was freed: a repair that finds a word by place, not by id, leaves it.
