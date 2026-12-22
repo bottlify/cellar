@@ -478,3 +478,25 @@ for (const action of ['discard', 'unmap'])
             });
     }
 }
+
+test('own past the commit limit: refused, counted and the frame still its source\'s; with past,'
+    + ' charged over it, kept through an eviction, given back at the unmap', async()=>{
+    const s = await spaceOf(16, 4, { limit: 3 });
+    const { source } = fileSource();
+    assert.equal(s.space.source(8 * F, 2 * F, source), 'ok');
+    assert.equal(s.read(8 * F), fileByte(8, 0));
+    assert.equal(s.space.map(0, 3 * F, { deferred: true }), 'ok', 'the limit reached');
+    assert.equal(s.space.own(8 * F, 1), 0);
+    assert.equal(s.space.figures().overCommit, 1);
+    assert.equal(s.space.figures().uncharged, 2, 'both the source\'s still');
+    assert.equal(s.space.own(8 * F, 1, { past: true }), 1);
+    assert.equal(s.space.figures().overCommit, 2, 'told');
+    assert.equal(s.space.figures().pages.committed, 4, 'one over the three');
+    s.write(8 * F, 0x5a);
+    assert.equal(s.space.evictNow(8 * F, F), 1);
+    s.space.settle();
+    assert.equal(s.read(8 * F), 0x5a, 'kept');
+    assert.equal(s.space.map(3 * F, F), 'failed', 'what can be refused is, all the more');
+    assert.equal(s.space.unmap(8 * F, 2 * F), true);
+    assert.equal(s.space.figures().pages.committed, 3);
+});

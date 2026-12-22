@@ -2935,16 +2935,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * A function of its own, not `own`'s closure: one would make `own`'s bindings a
      * context of their own, a cost every `own` with nothing to do would pay.
      *
-     * @param {number} first @param {number} end
+     * @param {number} first @param {number} end @param {boolean} past
      */
-    const ownFrames = (first, end)=>{
+    const ownFrames = (first, end, past)=>{
         let owning = 0;
         for (let frame = toOwn(first, end); frame < end; frame = toOwn(frame + 1, end))
         {
             owning += ownable(stateOf(frame)) ? 1 : 0;
         }
         // Each one charged from now: its program's bytes alone.
-        if (!chargeFor(owning))
+        if (!chargeFor(owning, past))
         {
             return 0;
         }
@@ -4688,15 +4688,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /**
      * `frames` frames more charged (`Pages.commit`), or none and counted (`overCommit`)
-     * where the charge would pass the commit limit. Under the lock.
+     * where the charge would pass the commit limit; with `past` charged all the same,
+     * and counted. Under the lock.
      *
-     * @param {number} frames
+     * @param {number} frames @param {boolean} [past]
      */
-    const chargeFor = frames=>{
+    const chargeFor = (frames, past = false)=>{
         if (frames > 0 && !pages.commit(space, frames))
         {
             count1('overCommit');
-            return false;
+            return past && pages.commit(space, frames, true);
         }
         return true;
     };
@@ -6290,11 +6291,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * each one not filled yet, being filled now, or filled again after its
          * contents went (`discard`), is filled as its own, until it is unmapped. A
          * frame that is its program's alone already, or no source's, is left as it
-         * is. How many were made so (`owned`).
+         * is. How many were made so (`owned`): none where the commit limit has no room
+         * for their charge (`overCommit`), but with `past`, for a write that is made
+         * whatever is answered, charged past it.
          *
-         * @param {number} from @param {number} length
+         * @param {number} from @param {number} length @param {{ past?: boolean }} [options]
          */
-        own(from, length){
+        own(from, length, options){
             rangeOf(from, length);
             const end = rangeFirst + rangeCount;
             // Looked at first with no lock: a host makes its own every range it writes,
@@ -6306,7 +6309,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return 0;
             }
-            const owned = locked(ownFrames, first, end);
+            // The option read only here: with nothing to do it costs nothing.
+            const owned = locked(ownFrames, first, end, options?.past === true);
             count1('owned', owned);
             return owned;
         },
