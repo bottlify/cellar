@@ -4,9 +4,10 @@
  * See LICENSE for details
  */
 
-import { asOnAPage, test } from './test.fixture.js';
+import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { Session } from 'node:inspector/promises';
 import { Worker } from 'node:worker_threads';
 import { CannotWait, createDoorbell, createSpin, createTimers, deadlineOf, learnt, mayWait,
     nextLooks, openDoorbell, ownSpin, publish, serveWhileWaiting, spinUpTo,
@@ -838,4 +839,80 @@ test('waits asleep at once on one doorbell and on several each end as their own,
     publish(words, 0, 1, 1, 2);
     assert.equal(await first, 'woke');
     assert.equal(Atomics.load(words, 1), 0);
+});
+
+test('an endless wait on the event loop keeps nothing of the wakes that find its word unmoved, and'
+    + ' answers its last as soon after ten thousand of them as after one', async()=>{
+    const session = new Session();
+    session.connect();
+    const heapUsed = async()=>{
+        await session.post('HeapProfiler.collectGarbage');
+        return process.memoryUsage().heapUsed;
+    };
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    /** @param {number} wakes */
+    const wakeUnmoved = async wakes=>{
+        for (let n = 0; n < wakes; n++)
+        {
+            // None notified: the wake before is not handed to it yet.
+            while (Atomics.notify(words, 0) === 0)
+            {
+                await new Promise(resolve=>setImmediate(resolve));
+            }
+        }
+    };
+    const slept = waitForAsync(words, 0, 0, 1);
+    let kept;
+    try
+    {
+        await wakeUnmoved(1000);
+        const before = await heapUsed();
+        await wakeUnmoved(10_000);
+        kept = (await heapUsed() - before) / 10_000;
+    }
+    finally
+    {
+        publish(words, 0, 1, 1);
+    }
+    assert.ok(kept < 16, `${kept.toFixed(1)} bytes kept a wake`);
+    assert.equal(await slept, 'woke');
+    assert.equal(words[1], 0, 'off the count');
+    session.disconnect();
+    // The turns of the queue of promises from its last ring to its answer.
+    /** @type {number[]} */
+    const turns = [];
+    for (const wakes of [1, 10_000])
+    {
+        words[0] = 0;
+        /** Ends the sleep of now; null until the next begins. @type {((end: string) => void) | null} */
+        let sleeping = null;
+        /** Rings, and gives the queue turns until `done`: how many. @param {() => boolean} done */
+        const ring = async done=>{
+            const end = sleeping;
+            sleeping = null;
+            end?.('ok');
+            let turn = 0;
+            for (; !done() && turn < 100_000; turn++)
+            {
+                await Promise.resolve();
+            }
+            return turn;
+        };
+        const waitAsync = ()=>({ async: true, value: new Promise(resolve=>{
+            sleeping = resolve;
+        }) });
+        await replacing(/** @type {any} */ (Atomics), 'waitAsync', waitAsync, async()=>{
+            let answered = false;
+            waitForAsync(words, 0, 0, 1).then(()=>{
+                answered = true;
+            });
+            for (let n = 0; n < wakes; n++)
+            {
+                await ring(()=>sleeping !== null);
+            }
+            words[0] = 1;
+            turns.push(await ring(()=>answered));
+        });
+    }
+    assert.equal(turns[1], turns[0], 'as many turns after many wakes');
 });

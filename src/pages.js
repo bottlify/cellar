@@ -174,7 +174,10 @@ const HERE_WORDS = 4;
 const H_STEPS = 26;
 /** Who said `H_SPARE`: gone, it gives nothing. */
 const H_GIVER = 27;
-/** 1 once any thread opened a space's frames with a page file: a dirty frame may go to it. */
+/**
+ * 1 once any thread opened a space's frames with a page file: a dirty frame may go to it.
+ * Never 0 again, that thread gone or not: a taker then waits its bound before it is refused.
+ */
 const H_FILED = 28;
 /**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
