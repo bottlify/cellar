@@ -34,15 +34,16 @@ export function markRun(head){
 }
 
 /**
- * What is known of a buffer seen: its run's mark (0 for none) and views of all of it by
- * the byte and by four, made once for it.
+ * What is known of a buffer seen: its run's mark, its two words (zeros for none), and views
+ * of all of it by the byte and by four, made once for it. By words: a number of
+ * 53 bits is made on the heap at each read of it.
  *
- * @typedef {{ mark: number, bytes: Uint8Array, fours: Int32Array }} Seen
+ * @typedef {{ mark: Int32Array, bytes: Uint8Array, fours: Int32Array }} Seen
  */
 
 /** @type {WeakMap<ArrayBufferLike, Seen>} */
 const seen = new WeakMap();
-const NOT_A_RUN = /** @type {Seen} */ ({ mark: 0, bytes: new Uint8Array(0),
+const NOT_A_RUN = /** @type {Seen} */ ({ mark: new Int32Array(2), bytes: new Uint8Array(0),
     fours: new Int32Array(0) });
 
 /** @param {ArrayBufferLike} buffer @returns {Seen} */
@@ -54,8 +55,8 @@ const seenOf = buffer=>{
         if (isShared(buffer) && buffer.byteLength >= HEAD_WORDS * 4)
         {
             const head = new Int32Array(buffer, 0, HEAD_WORDS);
-            const mark = (head[MARK_WORD + 1] >>> 0) * 2 ** 32 + (head[MARK_WORD] >>> 0);
-            if (Atomics.load(head, 0) === RUN_MAGIC && mark !== 0)
+            const mark = head.slice(MARK_WORD, MARK_WORD + 2);
+            if (Atomics.load(head, 0) === RUN_MAGIC && (mark[0] | mark[1]) !== 0)
             {
                 one = { mark, bytes: new Uint8Array(buffer),
                     fours: new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4)) };
@@ -65,6 +66,10 @@ const seenOf = buffer=>{
     }
     return one;
 };
+
+/** Whether two buffers seen are one run's. @param {Seen} a @param {Seen} b */
+const oneRun = (a, b)=>a !== NOT_A_RUN
+    && (a === b || (a.mark[0] === b.mark[0] && a.mark[1] === b.mark[1]));
 
 /**
  * Whether two buffers are one run's memory: the same object, or two of the buffers the
@@ -79,8 +84,7 @@ export function sameRun(a, b){
     {
         return true;
     }
-    const mark = seenOf(a).mark;
-    return mark !== 0 && mark === seenOf(b).mark;
+    return oneRun(seenOf(a), seenOf(b));
 }
 
 const FOUR_GIB = 2 ** 32;
@@ -116,21 +120,15 @@ export function copyWithinRun(into, at, source, from, length){
     {
         return false;
     }
-    if (into.buffer !== last.into || source.buffer !== last.source)
-    {
-        // A copier copies between the same two buffers call after call: they are
-        // looked up only when one changes, two identity compares otherwise.
-        const to = seenOf(into.buffer);
-        const of = into.buffer === source.buffer ? to : seenOf(source.buffer);
-        last.into = into.buffer;
-        last.source = source.buffer;
-        last.seen = to.mark === 0 || to.mark !== of.mark ? null
-            : (to.bytes.length >= of.bytes.length ? to : of);
-    }
-    if (last.seen === null)
+    const { buffer } = into;
+    const one = seenOf(buffer);
+    const other = buffer === source.buffer ? one : seenOf(source.buffer);
+    if (!oneRun(one, other))
     {
         return false;
     }
+    // By their fours: the bytes of a memory past 2 GiB are a number made on the heap.
+    const all = one === other || one.fours.length >= other.fours.length ? one : other;
     const to = into.byteOffset;
     const start = source.byteOffset;
     // By fours, whose places are small integers: a place past 2^30 given to `copyWithin` is
@@ -138,14 +136,14 @@ export function copyWithinRun(into, at, source, from, length){
     if (((to | at | start | from | length) & 3) === 0)
     {
         const four = foursOf(start) + foursOf(from);
-        last.seen.fours.copyWithin(foursOf(to) + foursOf(at), four, four + foursOf(length));
+        all.fours.copyWithin(foursOf(to) + foursOf(at), four, four + foursOf(length));
         return true;
     }
     const past = (to & 3) + (at & 3);
     if ((past - (start & 3) - (from & 3) & 3) !== 0)
     {
         const first = start + from;
-        last.seen.bytes.copyWithin(to + at, first, first + length);
+        all.bytes.copyWithin(to + at, first, first + length);
         return true;
     }
     // Both as far past a four: the fours between, and the few bytes at each end apart.
@@ -160,18 +158,9 @@ export function copyWithinRun(into, at, source, from, length){
         up ? tail : head, up);
     if (count > 0)
     {
-        last.seen.fours.copyWithin(four, ofFour, ofFour + count);
+        all.fours.copyWithin(four, ofFour, ofFour + count);
     }
     copyBytes(into, source, up ? at : at + length - tail, up ? from : from + length - tail,
         up ? head : tail, up);
     return true;
 }
-
-/**
- * The two buffers `copyWithinRun` copied between last, and the longer one's views
- * (null where they are not of one run's memory): kept until a copy between others, so
- * at most two buffers outlive their last use by one copy.
- */
-const last = { into: /** @type {ArrayBufferLike | null} */ (null),
-    source: /** @type {ArrayBufferLike | null} */ (null),
-    seen: /** @type {Seen | null} */ (null) };

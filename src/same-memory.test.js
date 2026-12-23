@@ -157,6 +157,10 @@ test('a copy and a zeroing far up a memory make no number on the heap', async()=
     Atomics.store(new Int32Array(buffer, 0, 1), 0, RUN_MAGIC);
     const low = new Uint8Array(buffer, MIB, 65536);
     const high = new Uint8Array(buffer, 5 * 2 ** 29, 65536);
+    // Another buffer of the same run, as a grow answers.
+    const other = new SharedArrayBuffer(5 * 2 ** 29);
+    new Int32Array(other).set(new Int32Array(buffer, 0, 16));
+    const before = new Uint8Array(other, MIB, 65536);
     let n = 0;
     const empty = ()=>{
         n++;
@@ -167,22 +171,31 @@ test('a copy and a zeroing far up a memory make no number on the heap', async()=
             copyWithinRun(high, (n++ & 1023) * 4, low, 8, 254);
             return undefined;
         }],
+        ['copy between two buffers', ()=>{
+            copyWithinRun(high, (n++ & 1023) * 4, before, 8, 254);
+            return undefined;
+        }],
         ['zeroing', ()=>{
             zero(high, n++ & 1023, 300);
             return undefined;
         }]]))
     {
-        // Its optimized code ready first: on a loaded machine that comes late, and the code
-        // before it makes a number of the view's own place.
-        for (let turn = 0; turn < 20; turn++)
+        // What its optimized code makes, which on a loaded machine comes late: the code before it
+        // makes a number of the view's own place, and the collection a reading begins with drops
+        // code optimized for objects of the tests before.
+        let bytes = Infinity;
+        for (let reading = 0; reading < 8 && bytes >= 1; reading++)
         {
-            for (let call = 0; call < 2000; call++)
+            for (let turn = 0; turn < 20; turn++)
             {
-                body();
+                for (let call = 0; call < 2000; call++)
+                {
+                    body();
+                }
+                await new Promise(resolve=>setTimeout(resolve, 2));
             }
-            await new Promise(resolve=>setTimeout(resolve, 2));
+            bytes = await bytesPerCall(body, { calls: 4000, empty });
         }
-        const bytes = await bytesPerCall(body, { calls: 4000, empty });
         assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a ${what}`);
     }
 });
