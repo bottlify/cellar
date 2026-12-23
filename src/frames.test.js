@@ -265,6 +265,35 @@ test('no page and nothing to evict is failed and counted; room waiting for quiet
         assert.equal(s.onDisk(), 1, 'the frame that made room is on the disk');
     });
 
+test('a page on its way as room is looked for, come and taken by another thread by the end of the'
+    + ' look, is asked for again: never refused', ()=>{
+    const memory = memoryFor(4, 2);
+    const x = openSpace(memory, 4, 2, null);
+    const slot = x.quiet.join();
+    /** How often the map asks for the demand till the page is let come: its settle, then its look. */
+    let asks = 0;
+    /** @type {number | null} */
+    let taken = null;
+    const { space, table } = openSpace(memory, 4, 2, null, {
+        before: { at: 'pages.demand', run: ()=>{
+            asks > 0 && --asks === 0 && x.quiet.leave(slot);
+        } },
+        after: { at: 'pages.give', run: ()=>{
+            taken ??= x.pages.take()?.page ?? null;
+        } } });
+    closeTable(table);
+    assert.equal(space.map(0, 2 * F), 'ok');
+    assert.equal(space.pin(F, F), 'ok');
+    x.quiet.enter(slot);
+    assert.equal(space.unmap(0, F), true);
+    asks = 2;
+    assert.equal(space.map(2 * F, F), 'later');
+    assert.ok(asks === 0 && taken !== null, 'given and taken as it looked');
+    x.pages.give(taken);
+    assert.equal(space.map(2 * F, F), 'ok');
+    assert.equal(space.figures().refused, 0);
+});
+
 test('the frames and a keeper on the same pages: one account, the pages the figures say',
     async()=>{
         const frames = 8;

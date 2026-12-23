@@ -3428,6 +3428,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         let begun = 0;
         /** The readers of its window told only now that its frames go: they do once those inside left. */
         let toldNow = false;
+        /** Pages on their way as this looked: come since, another thread may have them already. */
+        let onWay = 0;
         // The frames offered first, their contents let go of with nothing written: as
         // many as can be taken looked for, and no further.
         let takeable = Atomics.load(words, H_TAKEABLE);
@@ -3454,7 +3456,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // a third takes any frame not pinned, where all were used again meanwhile.
             // What is on its way for this want or another's is not put out again: asked
             // each time a wait looks, it would put the whole space out while one waits.
-            const onWay = Atomics.load(words, H_GIVING)
+            onWay = Atomics.load(words, H_GIVING)
                 + (pageFile === null ? 0 : inState(EVICTING));
             const due = Math.min(wanted - free, Math.max(wanted, pages.demand()) - free - onWay);
             toldNow = homes() > 0 && !mayGo() && goingSoon();
@@ -3488,10 +3490,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             count1('putOutRefused');
         }
-        // Room made here and taken meanwhile by another thread is room to ask for
-        // again; a page given is counted given before its eviction leaves the
+        // Room made here, or on its way, and taken meanwhile by another thread is room to ask
+        // for again; a page given is counted given before its eviction leaves the
         // frame's state.
-        else if (begun > 0 || Atomics.load(words, H_GIVING) > 0
+        else if (begun > 0 || onWay > 0 || Atomics.load(words, H_GIVING) > 0
             || (pageFile !== null && inState(EVICTING) > 0)
             || inState(WRITING) > 0 || inState(RESTORING) > 0 || toldNow)
         {
