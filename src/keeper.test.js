@@ -3515,8 +3515,9 @@ test('the longest hold of the keeper\'s thread is said by kind: a save and a swe
         return keeper.figures().holdMsPeak;
     };
     const parts = await peaks(true);
-    assert.ok(parts.save > 0 && parts.save <= 1 && parts.sweep <= 1 && parts.bound > 0
-        && parts.bound < 2, JSON.stringify(parts));
+    assert.ok(parts.savePart > 0 && parts.savePart <= 1 && parts.sweepPart <= 1
+        && parts.save === 0 && parts.sweep === 0 && parts.bound > 0 && parts.bound < 2,
+    JSON.stringify(parts));
     const whole = await peaks(false);
-    assert.ok(whole.save > 20, JSON.stringify(whole));
+    assert.ok(whole.save > 20 && whole.savePart === 0, JSON.stringify(whole));
 });

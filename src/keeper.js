@@ -738,7 +738,8 @@ async function keeperOf(options, taking){
         }
     };
     /** The longest each kind of the keeper's work held its thread, in ms of its clock. */
-    const holdPeak = { save: 0, sweep: 0, bound: 0, raise: 0, room: 0 };
+    const holdPeak = { save: 0, savePart: 0, sweep: 0, sweepPart: 0, bound: 0, raise: 0,
+        room: 0 };
     /** Work of `what` that began at `began` is over. @param {keyof typeof holdPeak} what @param {number} began */
     const noteHold = (what, began)=>{
         holdPeak[what] = Math.max(holdPeak[what], now() - began);
@@ -6614,7 +6615,7 @@ async function keeperOf(options, taking){
         sweepPart(){
             const began = now();
             const more = sweepNext();
-            noteHold('sweep', began);
+            noteHold('sweepPart', began);
             return more;
         },
 
@@ -6641,7 +6642,7 @@ async function keeperOf(options, taking){
         savePart(){
             const began = now();
             const whole = saveNext(PART_BYTES, PART_RECORDS);
-            noteHold('save', began);
+            noteHold('savePart', began);
             return whole;
         },
 
@@ -6894,8 +6895,8 @@ async function keeperOf(options, taking){
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
                 // there were, those past its bound as none could go, the bodies that went for
                 // it, and of them those dropped as the disk refused them.
-                // The longest hold of its thread by each kind of its work, in ms: a save or a
-                // part of one, a sweep or a part, a prefix's bodies cooled for its bound, a
+                // The longest hold of its thread by each kind of its work, in ms: a save whole or
+                // a part of one, a sweep whole or a part, a prefix's bodies cooled for its bound, a
                 // body brought back, bodies cooled for room.
                 holdMsPeak: { ...holdPeak },
                 hotMost: Object.fromEntries(hotBounds.map(one=>[one.prefix, { most: one.most,

@@ -170,7 +170,7 @@ const saveInParts = ()=>{
 
 A part writes 256 KiB at most, enters or looks at 4096 records, or flushes one file, half a MiB of a save's own writes. The parts of a sweep do together what `sweep()` does. What is put or changed after a save in parts began may be left to the next; the index on the disk stays the last save's until the new one is written whole and flushed, so a run that ends between two parts is opened as if the save had not begun. `save()` and `close()` finish one under way, then make their own. In a worker of Chromium 10,000 records with 56 MiB of bodies were saved whole in 42 ms at the median, in parts 0.1 ms, 2.9 at most; in a private window, where each write crosses to another process, in 217 ms and 1.2, a single write there now and then taking 25.
 
-`figures().holdMsPeak` says the longest hold of the keeper's thread by kind, in ms of its clock: `save` and `sweep` (whole or a part), `bound` (bodies cooled for `hotMost`), `raise`, and `room` (bodies cooled for a put or a taker).
+`figures().holdMsPeak` says the longest hold of the keeper's thread by kind, in ms of its clock: `save` and `sweep` whole (a save in parts that `save()` or `close()` finishes with it), `savePart` and `sweepPart`, `bound` (bodies cooled for `hotMost`), `raise`, and `room` (bodies cooled for a put or a taker).
 
 The index is a binary base followed by checksummed deltas. A save appends changed names, writes nothing when nothing changed, and periodically writes a base to the other index file. A torn index write leaves the last complete save readable. Legacy JSON indices (0.9.0 and earlier) are supported.
 
