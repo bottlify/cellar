@@ -3834,3 +3834,118 @@ test('an index of before the sums is read as sure, and written anew by the first
     assert.equal(keeper.figures().sumsChecked, 0);
     keeper.close();
 });
+
+test('a sweep writes small idle bodies many at once, and each comes back as it was; where they find'
+    + ' no room together, those that fit alone still go to the disk', async()=>{
+    const disk = memoryDisk();
+    let writes = 0;
+    const counting = { ...disk, open: async(/** @type {string} */ name)=>{
+        const file = await disk.open(name);
+        return { ...file, write: (/** @type {Uint8Array} */ view, /** @type {any} */ at)=>{
+            writes += name.startsWith('pack-') ? 1 : 0;
+            return file.write(view, at);
+        } };
+    } };
+    const { keeper, reader, step } = await cacheOf({ disk: counting, budget: 4 * MIB,
+        goneAfterMs: 1e9 });
+    putMany(reader, 2000, 100);
+    step(150);
+    assert.equal(keeper.figures().cooled, 2000);
+    assert.ok(writes <= 2, `${writes} writes`);
+    for (const n of [0, 1, 999, 1999])
+    {
+        assert.deepEqual(reader.with(`b/${n}`, body=>body.slice(), { wait: true }),
+            bodyOf(100, n));
+    }
+    keeper.close();
+
+    const small = await cacheOf({ disk: memoryDisk(), budget: 4 * MIB, diskBytes: 10_000,
+        goneAfterMs: 1e9 });
+    putMany(small.reader, 200, 100);
+    small.step(150);
+    assert.equal(small.keeper.figures().cooled, 100, 'as many as the disk may hold');
+    small.keeper.close();
+});
+
+test('a disk that refuses a write is not asked again for every idle body of the sweep', async()=>{
+    const disk = memoryDisk();
+    let asked = 0;
+    let full = true;
+    const { keeper, reader, step, wait } = await cacheOf({ budget: 8 * MIB, goneAfterMs: 1e9,
+        hotMost: { 'b/': 100_000 }, disk: { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            return { ...file, write: (/** @type {Uint8Array} */ view, /** @type {any} */ at)=>{
+                asked++;
+                if (full)
+                {
+                    throw new Error('QuotaExceededError');
+                }
+                return file.write(view, at);
+            } };
+        } } });
+    putMany(reader, 1000, 1000);
+    for (let n = 0; n < 40; n++)
+    {
+        reader.put(`large/${n}`, bodyOf(20 * KIB, n));
+    }
+    asked = 0;
+    step(150);
+    assert.ok(asked <= 2, `${asked} writes asked of a full disk`);
+    for (let n = 0; n < 12; n++)
+    {
+        reader.put(`past a part/${n}`, new Uint8Array(300 * KIB));
+    }
+    wait(150);
+    for (let more = true; more;)
+    {
+        asked = 0;
+        more = keeper.sweepPart();
+        assert.ok(asked <= 2, `${asked} writes asked of a full disk by one part`);
+    }
+    full = false;
+    step(1);
+    // The next pack opens on a turn of the loop.
+    await settle();
+    reader.put('later', bodyOf(1000, 1));
+    step(150);
+    assert.equal(reader.look('later'), 'cold', 'asked again once a sweep made room');
+    keeper.close();
+});
+
+test('small bodies compacted go many at once, each whole where it went', async()=>{
+    const disk = memoryDisk();
+    let writes = 0;
+    const { keeper, reader, step } = await cacheOf({ budget: 8 * MIB, goneAfterMs: 1e9,
+        packBytes: 400_000, disk: { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            return { ...file, write: (/** @type {Uint8Array} */ view, /** @type {any} */ at)=>{
+                writes++;
+                return file.write(view, at);
+            } };
+        } } });
+    for (let round = 0; round < 2; round++)
+    {
+        for (let n = round * 1000; n < (round + 1) * 1000; n++)
+        {
+            reader.put(`b/${n}`, bodyOf(400, n));
+        }
+        step(150);
+        await settle();
+    }
+    // A hot one among those that move.
+    reader.with('b/0', ()=>{}, { wait: true });
+    for (let n = 200; n < 1000; n++)
+    {
+        reader.drop(`b/${n}`);
+    }
+    writes = 0;
+    step(1);
+    assert.equal(keeper.figures().compactedBytes, 200 * 400);
+    assert.ok(writes <= 2, `${writes} writes`);
+    for (let n = 0; n < 200; n++)
+    {
+        assert.deepEqual(reader.with(`b/${n}`, body=>body.slice(), { wait: true }),
+            bodyOf(400, n));
+    }
+    keeper.close();
+});

@@ -1455,6 +1455,9 @@ async function keeperOf(options, taking){
      */
     let ioScratchAt = -1;
     let ioScratchBytes = 0;
+    /** Small bodies on their way out of a pack, written many at once: read, not written yet. */
+    const carried = { view: new Uint8Array(0), bytes: 0, ids: /** @type {number[]} */ ([]),
+        sums: /** @type {number[]} */ ([]) };
     /**
      * What was read of a pack past the body raised last: `have` bytes from `from` of `file`.
      * `next`: where the raise before ended, for one that goes on from there to be known.
@@ -1510,7 +1513,7 @@ async function keeperOf(options, taking){
      */
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
-        + readAhead.bytes.byteLength + sumBytes
+        + readAhead.bytes.byteLength + sumBytes + carried.view.byteLength
         + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0);
     /**
      * The control kind made to hold the keeper's own memory: run where that
@@ -4424,11 +4427,12 @@ async function keeperOf(options, taking){
      * The first half of `cool`, for many bodies before any finishes: the
      * body held (HOT to MOVING, which no reader enters) and its copy written
      * where the disk lacks one, not flushed; or, asked away, gone now. False
-     * where it is read.
+     * where it is read. `together`: a small one is gathered (`gather`), its copy written by the
+     * caller's `writeGathered` before it finishes.
      *
-     * @param {number} id
+     * @param {number} id @param {boolean} [together]
      */
-    const startCooling = id=>{
+    const startCooling = (id, together = false)=>{
         if (Atomics.compareExchange(words, recordAt(id) + R_STATE, stateWord(HOT),
             stateWord(MOVING))
             !== stateWord(HOT))
@@ -4452,7 +4456,16 @@ async function keeperOf(options, taking){
             {
                 writeOutPart(id, Infinity, MOVING);
             }
-            if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
+            if (together && refused)
+            {
+                // As refused ones go, not asked for one by one: a sweep makes room first.
+                return true;
+            }
+            if (together && get(id, R_LENGTH) <= GATHERED_MOST && wantsDisk(id))
+            {
+                gather(id, get(id, R_LENGTH));
+            }
+            else if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
             {
                 writeOut(id, false);
             }
@@ -4559,7 +4572,7 @@ async function keeperOf(options, taking){
         {
             const lacks = length - (outgoing.get(id)?.done ?? 0);
             const refusals = counts.diskFull + counts.diskFailures;
-            if (most > 0)
+            if (most > 0 && !refused)
             {
                 wrote = lacks > most ? writeOutPart(id, most, HOT)
                     : writeOut(id, false) ? lacks : 0;
@@ -4570,7 +4583,7 @@ async function keeperOf(options, taking){
             }
             if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
             {
-                lost = refusals !== counts.diskFull + counts.diskFailures;
+                lost = refused || refusals !== counts.diskFull + counts.diskFailures;
                 if (!lost)
                 {
                     bound.writing = wrote > 0 ? id : bound.writing;
@@ -5059,8 +5072,8 @@ async function keeperOf(options, taking){
      * each is written anew at the end of the pack bodies go to, its copy
      * there the disk's (a hot one from its segment, a cold one read from
      * here), or, where `evict` says so and it can be made again, a cold one
-     * goes and a hot one forgets its copy (memory holds it). Stops where the
-     * disk will not take a body now, or `most` bytes are moved: what is left stays.
+     * goes and a hot one forgets its copy (memory holds it). Small ones go many at once. Stops
+     * where the disk will not take a body now, or `most` bytes are moved: what is left stays.
      *
      * @param {number} number @param {boolean} evict @param {number} most
      */
@@ -5097,21 +5110,28 @@ async function keeperOf(options, taking){
             const length = get(id, R_LENGTH);
             if (moved > 0 && moved + length > most)
             {
-                return;
+                break;
             }
             // A hot body is not written while it is hot: memory holds the
             // copy's bytes. A cold one goes from pack to pack a piece at a time.
-            let at = state === HOT ? append(length, isKept(flags), memoryAt(bodyAt(id), length))
-                : append(length, isKept(flags), null, from, get(id, R_PACK_OFFSET));
+            const hot = state === HOT ? memoryAt(bodyAt(id), length) : null;
+            const small = length <= GATHERED_MOST && !isKept(flags);
+            if (small && carried.bytes + length > carried.view.length && !moveTogether(number))
+            {
+                return;
+            }
+            let at = small ? takeAlong(id, hot, from)
+                : append(length, isKept(flags), hot, from, get(id, R_PACK_OFFSET));
             const sum = at < 0 || (flags & F_THIS_RUN) !== 0 ? 0
-                : state === HOT ? bodySum(memoryAt(bodyAt(id), length)) : endSum(copied, length);
-            if (at >= 0 && state === COLD && (flags & F_DOUBT) !== 0)
+                : !small && hot === null ? endSum(copied, length)
+                    : bodySum(hot ?? carried.view.subarray(at, at + length));
+            if (at >= 0 && hot === null && (flags & F_DOUBT) !== 0)
             {
                 checked(id, sum === sumOf(id));
                 if (sum !== sumOf(id))
                 {
                     // Not its bytes: what was copied is dead, as the copy here is.
-                    counts.deadDiskBytes += length;
+                    counts.deadDiskBytes += small ? 0 : length;
                     at = SOURCE_SHORT;
                 }
             }
@@ -5128,25 +5148,97 @@ async function keeperOf(options, taking){
             {
                 counts.diskFailures++;
                 setAside.add(number);
-                return;
+                break;
             }
             if (at < 0)
             {
-                return;
+                break;
             }
             moved += length;
-            addLive(number, -length);
-            addLive(pack, length);
-            set(id, R_PACK, pack);
-            set(id, R_PACK_OFFSET, at);
-            setSum(id, sum);
-            owe(id);
-            counts.compactedBytes += length;
-            if (isKept(flags))
+            if (small)
             {
-                // Both files written anew: neither names it in the old pack.
-                basesOwed = 2;
+                carried.ids.push(id);
+                carried.sums.push(sum);
+                carried.bytes += length;
+                continue;
             }
+            movedTo(id, number, at, sum);
+        }
+        moveTogether(number);
+    };
+    /**
+     * Record `id`'s small body put with those that go together, from `hot` memory or pack `from`:
+     * where among them, or as `append` answers.
+     *
+     * @param {number} id @param {Uint8Array | null} hot @param {DiskFile} from
+     */
+    const takeAlong = (id, hot, from)=>{
+        if (carried.view.length === 0)
+        {
+            carried.view = new Uint8Array(PART_BYTES);
+            settleControl();
+        }
+        const at = carried.bytes;
+        const view = carried.view.subarray(at, at + get(id, R_LENGTH));
+        if (hot !== null)
+        {
+            view.set(hot);
+            return at;
+        }
+        try
+        {
+            return readRaised(from, get(id, R_PACK_OFFSET), view) === view.length ? at
+                : SOURCE_SHORT;
+        }
+        catch {
+            return SOURCE_FAILED;
+        }
+    };
+    /**
+     * Those that go together written and out of pack `number`, one at a time where the disk has no
+     * room for all: whether every one is.
+     *
+     * @param {number} number
+     */
+    const moveTogether = number=>{
+        const { ids, bytes, view } = carried;
+        const first = ids.length === 0 ? 0 : append(bytes, false, view.subarray(0, bytes));
+        let done = 0;
+        for (let i = 0; i < ids.length; i++)
+        {
+            const length = get(ids[i], R_LENGTH);
+            const at = first >= 0 ? first + done
+                : append(length, false, view.subarray(done, done + length));
+            if (at < 0)
+            {
+                break;
+            }
+            movedTo(ids[i], number, at, carried.sums[i]);
+            done += length;
+        }
+        ids.length = 0;
+        carried.sums.length = 0;
+        carried.bytes = 0;
+        return done === bytes;
+    };
+    /**
+     * Record `id`'s copy, moved out of pack `number`, lies at `at` of the pack bodies go to.
+     *
+     * @param {number} id @param {number} number @param {number} at @param {number} sum
+     */
+    const movedTo = (id, number, at, sum)=>{
+        const length = get(id, R_LENGTH);
+        addLive(number, -length);
+        addLive(pack, length);
+        set(id, R_PACK, pack);
+        set(id, R_PACK_OFFSET, at);
+        setSum(id, sum);
+        owe(id);
+        counts.compactedBytes += length;
+        if (isKept(get(id, R_FLAGS)))
+        {
+            // Both files written anew: neither names it in the old pack.
+            basesOwed = 2;
         }
     };
 
@@ -5764,7 +5856,7 @@ async function keeperOf(options, taking){
         // sweep whatever the scan's window holds.
         for (const id of outgoing.keys())
         {
-            if (coolingBytes >= coolMost)
+            if (coolingBytes >= coolMost || refused)
             {
                 break;
             }
@@ -5853,7 +5945,7 @@ async function keeperOf(options, taking){
             else if (state === HOT && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
                 && age(at, get(id, R_TICK)) >= coldAfterMs && coolingBytes < coolMost
                 && get(id, R_LENGTH) > coolMost && (get(id, R_FLAGS) & F_ON_DISK) === 0
-                && disk !== null && (get(id, R_FLAGS) & F_NO_DISK) === 0)
+                && disk !== null && (get(id, R_FLAGS) & F_NO_DISK) === 0 && !refused)
             {
                 // Past a sweep's part: a part a sweep, read meanwhile, and
                 // cooled once all of it is on the disk, in the sweep it is.
@@ -5873,7 +5965,7 @@ async function keeperOf(options, taking){
                 && (get(id, R_LENGTH) <= coolMost || disk === null
                     || (get(id, R_FLAGS) & (F_ON_DISK | F_NO_DISK)) !== 0)
                 && (cooling.length === 0 || coolingBytes + get(id, R_LENGTH) <= coolMost)
-                && startCooling(id))
+                && startCooling(id, true))
             {
                 cooling.push(id);
                 coolingBytes += get(id, R_LENGTH);
@@ -5886,6 +5978,12 @@ async function keeperOf(options, taking){
         }
         sweepAt = total === 0 ? 0 : (from + looked) % total;
         // Each pack the cooled only copies went to flushed once, not once a body.
+        writeGathered();
+        for (const id of cooling)
+        {
+            // What was gathered may find no room together where some of it does alone.
+            !refused && stateOf(stateWordOf(id)) === MOVING && writeOut(id, false);
+        }
         for (const id of cooling)
         {
             finishCooling(id);
@@ -6017,7 +6115,7 @@ async function keeperOf(options, taking){
         saving = null;
         return false;
     };
-    /** Small bodies gathered for one write, and their bytes together. @type {number[]} */
+    /** Small bodies gathered for one write, and their bytes carried. @type {number[]} */
     const gathered = [];
     let gatheredBytes = 0;
     /**
