@@ -171,6 +171,12 @@ export const learnt = (spin, looks, slept)=>{
 
 const clock = globalThis.performance ?? Date;
 
+const CNT = new Map(); const bump = (site, what, ms = 0)=>{ let c = CNT.get(site); if (!c) { c = {}; CNT.set(site, c); } c[what] = (c[what] ?? 0) + 1; if (ms) c.ms = (c.ms ?? 0) + ms; };
+Error.stackTraceLimit = 30;
+const siteOf = ()=>{ const l = new Error().stack.split('\n').slice(3).map(x=>x.trim().replace(/^at (async )?/, '').replace(/\(?file:.*\/([^/]+:\d+):\d+\)?/, '$1')).filter(x=>!/bell\.js/.test(x) && !/^node:/.test(x) && !/\(node:/.test(x)); return l.slice(0, 4).map(x=>x.split(' ').slice(-2).join(' ')).join(' < ') || 'loop'; };
+// For measuring only, never to land: every 4 s each thread says on its console what its waits did.
+{ const t0 = performance.now(); let last = t0; const T = /** @type {any} */ (setInterval(()=>{ const now = performance.now(); if (CNT.size) console.log('BELLCOUNT ' + JSON.stringify({ thread: globalThis.self?.name || globalThis.location?.pathname || 'thread', at: Math.round(now - t0), ms: Math.round(now - last), sites: [...CNT] })); CNT.clear(); last = now; }, 4000)); T.unref?.(); }
+
 /** Whether this is node, whose threads end with nothing but a wait in their loop. */
 const NODE = typeof (/** @type {any} */ (globalThis).process)?.versions?.node === 'string';
 
@@ -773,7 +779,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
-                Atomics.wait(words, bell, rung, left === Infinity ? undefined : left);
+                const site = siteOf(); const b = clock.now(); const how = Atomics.wait(words, bell, rung, left === Infinity ? undefined : left); bump(site, 'block'); if (left !== Infinity) bump(site, left < 5 ? 'limit<5ms' : 'limit'); bump(site, how === 'timed-out' ? 'timed' : Atomics.load(words, index) !== seen ? 'word' : closed >= 0 && Atomics.load(words, closed) !== 0 ? 'closed' : 'NOTHING', clock.now() - b);
             }
         }
         finally
@@ -885,6 +891,7 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
 /** The records of waits that sleep no more. @type {Sleeper[]} */
 const spareSleepers = [];
 const NO_WORDS = new Int32Array(0);
+let LOOKSITE = null; let LASTSITE = null;
 /** @returns {Sleeper} */
 const newSleeper = ()=>{
     /** @type {Sleeper} */
@@ -926,6 +933,7 @@ export const awakeBy = (quit, words, sleeps)=>{
  */
 const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell, quit)=>{
     const sleeper = spareSleepers.pop() ?? newSleeper();
+    sleeper.site = LASTSITE;
     sleeper.words = words;
     sleeper.index = index;
     sleeper.seen = seen;
@@ -992,6 +1000,7 @@ const sleepOver = sleeper=>{
         }
     }
     let end;
+    LOOKSITE = sleeper.site;
     try
     {
         end = lookAsync(words, index, seen, sleeps, deadline, closed, bell);
@@ -999,6 +1008,7 @@ const sleepOver = sleeper=>{
     catch (e){
         return endSleep(sleeper, null, e);
     }
+    LOOKSITE = null;
     if (typeof end === 'string')
     {
         // It counted itself asleep: a move now is a wake.
@@ -1059,6 +1069,7 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
                 if (waited?.async || !waited)
                 {
                     hold();
+                    { const site = LOOKSITE ?? siteOf(); LASTSITE = site; bump(site, 'async'); if (left !== Infinity) bump(site, left < 5 ? 'limit<5ms' : 'limit'); const b = clock.now(); waited?.value.then(how=>{ const ms = clock.now() - b; bump(site, how === 'timed-out' ? 'timed' : Atomics.load(words, index) !== seen ? 'word' : closed >= 0 && Atomics.load(words, closed) !== 0 ? 'closed' : 'NOTHING', ms); }); }
                     // No waitAsync here, or memory not shared: look again on a later turn.
                     // cold loop: a timer's turn only where the platform has no other wait.
                     return waited ? waited.value : new Promise(resolve=>setTimeout(resolve, 1));
@@ -1128,7 +1139,7 @@ export function wake(words, index, sleeps, bell = index){
     {
         Atomics.add(words, bell, 1);
     }
-    Atomics.notify(words, bell);
+    if (Atomics.notify(words, bell) > 0) bump('RING ' + siteOf(), 'rung');
     return true;
 }
 
@@ -1329,6 +1340,7 @@ export function openDoorbell(memory){
          * @returns {Promise<unknown>}
          */
         turn: ()=>{
+            bump('TURN ' + siteOf(), 'turn');
             if (IMMEDIATE)
             {
                 return new Promise(immediate);
