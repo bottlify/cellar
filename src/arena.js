@@ -40,7 +40,8 @@ export const RANGE_UNIT = 4096;
  * unit a range holds memory in from its take, whole (a machine's 64 KiB pages: a
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
  * as a fresh memory's do. `extend(offset, from, to)`, where an arena that holds ranges
- * from their take has it, holds `[offset + from, offset + to)` more right after a
+ * from their take has it, holds `[offset + from, offset + to)` more (zeroed, unless
+ * `asIs`: for a user that writes them before it reads) right after a
  * range it took, where those bytes are free (false where another holds one): so a
  * keeper's segment holds the pages its bodies reach, not the whole of it, and is
  * given back by what it holds. `ask(bytes)`, where an arena shares its memory's room with
@@ -61,7 +62,7 @@ export const RANGE_UNIT = 4096;
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
- *     extend?: (offset: number, from: number, to: number) => boolean,
+ *     extend?: (offset: number, from: number, to: number, asIs?: boolean) => boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,
  *     gave?: (pages: number) => void, spare?: (pages: number) => void,
  *     step?: () => void,

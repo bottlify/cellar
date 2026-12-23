@@ -1464,7 +1464,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         const hi = Math.min(keptTo, (word + 1) << 5);
         return lo >= hi ? 0 : (hi - lo === 32 ? -1 : (1 << (hi - lo)) - 1) << (lo & 31);
     };
-    /** The longest free run `highestRun` met in its last walk, those of a run kept not free. */
+    /** The longest free run `touchedRun` or `highestRun` met in its last walk, one kept not free. */
     let longestSeen = 0;
     /**
      * Where the run of pages alike that ends at index `end` starts: free ones for `skip` 0,
@@ -2558,6 +2558,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         touchedRun(length, unit = 1, limit = count){
             readKept();
             const best = { at: -1, never: length };
+            longestSeen = 0;
             /** @param {number} lies */
             const weigh = lies=>{
                 const never = untouched(lies, length);
@@ -2570,6 +2571,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             for (let end = Math.min(count, limit); end > 0 && best.never > 0;)
             {
                 const from = pastRun(end, 0);
+                longestSeen = Math.max(longestSeen, end - from);
                 // Of each free run its places from the top down, and its lowest.
                 const top = Math.floor((first + end - length) / unit) * unit - first;
                 for (let lies = end > from ? top : -1; lies >= from && best.never > 0;
@@ -3569,8 +3571,9 @@ export function pageArena(memory, pages, mark = PLACED){
                 // Keep room for growth without reaching the far end of a sparse memory.
                 const held = lengthOf(memory) / PAGE_BYTES - pages.first;
                 const limit = Math.max(64, held + 2 * free);
+                // Where the first walk met no run so long there is none for the second.
                 const page = pages.touchedRun(free, unit, limit)
-                    ?? pages.highestRun(free, unit, limit);
+                    ?? (pages.longestSeen() < free ? null : pages.highestRun(free, unit, limit));
                 run = page === null ? null : pages.takeAt(page, length);
                 // One walk says how long a run there is: none is made for a longer.
                 const most = page === null ? pages.longestSeen() : free;
@@ -3619,7 +3622,7 @@ export function pageArena(memory, pages, mark = PLACED){
             }
             return start * PAGE_BYTES;
         },
-        extend(offset, from, to){
+        extend(offset, from, to, asIs = false){
             const page = (offset + from) / PAGE_BYTES;
             const length = (to - from) / PAGE_BYTES;
             if (!(Number.isInteger(page) && Number.isInteger(length) && length > 0))
@@ -3636,7 +3639,7 @@ export function pageArena(memory, pages, mark = PLACED){
             try
             {
                 const given = run.given;
-                for (let i = 0; i < given.length; i++)
+                for (let i = asIs ? given.length : 0; i < given.length; i++)
                 {
                     memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
                     zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);

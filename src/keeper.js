@@ -158,6 +158,8 @@ const COOL_PASS_BYTES = 4 << 20;
  * millisecond of the keeper's thread. The rest at the next ones and at the sweeps.
  */
 const BOUND_WRITE_BYTES = 1 << 20;
+/** The least between two times bodies leave for a range of the index the memory refused. */
+const INDEX_MAKE_MS = 100;
 /**
  * Records a sweep looks at: its scan resumes after the last one it saw, so
  * that a sweep holds the keeper's thread for a part of the index whatever
@@ -482,6 +484,19 @@ async function keeperOf(options, taking){
         taking.ranges?.delete(at);
         controlTaken -= heldOf(bytes);
     };
+    /** The bytes the memory refused the index as it grew, till a reserve makes them. */
+    let indexWants = 0;
+    /**
+     * `takeRange` for the index as it grows: refused, the next reserve makes the place of
+     * bodies (`makeIndexPlace`), which a page put out may not.
+     *
+     * @param {number} bytes
+     */
+    const takeForIndex = bytes=>{
+        const at = takeRange(bytes);
+        indexWants = at < 0 ? bytes : 0;
+        return at;
+    };
     const root = takeRange(ROOT_BYTES);
     const firstTable = takeRange(FIRST_TABLE * 4);
     const firstNames = takeRange(FIRST_NAMES * 2);
@@ -780,7 +795,7 @@ async function keeperOf(options, taking){
             return true;
         }
         const room = Math.min(MAX_NAME_UNITS, Math.max(units, namesRoom * 2));
-        const at = room > namesRoom ? takeRange(room * 2) : -1;
+        const at = room > namesRoom ? takeForIndex(room * 2) : -1;
         if (at < 0)
         {
             if (units > namesRoom)
@@ -876,7 +891,7 @@ async function keeperOf(options, taking){
      * moved: readers meet on its words in place. Whether the memory gave it.
      */
     const addChunk = ()=>{
-        const at = takeRange(RECORD_CHUNK_WORDS * 4);
+        const at = takeForIndex(RECORD_CHUNK_WORDS * 4);
         if (at < 0)
         {
             return false;
@@ -1127,7 +1142,7 @@ async function keeperOf(options, taking){
             return true;
         }
         const slots = (named + 1) * 4 > table.length ? table.length * 2 : table.length;
-        const at = takeRange(slots * 4);
+        const at = takeForIndex(slots * 4);
         if (at < 0)
         {
             return named + left + 1 < table.length;
@@ -1568,7 +1583,7 @@ async function keeperOf(options, taking){
         let extended = !reaching;
         try
         {
-            extended ||= arena.extend?.(one.base, one.reach, bytes) === true;
+            extended ||= arena.extend?.(one.base, one.reach, bytes, true) === true;
         }
         finally
         {
@@ -1703,9 +1718,10 @@ async function keeperOf(options, taking){
         const one = segmentAt(at);
         const block = blockOf(length);
         const end = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block) + length;
-        return (!reaching || account.fits(heldOf(end) - one.reach, kind))
-            && (one.stoppedAt < one.reach || end <= one.stoppedAt
-                || arena.taken?.(one.base + one.stoppedAt) !== true);
+        // The page first: one load, where the account is several.
+        return (one.stoppedAt < one.reach || end <= one.stoppedAt
+                || arena.taken?.(one.base + one.stoppedAt) !== true)
+            && (!reaching || account.fits(heldOf(end) - one.reach, kind));
     };
 
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
@@ -2296,8 +2312,8 @@ async function keeperOf(options, taking){
                 recallStopped = -1;
                 return false;
             }
-            // Taken in place, zeroed as any page the arena gives.
-            if (arena.extend?.(one.base, page, page + holdUnit) !== true)
+            // Taken in place, as they are: a body is written over whatever lay there.
+            if (arena.extend?.(one.base, page, page + holdUnit, true) !== true)
             {
                 recallStopped = page;
                 heldBytes -= holdUnit;
@@ -3249,6 +3265,33 @@ async function keeperOf(options, taking){
         heldAt = segmentStorage();
         coolFor(gaveBack, bytes, spare);
         heldAt = was;
+    };
+    /** When bodies last left for the index, in ms: not at each name while others take the place. */
+    let indexMadeAt = -Infinity;
+    const makeIndexPlace = ()=>{
+        const bytes = indexWants;
+        indexWants = 0;
+        indexMadeAt = now();
+        makePlace(heldOf(bytes), -1);
+    };
+    /**
+     * `name`'s record for a reserve, its room in the index made of bodies where the memory
+     * refused it: ahead while what the index has serves, and at once where it serves no more.
+     *
+     * @param {string} name
+     */
+    const recordMade = name=>{
+        if (reaching && indexWants > 0 && now() - indexMadeAt >= INDEX_MAKE_MS)
+        {
+            makeIndexPlace();
+        }
+        const id = recordOf(name);
+        if (id >= 0 || !reaching || indexWants === 0)
+        {
+            return id;
+        }
+        makeIndexPlace();
+        return recordOf(name);
     };
     /**
      * The run asked of the run's memory made of whole segments whose every body can leave and
@@ -5412,7 +5455,7 @@ async function keeperOf(options, taking){
                 return refusal(place, REFUSED_LARGE);
             }
             const heldWas = rangesRefused;
-            let id = recordOf(name);
+            let id = indexWants > 0 ? recordMade(name) : recordOf(name);
             if (id < 0)
             {
                 counts.refusedRoom++;

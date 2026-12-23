@@ -805,3 +805,20 @@ test('a place wanted in a full memory: the bodies there are cooled, as none is f
         await keeper.close();
         run.close();
     });
+
+test('an index the full memory refused room gets it of the bodies: its names are not packed at'
+    + ' each put', async()=>{
+    const run = await createMemory({ memory: { hot: 40 * MIB }, threads: 2 });
+    const keeper = await run.openKeeper({ segmentBytes: 4 * MIB, disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    const body = new Uint8Array(20_000);
+    for (let n = 0; n < 12_000; n++)
+    {
+        assert.ok(reader.put(`${n}/${'name'.repeat(20)}`, body), `put ${n}`);
+    }
+    const { namesPacked, indexRefused } = keeper.figures();
+    assert.ok(namesPacked < 20, `${namesPacked} times packed`);
+    assert.equal(indexRefused, null);
+    assert.ok(reader.look(`11999/${'name'.repeat(20)}`) === 'hot');
+    run.close();
+});
