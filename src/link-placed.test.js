@@ -257,7 +257,7 @@ test('a record refused in the middle names its whole length, nothing more taken,
             return ++read;
         } }];
     const small = encodeValue(['t', 'm', [parts()]]).length;
-    const filler = bytesOf(900_000, 0);
+    const filler = bytesOf(1_100_000, 0);
     const whole = refusal([filler, ...parts()]);
     assert.equal(whole.exact, true);
     const alone = refusal([filler]);
@@ -273,7 +273,7 @@ test('a record refused in the middle names its whole length, nothing more taken,
     const endless = refusal([filler, deep]);
     assert.ok(performance.now() - started < 200);
     assert.equal(refusal([filler, 'z'.repeat(1 << 20)]).exact, false, 'nor a long string');
-    assert.ok(!endless.exact && endless.length >= 900_000);
+    assert.ok(!endless.exact && endless.length >= 1_100_000);
     assert.equal(refusal([filler, ()=>1]).exact, false, 'what cannot cross further on');
 });
 
