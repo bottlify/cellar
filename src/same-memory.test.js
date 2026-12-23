@@ -172,6 +172,16 @@ test('a copy and a zeroing far up a memory make no number on the heap', async()=
             return undefined;
         }]]))
     {
+        // Its optimized code ready first: on a loaded machine that comes late, and the code
+        // before it makes a number of the view's own place.
+        for (let turn = 0; turn < 20; turn++)
+        {
+            for (let call = 0; call < 2000; call++)
+            {
+                body();
+            }
+            await new Promise(resolve=>setTimeout(resolve, 2));
+        }
         const bytes = await bytesPerCall(body, { calls: 4000, empty });
         assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a ${what}`);
     }

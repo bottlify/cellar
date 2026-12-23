@@ -242,6 +242,24 @@ Measured 2026-12-22 on Node 24.22 with a program larger than the RAM beside a re
 What stays open: nothing weighs the cache against the frames on purpose. How far a cache shrinks
 follows from the wants, and from whole segments going for runs.
 
+### Tried for a shorter memory beside a window, and dropped
+
+What is no program's lies at the far end of the RAM, so a run with homes has a memory as long as its RAM
+soon, touched or not. Three nearer places were built and measured (December 2026, Node 24, one thread): a bottle of
+2 GiB, a program that commits 330, 600 or 1,200 MiB over a cache of 350 MiB with 270 bodies out on loan, 16 to 30
+held and a host's 85 MiB of tables. For each: frames not at home a second after the last commit / maps that
+waited for a home / the memory's length in MiB.
+
+| Where | 330 MiB | 600 MiB | 1,200 MiB | Longest map |
+| --- | --- | --- | --- | --- |
+| what can move right past the program, moving on as it grows | 188 / 426 / 821 | 213 / 1,780 / 1,112 | 615 / 3,286 / 1,672 | 37 ms |
+| all a quarter of the RAM past it | 0 / 0 / 1,239 | 971 / 1,057 / 1,515 | 523 / 1,937 / 2,048 | 53 ms |
+| all half the RAM past it | 0 / 0 / 1,723 | 0 / 0 / 2,011 | 1,057 / 1,052 / 2,048 | 38 ms |
+| the far end (kept) | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 8 ms |
+
+Whether a body can move is not known as it is laid: it can when it is put, and is lent as the program comes to
+it. The pages touched were as many in all four.
+
 ### A run of pages
 
 A place's run, a keeper's segment or a range of its index is pages one after another, and pages a
