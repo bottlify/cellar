@@ -740,9 +740,88 @@ async function keeperOf(options, taking){
     /** The longest each kind of the keeper's work held its thread, in ms of its clock. */
     const holdPeak = { save: 0, savePart: 0, sweep: 0, sweepPart: 0, bound: 0, raise: 0,
         room: 0 };
-    /** Work of `what` that began at `began` is over. @param {keyof typeof holdPeak} what @param {number} began */
+    /**
+     * Of each of those, the longest call of the disk within it: which, its ms and its bytes, for
+     * a flush those written to the file since the one before; null where it made none. And the
+     * step the longest part of a save was at.
+     *
+     * @typedef {{ call: 'read' | 'write' | 'flush' | 'truncate', file: 'pack' | 'index',
+     *     ms: number, bytes: number }} DiskCall
+     */
+    /** @type {Record<keyof typeof holdPeak, DiskCall | null>} */
+    const holdCalls = { save: null, savePart: null, sweep: null, sweepPart: null, bound: null,
+        raise: null, room: null };
+    let savePartStep = '';
+    /** The longest call of the disk since the last `beginHold`, `ms` -1 for none. @type {DiskCall} */
+    const longest = { call: 'read', file: 'pack', ms: -1, bytes: 0 };
+    /**
+     * The clock as a work timed begins. One within another (bodies cooled for a bound as one is
+     * raised) begins the outer's longest call anew: its own are told under its own kind.
+     */
+    const beginHold = ()=>{
+        longest.ms = -1;
+        return now();
+    };
+    /**
+     * Work of `what` that began at `began` is over.
+     *
+     * @param {keyof typeof holdPeak} what @param {number} began
+     */
     const noteHold = (what, began)=>{
-        holdPeak[what] = Math.max(holdPeak[what], now() - began);
+        const took = now() - began;
+        if (took > holdPeak[what])
+        {
+            holdPeak[what] = took;
+            holdCalls[what] = longest.ms >= 0 ? { ...longest } : null;
+        }
+    };
+    /**
+     * `file` with the longest of its calls noted.
+     *
+     * @param {DiskFile} file @param {DiskCall['file']} which
+     * @returns {DiskFile}
+     */
+    const timedFile = (file, which)=>{
+        let unflushedBytes = 0;
+        /** @param {DiskCall['call']} call @param {number} began @param {number} bytes */
+        const note = (call, began, bytes)=>{
+            const took = now() - began;
+            if (took > longest.ms)
+            {
+                longest.call = call;
+                longest.file = which;
+                longest.ms = took;
+                longest.bytes = bytes;
+            }
+        };
+        return {
+            read(view, where){
+                const began = now();
+                const bytes = file.read(view, where);
+                note('read', began, view.length);
+                return bytes;
+            },
+            write(view, where){
+                const began = now();
+                const bytes = file.write(view, where);
+                unflushedBytes += view.length;
+                note('write', began, view.length);
+                return bytes;
+            },
+            flush(){
+                const began = now();
+                file.flush();
+                note('flush', began, unflushedBytes);
+                unflushedBytes = 0;
+            },
+            getSize: ()=>file.getSize(),
+            truncate(size){
+                const began = now();
+                file.truncate(size);
+                note('truncate', began, size);
+            },
+            close: ()=>file.close(),
+        };
     };
     /** The packs whose file may be on the disk are not the ones the last save listed. */
     let packsChanged = false;
@@ -2527,7 +2606,7 @@ async function keeperOf(options, taking){
         {
             return there;
         }
-        const began = now();
+        const began = beginHold();
         const made = roomMade(length, spare, flags);
         noteHold('room', began);
         return made;
@@ -3145,7 +3224,7 @@ async function keeperOf(options, taking){
      * @param {Enough} enough @param {number} arg @param {number} [spare]  never this record
      */
     const coolFor = (enough, arg, spare = -1)=>{
-        const began = now();
+        const began = beginHold();
         const was = segmentStorage();
         let listed = false;
         while (!enough(arg, 0))
@@ -3614,7 +3693,8 @@ async function keeperOf(options, taking){
             // A disk that throws at once fails the same way as one whose
             // promise does: counted, and the body that wanted it stays.
             nextPack = Promise.resolve().then(()=>opener.open(packFile(number)))
-                .then(file=>{
+                .then(opened=>{
+                    const file = timedFile(opened, 'pack');
                     nextPack = null;
                     opening = -1;
                     // Opened after the keeper closed: let go of here, once, and
@@ -4430,7 +4510,7 @@ async function keeperOf(options, taking){
         {
             return 0;
         }
-        const began = now();
+        const began = beginHold();
         let wrote = 0;
         const begun = bound.writing;
         if (begun >= 0)
@@ -5090,7 +5170,8 @@ async function keeperOf(options, taking){
         }
         for (const name of INDEX_FILES)
         {
-            slots.push({ file: await disk.open(name), end: 0, onlyCopies: new Set() });
+            const file = timedFile(await disk.open(name), 'index');
+            slots.push({ file, end: 0, onlyCopies: new Set() });
         }
         const read = slots.map((slot, at)=>readIndex(slot.file, INDEX_FILES[at]));
         /** The packs either file names. @type {Set<number>} */
@@ -5125,7 +5206,8 @@ async function keeperOf(options, taking){
             if (disk.remove === undefined)
             {
                 // Cut where it cannot be removed: opened for it.
-                packs.set(number, await disk.open(packFile(number)));
+                const file = await disk.open(packFile(number));
+                packs.set(number, timedFile(file, 'pack'));
             }
             removePack(number);
             counts.strayPacks++;
@@ -5153,7 +5235,7 @@ async function keeperOf(options, taking){
                 continue;
             }
             const file = await disk.open(packFile(number));
-            packs.set(number, file);
+            packs.set(number, timedFile(file, 'pack'));
             fill(number, file.getSize());
             durable.set(number, file.getSize());
             live.set(number, 0);
@@ -5692,7 +5774,8 @@ async function keeperOf(options, taking){
      * `done` bytes of it; the file it goes to; the packs its entries name an only copy in, and
      * those let go of after it.
      *
-     * @typedef {{ step: 'bodies' | 'packs' | 'enter' | 'write' | 'sync' | 'done', id: number,
+     * @typedef {{ step: 'bodies' | 'packs' | 'enter' | 'finish' | 'write' | 'sync' | 'done',
+     *     id: number,
      *     count: number, whole: boolean, failed: boolean, packs: number[], asBase: boolean,
      *     target: number,
      *     writer: ReturnType<typeof chunkWriter> | null, ids: IterableIterator<number> | null,
@@ -6014,7 +6097,8 @@ async function keeperOf(options, taking){
                 return one.whole;
             }
             one.target = !one.asBase ? current : current < 0 ? (generation + 1) % 2 : 1 - current;
-            one.writer = chunkWriter();
+            // Each entry's words and its name, of a byte a unit most often.
+            one.writer = chunkWriter(one.asBase ? named * 18 + namedUnits + 4096 : 0);
             one.onlyCopies = one.asBase ? new Set() : new Set(slots[current].onlyCopies);
             // As its entries begin: a pack left later may be named by one entered before.
             one.leaving = [...packs.keys()].filter(number=>number !== pack
@@ -6028,11 +6112,13 @@ async function keeperOf(options, taking){
         }
         if (one.step === 'enter')
         {
-            if (saveEntries(one, records))
-            {
-                finishEntries(one);
-                one.step = 'write';
-            }
+            one.step = saveEntries(one, records) ? 'finish' : 'enter';
+            return null;
+        }
+        if (one.step === 'finish')
+        {
+            finishEntries(one);
+            one.step = 'write';
             return null;
         }
         try
@@ -6354,7 +6440,7 @@ async function keeperOf(options, taking){
             }
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
-            const began = now();
+            const began = beginHold();
             const raised = raiseRecord(id, place);
             noteHold('raise', began);
             return raised;
@@ -6592,7 +6678,7 @@ async function keeperOf(options, taking){
          * index whatever it holds.
          */
         sweep(){
-            const began = now();
+            const began = beginHold();
             sweeping = null;
             sweepRecords(SWEEP_PASS_RECORDS, COOL_PASS_BYTES, false);
             sweepTidy();
@@ -6613,7 +6699,7 @@ async function keeperOf(options, taking){
          * @returns {boolean}
          */
         sweepPart(){
-            const began = now();
+            const began = beginHold();
             const more = sweepNext();
             noteHold('sweepPart', began);
             return more;
@@ -6624,7 +6710,7 @@ async function keeperOf(options, taking){
          * for the next run to find: true where the disk holds them all now.
          */
         save(){
-            const began = now();
+            const began = beginHold();
             const whole = saveAll();
             noteHold('save', began);
             return whole;
@@ -6640,9 +6726,12 @@ async function keeperOf(options, taking){
          * @returns {boolean | null}
          */
         savePart(){
-            const began = now();
+            const began = beginHold();
+            const step = saving?.step ?? 'bodies';
+            const most = holdPeak.savePart;
             const whole = saveNext(PART_BYTES, PART_RECORDS);
             noteHold('savePart', began);
+            savePartStep = holdPeak.savePart > most ? step : savePartStep;
             return whole;
         },
 
@@ -6899,6 +6988,10 @@ async function keeperOf(options, taking){
                 // a part of one, a sweep whole or a part, a prefix's bodies cooled for its bound, a
                 // body brought back, bodies cooled for room.
                 holdMsPeak: { ...holdPeak },
+                // And the longest call of the disk within each: which, on what, its ms and bytes.
+                holdDiskPeak: { ...holdCalls },
+                // What the longest part of a save was at (`savePart`'s steps), '' before any.
+                savePartStep,
                 hotMost: Object.fromEntries(hotBounds.map(one=>[one.prefix, { most: one.most,
                     hotBytes: one.hot, hotBytesPeak: one.peak,
                     pastBytes: Math.max(0, one.hot - one.most), cooled: one.cooled,

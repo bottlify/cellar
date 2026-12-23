@@ -58,9 +58,11 @@ const checksum = (bytes, from, to)=>{
 
 /**
  * Builds one chunk: its entries added one at a time, then the chunk made.
+ *
+ * @param {number} [expected]  the bytes it is likely to take, so that it is not moved as it grows
  */
-export function chunkWriter(){
-    let bytes = new Uint8Array(64 * 1024);
+export function chunkWriter(expected = 0){
+    let bytes = new Uint8Array(Math.max(64 * 1024, expected));
     let view = new DataView(bytes.buffer);
     // The entries go after room for the head, its count and so many packs; the head
     // is written into it at the end, so the chunk is handed as it lies, not copied.
