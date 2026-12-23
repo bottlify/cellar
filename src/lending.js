@@ -19,8 +19,9 @@
  * has read is done. A lend takes no room: most are read and never claimed, so
  * the stash bounds the bytes claimed and not yet read, not the bytes lent. A
  * claim whose copy finds no room - the stash full of copies not read, or a lend
- * longer than it - waits for the read as for one being read, the lender's
- * `beforeWait` first sending what it has not sent. A lend made ahead of need,
+ * longer than it - waits for the first room given back that holds it, or for its
+ * read where that comes before, the lender's `beforeWait` first sending what it has
+ * not sent. A lend made ahead of need,
  * whose claim must not wait so (`room`), takes the room for its copy at the lend,
  * or is refused there: the claim copies into the room it holds.
  *
@@ -200,8 +201,15 @@ const W_COUNT = 0;
 const W_MS = 1;
 const W_LONGEST = 2;
 const W_LONGEST_BYTES = 3;
-const HEAD_WORDS = 32;
-const LENDING_LAYOUT = 0x4c454e49;
+/**
+ * Moved at each lend done while a claim waits for room, and how many do: counted from before
+ * the claim's look at the stash to the end of its wait, so a room given back between its look
+ * and its sleep is not missed.
+ */
+const ROOM_BELL = 32;
+const ROOM_SLEEPS = 33;
+const HEAD_WORDS = 34;
+const LENDING_LAYOUT = 0x4c454e4a;
 const clock = globalThis.performance ?? Date;
 
 /**
@@ -948,6 +956,11 @@ function openSides(lending, source, identity, side){
                 {
                     unstashed(s, state);
                     wake(words, s + STATE, SLEEPS);
+                    if (Atomics.load(words, ROOM_SLEEPS) > 0)
+                    {
+                        Atomics.add(words, ROOM_BELL, 1);
+                        Atomics.notify(words, ROOM_BELL);
+                    }
                 }
                 return state;
             }
@@ -1143,6 +1156,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     if (sides.took !== 0)
     {
         sides.finish(NOT_READ);
+        // It may have ended in a wait for room, which no one is in now.
+        Atomics.store(words, ROOM_SLEEPS, 0);
     }
     /** A refusal counted: the caller copies. */
     const refuse = ()=>{
@@ -1568,6 +1583,76 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     /** The lends the claim under way leaves reading its range in place. */
     let left = 0;
     /**
+     * The lend of `lent` bytes from `from` in slot `slot`, not begun as it was looked at, copied
+     * into a room of the stash and pointed there: `STASHED`; `LENT` where the stash has no room
+     * for it; else the state the borrower moved it to meanwhile.
+     *
+     * @param {number} slot @param {number} from @param {number} lent @param {number} lendNumber
+     */
+    const stashLend = (slot, from, lent, lendNumber)=>{
+        const s = slotOf(slot);
+        // A room for the copy now - or the one held since the lend - idle as the
+        // borrower may begin meanwhile; the bytes first, the state after: a borrower
+        // that finds it stashed finds them whole. One that began first reads in
+        // place, and the room stays idle in the slot.
+        const flags = words[s + FLAGS];
+        const room = (flags & ROOM_HELD) !== 0 ? words[s + ROOM] - 1
+            : roomOrIdle(slot, lent, (flags & MAY_PIECE) !== 0);
+        if (room < 0)
+        {
+            return LENT;
+        }
+        eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
+        if (moveFrom(s, lendNumber, 1 << LENT, STASHED) === LENT)
+        {
+            Atomics.add(words, STASHED_COUNT, 1);
+            letGo(s);
+            return STASHED;
+        }
+        idleSince = true;
+        // Begun meanwhile, or done: only the lender takes the slot for another lend.
+        return Atomics.load(words, s + STATE) & STATE_BITS;
+    };
+    /**
+     * Waits for room for the copy of a lend not begun, tried again at each lend done: the
+     * borrower gives rooms back as it goes, long before it comes to this one, which may be the
+     * last it was sent. The state the lend is in then: `STASHED`, or what the borrower moved it
+     * to; `LENT` still where the time ran out; `FREE` where its slot is another lend's.
+     *
+     * @param {number} slot @param {number} from @param {number} lent @param {number} lendNumber
+     * @param {number} deadline
+     */
+    const waitForRoom = (slot, from, lent, lendNumber, deadline)=>{
+        const s = slotOf(slot);
+        Atomics.add(words, ROOM_SLEEPS, 1);
+        try
+        {
+            for (;;)
+            {
+                const seen = Atomics.load(words, ROOM_BELL);
+                const word = Atomics.load(words, s + STATE);
+                if (word !== (lendNumber | LENT))
+                {
+                    // Another lend's where what this thread served took it back and lent again.
+                    return (word & ~STATE_BITS) === lendNumber ? word & STATE_BITS : FREE;
+                }
+                const state = lent <= stash ? stashLend(slot, from, lent, lendNumber) : LENT;
+                if (state !== LENT)
+                {
+                    return state;
+                }
+                if (waitFor(words, ROOM_BELL, seen, ROOM_SLEEPS, deadline) === 'timed-out')
+                {
+                    return LENT;
+                }
+            }
+        }
+        finally
+        {
+            Atomics.sub(words, ROOM_SLEEPS, 1);
+        }
+    };
+    /**
      * Lend in slot `slot` made safe to write `[address, address + length)` over,
      * where it reaches into it: or, where the claim does not wait, counted in `left`
      * where it still reads the range in place. Whether it reads its range in place no
@@ -1589,35 +1674,20 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         let roomless = false;
         if (state === LENT)
         {
-            // A room for the copy now - or the one held since the lend - idle as the
-            // borrower may begin meanwhile; the bytes first, the state after: a borrower
-            // that finds it stashed finds them whole. One that began first reads in
-            // place, and the room stays idle in the slot.
             write();
-            const flags = words[s + FLAGS];
-            const room = (flags & ROOM_HELD) !== 0 ? words[s + ROOM] - 1
-                : roomOrIdle(slot, lent, (flags & MAY_PIECE) !== 0);
-            if (room >= 0)
+            state = stashLend(slot, from, lent, lendNumber);
+            if (state === STASHED)
             {
-                eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
-                if (moveFrom(s, lendNumber, 1 << LENT, STASHED) === LENT)
-                {
-                    Atomics.add(words, STASHED_COUNT, 1);
-                    letGo(s);
-                    return true;
-                }
-                idleSince = true;
-                // Begun meanwhile, or done: only the lender takes the slot for another lend.
-                state = Atomics.load(words, s + STATE) & STATE_BITS;
+                return true;
             }
-            else
+            if (state === LENT)
             {
                 roomless = true;
                 Atomics.add(words, ROOMLESS, 1);
             }
         }
-        // A lend whose copy found no room is waited for as one being read is: its
-        // unsent batch sent first, so a lend not sent is never waited on.
+        // One whose copy found no room waits for room, or for its read where that comes first:
+        // its unsent batch sent before, so a lend not sent is never waited on.
         if (state === READING || state === LENT)
         {
             if (!waiting)
@@ -1643,6 +1713,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             try
             {
                 const deadline = deadlineOf(waitLimitMs);
+                if (state === LENT)
+                {
+                    state = waitForRoom(slot, from, lent, lendNumber, deadline);
+                    if (state === STASHED || state === FREE)
+                    {
+                        return state === STASHED;
+                    }
+                }
                 while (state === READING || state === LENT)
                 {
                     const waited = waitFor(words, s + STATE, lendNumber | state, SLEEPS, deadline);

@@ -1207,6 +1207,127 @@ test('a lend longer than the stash: its claim still lent finds no room, sends th
     table.gone(read.id);
 });
 
+test('a claim whose copy finds no room takes the first given back: the borrower never comes to its'
+    + ' lend, and the claim ends as it reads the oldest', async()=>{
+    const { lending, from, bytes, lenderOf, borrowerOf, ids, table } = lendingOf(16, 4096,
+        1 << 16);
+    const lender = lenderOf({}, 5000);
+    // Copies that fill the stash, and a lend after them.
+    const copies = Array.from({ length: 4 }, (_, k)=>{
+        const lend = lender.lend(from + k * 1024, 1024);
+        lender.claim(from + k * 1024, 1024);
+        return lend;
+    });
+    assert.equal(lender.figures().stashFree, 0);
+    fill(bytes(), from + 8192, 700, 9);
+    const last = lender.lend(from + 8192, 700);
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openBorrower, openIdentities })=>{
+            const identity = openIdentities(workerData.ids).join();
+            const borrower = openBorrower(workerData.lending, {}, { identity });
+            parentPort.postMessage(identity.id);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60);
+            borrower.begin(workerData.first);
+            borrower.done(workerData.first);
+            setInterval(()=>{}, 1000);
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { lending, ids, first: copies[0],
+        url: new URL('./index.js', import.meta.url).href } });
+    const id = /** @type {number} */ (await new Promise(resolve=>worker.once('message',
+        resolve)));
+    const started = performance.now();
+    lender.claim(from + 8192, 700);
+    assert.ok(performance.now() - started < 2000, 'not till its own lend is read');
+    fill(bytes(), from + 8192, 700, 200);
+    const { waitedFor, stashed, timedOut } = lender.figures();
+    assert.deepEqual([waitedFor.room.count, waitedFor.read.count, stashed, timedOut],
+        [1, 0, 5, 0]);
+    await worker.terminate();
+    table.gone(id);
+    // The borrower gone, its lends are done; one more goes the whole way as before.
+    assert.equal(lender.settled(last), true);
+    const next = lender.lend(from + 8192, 700);
+    lender.claim(from + 8192, 700);
+    assert.deepEqual(borrowed(borrowerOf(), next), expected(700, 200));
+});
+
+test('a stream of claims over a stash that is mostly full, its borrower on its own thread: every'
+    + ' lend read as lent, no wait for room missed', async()=>{
+    const { lending, from, bytes, lenderOf, ids, table } = lendingOf(256, 4096, 1 << 18);
+    const lender = lenderOf({}, 4000);
+    const count = 30_000;
+    // What the borrower reads next: the lend, its length and its seed, by turn; how many are told.
+    const queue = new Int32Array(new SharedArrayBuffer(4 * (1 + 128 * 3)));
+    const readTo = new Int32Array(new SharedArrayBuffer(4));
+    const source = `
+        const { workerData, parentPort } = require('node:worker_threads');
+        import(workerData.url).then(({ openBorrower, openIdentities })=>{
+            const identity = openIdentities(workerData.ids).join();
+            const borrower = openBorrower(workerData.lending, {}, { identity });
+            const { queue, readTo, count } = workerData;
+            parentPort.postMessage(identity.id);
+            let wrong = 0;
+            for (let n = 0; n < count; n++)
+            {
+                while (Atomics.load(queue, 0) <= n)
+                {
+                    Atomics.wait(queue, 0, n);
+                }
+                const at = 1 + (n & 127) * 3;
+                const length = queue[at + 1], seed = queue[at + 2];
+                // A reader behind its lender, by a little more or less each time.
+                for (const until = performance.now() + (n % 5) * 0.01; performance.now() < until;);
+                const ok = borrower.borrow(queue[at], (bytes, offset, part, from)=>{
+                    for (let k = 0; k < part; k++)
+                    {
+                        wrong += bytes[offset + k] !== (seed + (from + k) * 7 & 255) ? 1 : 0;
+                    }
+                });
+                wrong += ok ? 0 : 1;
+                Atomics.store(readTo, 0, n + 1);
+                Atomics.notify(readTo, 0);
+            }
+            parentPort.postMessage(wrong);
+        });`;
+    const worker = new Worker(source, { eval: true, workerData: { lending, ids, queue, readTo,
+        count, url: new URL('./index.js', import.meta.url).href } });
+    const id = /** @type {number} */ (await new Promise(resolve=>worker.once('message',
+        resolve)));
+    const answer = new Promise(resolve=>worker.once('message', resolve));
+    let state = 7;
+    const next = (/** @type {number} */ most)=>{
+        state = Math.imul(state, 1103515245) + 12345 | 0;
+        return (state >>> 8) % most;
+    };
+    for (let n = 0; n < count; n++)
+    {
+        // 100 lends out at most, over places used again and again: a claim before each write.
+        for (let read = Atomics.load(readTo, 0); n - read >= 100; read = Atomics.load(readTo, 0))
+        {
+            Atomics.wait(readTo, 0, read, 1000);
+        }
+        const at = from + next(60) * 1024;
+        const length = 1 + next(1024);
+        lender.claim(at, 1024);
+        fill(bytes(), at, length, n);
+        const lend = lender.lend(at, length);
+        assert.ok(lend >= 0);
+        const place = 1 + (n & 127) * 3;
+        queue[place] = lend;
+        queue[place + 1] = length;
+        queue[place + 2] = n & 255;
+        Atomics.store(queue, 0, n + 1);
+        Atomics.notify(queue, 0);
+    }
+    assert.equal(await answer, 0, 'bytes read other than lent');
+    const { waitedFor, timedOut } = lender.figures();
+    assert.equal(timedOut, 0);
+    assert.ok(waitedFor.room.count > 100, JSON.stringify(waitedFor));
+    await worker.terminate();
+    table.gone(id);
+});
+
 test('a claim whose copy finds no room: a wait past the limit is LendTimedOut, counted; withdraw'
     + ' and a borrower said gone let the waiting lender go', ()=>{
     const { from, lenderOf, borrowerOf, table } = lendingOf(8, 4096, 1 << 16);
