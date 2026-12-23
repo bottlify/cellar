@@ -933,8 +933,9 @@ function handleOf(memory, directory, identities, identity, pages){
      * reserved in the address room where `reaching`, else taken of the account.
      *
      * @param {number} bytes @param {boolean} reaching
+     * @param {boolean} [waits]  for room; false: -1 where there is none now
      */
-    const placeRun = (bytes, reaching)=>{
+    const placeRun = (bytes, reaching, waits = true)=>{
         identity.check();
         const length = Math.ceil(bytes / PAGE_BYTES);
         const reserved = reaching ? pages.reserveRun(length) : null;
@@ -946,7 +947,12 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         // The address room is no frame's to give back: only the RAM's pages wait.
         const run = reserved !== null ? { page: reserved, given: [] }
-            : pages.withRoom(length, takeRun, runRefused, bytes, length);
+            : waits ? pages.withRoom(length, takeRun, runRefused, bytes, length)
+                : pages.takeRun(length);
+        if (run === null)
+        {
+            return -1;
+        }
         // Recorded with its owner (the owner word last) before its pages are
         // placed: at every instant either the pages' words (taken by this id:
         // `pages.gone`) or the record (`reclaim`) say whose the run is. Its record
@@ -1135,7 +1141,10 @@ function handleOf(memory, directory, identities, identity, pages){
          * table indexed directly over a space most of which is never written. Its
          * bytes are zeros all the same, and the memory reaches the whole of it.
          *
-         * @param {number} bytes @param {{ reaching?: boolean }} [options]
+         * `wait: false`: no wait for room, nor a throw for want of it: -1 where there is
+         * none now, for a taker that has another way.
+         *
+         * @param {number} bytes @param {{ reaching?: boolean, wait?: boolean }} [options]
          * @returns {number}
          */
         place(bytes, options){
@@ -1150,6 +1159,11 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 throw new TypeError(`memory: a place's reaching of ${String(reaching)}: a boolean`);
             }
+            const wait = options?.wait ?? true;
+            if (typeof wait !== 'boolean')
+            {
+                throw new TypeError(`memory: a place's wait of ${String(wait)}: a boolean`);
+            }
             if (!reaching && bytes <= small.bytes / 4)
             {
                 // A primitive's range starts on a grain: a place of a grain is never packed.
@@ -1159,7 +1173,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     return at;
                 }
             }
-            return placeRun(bytes, reaching);
+            return placeRun(bytes, reaching, wait);
         },
 
         /**

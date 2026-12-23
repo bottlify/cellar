@@ -412,7 +412,7 @@ async function keeperOf(options, taking){
         {
             return createAccountMemory(shape);
         }
-        const at = arena.take(accountBytes());
+        const at = arena.take(accountBytes(), undefined, undefined, true);
         if (at < 0)
         {
             throw new RangeError('cache: the memory has no room for the account\'s words');
@@ -458,7 +458,7 @@ async function keeperOf(options, taking){
      */
     const takeRange = bytes=>{
         // On a unit of ranges whatever the arena: the root names each by its place word.
-        const at = arena.take(bytes, RANGE_UNIT);
+        const at = arena.take(bytes, RANGE_UNIT, bytes, true);
         if (at < 0)
         {
             memoryRefused(bytes);
@@ -1431,12 +1431,12 @@ async function keeperOf(options, taking){
     /**
      * A range of `size` bytes of the memory for a segment: its offset, or -1
      * where the memory has none (counted). `room`: what it may grow to in place
-     * (`Arena.take`).
+     * (`Arena.take`); `stays`: held memory's, which nothing moves.
      *
-     * @param {number} size @param {number} [align] @param {number} [room]
+     * @param {number} size @param {number} [align] @param {number} [room] @param {boolean} [stays]
      */
-    const takeSegment = (size, align = segmentAlign, room = size)=>{
-        const base = arena.take(size, align, room);
+    const takeSegment = (size, align = segmentAlign, room = size, stays = false)=>{
+        const base = arena.take(size, align, room, stays);
         if (base < 0)
         {
             counts.segmentFailures++;
@@ -1533,12 +1533,13 @@ async function keeperOf(options, taking){
         // no other take). Else the lists first, so they leave the pages after the body
         // free for growth: two pages apart, which the spaces' demand gives as any.
         const together = reaching && whole > holdUnit;
+        const stays = list === heldSegments;
         const listsRoom = listsOf(firstCover);
         const lists = together
-            ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes)
-            : takeSegment(buddyBytes(firstCover), RANGE_UNIT);
+            ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays)
+            : takeSegment(buddyBytes(firstCover), RANGE_UNIT, undefined, stays);
         const base = lists < 0 ? -1 : together ? lists + listsRoom
-            : reaching ? takeSegment(whole, segmentAlign, segmentBytes)
+            : reaching ? takeSegment(whole, segmentAlign, segmentBytes, stays)
                 : takeSegment(segmentBytes);
         if (base < 0)
         {
@@ -1831,9 +1832,9 @@ async function keeperOf(options, taking){
      * the budget and the memory have room, empty shared segments let go of
      * for it: where it is (a place), or -1.
      *
-     * @param {number} length
+     * @param {number} length @param {boolean} [stays]  held memory's
      */
-    const placeOwn = length=>{
+    const placeOwn = (length, stays = false)=>{
         const bytes = pageOf(length);
         const need = ownNeed(length);
         if (!account.fits(need, kind))
@@ -1844,7 +1845,7 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
-        const base = takeSegment(bytes);
+        const base = takeSegment(bytes, segmentAlign, bytes, stays);
         if (base < 0)
         {
             heldBytes -= need;
@@ -1866,7 +1867,7 @@ async function keeperOf(options, taking){
     const placeNow = (length, flags)=>{
         if (ownsSegment(length))
         {
-            return placeOwn(length);
+            return placeOwn(length, (flags & F_HELD) !== 0);
         }
         const list = (flags & F_HELD) !== 0 ? heldSegments : liveSegments;
         // Beside the homes a program is on, or it would move from there as soon.

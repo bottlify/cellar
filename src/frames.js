@@ -2229,7 +2229,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 count1('alternatePages');
             }
         }
-        run ??= length > 1 ? pages.takeRun(length) : null;
+        run ??= length > 1 ? pages.takeRun(length, 1, 'moves') : null;
         if (run && pages.count >= 2 * EXTENT)
         {
             const span = Math.ceil((first % EXTENT + length) / EXTENT);

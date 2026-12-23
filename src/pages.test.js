@@ -1609,7 +1609,7 @@ test('homes for one space\'s frames: others take below them, then from the far e
     const order = [];
     for (let k = 0; k < 75; k++)
     {
-        order.push(pages.take()?.page);
+        order.push(pages.takeRun(1)?.page);
     }
     assert.deepEqual(order.slice(0, 20), Array.from({ length: 20 }, (_, k)=>1 + k));
     assert.deepEqual(order.slice(20), Array.from({ length: 55 }, (_, k)=>200 - k));

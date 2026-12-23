@@ -1106,3 +1106,21 @@ test('a home another keeps, placed or never said what for, refuses no map: its f
     assert.equal(s.whole(), 16);
     run.close();
 });
+
+test('what never moves goes below the homes of a program that is on, the cache\'s bodies leaving'
+    + ' for it', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    for (let n = 0; n < 150; n++)
+    {
+        assert.ok(reader.put(`b/${n}`, new Uint8Array(MIB)));
+    }
+    assert.equal(space.map(0, 64 * F), 'ok');
+    assert.ok(run.place(60 * MIB) < 128 * MIB, 'a host\'s tables');
+    assert.ok(keeper.figures().moved > 0);
+    assert.equal(reader.look('b/149'), 'hot');
+    assert.equal(s.whole(), 64);
+    run.close();
+});

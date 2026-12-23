@@ -1697,3 +1697,26 @@ test('a window asked for: homes within the RAM, 128 MiB up or a quarter of a sma
         large.close();
     }
 });
+
+test('a place that does not wait answers -1 for want of room; who holds a page is said by its kind',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 2 });
+        const at = run.place(2 * MIB, { wait: false });
+        assert.ok(at > 0);
+        const page = at / 65536;
+        assert.equal(run.pages.holderOf(page).by, 'placed');
+        const taken = run.pages.take();
+        assert.ok(taken !== null);
+        assert.deepEqual(run.pages.holderOf(taken.page), { by: 'taken', id: run.pages.id });
+        run.pages.give(taken.page);
+        assert.deepEqual(run.pages.holderOf(taken.page), { by: 'free', id: 0 });
+        assert.equal(run.place(64 * MIB, { wait: false }), -1);
+        assert.throws(()=>run.place(64 * MIB), RangeError);
+        assert.throws(()=>run.place(MIB, { wait: /** @type {any} */ (1) }), TypeError);
+        const keeper = await run.openKeeper({ disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        reader.put('a', new Uint8Array(65536));
+        const lent = reader.lend('a');
+        assert.equal(run.pages.holderOf(Math.floor((lent?.at ?? 0) / 65536)).by, 'cache');
+        run.close();
+    });
