@@ -1075,7 +1075,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * Whether the run asked is older than `ROOM_MS`, on the one clock of every thread, and
      * its asker does not wait for it: one that waits keeps its run however slow it is made.
      * `Date.now()`, though it may be set: `performance.timeOrigin + performance.now()` is no one
-     * clock, as in Chromium a worker made after the clock was set is that far from its page for good.
+     * clock: in Chromium a worker made after the clock was set is that far from its page for good.
      */
     const overdue = ()=>((Date.now() | 0) - Atomics.load(head, H_RUN_SINCE) | 0) > ROOM_MS
         && waitsForRun(Atomics.load(head, H_RUN_BY)) < 0;

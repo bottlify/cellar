@@ -669,9 +669,9 @@ export class LinkFailureCut extends Error {
  * in (`limit`, its place to gather in or its ring's longest), with no range of the side's
  * arena to place it in - no arena, or one that refused (its refusal the `cause`).
  * `length` is the record's bytes, all of them though its room was refused in the middle; the
- * encoder grows by twice into a range beside its last, so room for that alone may not do. `exact` false, a bound below
- * them: the record named one part so often that counting it was given up, or a string of a
- * method's was not measured past the longest.
+ * encoder grows by twice into a range beside its last, so room for that alone may not do.
+ * `exact` false, a bound below them: the record named one part so often that counting it was
+ * given up, or a string of a method's was not measured past the longest.
  */
 export class LinkRecordRefused extends RangeError {
     /**
