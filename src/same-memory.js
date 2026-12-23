@@ -133,6 +133,14 @@ export function copyWithinRun(into, at, source, from, length){
     }
     const to = into.byteOffset;
     const start = source.byteOffset;
+    // By fours, whose places are small integers: a place past 2^30 given to `copyWithin` is
+    // a number made on the heap for each call. Whole fours at once, as most copies are.
+    if (((to | at | start | from | length) & 3) === 0)
+    {
+        const four = foursOf(start) + foursOf(from);
+        last.seen.fours.copyWithin(foursOf(to) + foursOf(at), four, four + foursOf(length));
+        return true;
+    }
     const past = (to & 3) + (at & 3);
     if ((past - (start & 3) - (from & 3) & 3) !== 0)
     {
@@ -140,8 +148,7 @@ export function copyWithinRun(into, at, source, from, length){
         last.seen.bytes.copyWithin(to + at, first, first + length);
         return true;
     }
-    // Both as far past a four: by fours, whose places are small integers. A place past
-    // 2^30 given to `copyWithin` is a number made on the heap for each call.
+    // Both as far past a four: the fours between, and the few bytes at each end apart.
     const head = Math.min(length, -past & 3);
     const tail = length - head & 3;
     const count = foursOf(length - head);
