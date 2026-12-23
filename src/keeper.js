@@ -154,6 +154,20 @@ const COMPACT_PASS_BYTES = 1 << 20;
  */
 const COOL_PASS_BYTES = 4 << 20;
 /**
+ * What one part of a sweep or a save does (`sweepPart`, `savePart`): bytes written and records
+ * looked at, each well under a millisecond on a disk of its own, about one where a write crosses
+ * to another process (a browser's private window). A flush is a part of its own.
+ */
+const PART_BYTES = 1 << 18;
+const PART_RECORDS = 1 << 12;
+/**
+ * Bytes a prefix's bound or a save in parts has written unflushed, at which they are: a flush takes
+ * one to four milliseconds a MiB, and all of a load's at once took a sweep 20.
+ */
+const FLUSH_BYTES = 1 << 19;
+/** Bodies up to this many bytes are gathered by a save and written many at once. */
+const GATHERED_MOST = 1 << 14;
+/**
  * The bytes a put or a raise writes for its prefix's bound (`hotMost`) at most: about a
  * millisecond of the keeper's thread. The rest at the next ones and at the sweeps.
  */
@@ -697,7 +711,19 @@ async function keeperOf(options, taking){
      *
      * @type {Set<number>}
      */
-    const changed = new Set();
+    let changed = new Set();
+    /**
+     * Those of them the save under way enters (`savePart`), `changed` begun anew: whatever of
+     * them changes meanwhile is the next one's too. Null between saves.
+     *
+     * @type {Set<number> | null}
+     */
+    let entering = null;
+    /** Record `id`'s entry owed to no save any more. @param {number} id */
+    const oweNoMore = id=>{
+        changed.delete(id);
+        entering?.delete(id);
+    };
     /**
      * Record `id`'s entry is owed to the next save: noted only where there is
      * a disk to save to, so a keeper of memory alone, or one closed, keeps
@@ -710,6 +736,12 @@ async function keeperOf(options, taking){
         {
             changed.add(id);
         }
+    };
+    /** The longest each kind of the keeper's work held its thread, in ms of its clock. */
+    const holdPeak = { save: 0, sweep: 0, bound: 0, raise: 0, room: 0 };
+    /** Work of `what` that began at `began` is over. @param {keyof typeof holdPeak} what @param {number} began */
+    const noteHold = (what, began)=>{
+        holdPeak[what] = Math.max(holdPeak[what], now() - began);
     };
     /** The packs whose file may be on the disk are not the ones the last save listed. */
     let packsChanged = false;
@@ -998,7 +1030,7 @@ async function keeperOf(options, taking){
             takeRetired(old);
         }
         // The name leads to the new record: its entry is said by that one.
-        changed.delete(old);
+        oweNoMore(old);
         owe(id);
         return id;
     };
@@ -1017,7 +1049,7 @@ async function keeperOf(options, taking){
         forgetDisk(id, false);
         set(id, R_FLAGS, 0);
         // No name leads to it: nothing of it is the saved index's.
-        changed.delete(id);
+        oweNoMore(id);
         giveName(id);
     };
 
@@ -2489,11 +2521,24 @@ async function keeperOf(options, taking){
      * @param {number} [flags]  the body's: held memory (`F_HELD`)
      */
     const room = (length, spare = -1, flags = 0)=>{
-        let found = placeNow(length, flags);
-        if (found >= 0)
+        const there = placeNow(length, flags);
+        if (there >= 0)
         {
-            return found;
+            return there;
         }
+        const began = now();
+        const made = roomMade(length, spare, flags);
+        noteHold('room', began);
+        return made;
+    };
+    /**
+     * `room`'s, where there is none as it is.
+     *
+     * @param {number} length @param {number} spare @param {number} flags
+     */
+    const roomMade = (length, spare, flags)=>{
+        /** @type {number} */
+        let found;
         const memory = (flags & F_HELD) !== 0;
         // Held memory past a quarter of a segment is a segment of its own too.
         const ownSegment = ownsSegment(length);
@@ -3099,6 +3144,7 @@ async function keeperOf(options, taking){
      * @param {Enough} enough @param {number} arg @param {number} [spare]  never this record
      */
     const coolFor = (enough, arg, spare = -1)=>{
+        const began = now();
         const was = segmentStorage();
         let listed = false;
         while (!enough(arg, 0))
@@ -3149,6 +3195,7 @@ async function keeperOf(options, taking){
             letGoEmpty(0);
             giveFree(enough, arg);
         }
+        noteHold('room', began);
         counts.roomFreedBytes += was - segmentStorage();
     };
 
@@ -4312,6 +4359,8 @@ async function keeperOf(options, taking){
     const tickOf = id=>get(id, R_TICK);
     /** @param {number} since */
     const ageNow = since=>age(tick(), since);
+    /** The bytes written to the pack bodies go to since its last flush. */
+    const unflushed = ()=>(pack < 0 ? 0 : (filled.get(pack) ?? 0) - (durable.get(pack) ?? 0));
     /**
      * Body `id` out of memory for its bound: a part of it written where `most` bytes are fewer
      * than it lacks on the disk, and it goes at a later put. One the disk should have goes only
@@ -4332,6 +4381,10 @@ async function keeperOf(options, taking){
             {
                 wrote = lacks > most ? writeOutPart(id, most, HOT)
                     : writeOut(id, false) ? lacks : 0;
+                if (unflushed() >= FLUSH_BYTES)
+                {
+                    flushPack(pack);
+                }
             }
             if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
             {
@@ -4372,9 +4425,14 @@ async function keeperOf(options, taking){
         // What is read from now on is stamped now, not with the last sweep's tick: a body put
         // since that sweep and read would look older than one never read.
         Atomics.store(header, H_TICK, tick());
+        if (bound.hot + coming <= bound.most)
+        {
+            return 0;
+        }
+        const began = now();
         let wrote = 0;
         const begun = bound.writing;
-        if (bound.hot + coming > bound.most && begun >= 0)
+        if (begun >= 0)
         {
             bound.writing = -1;
             if (outgoing.has(begun) && hotCount.boundOf(begun) === bound
@@ -4403,6 +4461,7 @@ async function keeperOf(options, taking){
                 listed = true;
             }
         }
+        noteHold('bound', began);
         return wrote;
     };
     /**
@@ -4803,12 +4862,11 @@ async function keeperOf(options, taking){
      * there the disk's (a hot one from its segment, a cold one read from
      * here), or, where `evict` says so and it can be made again, a cold one
      * goes and a hot one forgets its copy (memory holds it). Stops where the
-     * disk will not take a body now, or `COMPACT_PASS_BYTES` are moved: what
-     * is left stays.
+     * disk will not take a body now, or `most` bytes are moved: what is left stays.
      *
-     * @param {number} number @param {boolean} evict
+     * @param {number} number @param {boolean} evict @param {number} most
      */
-    const empty = (number, evict)=>{
+    const empty = (number, evict, most)=>{
         const from = /** @type {DiskFile} */ (packs.get(number));
         let moved = 0;
         for (let id = 0; id < header[H_COUNT] && live.get(number) !== 0; id++)
@@ -4839,7 +4897,7 @@ async function keeperOf(options, taking){
                 continue;
             }
             const length = get(id, R_LENGTH);
-            if (moved > 0 && moved + length > COMPACT_PASS_BYTES)
+            if (moved > 0 && moved + length > most)
             {
                 return;
             }
@@ -4888,8 +4946,10 @@ async function keeperOf(options, taking){
      * pack with none left has nothing to move: it waits for a save to let it
      * go, or for the index files to stop naming an only copy there, and
      * taken it would be taken every time, the next emptiest never.
+     *
+     * @param {number} most  bytes moved
      */
-    const compact = ()=>{
+    const compact = most=>{
         let emptiest = -1;
         for (const [number, bytes] of filled)
         {
@@ -4904,7 +4964,7 @@ async function keeperOf(options, taking){
         }
         if (emptiest >= 0)
         {
-            empty(emptiest, false);
+            empty(emptiest, false, most);
         }
     };
 
@@ -4917,8 +4977,10 @@ async function keeperOf(options, taking){
      * while the disk refuses, and what went for it would free nothing. The
      * pack bodies go to is closed to new ones first where no other can be
      * emptied, so that it can be.
+     *
+     * @param {number} most  bytes moved
      */
-    const makeRoomOnDisk = ()=>{
+    const makeRoomOnDisk = most=>{
         /** @type {Map<number, number>} */
         const lastUsed = new Map();
         /** @type {Set<number>} */
@@ -4953,7 +5015,7 @@ async function keeperOf(options, taking){
             pack = -1;
             return;
         }
-        empty(oldest, true);
+        empty(oldest, true, most);
     };
 
     // --- the index on the disk -----------------------------------------------
@@ -5400,6 +5462,613 @@ async function keeperOf(options, taking){
     };
 
     /**
+     * A sweep's look at `scanMost` records from where the last stopped, `coolMost` bytes of idle
+     * bodies cooled: the records looked at, and in `passBytes` the bytes cooled. `inPart`: it
+     * stops where those are up, for the next to go on from there.
+     *
+     * @param {number} scanMost @param {number} coolMost @param {boolean} inPart
+     */
+    const sweepRecords = (scanMost, coolMost, inPart)=>{
+        settleControl();
+        const at = tick();
+        Atomics.store(header, H_TICK, at);
+        /** Idle bodies held and written, to leave memory once their packs are flushed. @type {number[]} */
+        const cooling = [];
+        let coolingBytes = 0;
+        for (const bound of hotBounds)
+        {
+            coolingBytes += holdBound(bound, 0, -1, coolMost - coolingBytes);
+        }
+        // A body larger than a pass, a part of it written in a sweep
+        // before: its next part first, so one begun goes on a part a
+        // sweep whatever the scan's window holds.
+        for (const id of outgoing.keys())
+        {
+            if (coolingBytes >= coolMost)
+            {
+                break;
+            }
+            coolingBytes += writeOutPart(id, coolMost - coolingBytes, HOT);
+            if ((get(id, R_FLAGS) & F_ON_DISK) !== 0 && readersOf(stateWordOf(id)) === 0
+                && startCooling(id))
+            {
+                cooling.push(id);
+            }
+        }
+        // A pass of the records from where the last stopped: the ones it
+        // did not see keep their state until the scan comes round again.
+        const total = header[H_COUNT];
+        const from = total === 0 ? 0 : sweepAt % total;
+        const scan = Math.min(total, scanMost);
+        // A pass that looks at every record gives back every reservation
+        // let go of before it, so a reserve after it scans for none. A
+        // part of the index cannot say that of the records it did not
+        // see: their count stays unclaimed, and the next reserve scans
+        // for them. The promise is the next reserve, not the next sweep.
+        if (scan === total)
+        {
+            letGoSeen = Atomics.load(header, H_LET_GO);
+        }
+        let looked = 0;
+        for (const most = inPart ? coolMost : Infinity; looked < scan
+            && coolingBytes < most; looked++)
+        {
+            const id = from + looked < total ? from + looked : from + looked - total;
+            counts.sweepRecords++;
+            const word = stateWordOf(id);
+            const state = stateOf(word);
+            // A reservation committed or let go of in the shared words
+            // tells the keeper nothing: its writer is forgotten as the
+            // sweep passes it, not kept until the writer ends.
+            const writing = state === WRITING || state === CLAIMED || state === RETIRED_WRITING;
+            if (writers.size > 0 && !writing)
+            {
+                writers.delete(id);
+            }
+            if (state === RETIRED)
+            {
+                takeRetired(id);
+                continue;
+            }
+            if (writing && (get(id, R_FLAGS) & F_HELD) === 0
+                && age(at, get(id, R_TICK)) >= abandonAfterMs)
+            {
+                writers.delete(id);
+                if (takeBack(id, word))
+                {
+                    counts.takenBack++;
+                }
+                continue;
+            }
+            if (state === GONE && get(id, R_SEGMENT) >= 0)
+            {
+                // A reservation let go of without a body.
+                giveBack(id);
+                Atomics.and(words, index.letGoWordOf(id), ~(1 << (id & 31)));
+                counts.abandoned++;
+                continue;
+            }
+            if (state === GONE && get(id, R_NAME) >= 0 && (get(id, R_FLAGS) & F_ON_DISK) === 0
+                && !changed.has(id) && entering?.has(id) !== true)
+            {
+                forgetName(id);
+                continue;
+            }
+            if (state !== HOT && state !== COLD)
+            {
+                continue;
+            }
+            if (inPart && state === HOT && cooling.length > 0 && readersOf(word) === 0
+                && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
+                && age(at, get(id, R_TICK)) >= coldAfterMs
+                && coolingBytes + get(id, R_LENGTH) > coolMost)
+            {
+                // The first the part has no room for: the next part's, not passed by.
+                break;
+            }
+            if (state === HOT && readersOf(word) === 0 && (get(id, R_FLAGS) & F_DROP) !== 0)
+            {
+                drop(id);
+            }
+            else if (state === HOT && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
+                && age(at, get(id, R_TICK)) >= coldAfterMs && coolingBytes < coolMost
+                && get(id, R_LENGTH) > coolMost && (get(id, R_FLAGS) & F_ON_DISK) === 0
+                && disk !== null && (get(id, R_FLAGS) & F_NO_DISK) === 0)
+            {
+                // Past a sweep's part: a part a sweep, read meanwhile, and
+                // cooled once all of it is on the disk, in the sweep it is.
+                coolingBytes += writeOutPart(id, coolMost - coolingBytes, HOT);
+                if ((get(id, R_FLAGS) & F_ON_DISK) !== 0 && readersOf(stateWordOf(id)) === 0
+                    && startCooling(id))
+                {
+                    cooling.push(id);
+                }
+            }
+            else if (state === HOT && readersOf(word) === 0
+                && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
+                && age(at, get(id, R_TICK)) >= coldAfterMs
+                // A body larger than a pass is not cooled whole here: its
+                // parts go a pass a sweep (`outgoing`), and `cool` writes
+                // all of it only for room it is asked for now.
+                && (get(id, R_LENGTH) <= coolMost || disk === null
+                    || (get(id, R_FLAGS) & (F_ON_DISK | F_NO_DISK)) !== 0)
+                && (cooling.length === 0 || coolingBytes + get(id, R_LENGTH) <= coolMost)
+                && startCooling(id))
+            {
+                cooling.push(id);
+                coolingBytes += get(id, R_LENGTH);
+            }
+            else if (state === COLD && (get(id, R_FLAGS) & F_ONLY_COPY) === 0
+                && age(at, get(id, R_TICK)) >= goneAfterMs)
+            {
+                drop(id);
+            }
+        }
+        sweepAt = total === 0 ? 0 : (from + looked) % total;
+        // Each pack the cooled only copies went to flushed once, not once a body.
+        for (const id of cooling)
+        {
+            finishCooling(id);
+        }
+        passBytes = coolingBytes;
+        answerDemand();
+        return looked;
+    };
+    let passBytes = 0;
+    /** After a sweep's look: the names packed where half are gone, empty segments let go of. */
+    const sweepTidy = ()=>{
+        const deadUnits = header[H_NAMES] - namedUnits;
+        if (deadUnits >= PACK_NAMES_UNITS && deadUnits >= namedUnits)
+        {
+            packNames(namesAt, namesRoom);
+        }
+        // An own segment went with its body.
+        letGoEmpty(releaseAfterMs);
+        answerDemand();
+    };
+    /** Room on the disk after a refusal, or one pack's live bytes moved. @param {number} most */
+    const sweepDisk = most=>{
+        if (refused)
+        {
+            refused = false;
+            makeRoomOnDisk(most);
+        }
+        else if (saving === null)
+        {
+            // Not under a save in parts: a body it has entered already would lie elsewhere.
+            compact(most);
+        }
+    };
+    /** A sweep in parts under way: what is left of its look, the packs it flushes. */
+    /** @type {{ records: number, bytes: number, packs: number[] | null } | null} */
+    let sweeping = null;
+
+    /** One part of the sweep under way, or of a new one: whether more of it is left. */
+    const sweepNext = ()=>{
+        sweeping ??= { records: Math.min(header[H_COUNT], SWEEP_PASS_RECORDS),
+            bytes: COOL_PASS_BYTES, packs: null };
+        if (sweeping.packs === null)
+        {
+            const looked = sweepRecords(Math.min(PART_RECORDS, sweeping.records),
+                Math.min(PART_BYTES, sweeping.bytes), true);
+            sweeping.records -= looked;
+            sweeping.bytes -= passBytes;
+            if (sweeping.records <= 0 || sweeping.bytes <= 0 || (looked === 0 && passBytes === 0))
+            {
+                sweeping.packs = [...packs.keys()];
+                sweepTidy();
+            }
+            return true;
+        }
+        if (flushNext(sweeping.packs))
+        {
+            return true;
+        }
+        sweeping = null;
+        sweepDisk(PART_BYTES);
+        return false;
+    };
+    /**
+     * The next pack of `numbers` with bytes not flushed, flushed: whether there was one.
+     *
+     * @param {number[]} numbers
+     */
+    const flushNext = numbers=>{
+        for (let number = numbers.pop(); number !== undefined; number = numbers.pop())
+        {
+            if (packs.has(number) && durable.get(number) !== filled.get(number))
+            {
+                flushPack(number);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    /**
+     * The save under way: its step; the record it is at; whether every body went out; the packs
+     * to flush and whether a flush failed; its chunk as it is made and as it is written,
+     * `done` bytes of it; the file it goes to; the packs its entries name an only copy in, and
+     * those let go of after it.
+     *
+     * @typedef {{ step: 'bodies' | 'packs' | 'enter' | 'write' | 'sync' | 'done', id: number,
+     *     count: number, whole: boolean, failed: boolean, packs: number[], asBase: boolean,
+     *     target: number,
+     *     writer: ReturnType<typeof chunkWriter> | null, ids: IterableIterator<number> | null,
+     *     onlyCopies: Set<number>, out: Uint8Array, done: number, leaving: number[] }} Saving
+     */
+    /** @type {Saving | null} */
+    let saving = null;
+    /** Whether the disk is sure to hold record `id`'s copy. @param {number} id */
+    const sure = id=>get(id, R_PACK_OFFSET) + get(id, R_LENGTH)
+        <= (durable.get(get(id, R_PACK)) ?? 0);
+    /**
+     * The save under way over, not made: what it entered is owed again.
+     */
+    const saveFailed = ()=>{
+        for (const id of entering ?? [])
+        {
+            changed.add(id);
+        }
+        entering = null;
+        saving = null;
+        return false;
+    };
+    /** Small bodies gathered for one write, and their bytes together. @type {number[]} */
+    const gathered = [];
+    let gatheredBytes = 0;
+    /**
+     * The bodies gathered written one after another in one write, each its record's copy then: a
+     * write of its own each took a private window's save of 4,000 bodies 700 ms, as each crosses
+     * to another process there. Whether they were.
+     */
+    const writeGathered = ()=>{
+        if (gathered.length === 0)
+        {
+            return true;
+        }
+        const piece = pieceOf(gatheredBytes);
+        let whole = piece.length === gatheredBytes;
+        if (whole)
+        {
+            for (let i = 0, at = 0; i < gathered.length; i++)
+            {
+                const length = get(gathered[i], R_LENGTH);
+                piece.set(memoryAt(bodyAt(gathered[i]), length), at);
+                at += length;
+            }
+            let at = append(gatheredBytes, false, piece);
+            whole = at >= 0;
+            for (let i = whole ? 0 : gathered.length; i < gathered.length; i++)
+            {
+                const id = gathered[i];
+                const length = get(id, R_LENGTH);
+                set(id, R_PACK, pack);
+                set(id, R_PACK_OFFSET, at);
+                set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
+                addLive(pack, length);
+                owe(id);
+                counts.written++;
+                counts.writtenBytes += length;
+                at += length;
+            }
+        }
+        gathered.length = 0;
+        gatheredBytes = 0;
+        return whole;
+    };
+    /** Body `id` of `length` bytes gathered, those before it written first where they fill a piece. */
+    const gather = (/** @type {number} */ id, /** @type {number} */ length)=>{
+        const whole = gatheredBytes + length <= Math.min(IO_PIECE, packBytes)
+            || writeGathered();
+        gathered.push(id);
+        gatheredBytes += length;
+        return whole;
+    };
+    /**
+     * Hot bodies the disk lacks written, from record `one.id` on, `bytes` and `records` at most:
+     * whether all are.
+     *
+     * @param {Saving} one @param {number} bytes @param {number} records
+     */
+    const saveBodies = (one, bytes, records)=>{
+        let writes = bytes;
+        for (let looks = records; one.id < one.count; one.id++, looks--)
+        {
+            if (looks <= 0 || writes <= 0)
+            {
+                one.whole = writeGathered() && one.whole;
+                return false;
+            }
+            const { id } = one;
+            // A body for this run only, or never on the disk, is no next run's: not written
+            // for it, and not named in its index.
+            if (stateOf(stateWordOf(id)) !== HOT
+                || (get(id, R_FLAGS) & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) !== 0)
+            {
+                continue;
+            }
+            const lacks = get(id, R_LENGTH) - (outgoing.get(id)?.done ?? 0);
+            if (lacks <= Math.min(writes, GATHERED_MOST) && !outgoing.has(id))
+            {
+                one.whole = gather(id, lacks) && one.whole;
+                writes -= lacks;
+                continue;
+            }
+            if (lacks > writes)
+            {
+                one.whole = writeGathered() && one.whole;
+                const wrote = writes < bytes ? 0 : writeOutPart(id, writes, HOT);
+                if (writes < bytes || wrote > 0)
+                {
+                    // The rest of it at the next part, or all where this one wrote others.
+                    return false;
+                }
+                one.whole = false;
+                continue;
+            }
+            // Only no one may write it meanwhile: the keeper's thread is the one placing, and a
+            // reader does not write. Each pack is flushed once after, not once a body.
+            one.whole = writeOut(id, false) && one.whole;
+            writes -= lacks;
+        }
+        one.whole = writeGathered() && one.whole;
+        return true;
+    };
+    /** Record `id`'s entry added to the chunk of `one`. @param {Saving} one @param {number} id */
+    const enterRecord = (one, id)=>{
+        const hasEntry = indexed(id);
+        const from = get(id, R_PACK);
+        const flags = hasEntry ? get(id, R_FLAGS) & F_ONLY_COPY : 0;
+        /** @type {ReturnType<typeof chunkWriter>} */ (one.writer).entry(hasEntry ? from : -1,
+            hasEntry ? get(id, R_PACK_OFFSET) : 0, hasEntry ? get(id, R_LENGTH) : 0, flags, names,
+            nameAt(id), get(id, R_NAME_LENGTH));
+        if (flags !== 0)
+        {
+            one.onlyCopies.add(from);
+        }
+    };
+    /**
+     * The records' entries added to the chunk, `records` of them at most: whether all are. One
+     * whose copy the disk may not hold yet - written since the packs were flushed - has its pack
+     * flushed first, that part's last.
+     *
+     * @param {Saving} one @param {number} records
+     */
+    const saveEntries = (one, records)=>{
+        for (let looks = records; looks > 0; looks--)
+        {
+            let id = one.id;
+            if (one.ids !== null)
+            {
+                const next = one.ids.next();
+                if (next.done)
+                {
+                    return true;
+                }
+                id = next.value;
+            }
+            else if (one.id++ >= header[H_COUNT])
+            {
+                return true;
+            }
+            let flushed = false;
+            if (indexed(id) && !sure(id))
+            {
+                // One that fails forgets the copies it may have lost: entered as it is then.
+                flushPack(get(id, R_PACK));
+                flushed = true;
+            }
+            if (one.ids !== null || indexed(id))
+            {
+                enterRecord(one, id);
+            }
+            if (flushed && records !== Infinity)
+            {
+                return false;
+            }
+        }
+        return false;
+    };
+    /** The chunk of `one` made of its entries. @param {Saving} one */
+    const finishEntries = one=>{
+        // Packs no record leads to and neither file, once this one is
+        // written, names an only copy in: let go of after it.
+        const other = slots[1 - one.target].onlyCopies;
+        one.leaving = one.leaving.filter(number=>!one.onlyCopies.has(number)
+            && !other.has(number));
+        // Listed: every pack whose file may be on the disk, those let go
+        // of until it is gone and the one still opening too; a file no
+        // index lists would be no run's to let go of.
+        const listed = [...packs.keys(), ...going];
+        for (const number of [readyPack?.number ?? -1, opening])
+        {
+            if (number >= 0)
+            {
+                listed.push(number);
+            }
+        }
+        // Spent though the write fails: a chunk the disk took without a
+        // flush may be read all the same, and a later one of the same
+        // generation would tie with it, the next run taking either.
+        generation++;
+        one.out = /** @type {ReturnType<typeof chunkWriter>} */ (one.writer).finish({
+            kind: one.asBase ? BASE : DELTA, generation, nextPack: nextPackNumber, packs: listed });
+        one.writer = null;
+        // The packs as listed; one more from now on is the next save's to say.
+        packsChanged = false;
+    };
+    /**
+     * `bytes` more of the chunk written to its file, or the file flushed once all of it is.
+     * Throws where the disk does not take it.
+     *
+     * @param {Saving} one @param {number} bytes
+     */
+    const writeChunk = (one, bytes)=>{
+        const slot = slots[one.target];
+        if (one.step === 'sync')
+        {
+            // As it goes, a long one: half a chunk is none, whatever of it the disk holds.
+            slot.file.flush();
+            one.step = one.done === one.out.length ? 'done' : 'write';
+            return;
+        }
+        if (one.done === 0 && one.asBase)
+        {
+            slot.file.truncate(0);
+        }
+        const part = one.out.subarray(one.done, Math.min(one.out.length, one.done + bytes));
+        if (slot.file.write(part, { at: (one.asBase ? 0 : slot.end) + one.done }) !== part.length)
+        {
+            throw new Error('written short');
+        }
+        one.done += part.length;
+        one.step = one.done === one.out.length || one.done % FLUSH_BYTES === 0 ? 'sync' : 'write';
+    };
+    /** Its file holds the chunk of `one`, flushed: the index from now on. @param {Saving} one */
+    const savedNow = one=>{
+        const { length } = one.out;
+        counts.saved++;
+        counts.savedBytes += length;
+        const slot = slots[one.target];
+        slot.onlyCopies = one.onlyCopies;
+        if (one.asBase)
+        {
+            current = one.target;
+            slot.end = length;
+            baseBytes = length;
+            deltaBytes = 0;
+            basesOwed = Math.max(0, basesOwed - 1);
+            counts.wholeSaves++;
+        }
+        else
+        {
+            slot.end += length;
+            deltaBytes += length;
+        }
+        entering = null;
+        saving = null;
+        for (const number of one.leaving)
+        {
+            // Nothing is written to it since, nor led to: it was not the pack bodies go to.
+            if (packs.has(number) && number !== pack && live.get(number) === 0)
+            {
+                removePack(number);
+            }
+        }
+        return one.whole;
+    };
+    /**
+     * One step of the save under way, or of a new one, `bytes` written and `records` entered at
+     * most: null while more is left, then whether the disk holds all there was as it began.
+     *
+     * @param {number} bytes @param {number} records
+     * @returns {boolean | null}
+     */
+    const saveNext = (bytes, records)=>{
+        if (disk === null || slots.length === 0)
+        {
+            return false;
+        }
+        saving ??= { step: 'bodies', id: 0, count: header[H_COUNT], whole: true,
+            failed: false, packs: [], asBase: false, target: 0, writer: null, ids: null,
+            onlyCopies: new Set(), out: new Uint8Array(0), done: 0, leaving: [] };
+        const one = saving;
+        if (one.step === 'bodies')
+        {
+            // In parts, what they write is flushed as it goes: at the end it would be one long one.
+            if (bytes !== Infinity && unflushed() >= FLUSH_BYTES)
+            {
+                flushPack(pack);
+                return null;
+            }
+            if (saveBodies(one, bytes, records))
+            {
+                one.step = 'packs';
+                one.packs = [...packs.keys()];
+            }
+            return null;
+        }
+        if (one.step === 'packs')
+        {
+            // Every pack, past one that fails too: each failure distrusts the
+            // bodies of its own pack, and only those.
+            const failures = counts.diskFailures;
+            const more = flushNext(one.packs);
+            one.failed ||= counts.diskFailures !== failures;
+            if (more)
+            {
+                return null;
+            }
+            if (one.failed)
+            {
+                // An index naming bodies the disk may not hold is not written.
+                return saveFailed();
+            }
+            one.asBase = basesOwed > 0 || current < 0 || deltaBytes > baseBytes;
+            if (!one.asBase && changed.size === 0 && !packsChanged)
+            {
+                // The index on the disk says all there is.
+                saving = null;
+                return one.whole;
+            }
+            one.target = !one.asBase ? current : current < 0 ? (generation + 1) % 2 : 1 - current;
+            one.writer = chunkWriter();
+            one.onlyCopies = one.asBase ? new Set() : new Set(slots[current].onlyCopies);
+            // As its entries begin: a pack left later may be named by one entered before.
+            one.leaving = [...packs.keys()].filter(number=>number !== pack
+                && live.get(number) === 0);
+            entering = changed;
+            changed = new Set();
+            one.id = 0;
+            one.ids = one.asBase ? null : entering.values();
+            one.step = 'enter';
+            return null;
+        }
+        if (one.step === 'enter')
+        {
+            if (saveEntries(one, records))
+            {
+                finishEntries(one);
+                one.step = 'write';
+            }
+            return null;
+        }
+        try
+        {
+            writeChunk(one, bytes);
+        }
+        catch {
+            counts.diskFailures++;
+            // A delta cut short may have left a torn tail: the next save
+            // writes a base into the other file. A base that failed leaves
+            // the next one to this file again, so the whole one is never
+            // the one written over. The file may hold what it held or what
+            // was written: the packs either names an only copy in stay.
+            basesOwed = Math.max(basesOwed, 1);
+            const slot = slots[one.target];
+            slot.onlyCopies = new Set([...slot.onlyCopies, ...one.onlyCopies]);
+            packsChanged = true;
+            return saveFailed();
+        }
+        return one.step === 'done' ? savedNow(one) : null;
+    };
+
+    /** A save whole, after the one in parts under way, whose entries are no more this one's. */
+    const saveAll = ()=>{
+        const toItsEnd = ()=>{
+            let whole = saveNext(Infinity, Infinity);
+            while (whole === null)
+            {
+                whole = saveNext(Infinity, Infinity);
+            }
+            return whole;
+        };
+        saving !== null && toItsEnd();
+        return toItsEnd();
+    };
+
+    /**
      * What a reader on the keeper's own thread calls it by
      * (`createReader({ shared: keeper.shared, keeper: keeper.calls })`), as a
      * remote client's `keeper` is on another: made once. A raise not waited
@@ -5684,7 +6353,10 @@ async function keeperOf(options, taking){
             }
             // Its room is placed as a reserve's is, after what readers let go of.
             takeLetGo();
-            return raiseRecord(id, place);
+            const began = now();
+            const raised = raiseRecord(id, place);
+            noteHold('raise', began);
+            return raised;
         },
 
         /**
@@ -5919,159 +6591,31 @@ async function keeperOf(options, taking){
          * index whatever it holds.
          */
         sweep(){
-            settleControl();
-            const at = tick();
-            Atomics.store(header, H_TICK, at);
-            /** Idle bodies held and written, to leave memory once their packs are flushed. @type {number[]} */
-            const cooling = [];
-            let coolingBytes = 0;
-            for (const bound of hotBounds)
-            {
-                coolingBytes += holdBound(bound, 0, -1, COOL_PASS_BYTES - coolingBytes);
-            }
-            // A body larger than a pass, a part of it written in a sweep
-            // before: its next part first, so one begun goes on a part a
-            // sweep whatever the scan's window holds.
-            for (const id of outgoing.keys())
-            {
-                if (coolingBytes >= COOL_PASS_BYTES)
-                {
-                    break;
-                }
-                coolingBytes += writeOutPart(id, COOL_PASS_BYTES - coolingBytes, HOT);
-                if ((get(id, R_FLAGS) & F_ON_DISK) !== 0 && readersOf(stateWordOf(id)) === 0
-                    && startCooling(id))
-                {
-                    cooling.push(id);
-                }
-            }
-            // A pass of the records from where the last stopped: the ones it
-            // did not see keep their state until the scan comes round again.
-            const total = header[H_COUNT];
-            const from = total === 0 ? 0 : sweepAt % total;
-            const scan = Math.min(total, SWEEP_PASS_RECORDS);
-            // A pass that looks at every record gives back every reservation
-            // let go of before it, so a reserve after it scans for none. A
-            // part of the index cannot say that of the records it did not
-            // see: their count stays unclaimed, and the next reserve scans
-            // for them. The promise is the next reserve, not the next sweep.
-            if (scan === total)
-            {
-                letGoSeen = Atomics.load(header, H_LET_GO);
-            }
-            let looked = 0;
-            for (; looked < scan; looked++)
-            {
-                const id = from + looked < total ? from + looked : from + looked - total;
-                counts.sweepRecords++;
-                const word = stateWordOf(id);
-                const state = stateOf(word);
-                // A reservation committed or let go of in the shared words
-                // tells the keeper nothing: its writer is forgotten as the
-                // sweep passes it, not kept until the writer ends.
-                const writing = state === WRITING || state === CLAIMED || state === RETIRED_WRITING;
-                if (writers.size > 0 && !writing)
-                {
-                    writers.delete(id);
-                }
-                if (state === RETIRED)
-                {
-                    takeRetired(id);
-                    continue;
-                }
-                if (writing && (get(id, R_FLAGS) & F_HELD) === 0
-                    && age(at, get(id, R_TICK)) >= abandonAfterMs)
-                {
-                    writers.delete(id);
-                    if (takeBack(id, word))
-                    {
-                        counts.takenBack++;
-                    }
-                    continue;
-                }
-                if (state === GONE && get(id, R_SEGMENT) >= 0)
-                {
-                    // A reservation let go of without a body.
-                    giveBack(id);
-                    Atomics.and(words, index.letGoWordOf(id), ~(1 << (id & 31)));
-                    counts.abandoned++;
-                    continue;
-                }
-                if (state === GONE && get(id, R_NAME) >= 0 && (get(id, R_FLAGS) & F_ON_DISK) === 0
-                    && !changed.has(id))
-                {
-                    forgetName(id);
-                    continue;
-                }
-                if (state !== HOT && state !== COLD)
-                {
-                    continue;
-                }
-                if (state === HOT && readersOf(word) === 0 && (get(id, R_FLAGS) & F_DROP) !== 0)
-                {
-                    drop(id);
-                }
-                else if (state === HOT && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
-                    && age(at, get(id, R_TICK)) >= coldAfterMs && coolingBytes < COOL_PASS_BYTES
-                    && get(id, R_LENGTH) > COOL_PASS_BYTES && (get(id, R_FLAGS) & F_ON_DISK) === 0
-                    && disk !== null && (get(id, R_FLAGS) & F_NO_DISK) === 0)
-                {
-                    // Past a sweep's part: a part a sweep, read meanwhile, and
-                    // cooled once all of it is on the disk, in the sweep it is.
-                    coolingBytes += writeOutPart(id, COOL_PASS_BYTES - coolingBytes, HOT);
-                    if ((get(id, R_FLAGS) & F_ON_DISK) !== 0 && readersOf(stateWordOf(id)) === 0
-                        && startCooling(id))
-                    {
-                        cooling.push(id);
-                    }
-                }
-                else if (state === HOT && readersOf(word) === 0
-                    && (get(id, R_FLAGS) & F_FOR_ROOM) === 0
-                    && age(at, get(id, R_TICK)) >= coldAfterMs
-                    // A body larger than a pass is not cooled whole here: its
-                    // parts go a pass a sweep (`outgoing`), and `cool` writes
-                    // all of it only for room it is asked for now.
-                    && (get(id, R_LENGTH) <= COOL_PASS_BYTES || disk === null
-                        || (get(id, R_FLAGS) & (F_ON_DISK | F_NO_DISK)) !== 0)
-                    && (cooling.length === 0 || coolingBytes + get(id, R_LENGTH) <= COOL_PASS_BYTES)
-                    && startCooling(id))
-                {
-                    cooling.push(id);
-                    coolingBytes += get(id, R_LENGTH);
-                }
-                else if (state === COLD && (get(id, R_FLAGS) & F_ONLY_COPY) === 0
-                    && age(at, get(id, R_TICK)) >= goneAfterMs)
-                {
-                    drop(id);
-                }
-            }
-            sweepAt = total === 0 ? 0 : (from + looked) % total;
-            // Each pack the cooled only copies went to flushed once, not once a body.
-            for (const id of cooling)
-            {
-                finishCooling(id);
-            }
-            const deadUnits = header[H_NAMES] - namedUnits;
-            if (deadUnits >= PACK_NAMES_UNITS && deadUnits >= namedUnits)
-            {
-                packNames(namesAt, namesRoom);
-            }
-            // An own segment went with its body.
-            letGoEmpty(releaseAfterMs);
-            answerDemand();
+            const began = now();
+            sweeping = null;
+            sweepRecords(SWEEP_PASS_RECORDS, COOL_PASS_BYTES, false);
+            sweepTidy();
             for (const number of [...packs.keys()])
             {
                 flushPack(number);
             }
-            if (refused)
-            {
-                refused = false;
-                makeRoomOnDisk();
-            }
-            else
-            {
-                compact();
-            }
+            sweepDisk(COMPACT_PASS_BYTES);
+            noteHold('sweep', began);
+        },
+
+        /**
+         * `sweep` a part at a time: one part done of the sweep under way, or of a new one; true
+         * while more of it is left, for the next turn of the host's loop. A part writes 256 KiB
+         * and looks at 4096 records at most, or flushes one pack; the parts of a sweep do
+         * together what `sweep` does.
+         *
+         * @returns {boolean}
+         */
+        sweepPart(){
+            const began = now();
+            const more = sweepNext();
+            noteHold('sweep', began);
+            return more;
         },
 
         /**
@@ -6079,145 +6623,25 @@ async function keeperOf(options, taking){
          * for the next run to find: true where the disk holds them all now.
          */
         save(){
-            if (disk === null || slots.length === 0)
-            {
-                return false;
-            }
-            let whole = true;
-            for (let id = 0; id < header[H_COUNT]; id++)
-            {
-                // A body for this run only, or never on the disk, is no next
-                // run's: not written for it, and not named in its index.
-                if (stateOf(stateWordOf(id)) === HOT
-                    && (get(id, R_FLAGS) & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) === 0)
-                {
-                    // Only no one may write it meanwhile: the keeper's thread
-                    // is the one placing, and a reader does not write. Each
-                    // pack is flushed once below, not once a body.
-                    whole = writeOut(id, false) && whole;
-                }
-            }
-            // Every pack, past one that fails too: each failure distrusts the
-            // bodies of its own pack, and only those.
-            let flushedAll = true;
-            for (const number of [...packs.keys()])
-            {
-                flushedAll = flushPack(number) && flushedAll;
-            }
-            if (!flushedAll)
-            {
-                // An index naming bodies the disk may not hold is not written.
-                return false;
-            }
-            const asBase = basesOwed > 0 || current < 0 || deltaBytes > baseBytes;
-            if (!asBase && changed.size === 0 && !packsChanged)
-            {
-                // The index on the disk says all there is.
-                return whole;
-            }
-            const target = !asBase ? current : current < 0 ? (generation + 1) % 2 : 1 - current;
-            const writer = chunkWriter();
-            const onlyCopies = asBase ? new Set() : new Set(slots[current].onlyCopies);
-            /** @param {number} id */
-            const enter = id=>{
-                const hasEntry = indexed(id);
-                const from = get(id, R_PACK);
-                const flags = hasEntry ? get(id, R_FLAGS) & F_ONLY_COPY : 0;
-                writer.entry(hasEntry ? from : -1, hasEntry ? get(id, R_PACK_OFFSET) : 0,
-                    hasEntry ? get(id, R_LENGTH) : 0, flags, names, nameAt(id),
-                    get(id, R_NAME_LENGTH));
-                if (flags !== 0)
-                {
-                    onlyCopies.add(from);
-                }
-            };
-            if (asBase)
-            {
-                for (let id = 0; id < header[H_COUNT]; id++)
-                {
-                    if (indexed(id))
-                    {
-                        enter(id);
-                    }
-                }
-            }
-            else
-            {
-                for (const id of changed)
-                {
-                    enter(id);
-                }
-            }
-            // Packs no record leads to and neither file, once this one is
-            // written, names an only copy in: let go of after it.
-            const other = slots[1 - target].onlyCopies;
-            const leaving = [...packs.keys()].filter(number=>number !== pack
-                && live.get(number) === 0 && !onlyCopies.has(number) && !other.has(number));
-            // Listed: every pack whose file may be on the disk, those let go
-            // of until it is gone and the one still opening too; a file no
-            // index lists would be no run's to let go of.
-            const listed = [...packs.keys(), ...going];
-            for (const number of [readyPack?.number ?? -1, opening])
-            {
-                if (number >= 0)
-                {
-                    listed.push(number);
-                }
-            }
-            // Spent though the write fails: a chunk the disk took without a
-            // flush may be read all the same, and a later one of the same
-            // generation would tie with it, the next run taking either.
-            generation++;
-            const bytes = writer.finish({ kind: asBase ? BASE : DELTA, generation,
-                nextPack: nextPackNumber, packs: listed });
-            const slot = slots[target];
-            try
-            {
-                if (asBase)
-                {
-                    slot.file.truncate(0);
-                }
-                if (slot.file.write(bytes, { at: asBase ? 0 : slot.end }) !== bytes.length)
-                {
-                    throw new Error('written short');
-                }
-                slot.file.flush();
-            }
-            catch {
-                counts.diskFailures++;
-                // A delta cut short may have left a torn tail: the next save
-                // writes a base into the other file. A base that failed leaves
-                // the next one to this file again, so the whole one is never
-                // the one written over. The file may hold what it held or what
-                // was written: the packs either names an only copy in stay.
-                basesOwed = Math.max(basesOwed, 1);
-                slot.onlyCopies = new Set([...slot.onlyCopies, ...onlyCopies]);
-                return false;
-            }
-            counts.saved++;
-            counts.savedBytes += bytes.length;
-            slot.onlyCopies = onlyCopies;
-            if (asBase)
-            {
-                current = target;
-                slot.end = bytes.length;
-                baseBytes = bytes.length;
-                deltaBytes = 0;
-                basesOwed = Math.max(0, basesOwed - 1);
-                counts.wholeSaves++;
-            }
-            else
-            {
-                slot.end += bytes.length;
-                deltaBytes += bytes.length;
-            }
-            changed.clear();
-            // The packs as listed; one let go of at once is not listed any more.
-            packsChanged = false;
-            for (const number of leaving)
-            {
-                removePack(number);
-            }
+            const began = now();
+            const whole = saveAll();
+            noteHold('save', began);
+            return whole;
+        },
+
+        /**
+         * `save` a part at a time: one part done of the save under way, or of a new one. Null
+         * while more of it is left, for the next turn of the host's loop; then what `save`
+         * answers. A part writes 256 KiB or enters 4096 records at most, or flushes one file.
+         * What is put or changed once it began may be the next one's. The index the disk holds
+         * is the save before's until this one's is written whole and flushed, wherever it stops.
+         *
+         * @returns {boolean | null}
+         */
+        savePart(){
+            const began = now();
+            const whole = saveNext(PART_BYTES, PART_RECORDS);
+            noteHold('save', began);
             return whole;
         },
 
@@ -6231,6 +6655,7 @@ async function keeperOf(options, taking){
                 return closedWhole;
             }
             const whole = keeper.save();
+            sweeping = null;
             closed = true;
             closedWhole = whole;
             unwanted();
@@ -6469,6 +6894,10 @@ async function keeperOf(options, taking){
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
                 // there were, those past its bound as none could go, the bodies that went for
                 // it, and of them those dropped as the disk refused them.
+                // The longest hold of its thread by each kind of its work, in ms: a save or a
+                // part of one, a sweep or a part, a prefix's bodies cooled for its bound, a
+                // body brought back, bodies cooled for room.
+                holdMsPeak: { ...holdPeak },
                 hotMost: Object.fromEntries(hotBounds.map(one=>[one.prefix, { most: one.most,
                     hotBytes: one.hot, hotBytesPeak: one.peak,
                     pastBytes: Math.max(0, one.hot - one.most), cooled: one.cooled,

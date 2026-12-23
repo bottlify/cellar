@@ -2748,8 +2748,9 @@ function versionOf(name, body){
  * last whole save held. Answers the crashes and the only copies checked.
  *
  * @param {number[]} seeds
+ * @param {boolean} [inParts]  saves and sweeps a part at a time, the rest of the work between
  */
-async function crashedRuns(seeds){
+async function crashedRuns(seeds, inParts = false){
     const options = { packBytes: 48 * KIB, budget: 192 * KIB, goneAfterMs: 1e9 };
     let crashes = 0;
     let promisesKept = 0;
@@ -2767,8 +2768,20 @@ async function crashedRuns(seeds){
         /** Only copies the last save that answered true held, by version. @type {Map<string, number>} */
         let promised = new Map();
         let version = 0;
-        for (let step = 0; step < 400; step++)
+        /** The only copies there were as the save in parts under way began. @type {typeof promised | null} */
+        let held = null;
+        const onlyCopies = ()=>new Map([...has].filter(([, body])=>body.onlyCopy)
+            .map(([body, { version: saved }])=>[body, saved]));
+        for (let step = 0; step < (inParts ? 1200 : 400); step++)
         {
+            if (inParts && next() < 0.7)
+            {
+                next() < 0.3 && cache.keeper.sweepPart();
+                held ??= onlyCopies();
+                const whole = cache.keeper.savePart();
+                promised = whole ? held : promised;
+                held = whole === null ? held : null;
+            }
             const name = `n${Math.floor(next() * 24)}`;
             const roll = next();
             if (roll < 0.45)
@@ -2814,9 +2827,9 @@ async function crashedRuns(seeds){
                 }
                 if (cache.keeper.save())
                 {
-                    promised = new Map([...has].filter(([, body])=>body.onlyCopy)
-                        .map(([body, { version: saved }])=>[body, saved]));
+                    promised = onlyCopies();
                 }
+                held = null;
                 disk.failing.flush.clear();
                 disk.failing.losing.clear();
             }
@@ -2870,6 +2883,7 @@ async function crashedRuns(seeds){
                     }
                 }
                 promised = new Map();
+                held = null;
             }
             if (step % 20 === 0)
             {
@@ -3337,3 +3351,172 @@ test('a body written where a write was cut short is read as written, not as read
         right(4, 5);
         keeper.close();
     });
+
+for (let first = 1; first <= 20; first += 10)
+{
+    test(`seeded runs ${first} to ${first + 9} crashed at random points of saves and sweeps in`
+        + ' parts, the work going on between: the next run reads only bodies given, and every'
+        + ' only copy the last whole save held', async()=>{
+        const { crashes, promisesKept } = await crashedRuns(Array.from({ length: 10 },
+            (_, k)=>first + k), true);
+        assert.ok(crashes >= 100 && promisesKept >= 100, `${crashes} ${promisesKept}`);
+    });
+}
+
+test('no part of a save or a sweep writes past its part, looks at more records or flushes twice,'
+    + ' and together they do what the whole ones do', async()=>{
+    const disk = memoryDisk();
+    const did = { bytes: 0, flushes: 0, calls: 0 };
+    const counting = { ...disk, open: async(/** @type {string} */ name)=>{
+        const file = await disk.open(name);
+        /** @param {Uint8Array} view @param {{ at: number }} at */
+        const write = (view, at)=>{
+            did.bytes += view.length;
+            did.calls++;
+            return file.write(view, at);
+        };
+        return { ...file, write, flush: ()=>{
+            did.flushes++;
+            file.flush();
+        } };
+    } };
+    const options = { disk: counting, budget: 64 * MIB, segmentBytes: 16 * MIB, packBytes: 8 * MIB,
+        coldAfterMs: 1000, goneAfterMs: 1e9 };
+    const { keeper, reader, wait } = await cacheOf(options);
+    const count = 9000;
+    const lengthOf = (/** @type {number} */ n)=>(n === 77 ? 3 * MIB : n % 50 === 0 ? 100 * KIB
+        : 300 + n % 700);
+    for (let n = 0; n < count; n++)
+    {
+        assert.ok(reader.put(`b/${n}`, new Uint8Array(lengthOf(n)).fill(n)));
+    }
+    /** @template T @param {() => T} part @param {(said: T) => boolean} ended */
+    const inParts = async(part, ended)=>{
+        for (let parts = 1; ; parts++)
+        {
+            did.bytes = 0;
+            did.flushes = 0;
+            did.calls = 0;
+            const looks = keeper.figures().sweepRecords;
+            const said = part();
+            assert.ok(did.bytes <= 256 * KIB && did.flushes <= 1 && did.calls <= 8
+                && (did.flushes === 0 || did.bytes === 0)
+                && keeper.figures().sweepRecords - looks <= 4096,
+            `part ${parts}: ${JSON.stringify(did)}`);
+            if (ended(said))
+            {
+                return { parts, said };
+            }
+            await settle();
+        }
+    };
+    const saved = await inParts(()=>keeper.savePart(), said=>said !== null);
+    assert.equal(saved.said, true);
+    assert.ok(saved.parts > 30, `${saved.parts}`);
+    assert.equal(await inParts(()=>keeper.savePart(), said=>said !== null).then(({ said })=>said),
+        true, 'nothing more to save');
+    wait(5000);
+    // 27 MiB of them, 4 MiB a sweep.
+    for (let sweep = 0; sweep < 8; sweep++)
+    {
+        await inParts(()=>keeper.sweepPart(), more=>!more);
+    }
+    assert.equal(keeper.figures().hot, 0, 'all idle bodies cooled');
+    assert.equal(keeper.close(), true);
+    const next = await cacheOf(options);
+    for (const n of [0, 1, 77, 4500, count - 1])
+    {
+        assert.ok(next.reader.with(`b/${n}`, body=>body.length === lengthOf(n)
+            && body.every(byte=>byte === (n & 255)), { wait: true }), `body ${n}`);
+    }
+    next.keeper.close();
+});
+
+test('a pack left while a save in parts enters the index is not let go of by that save: what it'
+    + ' entered before is found', async()=>{
+    const count = 6000;
+    const options = { packBytes: 100_000, budget: 16 * MIB, segmentBytes: MIB, goneAfterMs: 1e9 };
+    let ended = false;
+    for (let at = 0; !ended; at++)
+    {
+        const disk = crashDisk();
+        const { keeper, reader } = await cacheOf({ disk, ...options });
+        for (let n = 0; n < count; n++)
+        {
+            reader.put(`s/${n}`, bodyOf(100, n));
+            if (n % 1000 === 999)
+            {
+                // A pack each: the next opens on a turn of the loop.
+                keeper.save();
+                await settle();
+            }
+        }
+        assert.equal(keeper.save(), true);
+        reader.put('one more', bodyOf(100, 1));
+        let parts = 0;
+        for (let whole = null; whole === null; parts++)
+        {
+            if (parts === at)
+            {
+                // The first pack's: entered already, or not, by where the save is.
+                for (let n = 0; n < 1000; n++)
+                {
+                    reader.drop(`s/${n}`);
+                }
+            }
+            whole = keeper.savePart();
+        }
+        ended = parts <= at;
+        // The files let go of are gone a turn later.
+        await settle();
+        const next = await cacheOf({ disk: crashDisk(disk.crash()), ...options });
+        assert.equal(next.keeper.figures().skippedEntries, 0, `left before part ${at}`);
+        assert.equal(next.reader.look('one more'), 'cold');
+        next.keeper.close();
+        keeper.close();
+    }
+});
+
+test('the longest hold of the keeper\'s thread is said by kind: a save and a sweep in parts hold it'
+    + ' for a part', async()=>{
+    // A clock the disk moves: a millisecond for 256 KiB written, and one for a flush.
+    const peaks = async(/** @type {boolean} */ inParts)=>{
+        let clock = 0;
+        const disk = memoryDisk();
+        const slow = { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            /** @param {Uint8Array} view @param {{ at: number }} at */
+            const write = (view, at)=>{
+                clock += view.length / (256 * KIB);
+                return file.write(view, at);
+            };
+            return { ...file, write, flush: ()=>{
+                clock++;
+            } };
+        } };
+        const { keeper, reader } = await cacheOf({ disk: slow, now: ()=>clock, budget: 64 * MIB,
+            segmentBytes: 16 * MIB, coldAfterMs: 1, hotMost: { 'most/': MIB } });
+        for (let n = 0; n < 100; n++)
+        {
+            reader.put(`b/${n}`, new Uint8Array(100 * KIB));
+            reader.put(`most/${n}`, new Uint8Array(64 * KIB));
+        }
+        for (let more = inParts; more;)
+        {
+            more = keeper.savePart() === null;
+        }
+        inParts || keeper.save();
+        clock += 100;
+        for (let more = inParts; more;)
+        {
+            more = keeper.sweepPart();
+        }
+        inParts || keeper.sweep();
+        return keeper.figures().holdMsPeak;
+    };
+    const parts = await peaks(true);
+    assert.ok(parts.save > 0 && parts.save <= 1 && parts.sweep <= 1 && parts.bound > 0
+        && parts.bound < 2, JSON.stringify(parts));
+    const whole = await peaks(false);
+    assert.ok(whole.save > 20, JSON.stringify(whole));
+});

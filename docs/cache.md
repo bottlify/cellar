@@ -119,7 +119,7 @@ A keeper over the run's pages gives to the run's memory too: at each `sweep`, wh
 
 - Counted is every body under the prefix that holds memory: hot, being written, held (`hold`), and one still read after its name was written anew.
 - A put or a raise that would pass the bound first cools the least recently read bodies of the prefix until it fits. So the bound holds before the new body is placed, not only after a sweep. The new body itself never goes for it: one larger than the bound stays, alone.
-- A body the disk policy sends to the disk is written there first. One put or raise writes 1 MiB for it at most; what lacks goes at the next ones and at the sweeps, a sweep's 4 MiB shared with its idle bodies. Where bodies are larger than 1 MiB, or one put waits for more than that, the bound is passed for that long.
+- A body the disk policy sends to the disk is written there first. One put or raise writes 1 MiB for it at most, flushed by the half MiB; what lacks goes at the next ones and at the sweeps, a sweep's 4 MiB shared with its idle bodies. Where bodies are larger than 1 MiB, or one put waits for more than that, the bound is passed for that long.
 - Passed by are bodies read or kept now, held memory, an only copy with no disk, and a body whose pack file is not open yet. A put is never refused and never waits for the bound.
 - A body that can be made again and that the disk refused (full, or failed) is dropped, and counted.
 
@@ -156,6 +156,21 @@ Prefixes are literal string prefixes, not path or glob expressions. `figures()` 
 ## Persistence and recovery
 
 `save()` is the explicit blocking write: unlike a sweep's bounded pass, it writes every hot body lacking a disk copy, flushes the packs written since their last flush (as `sweep()` does) and saves the index of persistent bodies, and answers once the disk has taken them. False can mean some bodies remained in memory; a failure is not an all-or-nothing transaction over the entire live cache.
+
+A keeper whose thread has a frame to make does both a part at a time. `keeper.savePart()` does one part of the save under way, or begins one: null while more is left, then what `save()` answers. `keeper.sweepPart()` does one of a sweep: true while more is left. A host calls the next part at a later turn of its loop:
+
+```js
+const saveInParts = ()=>{
+    if (keeper.savePart() === null)
+    {
+        setTimeout(saveInParts); // or the frame's idle time
+    }
+};
+```
+
+A part writes 256 KiB at most, enters or looks at 4096 records, or flushes one file, half a MiB of a save's own writes. The parts of a sweep do together what `sweep()` does. What is put or changed after a save in parts began may be left to the next; the index on the disk stays the last save's until the new one is written whole and flushed, so a run that ends between two parts is opened as if the save had not begun. `save()` and `close()` finish one under way, then make their own. In a worker of Chromium 10,000 records with 56 MiB of bodies were saved whole in 42 ms at the median, in parts 0.1 ms, 2.9 at most; in a private window, where each write crosses to another process, in 217 ms and 1.2, a single write there now and then taking 25.
+
+`figures().holdMsPeak` says the longest hold of the keeper's thread by kind, in ms of its clock: `save` and `sweep` (whole or a part), `bound` (bodies cooled for `hotMost`), `raise`, and `room` (bodies cooled for a put or a taker).
 
 The index is a binary base followed by checksummed deltas. A save appends changed names, writes nothing when nothing changed, and periodically writes a base to the other index file. A torn index write leaves the last complete save readable. Legacy JSON indices (0.9.0 and earlier) are supported.
 
