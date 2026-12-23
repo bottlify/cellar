@@ -351,3 +351,10 @@ export function placeOf(table, address){
     const { bits, place } = readEntry(table, Math.floor(address / FRAME_BYTES), address);
     return (bits & FRAME_CHECK) !== 0 ? -1 : place;
 }
+
+/**
+ * The page file's name of a frame: what `PageFile.evict` is given for it.
+ *
+ * @param {string} prefix @param {number} frame @param {number} generation
+ */
+export const frameName = (prefix, frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;

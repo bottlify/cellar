@@ -18,6 +18,7 @@ import { spaceOf } from './frames.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
 import { PAGE_FILE } from './page-file.js';
+import { answerKeeper, openKeeperClient } from './remote.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
 const F = 65536;
@@ -70,15 +71,13 @@ test('a frame put out over and over takes the slots freed: the file is as long a
     keeper.close();
 });
 
-test('a frame put out anew under its name is the new one, and a space\'s go by its prefix',
+test('a frame put out anew under its name is the new one',
     async()=>{
         const { keeper, file } = await opened();
         file.evict('a/1', page(1));
         file.evict('b/1', page(2));
         file.evict('a/1', page(3));
         assert.deepEqual([read(file, 'a/1'), read(file, 'b/1')], [[3, 3], [2, 2]]);
-        assert.equal(file.release('a/'), 1);
-        assert.deepEqual([read(file, 'a/1'), read(file, 'b/1')], [null, [2, 2]]);
         assert.throws(()=>file.evict('c', new Uint8Array(4096)), RangeError);
         keeper.close();
     });
@@ -159,6 +158,81 @@ test('the disk\'s room said as the page file opens is the bound, beside what the
         assert.equal(await keeper.openPageFile(), file, 'opened once');
         keeper.close();
     });
+
+test('a page file that could not be emptied as it opened is let go of, and opens when asked again',
+    async()=>{
+        const inner = memoryDisk();
+        let refuses = true;
+        let held = 0;
+        const disk = { ...inner, open: async(/** @type {string} */ name)=>{
+            const file = await inner.open(name);
+            if (name !== PAGE_FILE)
+            {
+                return file;
+            }
+            // As OPFS: one handle at a time.
+            assert.equal(held++, 0, 'the handle before closed');
+            return { ...file, close: ()=>{
+                held--;
+            }, truncate: (/** @type {number} */ size)=>{
+                if (refuses)
+                {
+                    refuses = false;
+                    throw new Error('refused once');
+                }
+                file.truncate(size);
+            } };
+        } };
+        const { keeper } = await cacheOf({ disk });
+        assert.equal(await keeper.openPageFile(), null);
+        const file = await keeper.openPageFile();
+        assert.equal(file?.evict('a', page(1)), true);
+        keeper.close();
+        assert.equal(held, 0);
+    });
+
+test('a frame put out from the keeper\'s thread is read back from another, and the other way; a'
+    + ' body of the cache under the same name is none of theirs', async()=>{
+    const { keeper, file } = await opened();
+    const pages = new Uint8Array(new SharedArrayBuffer(4 * F));
+    /** @param {number} n */
+    const at = n=>pages.subarray(n * F, (n + 1) * F);
+    /** The two over a carrier answered in place. @param {any} served */
+    const clientOf = served=>{
+        const answer = answerKeeper({ keeper, pages, ...served });
+        const out = new Uint8Array(256);
+        const ask = (/** @type {Uint8Array} */ sent, /** @type {any} */ { read: readIt })=>{
+            // A slot's whole words, whatever the name's length.
+            const request = new Uint8Array(256);
+            request.set(sent);
+            const length = answer({ words: new Int32Array(request.buffer), bytes: request },
+                sent.length, { words: new Int32Array(out.buffer), bytes: out }, out.length);
+            return readIt(out.subarray(0, length));
+        };
+        return openKeeperClient(/** @type {any} */ ({ requestBytes: 256, ask, call: async(
+            /** @type {any} */ sent, /** @type {any} */ how)=>ask(sent, how) }));
+    };
+    const far = clientOf({ pageFile: file }).pageFile;
+    at(0).fill(1);
+    assert.equal(file.evict('s/0.1', at(0)), true);
+    assert.equal(far.restore('s/0.1', at(1)), true);
+    assert.equal(at(1)[9], 1);
+    at(0).fill(2);
+    assert.equal(far.byFrame.evict('s/', 7, 3, 0, F), true);
+    assert.equal(file.restore('s/7.3', at(2)), true);
+    assert.equal(at(2)[9], 2);
+    // The cache's body of that name is another thing.
+    assert.equal(keeper.evict('s/7.3', page(9)), true);
+    far.byFrame.drop('s/', 7, 3);
+    assert.equal(file.figures().frames, 1);
+    assert.equal(far.byFrame.restore('s/', 7, 3, 0, F), false);
+    assert.equal(keeper.restore('s/7.3', at(0)), true);
+    assert.equal(at(0)[9], 9);
+    // A run with none, and a keeper's thread that serves none.
+    assert.equal(clientOf({ pageFile: null }).pageFile.evict('a', at(0)), false);
+    assert.throws(()=>clientOf({}).pageFile.evict('a', at(0)), /no page file is served/);
+    keeper.close();
+});
 
 /** @param {{ disk: any, diskBytes?: number }} options  `count` cold bodies that can be made again */
 const withColdBodies = async({ disk, diskBytes }, count = 12)=>{

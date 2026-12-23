@@ -179,26 +179,6 @@ export function createPageFile(file, { write, read, room, giveWay, failed }){
             return slot !== undefined;
         },
 
-        /**
-         * Every frame out whose name begins with `prefix` dropped, a space's that ended with no
-         * thread to drop them: how many.
-         *
-         * @param {string} prefix
-         */
-        release(prefix){
-            let dropped = 0;
-            for (const [name, slot] of slotOf)
-            {
-                if (name.startsWith(prefix))
-                {
-                    slotOf.delete(name);
-                    free(slot);
-                    dropped++;
-                }
-            }
-            return dropped;
-        },
-
         cut,
 
         /** The bytes its file takes of the disk. */

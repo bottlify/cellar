@@ -42,6 +42,9 @@
  *     COOL     the body cold now (`Keeper.coolNow`)
  *     DROP_UNDER name: a prefix; every body under it goes, whoever put it (`Keeper.release`)
  *     CLAIM    a: the identity claiming (`Keeper.claim`)
+ *     PAGE_OUT, PAGE_IN  a frame's page to the run's page file and back (`Keeper.openPageFile`):
+ *              a and b as EVICT's. Not EVICT: a frame lies in a slot, never among the bodies
+ *     PAGE_DROP  its copy there dropped
  *
  * An answer: five words, the first its status, or a failure.
  *
@@ -50,9 +53,10 @@
  *           RAISE: -; DROP: -
  *           OWN: the prefix's byte count, then its bytes
  *           RELEASE, DROP_UNDER: bodies, bytes (low, high words), waiting; ROOM: -;
- *           EVICT, RESTORE, COOL: -
+ *           EVICT, RESTORE, COOL, PAGE_OUT, PAGE_IN, PAGE_DROP: -
  *     NONE  RESERVE or CLAIM refused (why, negated: `REFUSED_*`), RAISE false, OWN or RELEASE
- *           nothing to give, ROOM none made, EVICT not out, RESTORE no body, COOL refused
+ *           nothing to give, ROOM none made, EVICT not out, RESTORE no body, COOL refused,
+ *           PAGE_OUT not out, PAGE_IN no copy or not read
  *     UNKNOWN, MALFORMED, FAILED  the request refused, or the keeper threw:
  *           the second word the byte count of what is said of it, then its bytes
  *
@@ -64,6 +68,7 @@ import { ACCOUNT_UNIT } from './account.js';
 import { SPIN_MS, mayBlock, serveWhileWaiting } from './bell.js';
 import { reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
+import { frameName } from './frame-table.js';
 import { LinkClosed } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
@@ -81,6 +86,9 @@ export const RESTORE = 8;
 export const COOL = 9;
 export const DROP_UNDER = 10;
 export const CLAIM = 11;
+export const PAGE_OUT = 12;
+export const PAGE_IN = 13;
+export const PAGE_DROP = 14;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -97,6 +105,8 @@ const FAILED = -3;
  */
 const HEAD_WORDS = 5;
 const HEAD = HEAD_WORDS * 4;
+
+const NO_PAGE_FILE = 'remote keeper: no page file is served here';
 
 /** What ends a text cut to the answer's room. */
 const CUT = ' [cut]';
@@ -152,6 +162,9 @@ const lyingOf = view=>{
  *     release: (prefix: string, held: number) => { bodies: number, bytes: number,
  *     waiting: number } | null }}
  *     [owners]
+ * @property {import('./frames.js').PageFile | null} [pageFile]  the run's page file
+ *     (`Keeper.openPageFile`), over `pages`; null where the run has none: no frame goes out.
+ *     Not given: a request of it is a failure
  * @property {Uint8Array | WebAssembly.Memory} [pages]  the memory both sides share whose
  *     pages are put out and read back (`evict`, `restore`), a request naming a range of it:
  *     a view, or a memory, read as long as it is now; none: such a request is a failure
@@ -166,7 +179,7 @@ const lyingOf = view=>{
  * @param {KeeperServed} served
  * @returns {(request: Lying, length: number, answer: Lying, room: number) => number}
  */
-export function answerKeeper({ keeper, owners, writer = 0, pages }){
+export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
     /** @type {Lying} */
     let out;
     /** @param {number} status @param {number} [a] @param {number} [b] @param {number} [c] @param {number} [d] */
@@ -255,7 +268,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > CLAIM)
+        if (op < RESERVE || op > PAGE_DROP)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -310,12 +323,22 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
             {
                 return say(keeper.makeRoom((a >>> 0) * ACCOUNT_UNIT) ? OK : NONE);
             }
-            if (op === EVICT || op === RESTORE)
+            if (op === PAGE_DROP)
             {
+                pageFile?.drop(name);
+                return pageFile === undefined ? sayText(FAILED, NO_PAGE_FILE) : say(OK);
+            }
+            const ofFile = op === PAGE_OUT || op === PAGE_IN;
+            if (op === EVICT || op === RESTORE || ofFile)
+            {
+                if (ofFile && pageFile === undefined)
+                {
+                    return sayText(FAILED, NO_PAGE_FILE);
+                }
                 const at = wordPlace(a);
                 const bytes = b >>> 0;
                 const shared = pagesView(at + bytes);
-                if (!shared || !keeper.evict || !keeper.restore)
+                if (!shared || !ofFile && (!keeper.evict || !keeper.restore))
                 {
                     return sayText(FAILED, 'remote keeper: no pages are shared here');
                 }
@@ -325,8 +348,11 @@ export function answerKeeper({ keeper, owners, writer = 0, pages }){
                         `remote keeper: ${bytes} bytes at ${at} are not in the pages shared`);
                 }
                 const view = shared.subarray(at, at + bytes);
-                return say((op === EVICT ? keeper.evict(name, view, c) : keeper.restore(name, view))
-                    ? OK : NONE);
+                const done = op === EVICT ? keeper.evict?.(name, view, c)
+                    : op === RESTORE ? keeper.restore?.(name, view)
+                        : op === PAGE_OUT ? pageFile?.evict(name, view)
+                            : pageFile?.restore(name, view);
+                return say(done ? OK : NONE);
             }
             if (!owners)
             {
@@ -692,6 +718,30 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          */
         restore: (name, offset, length)=>carrier.ask(pageOf(RESTORE, name, offset, length, 0),
             { read: readYes }),
+
+        /**
+         * The run's page file, reached from here (`openFrames({ pageFile })`): the one the
+         * keeper's thread serves (`KeeperServed.pageFile`), so a frame put out on one thread is
+         * read back on any. The pages are those both sides share.
+         *
+         * @type {import('./frames.js').PageFile & {
+         *     byFrame: import('./frames.js').PageFileByFrame }}
+         */
+        pageFile: {
+            evict: (name, view)=>carrier.ask(pageOf(PAGE_OUT, name, view.byteOffset, view.length,
+                0), { read: readYes }),
+            restore: (name, view)=>carrier.ask(pageOf(PAGE_IN, name, view.byteOffset, view.length,
+                0), { read: readYes }),
+            drop: name=>carrier.ask(write(PAGE_DROP, name, 0, 0, 0), { read: answered }),
+            byFrame: {
+                evict: (prefix, frame, generation, offset, length)=>carrier.ask(pageOf(PAGE_OUT,
+                    frameName(prefix, frame, generation), offset, length, 0), { read: readYes }),
+                restore: (prefix, frame, generation, offset, length)=>carrier.ask(pageOf(PAGE_IN,
+                    frameName(prefix, frame, generation), offset, length, 0), { read: readYes }),
+                drop: (prefix, frame, generation)=>carrier.ask(write(PAGE_DROP,
+                    frameName(prefix, frame, generation), 0, 0, 0), { read: answered }),
+            },
+        },
 
         /**
          * `evict` not waited on, after every call sent before it.

@@ -5134,7 +5134,15 @@ async function keeperOf(options, taking){
                 closeFile(file);
                 return null;
             }
-            file.truncate(0);
+            try
+            {
+                file.truncate(0);
+            }
+            catch (e){
+                // Let go of: held open, no later try could open it.
+                closeFile(file);
+                throw e;
+            }
             pagesFile = file;
         }
         catch {
