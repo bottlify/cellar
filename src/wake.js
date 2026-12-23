@@ -107,13 +107,20 @@ export function waitForWake(look, wakes){
     {
         return look;
     }
-    /** @type {Listener} */
-    let listener;
-    /** @type {Promise<T | 'woke'>} */
-    const waiting = new Promise((resolve, reject)=>{
-        listener = { wake: ()=>resolve('woke'), fail: reject };
-        look.then(resolve, reject);
+    // Its listener taken off as it settles, not by a `finally`: that is two promises more a wait.
+    return new Promise((resolve, reject)=>{
+        /** @type {Listener} */
+        const listener = { wake: ()=>{
+            stopListening(wakes, listener);
+            resolve('woke');
+        }, fail: error=>{
+            stopListening(wakes, listener);
+            reject(error);
+        } };
+        look.then(value=>{
+            stopListening(wakes, listener);
+            resolve(value);
+        }, listener.fail);
         listen(wakes, listener);
     });
-    return waiting.finally(()=>stopListening(wakes, listener));
 }

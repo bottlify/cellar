@@ -1148,9 +1148,13 @@ export function openServer(memory, options = {}){
                 // serve here is left waiting with no wait to end it.
                 const deadline = deadlineOf(serveOptions?.timeoutMs);
                 const waited = serveHere(end.number, ()=>answerAll(handler));
-                return end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadline)
-                    .finally(waited)
-                    .then(moved=>(moved ? answerAll(handler) : 0));
+                return end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadline).then(moved=>{
+                    waited();
+                    return moved ? answerAll(handler) : 0;
+                }, e=>{
+                    waited();
+                    throw e;
+                });
             }
             catch (e){
                 return Promise.reject(e);
