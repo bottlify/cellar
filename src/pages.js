@@ -667,10 +667,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     frames hold moved by `delta`
  * @property {(space: number, held: number) => void} holdNow  {@internal} the pages space `space`'s
  *     frames hold, said again (its repair, from its words)
- * @property {(space: number, frames: number, past?: boolean) => boolean} commit  {@internal}
+ * @property {(space: number, frames: number, past?: boolean, taking?: number) => boolean} commit
+ *     {@internal}
  *     `frames` frames of space `space` charged, where the charge stays within the limit less
  *     the pages the run holds for itself (none of which a frame can have), or
- *     whatever it is with `past`; false, nothing charged, where it would pass it or the space
+ *     whatever it is with `past`; `taking` pages taken for them already, no space's yet; false,
+ *     nothing charged, where it would pass it or the space
  *     has ended
  * @property {(space: number, frames: number) => void} uncommit  {@internal} `frames` frames' charge
  *     given back: one step on the space's word, never a wait nor a lock; nothing where
@@ -847,28 +849,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             sum += Atomics.load(head, H_SPACE_AT + spaces + space);
         }
         return sum;
-    };
-    /**
-     * The frames the commit limit may hold now: the limit less the pages the run holds for
-     * itself, and, where a page file is counted in it, `SWAPPED` for frames to change places.
-     *
-     * @param {number} limitNow
-     */
-    const framesMost = limitNow=>Math.max(0, limitNow - ownNow()
-        - (limitNow > count ? SWAPPED : 0));
-    /**
-     * The pages the run holds for itself, which no frame can have: those placed that are no
-     * space's frame, less what the keeper says may leave (`spare`). A page taken and not placed
-     * yet is not among them: a map takes its frames' before it charges them.
-     */
-    const ownNow = ()=>{
-        let own = 0;
-        for (let index = 0; index < count; index++)
-        {
-            const word = Atomics.load(takers, index);
-            own += word < 0 && !isFramed(word) ? 1 : 0;
-        }
-        return Math.max(0, own - self.spare());
     };
     /** A count of frames charged, checked an int32 of 0 or more. @param {number} frames */
     const framesWhole = frames=>whole('pages', 'a count of frames', frames, 0, 2 ** 31 - 1);
@@ -1486,8 +1466,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const chargesNeed = length=>head[H_CHARGED] !== 0
         && (keptTo > keptFrom || leftOf(Atomics.load(head, H_LEFT)) < length)
         && freeNow() < length;
-    /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
-    const freeNow = ()=>{
+    /** The pages somebody took, and those a charge needs: counted by the word, 32 pages each. */
+    const takenNow = ()=>{
         let taken = Atomics.load(head, H_CHARGED);
         // The pages' words only: the room after them is no take's.
         for (let word = 0; word << 5 < count; word++)
@@ -1495,6 +1475,23 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const past = count - (word << 5);
             taken += bitsOf(Atomics.load(used, word) & (past >= 32 ? -1 : (1 << past) - 1));
         }
+        return taken;
+    };
+    /**
+     * The frames the commit limit may hold now: the limit less the pages the run holds for
+     * itself - taken, no space's frames, and none the keeper says may leave (`spare`) - and,
+     * where a page file is counted in it, less `SWAPPED` for frames to change places.
+     *
+     * @param {number} limitNow @param {number} taking  pages its asker took for the frames it
+     *     charges, no space's yet; another thread's are counted for the run's a moment
+     */
+    const framesMost = (limitNow, taking)=>{
+        const own = takenNow() - self.heldByOthers(-1) - self.spare() - taking;
+        return Math.max(0, limitNow - Math.max(0, own) - (limitNow > count ? SWAPPED : 0));
+    };
+    /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
+    const freeNow = ()=>{
+        let taken = takenNow();
         // The run kept is free for its asker alone.
         readKept();
         for (let index = keptFrom; index < keptTo; index++)
@@ -3348,17 +3345,17 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             unlockOwned(head, H_LOCK, identity);
         },
-        commit: (space, frames, past = false)=>{
+        commit: (space, frames, past = false, taking = 0)=>{
             // The space and the count checked before the lock is taken: a throw inside
             // would keep it.
             const charge = chargeOf(space);
             framesWhole(frames);
             const limitNow = Atomics.load(head, H_COMMIT_LIMIT);
-            // Every page looked at only where it can matter, and before the lock: as many of
-            // them the run's own as would leave the charge past the limit.
+            // Its own pages counted only where they can matter: with the limit nearer than all
+            // of them would bring it.
             const near = !past && limitNow !== 0
                 && committed() + frames > limitNow - count - SWAPPED;
-            const most = near ? framesMost(limitNow) : limitNow;
+            const most = near ? framesMost(limitNow, taking) : limitNow;
             lockAccount();
             // The commits one at a time, under the lock; a give back meanwhile only
             // lowers a space's word, so a sum read before it is high, never low: the

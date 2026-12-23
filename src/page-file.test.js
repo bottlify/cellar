@@ -463,3 +463,26 @@ test('the commit limit leaves out the pages the run holds for itself: every fram
     assert.ok(again > backed - 24, `${again} beside bodies, ${backed} without`);
     run.close();
 });
+
+test('a charge near the limit counts the run\'s own pages by the word, 32 pages each: it is made'
+    + ' under the frames\' lock', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB, limit: 64 * MIB }, threads: 4 });
+    const place = run.pages.joinSpace();
+    run.pages.joined(place);
+    const { load } = Atomics;
+    let loads = 0;
+    Atomics.load = /** @type {any} */ ((/** @type {Int32Array} */ words, /** @type {number} */ at)=>{
+        loads++;
+        return load(words, at);
+    });
+    try
+    {
+        assert.equal(run.pages.commit(place, 1), true);
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+    assert.ok(loads > 32 && loads < 32 + 300, `${loads} loads for 1,024 pages and 64 spaces`);
+    run.close();
+});
