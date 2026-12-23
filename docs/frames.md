@@ -125,11 +125,13 @@ below it never traps, one past it may, so code compares with it and leaves to it
 reserves addresses, has others keep out of those homes and the cache move out ahead; it grows nothing.
 
 A home is a page of the RAM, and others may be on it when its frame is mapped. The cache's bodies are moved
-out of the way, waited for 8 ms at most (`figures().homeWaits`, `homeWaitUs`, `homeWaitMostUs`); a frame of
-the same space astray there is put out. What cannot go - a body being read or written, a page of the run's
-own - leaves the frame astray, as a page given a second address: elsewhere, flagged, the word at 1. It is
-moved home by a later `settle()` once the home is free (`wentHome`), its flag cleared, and the host has the
-word fall by `becomeWhole()`.
+out of the way, waited for 8 ms at most (`figures().homeWaits`, `homeWaitUs`, `homeWaitMostUs`); a page
+of the space's own on its way back is waited for. What stays - a body being read or lent, held memory, a page
+of the run's own, a frame of the space astray there - leaves the frame astray, as a page given a second
+address: elsewhere, flagged, the word at 1; no map is refused for it. It is moved home by a later `settle()`
+once the home is free (`wentHome`), its flag cleared, and the host has the word fall by `becomeWhole()`.
+`figures().away` counts the frames astray now by who has their homes: `frames` of a space, the `cache`, pages
+`placed` for good, pages `taken` and not said what for, and `free` ones, which go home next.
 
 A reader loads the word after it entered `quiet`, once a section, and what it says holds until it leaves:
 before a frame leaves its home the word has risen and every section entered before has ended. An

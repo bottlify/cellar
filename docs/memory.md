@@ -35,9 +35,10 @@ Four sizes, each saying one thing:
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every
   run of that size, and are as many as asked for or as the RAM has past there. They are pages like any: others
-  take below them first, then past the part the space's program has reached and 64 MiB more (those from the
-  start, before there is a program), the lowest each time so the memory grows no further
-  than it must, and only then within it. The cache's bodies that lie where a program comes to are
+  take below them first, then from the far end of the RAM down, last of all where the space's program lies,
+  which grows up from its lowest homes: a ring held for the whole run, a body lent or held is then in no
+  frame's way until the program fills the RAM. The memory is soon as long as the RAM for it, its pages
+  between untouched. The cache's bodies that lie where a program comes to are
   moved to free places, and cooled where there are none.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a

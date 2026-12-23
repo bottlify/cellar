@@ -18,6 +18,7 @@ import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
+import { openPages } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { bodyOf } from './cache.fixture.js';
 
@@ -434,7 +435,7 @@ test('a window whose readers read the table: every frame at its home, and trims,
             home += frameAt(s.table, frame) === s.home + frame * F ? 1 : 0;
         }
     }
-    assert.ok(resident > 100 && home > 60 && space.figures().pagesOut > 100,
+    assert.ok(resident > 100 && home > 30 && space.figures().pagesOut > 100,
         `${home} of ${resident} at home`);
     assert.equal(space.becomeWhole(), false, 'not for these readers');
     assert.equal(space.audit().wrong, 0);
@@ -1046,3 +1047,62 @@ test('a frame one thread laid astray goes home by another\'s settle, once its ho
         again.close();
         run.close();
     });
+
+test('what a run holds for good, lends and keeps in its cache lies in no home of a program that'
+    + ' grows to half the RAM: no map waits, nothing moves', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    run.place(85 * MIB);
+    for (let n = 0; n < 12; n++)
+    {
+        assert.ok(reader.hold(`held/${n}`, n % 2 === 0 ? 2 * MIB : 200_000));
+        n % 3 === 0 && run.place(MIB);
+    }
+    let put = 0;
+    for (let frame = 0; frame < 4096; frame += 32)
+    {
+        reader.put(`b/${put++}`, new Uint8Array(300_000));
+        reader.put(`b/${put++}`, new Uint8Array(20_000));
+        assert.notEqual(reader.lend(`b/${put - 1}`), null);
+        assert.equal(space.map(frame * F, 32 * F), 'ok', `frame ${frame}`);
+    }
+    const { away, homeWaits } = space.figures();
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0 });
+    assert.deepEqual([homeWaits, keeper.figures().moved, s.state()], [0, 0, 0]);
+    run.close();
+});
+
+test('a home another keeps, placed or never said what for, refuses no map: its frame lies elsewhere'
+    + ' at once, the figures say by whom, and goes home as it comes free', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space } = s;
+    const placed = run.pages.takeHome(run.pages.homesAt + 3);
+    assert.ok(placed !== null);
+    run.pages.placed(placed.page);
+    // By another thread's opening of the account, which never says what it took it for.
+    const other = openPages({ memory: run.memory, at: run.pages.at, first: run.pages.first,
+        count: run.pages.count, spaces: run.pages.spaces, room: run.pages.room,
+        identity: run.identities.join(),
+        homes: { at: run.pages.homesAt, count: run.pages.homes } });
+    const kept = other.takeAt(run.pages.homesAt + 9, 1);
+    assert.ok(kept !== null);
+    const started = performance.now();
+    for (let turn = 0; turn < 20 && space.map(0, 16 * F) !== 'ok'; turn++)
+    {
+        space.settle();
+    }
+    assert.ok(performance.now() - started < 500);
+    const { away } = space.figures();
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 1, taken: 1, free: 0 });
+    run.pages.give(placed.page);
+    other.give(kept.page);
+    for (let turn = 0; turn < 100 && !space.becomeWhole(); turn++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        space.settle();
+    }
+    assert.equal(s.whole(), 16);
+    run.close();
+});

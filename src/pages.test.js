@@ -1577,8 +1577,8 @@ test('the highest run is the one a walk page by page finds, whatever is taken an
     }
 });
 
-test('homes for one space\'s frames: others take below them, then past its program\'s part, then'
-    + ' within it from the highest; any page there is counted as any', ()=>{
+test('homes for one space\'s frames: others take below them, then from the far end down, last of'
+    + ' all its program\'s; any page there is counted as any', ()=>{
     const memory = memoryOf(201);
     const where = { memory, at: 0, first: 1, count: 200, homes: { at: 21, count: 180 },
         identity: identity() };
@@ -1612,8 +1612,7 @@ test('homes for one space\'s frames: others take below them, then past its progr
         order.push(pages.take()?.page);
     }
     assert.deepEqual(order.slice(0, 20), Array.from({ length: 20 }, (_, k)=>1 + k));
-    assert.deepEqual(order.slice(20, 72), Array.from({ length: 52 }, (_, k)=>149 + k));
-    assert.deepEqual(order.slice(72), [148, 147, 146]);
+    assert.deepEqual(order.slice(20), Array.from({ length: 55 }, (_, k)=>200 - k));
     assert.equal(pages.takeRun(4)?.page, 142);
     assert.equal(pages.free(), 200 - 80);
     pages.give(150);

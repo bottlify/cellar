@@ -1843,6 +1843,25 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
     };
+    /**
+     * The frames in the RAM and not at their homes, by who has the home now: another frame, the
+     * cache, a page placed for good (a ring, a table), one taken and not said what for, nobody.
+     */
+    const awayBy = ()=>{
+        const by = { frames: 0, cache: 0, placed: 0, taken: 0, free: 0 };
+        for (let frame = 0, end = homes(); frame < end; frame++)
+        {
+            const kind = stateOf(frame) & KIND;
+            const home = homeOf(frame);
+            if (kind === RESIDENT && pageOf(frame) !== home)
+            {
+                by[!pages.taken(home) ? 'free' : pages.framer(home) >= 0 ? 'frames'
+                    : pages.movable(home) ? 'cache' : pages.takerOf(home) !== 0 ? 'taken'
+                        : 'placed']++;
+            }
+        }
+        return by;
+    };
     /** Of those, the ones unmapped for the move, waiting for quiet. @type {Set<number>} */
     const homeward = new Set();
     let strayedAt = 0;
@@ -1896,6 +1915,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             else if (pages.movable(home))
             {
                 pages.clearHomes(home, 1, 0);
+            }
+            else
+            {
+                // Another astray there: two in each other's homes would stay so.
+                locked(evictStray, home);
             }
         }
     };
@@ -1969,6 +1993,49 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
     /**
+     * Whether page `page`, a home, is this space's and on its way to be free: a frame put out from
+     * it or a page of an unmapped one, which wait for the threads inside.
+     *
+     * @param {number} page
+     */
+    const comesBack = page=>{
+        if (pages.framer(page) !== place)
+        {
+            return false;
+        }
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        return frame < 0 ? Atomics.load(words, pw(page, P_GIVE)) !== 0
+            : flagless(frame) === EVICTING || flagless(frame) === WRITING;
+    };
+    /**
+     * Whether a thread took page `page` and says not yet what for: that takes it no time, so it is
+     * waited for, `HOME_MS` at most. One that keeps a page so is in the way as any holder.
+     *
+     * @param {number} page
+     */
+    const takenNow = page=>{
+        const taker = pages.takerOf(page);
+        if (taker === 0 || taker === identity.id || !identity.identities.live(taker))
+        {
+            return false;
+        }
+        for (const until = performance.now() + HOME_MS; pages.takerOf(page) === taker;)
+        {
+            const now = performance.now();
+            if (!mayBlock())
+            {
+                return true;
+            }
+            if (now >= until)
+            {
+                return false;
+            }
+            waitFor(words, WINDOW_AT + W_STATE, Atomics.load(words, WINDOW_AT + W_STATE), -1,
+                now + 0.5, 0);
+        }
+        return !pages.taken(page);
+    };
+    /**
      * The homes of the `length` frames from `first`, taken: as many from the first on as are to
      * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
      * `homeLost` where that one is another's now, a page shared and still held there.
@@ -2003,17 +2070,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 else
                 {
                     homeBusy = pages.taken(page);
-                    // A frame of this space astray there goes to the disk for the one at home.
-                    if (got.length === 0 && locked(evictStray, page))
+                    // A frame of this space astray there goes to the disk where no page is free:
+                    // one must go for this one, and it is the one in the way.
+                    if (got.length === 0 && pages.free() <= 0 && locked(evictStray, page))
                     {
                         break;
                     }
-                    // Placed by its taker, or left by one that ended; one on its way is waited for.
-                    const taker = pages.takerOf(page);
-                    const lost = pages.taken(page) && (pages.framer(page) !== place
-                        || Atomics.load(words, pw(page, P_OWNER)) > 0)
-                        && (taker === 0 || !identity.identities.live(taker));
-                    homeLost = lost && got.length === 0;
+                    // Held by a frame astray, by its taker, or by one that ended: only this space's
+                    // own page on its way back is waited for past `HOME_MS`.
+                    homeLost = homeBusy && got.length === 0 && !comesBack(page)
+                        && !takenNow(page);
                     break;
                 }
             }
@@ -7782,7 +7848,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 statePages, ending: Atomics.load(words, H_ENDING) === 1,
                 heldBy: heldBy(), held: pages.heldBy(space),
                 wanted: Atomics.load(words, H_WANT), most: Atomics.load(words, H_MOST) || Infinity,
-                pages: pages.figures() };
+                away: homes() > 0 ? awayBy() : null, pages: pages.figures() };
         },
     };
     // Said gone through the thread's table: the frames' repair runs before the

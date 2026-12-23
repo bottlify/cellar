@@ -1928,7 +1928,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     };
     /**
      * Where `length` pages lie free beside the homes a program is on: below the homes while enough
-     * is left there for what never moves, else past the program's part, else below all the same.
+     * is left there for what never moves, else at the far end, else below all the same.
      * -1 where there are none.
      *
      * @param {number} length @param {number} unit
@@ -1943,11 +1943,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return low;
         }
         // By places of that length, each to grow in its own: the one with the fewest pages never
-        // given, the lowest of those, so the memory is no longer than they reach.
+        // given, the highest of those (`besideHomes`).
         let best = -1;
         let least = length + 1;
-        for (let start = Math.ceil(edgeNow() / length) * length; start + length <= count
-            && least > 0; start += length)
+        for (let start = Math.floor(count / length - 1) * length; start >= edgeNow()
+            && least > 0; start -= length)
         {
             const lies = aligned(start, unit, first);
             if (lies + length <= count && freeAll(lies, length))
@@ -1984,35 +1984,41 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** The first page past the homes that are the program's. */
     const edgeNow = ()=>Math.max(leastEnd, Atomics.load(head, H_EDGE));
     /**
-     * A run for a take that says no place, in an account with homes: below them, else past the
-     * program's part, the lowest each time so the memory is no longer than it must be; only then
-     * among the program's, the highest first, as it grows up from the lowest.
+     * A run for a take that says no place, in an account with homes: below them, else the
+     * highest. A program grows up from its lowest homes, and what is taken may be held for as
+     * long as the run lives, or lent as its home is wanted: at the far end it is in nobody's way
+     * till the program fills the RAM. Past the program's part of the moment it was, a little later.
      *
      * @param {number} length @param {number} unit
      */
     const besideHomes = (length, unit)=>{
-        const edge = edgeNow();
-        let run = lowestRun(0, homesLo, length, unit) ?? lowestRun(edge, count, length, unit);
+        let run = lowestRun(0, homesLo, length, unit);
         // The run made for who asked one of this length, wherever it lies.
         if (run === null && keptTo - keptFrom === length)
         {
             run = lowestRun(keptFrom, keptTo, length, unit);
         }
-        if (run !== null)
+        if (run !== null || chargesNeed(length))
         {
             return run;
         }
-        for (let end = edge; end > 0;)
+        for (let end = count; end > 0;)
         {
             const start = pastRun(end, 0);
             const lies = Math.floor((first + end - length) / unit) * unit - first;
-            const got = lies >= start && end > start && !intoKept(lies, length)
-                ? claimRun(lies, length) : null;
+            const fits = lies >= start && end > start;
+            const got = fits && !intoKept(lies, length) ? claimRun(lies, length) : null;
             if (got)
             {
                 return got;
             }
-            end = lies >= start && end > start ? end - 1 : pastRun(start, -1);
+            // A memory that does not grow so far: the lowest beside the program, else any.
+            if (got === false)
+            {
+                return lowestRun(edgeNow(), count, length, unit)
+                    ?? lowestRun(0, count, length, unit);
+            }
+            end = fits ? end - 1 : pastRun(start, -1);
         }
         return null;
     };
@@ -2620,8 +2626,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             readKept();
             let spare = -1;
             const held = homes.count > 0;
-            for (let start = 0; start + 32 <= count; start += 32)
+            for (let k = 0, all = count >>> 5; k < all; k++)
             {
+                // Beside a program's homes: below them, then from the far end.
+                const below = held ? homesLo >>> 5 : all;
+                const start = (k < below ? k : all - 1 - (k - below)) * 32;
                 if (held && start + 32 > homesLo && start < edgeNow())
                 {
                     continue;
