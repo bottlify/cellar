@@ -1,0 +1,336 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The run's page file (`keeper.openPageFile`): frames in slots used again, one bound of the disk
+ * for it and the cache's packs, and every frame within the commit limit given its page.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { cacheOf } from './cache.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
+import { STOPPED, closeTable, openSpace, problemsOf } from './frames-space.fixture.js';
+import { spaceOf } from './frames.fixture.js';
+import { framesBytes, openFrames } from './frames.js';
+import { createMemory } from './memory.js';
+import { PAGE_FILE } from './page-file.js';
+import { openQuiet, quietBytes } from './quiet.js';
+
+const F = 65536;
+const MIB = 1 << 20;
+
+/** A page of `value`. @param {number} value */
+const page = value=>new Uint8Array(F).fill(value);
+
+/** @param {{ disk?: any, diskBytes?: number, charged?: () => number }} [options] */
+const opened = async({ disk = memoryDisk(), diskBytes, charged } = {})=>{
+    const { keeper } = await cacheOf({ disk, packBytes: 4 * F, ...diskBytes ? { diskBytes } : {},
+        ...charged ? { diskCharged: charged } : {} });
+    const file = await keeper.openPageFile();
+    assert.ok(file);
+    await keeper.ready();
+    return { keeper, disk, file };
+};
+
+/** The bytes of the packs on `disk`. @param {{ files: Map<string, Uint8Array> }} disk */
+const packBytesOn = disk=>[...disk.files].filter(([name])=>name.startsWith('pack-'))
+    .reduce((sum, [, bytes])=>sum + bytes.length, 0);
+
+/** The page `name` holds, by its first and last byte. @param {any} file @param {string} name */
+const read = (file, name)=>{
+    const view = page(0xee);
+    return file.restore(name, view) ? [view[0], view[F - 1]] : null;
+};
+
+test('a frame put out over and over takes the slots freed: the file is as long as the most out at'
+    + ' once, and is cut as those at its end go', async()=>{
+    const { keeper, disk, file } = await opened();
+    for (let round = 0; round < 50; round++)
+    {
+        for (let frame = 0; frame < 8; frame++)
+        {
+            assert.equal(file.evict(`${frame}.${round}`, page(round + frame)), true);
+            file.drop(`${frame}.${round - 1}`);
+        }
+    }
+    assert.equal(disk.files.get(PAGE_FILE)?.length, 9 * F, 'eight, and one while it is replaced');
+    assert.deepEqual(read(file, '3.49'), [52, 52]);
+    assert.equal(read(file, '3.48'), null, 'dropped');
+    for (let frame = 0; frame < 8; frame++)
+    {
+        file.drop(`${frame}.49`);
+    }
+    keeper.sweep();
+    assert.equal(disk.files.get(PAGE_FILE)?.length, 0);
+    assert.equal(file.figures().bytes, 0);
+    keeper.close();
+});
+
+test('a frame put out anew under its name is the new one, and a space\'s go by its prefix',
+    async()=>{
+        const { keeper, file } = await opened();
+        file.evict('a/1', page(1));
+        file.evict('b/1', page(2));
+        file.evict('a/1', page(3));
+        assert.deepEqual([read(file, 'a/1'), read(file, 'b/1')], [[3, 3], [2, 2]]);
+        assert.equal(file.release('a/'), 1);
+        assert.deepEqual([read(file, 'a/1'), read(file, 'b/1')], [null, [2, 2]]);
+        assert.throws(()=>file.evict('c', new Uint8Array(4096)), RangeError);
+        keeper.close();
+    });
+
+/** A disk whose page file does as `says` with a write: `take`, `throw`, or take a `part`. */
+const refusing = ()=>{
+    const disk = memoryDisk();
+    const state = { says: 'take' };
+    return { state, disk: { ...disk, open: async(/** @type {string} */ name)=>{
+        const file = await disk.open(name);
+        return name !== PAGE_FILE ? file : { ...file,
+            write: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ where)=>{
+                if (state.says === 'throw')
+                {
+                    throw new Error('QuotaExceededError');
+                }
+                return state.says === 'part' ? file.write(view.subarray(0, 100), where)
+                    : file.write(view, where);
+            } };
+    } } };
+};
+
+test('a disk that refuses a frame, or takes a part of it, leaves the copy there was and takes the'
+    + ' frame once it can', async()=>{
+    for (const says of ['throw', 'part'])
+    {
+        const { state, disk } = refusing();
+        const { keeper, file } = await opened({ disk });
+        assert.equal(file.evict('a', page(1)), true);
+        state.says = says;
+        assert.equal(file.evict('a', page(2)), false);
+        assert.equal(file.evict('b', page(2)), false);
+        assert.deepEqual([read(file, 'a'), read(file, 'b')], [[1, 1], null]);
+        assert.equal(file.figures().refused, 2);
+        state.says = 'take';
+        assert.equal(file.evict('b', page(4)), true);
+        assert.deepEqual([read(file, 'a'), read(file, 'b')], [[1, 1], [4, 4]]);
+        keeper.close();
+    }
+});
+
+test('one bound for the disk: the packs keep to what the frames\' charge leaves, and only copies'
+    + ' stay as the frames come', async()=>{
+    let charged = 0;
+    const { keeper, disk, file } = await opened({ diskBytes: 16 * F, charged: ()=>charged });
+    const packs = ()=>packBytesOn(disk);
+    assert.equal(keeper.figures().diskMostBytes, 16 * F);
+    charged = 10 * F;
+    assert.equal(keeper.figures().diskMostBytes, 6 * F, 'the charge first');
+    for (let i = 0; i < 6; i++)
+    {
+        assert.equal(keeper.evict(`kept/${i}`, page(i)), true);
+        await keeper.ready();
+    }
+    assert.equal(keeper.evict('kept/6', page(6)), false, 'past what is left');
+    assert.equal(packs(), 6 * F);
+    // Only copies stay whatever comes: the frames' are within their charge beside them.
+    for (let i = 0; i < 10; i++)
+    {
+        assert.equal(file.evict(`f/${i}`, page(i)), true);
+    }
+    assert.equal(packs(), 6 * F);
+    assert.ok(keeper.restore('kept/3', page(0)));
+    keeper.close();
+});
+
+test('the disk\'s room said as the page file opens is the bound, beside what the packs hold',
+    async()=>{
+        const { keeper } = await cacheOf({ disk: memoryDisk(), packBytes: 4 * F });
+        await keeper.ready();
+        assert.equal(keeper.evict('kept', page(1)), true);
+        assert.throws(()=>keeper.openPageFile({ diskRoom: NaN }), RangeError);
+        const file = await keeper.openPageFile({ diskRoom: 4 * F });
+        assert.ok(file);
+        assert.equal(keeper.figures().diskMostBytes, 5 * F);
+        file.evict('f', page(2));
+        assert.equal(keeper.figures().diskMostBytes, 4 * F);
+        assert.equal(await keeper.openPageFile(), file, 'opened once');
+        keeper.close();
+    });
+
+/** @param {{ disk: any, diskBytes?: number }} options  `count` cold bodies that can be made again */
+const withColdBodies = async({ disk, diskBytes }, count = 12)=>{
+    const { keeper, reader, step } = await cacheOf({ disk, packBytes: 4 * F, budget: 32 * F,
+        segmentBytes: F, goneAfterMs: 1e6, ...diskBytes ? { diskBytes } : {} });
+    for (let i = 0; i < count; i++)
+    {
+        reader.put(`body/${i}`, page(i));
+        step(200);
+        step(200);
+        await keeper.ready();
+    }
+    const file = await keeper.openPageFile();
+    assert.ok(file);
+    return { keeper, reader, file };
+};
+
+test('bodies that can be made again leave the disk as the frames need it, within the bound',
+    async()=>{
+        const disk = memoryDisk();
+        const { keeper, reader, file } = await withColdBodies({ disk, diskBytes: 16 * F });
+        assert.equal(packBytesOn(disk), 12 * F);
+        for (let i = 0; i < 16; i++)
+        {
+            assert.equal(file.evict(`f/${i}`, page(i)), true);
+            assert.ok(packBytesOn(disk) + file.bytes() <= 16 * F, `frame ${i} within the bound`);
+        }
+        assert.equal(packBytesOn(disk), 0);
+        assert.equal(reader.with('body/3', bytes=>bytes[0]), undefined, 'made again');
+        assert.deepEqual(read(file, 'f/15'), [15, 15]);
+        keeper.close();
+    });
+
+test('a disk full before the bound says gives the frames what bodies that can be made again took',
+    async()=>{
+        const most = 14 * F;
+        const inner = memoryDisk();
+        const disk = { ...inner, open: async(/** @type {string} */ name)=>{
+            const file = await inner.open(name);
+            return { ...file, write: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ to)=>{
+                const others = [...inner.files].reduce((sum, [other, bytes])=>sum
+                + (other === name ? 0 : bytes.length), 0);
+                if (others + Math.max(file.getSize(), to.at + view.length) > most)
+                {
+                    throw new Error('QuotaExceededError');
+                }
+                return file.write(view, to);
+            } };
+        } };
+        const { keeper, file } = await withColdBodies({ disk }, 10);
+        for (let i = 0; i < 12; i++)
+        {
+            assert.equal(file.evict(`f/${i}`, page(i)), true, `frame ${i}`);
+        }
+        assert.ok(keeper.figures().gaveWayBytes > 0);
+        keeper.close();
+    });
+
+test('the packs that gave way leave a store the next run opens: their bodies made again, the rest'
+    + ' read, and the page file of a run that did not close gone', async()=>{
+    const disk = memoryDisk();
+    const { keeper, file } = await withColdBodies({ disk, diskBytes: 16 * F });
+    assert.equal(keeper.save(), true);
+    for (let i = 0; i < 8; i++)
+    {
+        assert.equal(file.evict(`f/${i}`, page(i)), true);
+    }
+    // No close and no save after: a tab that died.
+    const next = await cacheOf({ disk, packBytes: 4 * F, budget: 32 * F, segmentBytes: F });
+    assert.equal(disk.files.has(PAGE_FILE), false);
+    const found = Array.from({ length: 12 }, (_, i)=>{
+        const view = page(0xee);
+        return next.keeper.restore(`body/${i}`, view) ? view[0] : -1;
+    });
+    assert.deepEqual(found, [-1, -1, -1, -1, 4, 5, 6, 7, 8, 9, 10, 11],
+        'one pack of three gave way');
+    next.keeper.close();
+});
+
+for (const done of [false, true])
+{
+    test(`a thread gone ${done ? 'after the slot was written, before it said so' : 'at the write'}:`
+        + ' the frame whole, no slot left behind', async()=>{
+        const s = await spaceOf(8, 6);
+        const file = await s.keeper.openPageFile();
+        assert.ok(file);
+        const live = openSpace(s.memory, 8, 6, file);
+        assert.equal(live.space.map(0, 3 * F), 'ok');
+        s.write(F + 5, 9);
+        const dying = openSpace(s.memory, 8, 6, file, { stop: { at: 'file.evict', done } });
+        assert.throws(()=>dying.space.evictNow(F, F), STOPPED);
+        s.identities.gone(dying.identity.id);
+        for (let round = 0; round < 3; round++)
+        {
+            assert.equal(live.space.evictNow(F, F), 1);
+            assert.equal(live.space.fault(1), 'ok');
+        }
+        assert.equal(s.read(F + 5), 9);
+        assert.equal(file.figures().frames, 0, 'every slot free again');
+        assert.deepEqual(problemsOf(s), []);
+    });
+}
+
+/**
+ * Frames of `mib` MiB mapped over 8 MiB of RAM and a page file of 16, touched in no order.
+ *
+ * @param {number} mib @param {number} bodies  MiB of the cache's cold bodies there before
+ */
+const churned = async(mib, bodies)=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    const disk = memoryDisk();
+    const keeper = await run.openKeeper({ disk, segmentBytes: MIB, packBytes: MIB,
+        coldAfterMs: 0 });
+    const reader = run.reader({ ...keeper.calls });
+    await keeper.ready();
+    for (let i = 0; i < bodies * 16; i++)
+    {
+        reader.put(`body/${i}`, page(i));
+        if (i % 8 === 7)
+        {
+            keeper.sweep();
+            await keeper.ready();
+        }
+    }
+    const before = packBytesOn(disk);
+    const pageFile = await keeper.openPageFile();
+    assert.ok(pageFile);
+    run.place(F);
+    const count = 1024;
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+        identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages, quiet,
+        pageFile, at: run.place(framesBytes({ count, pageCount: run.pages.count })) });
+    /** @param {() => string} ask */
+    const settled = ask=>{
+        let answer = ask();
+        for (let tries = 0; tries < 50 && answer === 'later'; tries++)
+        {
+            space.settle();
+            answer = ask();
+        }
+        return answer;
+    };
+    let refused = 0;
+    const frames = mib * 16;
+    for (let frame = 0; frame < frames; frame++)
+    {
+        refused += settled(()=>space.map(frame * F, F)) === 'ok' ? 0 : 1;
+    }
+    let seed = 7;
+    let most = 0;
+    for (let round = 1; round <= 3000; round++)
+    {
+        seed = (seed * 1103515245 + 12345) >>> 0;
+        refused += settled(()=>space.fault((seed >>> 8) % frames)) === 'ok' ? 0 : 1;
+        most = Math.max(most, packBytesOn(disk) + pageFile.bytes());
+    }
+    run.close();
+    return { refused, most, before };
+};
+
+for (const [mib, bodies] of [[11, 0], [13, 0], [15, 0], [21, 0], [15, 10], [21, 10]])
+{
+    test(`${mib} MiB of frames over 8 of RAM and 16 of page file${bodies === 0 ? ''
+        : `, ${bodies} of the cache's bodies on the disk before`}: every one given its page`,
+    async()=>{
+        const { refused, most, before } = await churned(mib, bodies);
+        assert.ok(before >= bodies * MIB * 0.9, `${before} bytes of bodies on the disk before`);
+        assert.equal(refused, 0);
+        assert.ok(most <= 16 * MIB, `${most} bytes of the disk`);
+    });
+}

@@ -59,7 +59,8 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  *
  * @param {WebAssembly.Memory} memory @param {number} frames @param {number} ram
  * @param {import('./frames.js').PageFile | null} pageFile
- * @param {{ debug?: boolean, stop?: { at: string, nth?: number }, boundMs?: number,
+ * @param {{ debug?: boolean, stop?: { at: string, nth?: number, done?: boolean },
+ *     boundMs?: number,
  *     limit?: number, most?: number, before?: { at: string, run: () => void },
  *     after?: { at: string, run: () => void },
  *     cache?: import('./frames.js').Cache }} [options]  `cache`: the frames' reader of
@@ -70,7 +71,8 @@ export const memoryFor = (frames, ram, most = 0)=>new WebAssembly.Memory({ initi
  *     `boundMs`: the repairs' wait (5 ms: a test's openings stop for good); `stop`: the
  *     call (`pages.placed`, `quiet.ticket`, `file.evict`...) at whose `nth` time (1st by
  *     default) the opening stops for good, as a thread terminated at that call's entry
- *     would: it throws `STOPPED` there, leaving whatever lock it holds held
+ *     would (with `done` at its return, the call done and nobody told): it throws `STOPPED`
+ *     there, leaving whatever lock it holds held
  */
 export function openSpace(memory, frames, ram, pageFile, options = {}){
     const { identitiesAt, quietAt, tableAt, stateAt } = layoutOf(frames, ram);
@@ -107,12 +109,13 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
                 {
                     before.run();
                 }
-                if (stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1))
+                const stops = stop?.at === `${name}.${key}` && ++calls === (stop.nth ?? 1);
+                const answer = stops && !stop.done ? undefined : value(...args);
+                if (stops)
                 {
                     terminated = terminate();
                     throw STOPPED;
                 }
-                const answer = value(...args);
                 if (after?.at === `${name}.${key}`)
                 {
                     after.run();
