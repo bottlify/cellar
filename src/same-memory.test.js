@@ -13,7 +13,8 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { createMemory } from './memory.js';
-import { copyWithinRun } from './same-memory.js';
+import { RUN_MAGIC, copyWithinRun, markRun } from './same-memory.js';
+import { zero } from './bytes.js';
 import { bytesPerCall } from './allocation.fixture.js';
 import { createLendingMemory, lendingBytes, openBorrower } from './lending.js';
 
@@ -122,3 +123,56 @@ test('a borrower\'s read of the memory into a view of it made after a grow makes
         borrower.close();
         run.close();
     });
+
+test('a copy at any two places of a run, overlapping or not, moves the bytes `copyWithin` does',
+    async()=>{
+        const { run, ring } = await grownRun();
+        const older = new Uint8Array(ring.buffer, ring.byteOffset + 1, 200);
+        const newer = new Uint8Array(run.memory.buffer, ring.byteOffset + 1, 200);
+        const model = new Uint8Array(200);
+        for (let from = 40; from < 48; from++)
+        {
+            for (let at = 0; at < 90; at++)
+            {
+                for (const length of [0, 1, 2, 3, 4, 5, 7, 8, 11, 30, 41])
+                {
+                    for (let k = 0; k < 200; k++)
+                    {
+                        model[k] = older[k] = k + at;
+                    }
+                    model.copyWithin(at, from, from + length);
+                    assert.equal(copyWithinRun(newer, at, older, from, length), true);
+                    assert.ok(model.every((byte, k)=>byte === newer[k]),
+                        `${length} bytes from ${from} to ${at}`);
+                }
+            }
+        }
+        run.close();
+    });
+
+test('a copy and a zeroing far up a memory make no number on the heap', async()=>{
+    // A place past 2^31 is one in Node, past 2^30 in a browser: sparse, few pages touched.
+    const buffer = new SharedArrayBuffer(3 * 2 ** 30);
+    markRun(new Int32Array(buffer, 0, 16));
+    Atomics.store(new Int32Array(buffer, 0, 1), 0, RUN_MAGIC);
+    const low = new Uint8Array(buffer, MIB, 65536);
+    const high = new Uint8Array(buffer, 5 * 2 ** 29, 65536);
+    let n = 0;
+    const empty = ()=>{
+        n++;
+        return undefined;
+    };
+    for (const [what, body] of /** @type {[string, () => undefined][]} */ ([
+        ['copy', ()=>{
+            copyWithinRun(high, (n++ & 1023) * 4, low, 8, 254);
+            return undefined;
+        }],
+        ['zeroing', ()=>{
+            zero(high, n++ & 1023, 300);
+            return undefined;
+        }]]))
+    {
+        const bytes = await bytesPerCall(body, { calls: 4000, empty });
+        assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a ${what}`);
+    }
+});

@@ -264,6 +264,10 @@ export class WrongLayout extends RangeError {
  */
 const views = new WeakMap();
 
+const FOUR_GIB = 2 ** 32;
+/** The whole eights in `bytes`, by a shift, which makes no number, in any memory32. @param {number} bytes */
+const eightsOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 3 : Math.floor(bytes / 8));
+
 /**
  * Zeroes `length` bytes from `at` of `bytes` - a buffer, or a Uint8Array of
  * one, `at` then its own offset - eight bytes a store between its unaligned
@@ -273,6 +277,10 @@ const views = new WeakMap();
  * views are the buffer's own, kept (a caller that has only the buffer passes
  * it, and keeps no view of its own for this).
  *
+ * Its places are counted in eights, small integers wherever they lie in a memory: a place
+ * past 2^30 is a number made on the heap at each step where the code is not optimized yet, and
+ * at each call of a built-in where it is.
+ *
  * @param {Uint8Array | ArrayBufferLike} bytes @param {number} at @param {number} length
  */
 export function zero(bytes, at, length){
@@ -281,29 +289,37 @@ export function zero(bytes, at, length){
     whole('bytes', 'a place', at, 0, size);
     whole('bytes', 'a length', length, 0, size - at);
     const buffer = view ? bytes.buffer : bytes;
-    const from = (view ? bytes.byteOffset : 0) + at;
-    const end = from + length;
-    // The first eight-byte boundary at or past `from`, and the last at or before `end`.
-    const head = Math.min(end, alignUp(from, 8));
-    const tail = Math.max(head, alignDown(end, 8));
+    const base = view ? bytes.byteOffset : 0;
+    // The bytes before the first eight-byte boundary, the eights, and the bytes after them.
+    const past = (base & 7) + (at & 7);
+    const head = Math.min(length, -past & 7);
+    const count = eightsOf(length - head);
+    const tail = length - head & 7;
+    const first = eightsOf(base) + eightsOf(at) + (past + 7 >>> 3);
     let kept = views.get(buffer);
-    // Made again only where the buffer grew past the views: `tail` is a whole
-    // eight, so a range ending in a last few bytes that are no eight reuses
-    // them (those bytes go by the byte view).
-    if (kept === undefined || tail / 8 > kept.eights.length || end > kept.bytes.length)
+    // Made again only where the buffer grew past the views: a range ending in a last few
+    // bytes that are no eight reuses them (those bytes go by the byte view).
+    if (kept === undefined || (count > 0 && first + count > kept.eights.length)
+        || (!view && tail > 0 && at + length > kept.bytes.length))
     {
         kept = { bytes: new Uint8Array(buffer),
             eights: new Float64Array(buffer, 0, Math.floor(buffer.byteLength / 8)) };
         views.set(buffer, kept);
     }
-    const { bytes: all, eights } = kept;
-    for (let k = from; k < head; k++)
+    if (count > 0)
     {
-        all[k] = 0;
+        kept.eights.fill(0, first, first + count);
     }
-    eights.fill(0, head / 8, tail / 8);
-    for (let k = tail; k < end; k++)
+    if (head + tail > 0)
     {
-        all[k] = 0;
+        const all = view ? bytes : kept.bytes;
+        for (let k = 0; k < head; k++)
+        {
+            all[at + k] = 0;
+        }
+        for (let k = length - tail; k < length; k++)
+        {
+            all[at + k] = 0;
+        }
     }
 }
