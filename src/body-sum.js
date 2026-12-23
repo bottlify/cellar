@@ -31,20 +31,26 @@ export const beginSum = lanes=>{
     return lanes;
 };
 
-/** @type {{ buffer: ArrayBufferLike | null, words: Int32Array }} */
-const last = { buffer: null, words: new Int32Array(0) };
 /**
- * All of `buffer` by whole words, made once while sums go on over it.
+ * Each buffer by whole words, made once while sums go on over it: held by the buffer alone, so
+ * the memory of a run that ended goes.
  *
- * @param {ArrayBufferLike} buffer
+ * @type {WeakMap<ArrayBufferLike, Int32Array>}
  */
-const wordsOf = buffer=>{
-    if (last.buffer !== buffer || last.words.length === 0)
+const views = new WeakMap();
+/**
+ * `buffer`'s words, `end` of them at least: made anew where the buffer grew in place since.
+ *
+ * @param {ArrayBufferLike} buffer @param {number} end
+ */
+const wordsOf = (buffer, end)=>{
+    let words = views.get(buffer);
+    if (words === undefined || words.length < end)
     {
-        last.words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
-        last.buffer = buffer;
+        words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+        views.set(buffer, words);
     }
-    return last.words;
+    return words;
 };
 
 /**
@@ -59,9 +65,9 @@ export function addToSum(lanes, bytes){
     let at = 0;
     if ((bytes.byteOffset & 3) === 0)
     {
-        const words = wordsOf(bytes.buffer);
         const from = bytes.byteOffset / 4;
         const end = from + steps * LANES;
+        const words = wordsOf(bytes.buffer, end);
         for (let k = from; k < end; k += LANES)
         {
             a = Math.imul(a ^ words[k], PRIME);

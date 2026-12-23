@@ -50,3 +50,13 @@ test('a bit changed, a page lost and zeros at the end change the sum', ()=>{
     assert.notEqual(bodySum(longer), sum);
     assert.notEqual(bodySum(new Uint8Array(16)), bodySum(new Uint8Array(32)));
 });
+
+test('a buffer that grew where it lies is summed to its new end', ()=>{
+    const buffer = new (/** @type {any} */ (SharedArrayBuffer))(4096,
+        { maxByteLength: 64 * 1024 });
+    bodySum(new Uint8Array(buffer, 0, 400));
+    buffer.grow(64 * 1024);
+    const past = new Uint8Array(buffer, 32 * 1024, 4096);
+    past.set(some(4096));
+    assert.equal(bodySum(past), bodySum(some(4096)));
+});

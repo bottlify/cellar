@@ -3949,3 +3949,49 @@ test('small bodies compacted go many at once, each whole where it went', async()
     }
     keeper.close();
 });
+
+test('a body going out in parts as its pack is flushed is not sure of the parts written after:'
+    + ' what a power cut took of them is told',
+async()=>{
+    for (const onlyCopy of [false, true])
+    {
+        const options = { packBytes: 4 * MIB, budget: 16 * MIB, segmentBytes: 2 * MIB,
+            goneAfterMs: 1e9 };
+        const first = crashDisk();
+        const died = await cacheOf({ disk: first, ...options });
+        died.reader.put('before', bodyOf(5000, 1), onlyCopy ? F_ONLY_COPY : 0);
+        while (died.keeper.savePart() === null);
+        // The last thing the tab wrote, no save of its own flushing it.
+        died.reader.put('late', bodyOf(5000, 2));
+        assert.ok(died.keeper.coolNow('late'));
+
+        const disk = crashDisk(first.crash(()=>true));
+        // Every look at the clock takes long: the open leaves its flushes to the turns after.
+        let clock = 0;
+        const keeper = await openTestKeeper({ disk, ...options, now: ()=>(clock += 30) });
+        const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+        reader.put('large', bodyOf(700 * KIB, 3));
+        assert.equal(keeper.savePart(), null, 'its first part');
+        const flushes = disk.flushes.length;
+        for (let turns = 0; turns < 5; turns++)
+        {
+            await settle();
+        }
+        assert.ok(disk.flushes.slice(flushes).includes('pack-0'), 'flushed between two parts');
+        // The rest of it written, and an index naming it; nothing of the pack flushed since.
+        const written = disk.current().get('pack-0')?.length ?? 0;
+        assert.ok(written > 0);
+        while (keeper.savePart() === null);
+        let writes = 0;
+        const files = disk.crash((change, name)=>name.startsWith('index-')
+            || !('bytes' in change) || change.bytes.length !== 256 * KIB || writes++ > 0);
+        const next = await cacheOf({ disk: crashDisk(files), ...options });
+        const read = next.reader.with('large', body=>body.slice(), { wait: true });
+        assert.ok(read === undefined || Buffer.compare(read, bodyOf(700 * KIB, 3)) === 0,
+            `${onlyCopy}: read with a part lost`);
+        assert.equal(read === undefined, !onlyCopy, `${onlyCopy}: flushed again where one is kept`);
+        next.keeper.close();
+        keeper.close();
+        died.keeper.close();
+    }
+});

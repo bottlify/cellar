@@ -4208,6 +4208,13 @@ async function keeperOf(options, taking){
         const part = most >= lacks ? lacks
             : Math.min(lacks, Math.max(SUM_STEP, most - most % SUM_STEP));
         const bytes = memoryAt(offset + outgoingNow.done, part);
+        // Its room was counted with the pack's bytes at once: a flush since it began made the
+        // disk sure of that room, not of what is written there now.
+        const to = outgoingNow.at + outgoingNow.done;
+        if ((durable.get(outgoingNow.pack) ?? 0) > to)
+        {
+            durable.set(outgoingNow.pack, to);
+        }
         try
         {
             if (!writeTo(/** @type {DiskFile} */ (packs.get(outgoingNow.pack)),
