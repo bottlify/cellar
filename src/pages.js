@@ -671,6 +671,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the space ended
  * @property {(space: number, frames: number) => void} commitNow  {@internal} space `space`'s
  *     charge, said again (its repair, from its words)
+ * @property {() => number} committedNow  the frames every space is charged, summed:
+ *     `figures().committed` alone, nothing made
  * @property {number} limit  the most frames every space may back at once, the hot pages
  *     and the page file's room, in pages; 0 for none
  * @property {(limit: number) => void} setLimit  the commit limit set, in pages (its maker's,
@@ -3373,6 +3375,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             unlockOwned(head, H_LOCK, identity);
         },
+        committedNow: committed,
         get limit(){
             return Atomics.load(head, H_COMMIT_LIMIT);
         },

@@ -59,6 +59,7 @@ import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
 import { hotBoundsOf, openHotCount } from './hot-bounds.js';
 import { placeOfId } from './identity.js';
+import { PAGE_FILE, createPageFile } from './page-file.js';
 import { INDEX_FILES, MAX_PACKS, newerIndex, packFile } from './saved-index.js';
 import {
     CLAIMED, COLD, F_DOUBT, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
@@ -265,6 +266,9 @@ const IO_PIECE = 1 << 20;
  * @property {number} [diskBytes]  the packs' bytes on the disk at most: a write past it is
  *     refused as one the disk refused (`diskFull`). A memory's keeper has its commit limit's
  *     room past its RAM (`memory.js`); none, no bound but the disk's own
+ * @property {() => number} [diskCharged]  bytes of `diskBytes` that the run's frames may yet
+ *     need (a run's memory says its commit): once the page file is open (`openPageFile`) the
+ *     packs keep to what is left
  * @property {number} [packBytes]
  * @property {number} [coldAfterMs]  idle so long, a hot body goes to the disk
  * @property {number} [goneAfterMs]  idle so long, a cold body that can be made again goes
@@ -339,6 +343,7 @@ async function keeperOf(options, taking){
         controlKind = 'control',
         coldAfterMs = 30_000, goneAfterMs = 7 * 24 * 3600_000, releaseAfterMs = 10_000,
         abandonAfterMs = Infinity, now = ()=>performance.now(), diskBytes = Infinity,
+        diskCharged = ()=>0,
     } = options;
     if (!(diskBytes >= 0))
     {
@@ -763,7 +768,7 @@ async function keeperOf(options, taking){
      * a flush those written to the file since the one before; null where it made none. And the
      * step the longest part of a save was at.
      *
-     * @typedef {{ call: 'read' | 'write' | 'flush' | 'truncate', file: 'pack' | 'index',
+     * @typedef {{ call: 'read' | 'write' | 'flush' | 'truncate', file: 'pack' | 'index' | 'pages',
      *     ms: number, bytes: number }} DiskCall
      */
     /** @type {Record<keyof typeof holdPeak, DiskCall | null>} */
@@ -851,7 +856,7 @@ async function keeperOf(options, taking){
     let closedWhole = false;
 
     const counts = {
-        reserved: 0, refusedRoom: 0, refusedLarge: 0,
+        reserved: 0, refusedRoom: 0, refusedLarge: 0, gaveWayBytes: 0,
         replaced: 0, raised: 0, raiseFailed: 0, cooled: 0, written: 0, writtenBytes: 0, gone: 0,
         loaded: 0, saved: 0, namesPacked: 0, segmentsMade: 0, segmentsLetGo: 0, letGoBytes: 0,
         deadDiskBytes: 0,
@@ -4094,13 +4099,10 @@ async function keeperOf(options, taking){
      * @param {number} length
      */
     const packFor = length=>{
-        if (diskBytes !== Infinity)
+        if (onDiskBytes + length > packsMost())
         {
-            if (onDiskBytes + length > diskBytes)
-            {
-                counts.diskFull++;
-                return false;
-            }
+            counts.diskFull++;
+            return false;
         }
         if (pack >= 0 && packTop + length <= packBytes)
         {
@@ -4943,7 +4945,7 @@ async function keeperOf(options, taking){
             const first = out;
             let last = first + 1;
             let bytes = views[first].length;
-            const bound = Math.min(IO_PIECE, diskBytes - onDiskBytes,
+            const bound = Math.min(IO_PIECE, packsMost() - onDiskBytes,
                 pack >= 0 && packTop + bytes <= packBytes ? packBytes - packTop : packBytes);
             while (last < views.length && bytes + views[last].length <= bound)
             {
@@ -5073,6 +5075,97 @@ async function keeperOf(options, taking){
         counts.pagesIn++;
         return true;
     };
+
+    // --- the page file ------------------------------------------------------
+
+    /** @type {ReturnType<typeof createPageFile> | null} */
+    let pages = null;
+    /** @type {Promise<ReturnType<typeof createPageFile> | null> | null} */
+    let pagesOpening = null;
+    /** The bound: the one given, or less where the disk's room was said to be. */
+    let diskMost = diskBytes;
+    /** No pack could give its bytes up: not looked for again until a sweep. */
+    let packsKept = false;
+    /** The packs' bytes at most: the disk's bound is one, and the run's frames come first in it. */
+    const packsMost = ()=>(pages === null ? diskMost
+        : diskMost - Math.max(pages.bytes(), diskCharged()));
+    /**
+     * The pack read longest ago whose bodies can all be made again gives them up, its file cut at
+     * once: whether one did. An index that still names them finds the file short and skips them.
+     */
+    const packGivesWay = ()=>{
+        if (packsKept)
+        {
+            return false;
+        }
+        for (let tries = 0; tries < 2; tries++)
+        {
+            const number = makeRoomOnDisk(0);
+            const file = packs.get(number);
+            const bytes = filled.get(number) ?? 0;
+            if (file !== undefined && live.get(number) === 0 && bytes > 0)
+            {
+                forgetAhead(file);
+                try
+                {
+                    file.truncate(0);
+                    fill(number, 0);
+                    durable.set(number, 0);
+                    counts.gaveWayBytes += bytes;
+                    return true;
+                }
+                catch {
+                    counts.diskFailures++;
+                    break;
+                }
+            }
+        }
+        packsKept = true;
+        return false;
+    };
+    /** @param {number} diskRoom */
+    const openPages = async diskRoom=>{
+        const opener = /** @type {Disk} */ (disk);
+        try
+        {
+            const file = timedFile(await opener.open(PAGE_FILE), 'pages');
+            if (closed)
+            {
+                closeFile(file);
+                return null;
+            }
+            try
+            {
+                file.truncate(0);
+            }
+            catch (e){
+                // Let go of: held open, no later try could open it.
+                closeFile(file);
+                throw e;
+            }
+            pagesFile = file;
+        }
+        catch {
+            counts.diskFailures++;
+            pagesOpening = null;
+            return null;
+        }
+        diskMost = Math.min(diskBytes, onDiskBytes + diskRoom);
+        pages = createPageFile(pagesFile, { write: writeTo, read: readFrom,
+            room(bytes){
+                const past = ()=>onDiskBytes > diskMost - bytes
+                    - /** @type {NonNullable<typeof pages>} */ (pages).bytes();
+                // As many as it takes: past the bound where none can, the disk says.
+                while (past() && packGivesWay());
+            },
+            giveWay: packGivesWay,
+            failed: ()=>{
+                counts.diskFailures++;
+            } });
+        return pages;
+    };
+    /** @type {DiskFile | null} */
+    let pagesFile = null;
 
     // --- room on the disk ---------------------------------------------------
 
@@ -5290,6 +5383,7 @@ async function keeperOf(options, taking){
      * emptied, so that it can be.
      *
      * @param {number} most  bytes moved
+     * @returns {number}  the pack taken out of, -1 for none
      */
     const makeRoomOnDisk = most=>{
         /** @type {Map<number, number>} */
@@ -5324,9 +5418,10 @@ async function keeperOf(options, taking){
         {
             // No other pack can be emptied: the next body opens another.
             pack = -1;
-            return;
+            return -1;
         }
         empty(oldest, true, most);
+        return oldest;
     };
 
     // --- the index on the disk -----------------------------------------------
@@ -5432,6 +5527,18 @@ async function keeperOf(options, taking){
             const file = timedFile(await disk.open(name), 'index');
             slots.push({ file, end: 0, sure: 0, sum: 0, onlyCopies: new Set() });
         }
+        const files = [...await disk.names?.() ?? []];
+        if (files.includes(PAGE_FILE))
+        {
+            // A run that ended before it closed left it: its frames are no one's.
+            try
+            {
+                await disk.remove?.(PAGE_FILE);
+            }
+            catch {
+                counts.diskFailures++;
+            }
+        }
         const read = slots.map((slot, at)=>readIndex(slot.file, INDEX_FILES[at]));
         /** The packs either file names. @type {Set<number>} */
         const namedPacks = new Set();
@@ -5445,7 +5552,7 @@ async function keeperOf(options, taking){
         // pack it opened left it, and what it holds is no one's.
         /** @type {number[]} */
         const strays = [];
-        for (const name of await disk.names?.() ?? [])
+        for (const name of files)
         {
             const number = Number(name.slice(name.indexOf('-') + 1));
             if (packFile(number) === name && !namedPacks.has(number))
@@ -6015,6 +6122,8 @@ async function keeperOf(options, taking){
     };
     /** Room on the disk after a refusal, or one pack's live bytes moved. @param {number} most */
     const sweepDisk = most=>{
+        packsKept = false;
+        pages?.cut();
         if (refused)
         {
             refused = false;
@@ -6555,6 +6664,26 @@ async function keeperOf(options, taking){
         ready: async()=>{
             await nextPack?.catch(()=>{});
             return disk !== null && (pack >= 0 || readyPack !== null);
+        },
+
+        /**
+         * The run's page file, opened once: where a space's frames go (`openFrames({ pageFile })`),
+         * each in a slot of 64 KiB used again once it is dropped. The disk's bound (`diskBytes`)
+         * is one for it and the packs, its frames first: bodies that can be made again leave the
+         * disk for them. Of this run alone. Null where there is no disk or it would not open the
+         * file (`diskFailures`; asked again, it is tried again).
+         *
+         * @param {{ diskRoom?: number }} [options]  `diskRoom`: the bytes the disk has left now,
+         *     where the host knows them and gave no `diskBytes`: the bound is they and what the
+         *     packs hold already
+         * @returns {Promise<ReturnType<typeof createPageFile> | null>}
+         */
+        openPageFile({ diskRoom = Infinity } = {}){
+            if (!(diskRoom >= 0))
+            {
+                throw new RangeError(`cache: a disk with room for ${diskRoom} bytes`);
+            }
+            return disk === null ? Promise.resolve(null) : pagesOpening ??= openPages(diskRoom);
         },
 
         /** A writer of its own for a thread that reserves (its channel, its worker). */
@@ -7149,6 +7278,12 @@ async function keeperOf(options, taking){
             {
                 closeFile(file);
             }
+            if (pagesFile !== null)
+            {
+                pages?.close();
+                closeFile(pagesFile);
+                pagesFile = null;
+            }
             packs.clear();
             live.clear();
             filled.clear();
@@ -7327,6 +7462,9 @@ async function keeperOf(options, taking){
                 going: going.size,
                 packsSetAside: setAside.size,
                 diskBytes: onDiskBytes,
+                /** What the packs may take of the disk now, and the page file's own figures. */
+                diskMostBytes: packsMost(),
+                pageFile: pages?.figures() ?? null,
                 liveDiskBytes: [...live.values()].reduce((sum, bytes)=>sum + bytes, 0),
                 ...counts,
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most

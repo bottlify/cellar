@@ -45,7 +45,10 @@
 import { CannotWait, deadlineOf, mayBlock, serveTurn, sharedOnly, waitFor, wake,
     whole } from './bell.js';
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
-    entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
+    entryBytesFor, frameAt, frameBits, frameName, isUnmapped, mapFrame, markSeams }
+    from './frame-table.js';
+
+export { frameName };
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
@@ -394,13 +397,6 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  *     length: number) => boolean,
  *     drop: (prefix: string, frame: number, generation: number) => unknown }} PageFileByFrame
  */
-
-/**
- * The page file's name of a frame: what `PageFile.evict` is given for it.
- *
- * @param {string} prefix @param {number} frame @param {number} generation
- */
-export const frameName = (prefix, frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;
 
 /**
  * What a range of frames is made from (`Frames.source`): a file mapped as it

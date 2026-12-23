@@ -51,7 +51,8 @@ Four sizes, each saying one thing:
   nearest it allows and said once with `console.error`: the run starts, and `run.limit` is what
   it got. `createMemory` answers a promise
   everywhere, so a host's code is one. The keeper's disk budget is `limit - hot`
-  (`openKeeper({ diskBytes })`): a body that would pass it stays hot, counted as `diskFull`.
+  (`openKeeper({ diskBytes })`), the frames' first ([The run's page file](cache.md#the-runs-page-file)):
+  a body that would pass what they leave stays hot, counted as `diskFull`.
 - **a space** - what a program sees: the guest addresses a frame space covers
   ([Frames](frames.md)), up to 2^20 frames (64 GiB), whatever the memory's kind. A space past
   4 GiB needs no memory64: only hot RAM past 4 GiB does. A 12 GiB space over 4 GiB of hot RAM is
