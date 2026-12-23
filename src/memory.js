@@ -1335,6 +1335,7 @@ function handleOf(memory, directory, identities, identity, pages){
          * thread: one a memory, its root written in the head for the readers.
          *
          * @param {Omit<import('./keeper.js').KeeperOptions, 'memory' | 'readers'>} [options]
+         * @returns {Promise<import('./keeper.js').Keeper>}
          */
         async openKeeper(options = {}){
             open();
