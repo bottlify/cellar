@@ -75,9 +75,10 @@ export function memoryDisk({ remove = true } = {}){
 /**
  * A disk that remembers what each file holds as flushed, for what a crash
  * leaves: `crash(keep)` answers every file as its last flush left it, with
- * each change since that `keep` says reached the disk anyway. A file removed
- * is gone at once. An operation fails while the file's name is in its set of
- * `failing` (a write as a full disk refuses it, by throwing); a flush of a
+ * each change since that `keep` says reached the disk anyway, or the parts
+ * of a write it answers. A file removed is gone at once. An operation fails
+ * while the file's name is in its set of `failing`
+ * (a write as a full disk refuses it, by throwing); a flush of a
  * file in `failing.losing` fails and loses what the file took since the
  * flush before, as a crash of that file would.
  *
@@ -180,12 +181,16 @@ export function crashDisk(start = new Map(), { remove = true } = {}){
         /**
          * The files as a crash now leaves them.
          *
-         * @param {(change: Change, name: string) => boolean} [keep]  a change since a flush that
-         *     reached the disk all the same
+         * @param {(change: Change, name: string) => boolean | [number, number][]} [keep]  whether
+         *     a change since a flush reached the disk all the same, or which parts of a write did
          */
         crash(keep = ()=>false){
-            return new Map([...held].map(([name, file])=>[name, file.since
-                .filter(change=>keep(change, name)).reduce(apply, file.flushed.slice())]));
+            return new Map([...held].map(([name, file])=>[name, file.since.flatMap(change=>{
+                const kept = keep(change, name);
+                return !Array.isArray(kept) || 'cut' in change ? kept ? [change] : []
+                    : kept.map(([from, to])=>({ at: change.at + from,
+                        bytes: change.bytes.subarray(from, to) }));
+            }).reduce(apply, file.flushed.slice())]));
         },
     });
 }

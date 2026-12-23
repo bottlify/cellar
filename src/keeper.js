@@ -52,7 +52,8 @@ import { accountBytes, createAccountMemory, openAccount, openCharge } from './ac
 import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
 import { drawNumber, viewReaching, zero } from './bytes.js';
-import { BASE, DELTA, chunkWriter, readIndexFile } from './index-file.js';
+import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
+import { BASE, DELTA, DOUBT, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
 import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
@@ -60,7 +61,7 @@ import { hotBoundsOf, openHotCount } from './hot-bounds.js';
 import { placeOfId } from './identity.js';
 import { INDEX_FILES, MAX_PACKS, newerIndex, packFile } from './saved-index.js';
 import {
-    CLAIMED, COLD, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
+    CLAIMED, COLD, F_DOUBT, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
     F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
     H_KEEPER, H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
@@ -161,10 +162,19 @@ const COOL_PASS_BYTES = 4 << 20;
 const PART_BYTES = 1 << 18;
 const PART_RECORDS = 1 << 12;
 /**
- * Bytes a prefix's bound or a save in parts has written unflushed, at which they are: a flush takes
- * one to four milliseconds a MiB, and all of a load's at once took a sweep 20.
+ * Where what is written is flushed (a store with an only copy kept for the next run), the bytes a
+ * prefix's bound or a save in parts leaves unflushed at most: a flush takes one to four
+ * milliseconds a MiB, and all of a load's at once took a sweep 20.
  */
 const FLUSH_BYTES = 1 << 19;
+/**
+ * An index file no flush made sure, past which one is made as a save finds nothing else to do, so
+ * that the next whole index may begin the other file; and past which it waits for that no more.
+ */
+const SETTLE_BYTES = 64 << 20;
+const SETTLE_NOW_BYTES = 128 << 20;
+/** Longest the packs a run before left unflushed are flushed for within the open, in ms. */
+const OPEN_FLUSH_MS = 20;
 /** Bodies up to this many bytes are gathered by a save and written many at once. */
 const GATHERED_MOST = 1 << 14;
 /**
@@ -735,6 +745,12 @@ async function keeperOf(options, taking){
         if (disk !== null)
         {
             changed.add(id);
+            if (!strict && (get(id, R_FLAGS) & F_ON_DISK) !== 0 && isKept(get(id, R_FLAGS)))
+            {
+                strict = true;
+                // Each file anew: neither may name an only copy where it is not any more.
+                basesOwed = Math.max(basesOwed, 2);
+            }
         }
     };
     /** The longest each kind of the keeper's work held its thread, in ms of its clock. */
@@ -823,6 +839,8 @@ async function keeperOf(options, taking){
             close: ()=>file.close(),
         };
     };
+    /** A pack was flushed since the last save said how much of each the disk is sure to hold. */
+    let heldOwed = false;
     /** The packs whose file may be on the disk are not the ones the last save listed. */
     let packsChanged = false;
     /** Closed: no file is opened any more. */
@@ -844,6 +862,68 @@ async function keeperOf(options, taking){
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
         packNotOpen: 0, claims: 0, claimsRefused: 0,
+        // Bodies of a run before looked at by their sum, and those whose bytes were not theirs.
+        sumsChecked: 0, sumsWrong: 0,
+        // The index and the packs a run before left unflushed, flushed as the store opens.
+        openFlushes: 0, openFlushMs: 0, openFlushMsPeak: 0,
+        // The index flushed as its file grew long, so that the other may begin.
+        indexSettled: 0, indexSettledMsPeak: 0,
+    };
+
+    /**
+     * Whether what is written is flushed as the run goes, before a copy leaves memory and before
+     * an index names it: from the first only copy kept for the next run on. Any other body can
+     * be made again, so one the disk lost in a power cut is only told from its sum.
+     */
+    let strict = false;
+    /** Whether a body of `flags` is an only copy the next run is to have. @param {number} flags */
+    const isKept = flags=>(flags & (F_ONLY_COPY | F_THIS_RUN | F_NO_DISK)) === F_ONLY_COPY;
+    /**
+     * The sum of each record's body on the disk, by chunks of records as the index grows: the
+     * keeper's alone, written with the body's place there.
+     *
+     * @type {Uint32Array[]}
+     */
+    const sums = [];
+    /** @param {number} id */
+    const sumOf = id=>sums[id >>> 12]?.[id & (RECORD_CHUNK - 1)] ?? 0;
+    /** @param {number} id @param {number} sum */
+    const setSum = (id, sum)=>{
+        const at = id >>> 12;
+        if (sums[at] === undefined)
+        {
+            sums[at] = new Uint32Array(RECORD_CHUNK);
+            sumBytes += sums[at].byteLength;
+            settleControl();
+        }
+        sums[at][id & (RECORD_CHUNK - 1)] = sum;
+    };
+    let sumBytes = 0;
+    /**
+     * Whether `bytes`, read from the disk, are record `id`'s body.
+     *
+     * @param {number} id @param {Uint8Array} bytes
+     */
+    const bodyWhole = (id, bytes)=>{
+        if ((get(id, R_FLAGS) & F_DOUBT) === 0)
+        {
+            return true;
+        }
+        const whole = bodySum(bytes) === sumOf(id);
+        checked(id, whole);
+        return whole;
+    };
+    /** Record `id`'s body was looked at. @param {number} id @param {boolean} whole */
+    const checked = (id, whole)=>{
+        counts.sumsChecked++;
+        if (!whole)
+        {
+            counts.sumsWrong++;
+            return;
+        }
+        // Said by the next save, so that no later run looks at it again.
+        set(id, R_FLAGS, get(id, R_FLAGS) & ~F_DOUBT);
+        owe(id);
     };
 
     /**
@@ -1430,7 +1510,7 @@ async function keeperOf(options, taking){
      */
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
-        + readAhead.bytes.byteLength
+        + readAhead.bytes.byteLength + sumBytes
         + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0);
     /**
      * The control kind made to hold the keeper's own memory: run where that
@@ -2204,8 +2284,8 @@ async function keeperOf(options, taking){
         for (let i = 0; i < held; i++)
         {
             const flags = get(taken[i], R_FLAGS);
-            if ((flags & (F_DROP | F_ONLY_COPY)) === F_ONLY_COPY
-                && ((flags & F_ON_DISK) === 0 || !flushPack(get(taken[i], R_PACK))))
+            if ((flags & (F_DROP | F_ONLY_COPY)) === F_ONLY_COPY && ((flags & F_ON_DISK) === 0
+                || (isKept(flags) && !flushPack(get(taken[i], R_PACK)))))
             {
                 return heldAgain(taken, held);
             }
@@ -3788,6 +3868,7 @@ async function keeperOf(options, taking){
         {
             /** @type {DiskFile} */ (packs.get(number)).flush();
             durable.set(number, filled.get(number) ?? 0);
+            heldOwed = true;
             stepped();
             return true;
         }
@@ -3956,17 +4037,20 @@ async function keeperOf(options, taking){
         }
         return done;
     };
+    /** The lanes of the sum of the bytes `copyTo` last copied. */
+    const copied = newSum();
     /**
      * Copies `length` bytes of pack `from` at `fromAt` to `file` at `at`, a
      * piece at a time: true where all of them were written, `SOURCE_SHORT`
      * or `SOURCE_FAILED` where the pack read held fewer or threw, false where
-     * the write did not take them.
+     * the write did not take them. Their sum is `copied`'s.
      *
      * @param {DiskFile} file @param {number} at @param {DiskFile} from
      * @param {number} fromAt @param {number} length
      */
     const copyTo = (file, at, from, fromAt, length)=>{
         forgetAhead(file);
+        beginSum(copied);
         for (let done = 0; done < length;)
         {
             const piece = pieceOf(length - done);
@@ -3987,6 +4071,7 @@ async function keeperOf(options, taking){
             {
                 return SOURCE_SHORT;
             }
+            addToSum(copied, piece);
             if (file.write(piece, { at: at + done }) !== piece.length)
             {
                 return false;
@@ -4055,7 +4140,7 @@ async function keeperOf(options, taking){
      * - leaves the room dead on the disk.
      *
      * @type {Map<number, { pack: number, at: number, done: number, segment: number, offset: number,
-     *     length: number }>}
+     *     length: number, lanes: Int32Array }>}
      */
     const outgoing = new Map();
 
@@ -4108,18 +4193,22 @@ async function keeperOf(options, taking){
             {
                 return 0;
             }
-            outgoingNow = { pack, at: packTop, done: 0, segment, offset, length };
+            outgoingNow = { pack, at: packTop, done: 0, segment, offset, length,
+                lanes: newSum() };
             packTop += length;
             fill(pack, Math.max(packTop, filled.get(pack) ?? 0));
             addLive(pack, length);
             outgoing.set(id, outgoingNow);
         }
-        const part = Math.min(most, length - outgoingNow.done);
+        const lacks = length - outgoingNow.done;
+        // Whole steps of its sum, but for the last part.
+        const part = most >= lacks ? lacks
+            : Math.min(lacks, Math.max(SUM_STEP, most - most % SUM_STEP));
+        const bytes = memoryAt(offset + outgoingNow.done, part);
         try
         {
             if (!writeTo(/** @type {DiskFile} */ (packs.get(outgoingNow.pack)),
-                outgoingNow.at + outgoingNow.done,
-                memoryAt(offset + outgoingNow.done, part)))
+                outgoingNow.at + outgoingNow.done, bytes))
             {
                 throw new Error('cut short');
             }
@@ -4130,12 +4219,14 @@ async function keeperOf(options, taking){
             giveUpOutgoing(id);
             return 0;
         }
+        addToSum(outgoingNow.lanes, bytes);
         outgoingNow.done += part;
         if (outgoingNow.done === length)
         {
             outgoing.delete(id);
             set(id, R_PACK, outgoingNow.pack);
             set(id, R_PACK_OFFSET, outgoingNow.at);
+            setSum(id, endSum(outgoingNow.lanes, length));
             set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
             owe(id);
             counts.written++;
@@ -4196,13 +4287,21 @@ async function keeperOf(options, taking){
     };
 
     /**
-     * Writes a hot body to the disk: true where the disk holds it now. An
-     * only copy is flushed, as it may leave memory next, unless the caller
+     * The sum of record `id`'s body, written now: none for one no index names.
+     *
+     * @param {number} id @param {Uint8Array} bytes
+     */
+    const noteSum = (id, bytes)=>{
+        (get(id, R_FLAGS) & F_THIS_RUN) === 0 && setSum(id, bodySum(bytes));
+    };
+    /**
+     * Writes a hot body to the disk: true where the disk holds it now. An only
+     * copy the next run is to have is flushed, as it may leave memory next, unless the caller
      * flushes the pack itself before anything trusts the copy (`save`).
      *
      * @param {number} id @param {boolean} [flush]
      */
-    const writeOut = (id, flush = (get(id, R_FLAGS) & F_ONLY_COPY) !== 0)=>{
+    const writeOut = (id, flush = isKept(get(id, R_FLAGS)))=>{
         if (!wantsDisk(id))
         {
             return (get(id, R_FLAGS) & F_ON_DISK) !== 0;
@@ -4215,13 +4314,15 @@ async function keeperOf(options, taking){
                 && (!flush || flushPack(get(id, R_PACK)));
         }
         const length = get(id, R_LENGTH);
-        const at = append(length, flush, memoryAt(bodyAt(id), length));
+        const bytes = memoryAt(bodyAt(id), length);
+        const at = append(length, flush, bytes);
         if (at < 0)
         {
             return false;
         }
         set(id, R_PACK, pack);
         set(id, R_PACK_OFFSET, at);
+        noteSum(id, bytes);
         set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
         addLive(pack, length);
         owe(id);
@@ -4246,7 +4347,7 @@ async function keeperOf(options, taking){
                 owe(id);
             }
         }
-        set(id, R_FLAGS, get(id, R_FLAGS) & ~F_ON_DISK);
+        set(id, R_FLAGS, get(id, R_FLAGS) & ~(F_ON_DISK | F_DOUBT));
         set(id, R_PACK, -1);
     };
 
@@ -4360,8 +4461,8 @@ async function keeperOf(options, taking){
     };
 
     /**
-     * The second half: an only copy's pack flushed, once for every body a
-     * cool wrote there (a pack flushed since is not flushed again), then the
+     * The second half: the pack of an only copy the next run is to have flushed, once for every
+     * body a cool wrote there (a pack flushed since is not flushed again), then the
      * body out of memory - cold, or gone where it can be made again; an only
      * copy the disk does not hold is hot again, and the answer false.
      *
@@ -4373,7 +4474,7 @@ async function keeperOf(options, taking){
             return true;
         }
         const onlyCopy = (get(id, R_FLAGS) & F_ONLY_COPY) !== 0;
-        if (onlyCopy && (get(id, R_FLAGS) & F_ON_DISK) !== 0)
+        if (isKept(get(id, R_FLAGS)) && (get(id, R_FLAGS) & F_ON_DISK) !== 0)
         {
             // A flush that fails forgets the copies it may have lost.
             flushPack(get(id, R_PACK));
@@ -4462,7 +4563,7 @@ async function keeperOf(options, taking){
             {
                 wrote = lacks > most ? writeOutPart(id, most, HOT)
                     : writeOut(id, false) ? lacks : 0;
-                if (unflushed() >= FLUSH_BYTES)
+                if (strict && unflushed() >= FLUSH_BYTES)
                 {
                     flushPack(pack);
                 }
@@ -4679,6 +4780,11 @@ async function keeperOf(options, taking){
         }
         catch {
             // A disk that threw: counted below.
+        }
+        if (read === length && !bodyWhole(id, memoryAt(one.base + offset, length)))
+        {
+            // Lost in a power cut: as a pack that holds less than the index says.
+            read = 0;
         }
         if (read !== length)
         {
@@ -4924,6 +5030,17 @@ async function keeperOf(options, taking){
         catch {
             // A disk that threw: counted below.
         }
+        if (read === length && !bodyWhole(id, view))
+        {
+            view.fill(0);
+            counts.raiseFailed++;
+            if ((get(id, R_FLAGS) & F_ONLY_COPY) === 0)
+            {
+                drop(id);
+                counts.lostOnDisk++;
+            }
+            return false;
+        }
         if (read !== length)
         {
             counts.raiseFailed++;
@@ -4984,9 +5101,20 @@ async function keeperOf(options, taking){
             }
             // A hot body is not written while it is hot: memory holds the
             // copy's bytes. A cold one goes from pack to pack a piece at a time.
-            const at = state === HOT ? append(length, (flags & F_ONLY_COPY) !== 0,
-                memoryAt(bodyAt(id), length))
-                : append(length, (flags & F_ONLY_COPY) !== 0, null, from, get(id, R_PACK_OFFSET));
+            let at = state === HOT ? append(length, isKept(flags), memoryAt(bodyAt(id), length))
+                : append(length, isKept(flags), null, from, get(id, R_PACK_OFFSET));
+            const sum = at < 0 || (flags & F_THIS_RUN) !== 0 ? 0
+                : state === HOT ? bodySum(memoryAt(bodyAt(id), length)) : endSum(copied, length);
+            if (at >= 0 && state === COLD && (flags & F_DOUBT) !== 0)
+            {
+                checked(id, sum === sumOf(id));
+                if (sum !== sumOf(id))
+                {
+                    // Not its bytes: what was copied is dead, as the copy here is.
+                    counts.deadDiskBytes += length;
+                    at = SOURCE_SHORT;
+                }
+            }
             if (at === SOURCE_SHORT && (flags & F_ONLY_COPY) === 0)
             {
                 // The pack holds less than the index says: the body is gone.
@@ -5011,9 +5139,10 @@ async function keeperOf(options, taking){
             addLive(pack, length);
             set(id, R_PACK, pack);
             set(id, R_PACK_OFFSET, at);
+            setSum(id, sum);
             owe(id);
             counts.compactedBytes += length;
-            if (flags & F_ONLY_COPY)
+            if (isKept(flags))
             {
                 // Both files written anew: neither names it in the old pack.
                 basesOwed = 2;
@@ -5102,24 +5231,25 @@ async function keeperOf(options, taking){
     // --- the index on the disk -----------------------------------------------
 
     /**
-     * The two files the index is saved to: a base is written into the one
-     * the last save did not write, deltas appended to the one it did, so a
-     * save torn mid-write leaves the index of the save before it whole.
-     * Each with where its chain ends and the packs an only copy it names lies
-     * in: such a pack stays while either file is the next run's to read.
+     * The two files the index is saved to: deltas are appended to the one the last save wrote,
+     * and a base begins the other anew where the disk is sure to hold an index in this one, else
+     * it is appended here too. So whatever a power cut takes, one file has an index whole: at
+     * worst that of the open, or of the last whole save. Each with where its chain ends, up to
+     * where a flush made it sure, its last chunk's checksum, and the packs an only copy it
+     * names lies in: such a pack stays while either file is the next run's to read.
      *
-     * @type {{ file: DiskFile, end: number, onlyCopies: Set<number> }[]}
+     * @type {{ file: DiskFile, end: number, sure: number, sum: number, onlyCopies: Set<number> }[]}
      */
     const slots = [];
     /** The file the last whole save wrote, its deltas after it; -1 for none. */
     let current = -1;
     let generation = 0;
     /**
-     * Saves still to be bases: two as the keeper opens and after an only
-     * copy moved, so each file is written anew and neither names a pack it
-     * left; one after a delta failed, which may have left a torn tail.
+     * Saves still to be bases: one as the keeper opens and after a delta failed, which may have
+     * left a torn tail; two once an only copy is kept and after one moved, so each file is
+     * written anew and neither names a pack it left.
      */
-    let basesOwed = 2;
+    let basesOwed = 1;
     /** Bytes of the current file's base and of the deltas after it: past the base, a base. */
     let baseBytes = 0;
     let deltaBytes = 0;
@@ -5162,6 +5292,34 @@ async function keeperOf(options, taking){
             && (get(id, R_FLAGS) & (F_ON_DISK | F_THIS_RUN | F_NO_DISK)) === F_ON_DISK;
     };
 
+    /**
+     * The current index file flushed where it is not sure: whether the disk is sure to hold it.
+     */
+    const settleIndex = ()=>{
+        const slot = slots[current];
+        if (slot.sure < slot.end)
+        {
+            try
+            {
+                slot.file.flush();
+                slot.sure = slot.end;
+            }
+            catch {
+                counts.diskFailures++;
+                return false;
+            }
+        }
+        return true;
+    };
+
+    /** A file of the run before was flushed as the store opens, since `from`. @param {number} from */
+    const openFlushed = from=>{
+        const took = now() - from;
+        counts.openFlushes++;
+        counts.openFlushMs += took;
+        counts.openFlushMsPeak = Math.max(counts.openFlushMsPeak, took);
+    };
+
     /** What the disk held when the keeper opened: packs, and a record cold for each body. */
     const load = async()=>{
         if (disk === null)
@@ -5171,7 +5329,7 @@ async function keeperOf(options, taking){
         for (const name of INDEX_FILES)
         {
             const file = timedFile(await disk.open(name), 'index');
-            slots.push({ file, end: 0, onlyCopies: new Set() });
+            slots.push({ file, end: 0, sure: 0, sum: 0, onlyCopies: new Set() });
         }
         const read = slots.map((slot, at)=>readIndex(slot.file, INDEX_FILES[at]));
         /** The packs either file names. @type {Set<number>} */
@@ -5220,6 +5378,10 @@ async function keeperOf(options, taking){
         }
         current = chosen;
         slots[chosen].end = saved.end;
+        slots[chosen].sum = saved.sum;
+        const start = now();
+        settleIndex();
+        openFlushed(start);
         generation = saved.generation;
         counts.skippedEntries += saved.skipped;
         /** @param {number} number */
@@ -5237,7 +5399,8 @@ async function keeperOf(options, taking){
             const file = await disk.open(packFile(number));
             packs.set(number, timedFile(file, 'pack'));
             fill(number, file.getSize());
-            durable.set(number, file.getSize());
+            // What the run before left unflushed is flushed over the first turns (`flushOpened`).
+            durable.set(number, Math.min(file.getSize(), saved.held.get(number) ?? 0));
             live.set(number, 0);
             if (number > pack)
             {
@@ -5248,7 +5411,7 @@ async function keeperOf(options, taking){
         {
             packTop = /** @type {number} */ (filled.get(pack));
         }
-        for (const [name, { pack: from, offset, length, flags }] of saved.entries)
+        for (const [name, { pack: from, offset, length, flags, sum }] of saved.entries)
         {
             // Within its pack's file: the index file checked the rest.
             if (!(offset + length <= (filled.get(from) ?? 0)))
@@ -5264,7 +5427,10 @@ async function keeperOf(options, taking){
             set(id, R_PACK, from);
             set(id, R_PACK_OFFSET, offset);
             set(id, R_LENGTH, length);
-            set(id, R_FLAGS, (flags & F_ONLY_COPY) | F_ON_DISK);
+            set(id, R_FLAGS, (flags & F_ONLY_COPY) | F_ON_DISK
+                | ((flags & DOUBT) !== 0 ? F_DOUBT : 0));
+            setSum(id, sum);
+            strict ||= (flags & F_ONLY_COPY) !== 0;
             set(id, R_TICK, 0);
             store(id, COLD);
             addLive(from, length);
@@ -5282,9 +5448,40 @@ async function keeperOf(options, taking){
         }
     };
 
+    /** A turn of the thread's loop. */
+    const turn = ()=>new Promise(resolve=>{
+        setTimeout(resolve, 0);
+    });
+    /**
+     * The packs a run before left unflushed (its tab died) flushed, so that what is looked at now
+     * is sure from then on: within the open for `OPEN_FLUSH_MS`, the rest a pack a turn.
+     */
+    const flushOpened = async()=>{
+        const began = now();
+        for (const number of [...packs.keys()])
+        {
+            if (now() - began >= OPEN_FLUSH_MS)
+            {
+                await turn();
+            }
+            if (closed)
+            {
+                return;
+            }
+            if (packs.has(number) && durable.get(number) !== filled.get(number))
+            {
+                const start = now();
+                flushPack(number);
+                openFlushed(start);
+            }
+        }
+    };
+
     try
     {
         await load();
+        basesOwed = strict ? 2 : 1;
+        flushOpened();
         openNextPack();
     }
     catch (e){
@@ -5743,7 +5940,7 @@ async function keeperOf(options, taking){
             }
             return true;
         }
-        if (flushNext(sweeping.packs))
+        if (strict && flushNext(sweeping.packs))
         {
             return true;
         }
@@ -5771,18 +5968,40 @@ async function keeperOf(options, taking){
     /**
      * The save under way: its step; the record it is at; whether every body went out; the packs
      * to flush and whether a flush failed; its chunk as it is made and as it is written,
-     * `done` bytes of it; the file it goes to; the packs its entries name an only copy in, and
-     * those let go of after it.
+     * `done` bytes of it; the file it goes to, where in it, and whether flushed whole; the packs
+     * its entries name an only copy in, and those let go of after it.
      *
      * @typedef {{ step: 'bodies' | 'packs' | 'enter' | 'finish' | 'write' | 'sync' | 'done',
      *     id: number,
      *     count: number, whole: boolean, failed: boolean, packs: number[], asBase: boolean,
-     *     target: number,
+     *     target: number, at: number, synced: boolean,
      *     writer: ReturnType<typeof chunkWriter> | null, ids: IterableIterator<number> | null,
      *     onlyCopies: Set<number>, out: Uint8Array, done: number, leaving: number[] }} Saving
      */
     /** @type {Saving | null} */
     let saving = null;
+    /**
+     * The index file flushed where it grew long with no flush to make it sure, so that the next
+     * base may begin the other: as a save finds `nothing` to write, or at `SETTLE_NOW_BYTES`
+     * whatever it finds. Whether it was, that part's all.
+     *
+     * @param {boolean} nothing
+     */
+    const indexDue = nothing=>{
+        const slot = slots[current];
+        if (slot === undefined || slot.sure > 0
+            || slot.end < (nothing ? SETTLE_BYTES : SETTLE_NOW_BYTES))
+        {
+            return false;
+        }
+        const began = now();
+        const settled = settleIndex();
+        counts.indexSettled++;
+        counts.indexSettledMsPeak = Math.max(counts.indexSettledMsPeak, now() - began);
+        // From here a base may begin the other file: due now, whatever the deltas are.
+        basesOwed = settled ? Math.max(basesOwed, 1) : basesOwed;
+        return settled;
+    };
     /** Whether the disk is sure to hold record `id`'s copy. @param {number} id */
     const sure = id=>get(id, R_PACK_OFFSET) + get(id, R_LENGTH)
         <= (durable.get(get(id, R_PACK)) ?? 0);
@@ -5829,6 +6048,7 @@ async function keeperOf(options, taking){
                 const length = get(id, R_LENGTH);
                 set(id, R_PACK, pack);
                 set(id, R_PACK_OFFSET, at);
+                noteSum(id, memoryAt(bodyAt(id), length));
                 set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
                 addLive(pack, length);
                 owe(id);
@@ -5903,19 +6123,20 @@ async function keeperOf(options, taking){
     const enterRecord = (one, id)=>{
         const hasEntry = indexed(id);
         const from = get(id, R_PACK);
-        const flags = hasEntry ? get(id, R_FLAGS) & F_ONLY_COPY : 0;
+        const flags = hasEntry ? get(id, R_FLAGS) & (F_ONLY_COPY | F_DOUBT) : 0;
         /** @type {ReturnType<typeof chunkWriter>} */ (one.writer).entry(hasEntry ? from : -1,
-            hasEntry ? get(id, R_PACK_OFFSET) : 0, hasEntry ? get(id, R_LENGTH) : 0, flags, names,
-            nameAt(id), get(id, R_NAME_LENGTH));
-        if (flags !== 0)
+            hasEntry ? get(id, R_PACK_OFFSET) : 0, hasEntry ? get(id, R_LENGTH) : 0,
+            (flags & F_ONLY_COPY) | ((flags & F_DOUBT) !== 0 ? DOUBT : 0),
+            hasEntry ? sumOf(id) : 0, names, nameAt(id), get(id, R_NAME_LENGTH));
+        if ((flags & F_ONLY_COPY) !== 0)
         {
             one.onlyCopies.add(from);
         }
     };
     /**
-     * The records' entries added to the chunk, `records` of them at most: whether all are. One
-     * whose copy the disk may not hold yet - written since the packs were flushed - has its pack
-     * flushed first, that part's last.
+     * The records' entries added to the chunk, `records` of them at most: whether all are. Where
+     * this save flushes, one whose copy the disk may not hold yet - written since the packs were
+     * flushed - has its pack flushed first, that part's last.
      *
      * @param {Saving} one @param {number} records
      */
@@ -5937,7 +6158,7 @@ async function keeperOf(options, taking){
                 return true;
             }
             let flushed = false;
-            if (indexed(id) && !sure(id))
+            if ((strict || records === Infinity) && indexed(id) && !sure(id))
             {
                 // One that fails forgets the copies it may have lost: entered as it is then.
                 flushPack(get(id, R_PACK));
@@ -5977,39 +6198,46 @@ async function keeperOf(options, taking){
         // generation would tie with it, the next run taking either.
         generation++;
         one.out = /** @type {ReturnType<typeof chunkWriter>} */ (one.writer).finish({
-            kind: one.asBase ? BASE : DELTA, generation, nextPack: nextPackNumber, packs: listed });
+            kind: one.asBase ? BASE : DELTA, generation, nextPack: nextPackNumber, packs: listed,
+            held: listed.map(number=>durable.get(number) ?? 0),
+            after: one.at === 0 ? 0 : slots[one.target].sum });
         one.writer = null;
+        heldOwed = false;
         // The packs as listed; one more from now on is the next save's to say.
         packsChanged = false;
     };
     /**
-     * `bytes` more of the chunk written to its file, or the file flushed once all of it is.
+     * `bytes` more of the chunk written to its file, or the file flushed where this save flushes.
      * Throws where the disk does not take it.
      *
      * @param {Saving} one @param {number} bytes
      */
     const writeChunk = (one, bytes)=>{
         const slot = slots[one.target];
+        const ended = ()=>(one.done === one.out.length ? 'done' : 'write');
         if (one.step === 'sync')
         {
             // As it goes, a long one: half a chunk is none, whatever of it the disk holds.
             slot.file.flush();
-            one.step = one.done === one.out.length ? 'done' : 'write';
+            one.step = ended();
+            one.synced = one.step === 'done';
             return;
         }
-        if (one.done === 0 && one.asBase)
+        if (one.done === 0 && one.at === 0)
         {
+            slot.sure = 0;
             slot.file.truncate(0);
         }
         const part = one.out.subarray(one.done, Math.min(one.out.length, one.done + bytes));
-        if (slot.file.write(part, { at: (one.asBase ? 0 : slot.end) + one.done }) !== part.length)
+        if (slot.file.write(part, { at: one.at + one.done }) !== part.length)
         {
             throw new Error('written short');
         }
         one.done += part.length;
-        one.step = one.done === one.out.length || one.done % FLUSH_BYTES === 0 ? 'sync' : 'write';
+        one.step = (strict || bytes === Infinity)
+            && (one.done === one.out.length || one.done % FLUSH_BYTES === 0) ? 'sync' : ended();
     };
-    /** Its file holds the chunk of `one`, flushed: the index from now on. @param {Saving} one */
+    /** Its file holds the chunk of `one`: the index from now on. @param {Saving} one */
     const savedNow = one=>{
         const { length } = one.out;
         counts.saved++;
@@ -6019,7 +6247,6 @@ async function keeperOf(options, taking){
         if (one.asBase)
         {
             current = one.target;
-            slot.end = length;
             baseBytes = length;
             deltaBytes = 0;
             basesOwed = Math.max(0, basesOwed - 1);
@@ -6027,9 +6254,11 @@ async function keeperOf(options, taking){
         }
         else
         {
-            slot.end += length;
             deltaBytes += length;
         }
+        slot.end = one.at + length;
+        slot.sure = one.synced ? slot.end : slot.sure;
+        slot.sum = new DataView(one.out.buffer, one.out.byteOffset + length - 4).getUint32(0, true);
         entering = null;
         saving = null;
         for (const number of one.leaving)
@@ -6055,13 +6284,14 @@ async function keeperOf(options, taking){
             return false;
         }
         saving ??= { step: 'bodies', id: 0, count: header[H_COUNT], whole: true,
-            failed: false, packs: [], asBase: false, target: 0, writer: null, ids: null,
+            failed: false, packs: [], asBase: false, target: 0, at: 0, synced: false,
+            writer: null, ids: null,
             onlyCopies: new Set(), out: new Uint8Array(0), done: 0, leaving: [] };
         const one = saving;
         if (one.step === 'bodies')
         {
-            // In parts, what they write is flushed as it goes: at the end it would be one long one.
-            if (bytes !== Infinity && unflushed() >= FLUSH_BYTES)
+            // Flushed as it goes, in parts: at the end it would be one long one.
+            if (strict && bytes !== Infinity && unflushed() >= FLUSH_BYTES)
             {
                 flushPack(pack);
                 return null;
@@ -6077,8 +6307,9 @@ async function keeperOf(options, taking){
         {
             // Every pack, past one that fails too: each failure distrusts the
             // bodies of its own pack, and only those.
+            const flushes = strict || bytes === Infinity;
             const failures = counts.diskFailures;
-            const more = flushNext(one.packs);
+            const more = flushes && flushNext(one.packs);
             one.failed ||= counts.diskFailures !== failures;
             if (more)
             {
@@ -6089,17 +6320,25 @@ async function keeperOf(options, taking){
                 // An index naming bodies the disk may not hold is not written.
                 return saveFailed();
             }
-            one.asBase = basesOwed > 0 || current < 0 || deltaBytes > baseBytes;
-            if (!one.asBase && changed.size === 0 && !packsChanged)
+            const baseDue = basesOwed > 0 || current < 0 || deltaBytes > baseBytes;
+            const nothing = !baseDue && changed.size === 0 && !packsChanged;
+            if (indexDue(nothing))
+            {
+                return null;
+            }
+            if (nothing && !(flushes && heldOwed))
             {
                 // The index on the disk says all there is.
                 saving = null;
-                return one.whole;
+                return (!flushes || settleIndex()) && one.whole;
             }
-            one.target = !one.asBase ? current : current < 0 ? (generation + 1) % 2 : 1 - current;
+            one.asBase = baseDue;
+            const anew = one.asBase && (current < 0 || slots[current].sure > 0);
+            one.target = current < 0 ? (generation + 1) % 2 : anew ? 1 - current : current;
+            one.at = anew ? 0 : slots[one.target].end;
             // Each entry's words and its name, of a byte a unit most often.
-            one.writer = chunkWriter(one.asBase ? named * 18 + namedUnits + 4096 : 0);
-            one.onlyCopies = one.asBase ? new Set() : new Set(slots[current].onlyCopies);
+            one.writer = chunkWriter(one.asBase ? named * 22 + namedUnits + 4096 : 0);
+            one.onlyCopies = anew ? new Set() : new Set(slots[current].onlyCopies);
             // As its entries begin: a pack left later may be named by one entered before.
             one.leaving = [...packs.keys()].filter(number=>number !== pack
                 && live.get(number) === 0);
@@ -6127,8 +6366,8 @@ async function keeperOf(options, taking){
         }
         catch {
             counts.diskFailures++;
-            // A delta cut short may have left a torn tail: the next save
-            // writes a base into the other file. A base that failed leaves
+            // A delta cut short may have left a torn tail: the next save writes a base, into the
+            // other file or over that tail. A base that failed leaves
             // the next one to this file again, so the whole one is never
             // the one written over. The file may hold what it held or what
             // was written: the packs either names an only copy in stay.
@@ -6682,7 +6921,7 @@ async function keeperOf(options, taking){
             sweeping = null;
             sweepRecords(SWEEP_PASS_RECORDS, COOL_PASS_BYTES, false);
             sweepTidy();
-            for (const number of [...packs.keys()])
+            for (const number of strict ? [...packs.keys()] : [])
             {
                 flushPack(number);
             }
@@ -6720,8 +6959,9 @@ async function keeperOf(options, taking){
          * `save` a part at a time: one part done of the save under way, or of a new one. Null
          * while more of it is left, for the next turn of the host's loop; then what `save`
          * answers. A part writes 256 KiB or enters 4096 records at most, or flushes one file.
-         * What is put or changed once it began may be the next one's. The index the disk holds
-         * is the save before's until this one's is written whole and flushed, wherever it stops.
+         * What is put or changed once it began may be the next one's. Written, not flushed, but
+         * where an only copy is kept for the next run: a tab that dies loses nothing of it, a
+         * power cut may, and the next run tells what it lost (`body-sum.js`).
          *
          * @returns {boolean | null}
          */

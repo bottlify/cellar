@@ -5,4 +5,4 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { INDEX_FILES, packFile, readSaved } from '../saved-index.js';
+export { INDEX_FILES, packFile, readSaved, savedBodyWhole } from '../saved-index.js';

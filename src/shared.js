@@ -244,6 +244,11 @@ export const F_HELD = 64;
  * copy's place once), so a writer of no identity writes nothing more for it.
  */
 export const F_OWNED = 128;
+/**
+ * The disk's copy is one a run before wrote and the disk was not sure to hold: its bytes' sum is
+ * looked at as they are first read (`body-sum.js`). The keeper's, never asked for.
+ */
+export const F_DOUBT = 256;
 
 /**
  * What a reservation may ask for, as a word (`reserveFlags`): its record's own

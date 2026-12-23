@@ -10,11 +10,12 @@ import { buddyBytes, createBuddy, GRAIN, grainsOf, UNIT } from './buddy.js';
 import { createArena } from './arena.js';
 import { serveWhileWaiting } from './bell.js';
 import { openKeeper } from './keeper.js';
-import { INDEX_FILES, readSaved } from './saved-index.js';
+import { INDEX_FILES, readSaved, savedBodyWhole } from './saved-index.js';
 import { NoRoom, createReader } from './reader.js';
 import { crashDisk, memoryDisk } from './disk.fixture.js';
 import { bodyOf, cacheOf, openTestKeeper, placeOf, readElsewhere } from './cache.fixture.js';
 import { OVER_HOST_MEMORY, hostMemory } from './memory.fixture.js';
+import { bodySum } from './body-sum.js';
 import { BASE, chunkWriter, readIndexFile } from './index-file.js';
 import {
     COLD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_THIS_RUN, HOT, H_COUNT, H_TABLE_GENERATION,
@@ -1270,9 +1271,11 @@ test('a keeper closed twice, a pack opening between, lets go of each file once',
 test('an index of Cellar 0.9.0 of more packs than a run opens, or of an'
     + ' unsafe generation, is not read', async()=>{
     const disk = memoryDisk();
-    const first = await cacheOf({ disk });
+    let first = await cacheOf({ disk });
     first.reader.put('a', bodyOf(100, 1));
-    first.keeper.save();
+    first.keeper.close();
+    // The next run's first index begins the other file.
+    first = await cacheOf({ disk });
     first.reader.put('b', bodyOf(100, 2));
     first.keeper.save();
     const { name: newer, saved } = newerAsVersion1(disk.files);
@@ -1382,9 +1385,11 @@ test('a body dropped while read with no record left for its name is marked: foun
 
 test('an index of Cellar 0.9.0 of a generation past what a save counts to is not read', async()=>{
     const disk = memoryDisk();
-    const first = await cacheOf({ disk });
+    let first = await cacheOf({ disk });
     first.reader.put('a', bodyOf(100, 1));
-    first.keeper.save();
+    first.keeper.close();
+    // The next run's first index begins the other file.
+    first = await cacheOf({ disk });
     first.reader.put('b', bodyOf(100, 2));
     first.keeper.save();
     const { name: newer, saved } = newerAsVersion1(disk.files);
@@ -1527,9 +1532,10 @@ test('a disk policy not one of the three is refused', async()=>{
  * whose record is hot or cold with a copy on the disk for the next run.
  *
  * @param {import('./keeper.js').Keeper} keeper
+ * @param {(name: string) => Uint8Array} bytesOf
  * @returns {Map<string, import('./index-file.js').Entry>}
  */
-function indexNow(keeper){
+function indexNow(keeper, bytesOf){
     const index = viewIndex(keeper.shared);
     const out = new Map();
     for (let id = 0; id < index.header[H_COUNT]; id++)
@@ -1544,7 +1550,8 @@ function indexNow(keeper){
             const name = String.fromCharCode(...index.names.subarray(from,
                 from + index.words[at + R_NAME_LENGTH]));
             out.set(name, { pack: index.words[at + R_PACK], offset: index.words[at + R_PACK_OFFSET],
-                length: index.words[at + R_LENGTH], flags: flags & F_ONLY_COPY });
+                length: index.words[at + R_LENGTH], flags: flags & F_ONLY_COPY,
+                sum: bodySum(bytesOf(name)) });
         }
     }
     return out;
@@ -1581,6 +1588,13 @@ test('a save of what changed leaves the index a base would: seeded runs of write
         const { reader, keeper } = cache;
         /** @type {Map<string, number>} */
         const content = new Map();
+        /** What `name`'s place on the disk holds, as the index says it. @param {string} name */
+        const bytesOf = name=>{
+            const { pack, offset, length } = /** @type {import('./index-file.js').Entry} */ (
+                savedIndex(disk.files).entries.get(name));
+            return /** @type {Uint8Array} */ (disk.files.get(`pack-${pack}`))
+                .subarray(offset, offset + length);
+        };
         for (let step = 0; step < 400; step++)
         {
             const name = `n${Math.floor(next() * 30)}`;
@@ -1621,7 +1635,7 @@ test('a save of what changed leaves the index a base would: seeded runs of write
             {
                 keeper.save();
                 assert.deepEqual(new Map([...savedIndex(disk.files).entries].sort()),
-                    new Map([...indexNow(keeper)].sort()), `seed ${seed}, step ${step}`);
+                    new Map([...indexNow(keeper, bytesOf)].sort()), `seed ${seed}, step ${step}`);
             }
             // Every segment taken and not let go of holds memory of the budget's.
             const held = keeper.figures();
@@ -1637,7 +1651,7 @@ test('a save of what changed leaves the index a base would: seeded runs of write
         deltas += figures.saved - figures.wholeSaves;
         compacted += figures.compactedBytes;
         removed += figures.packsRemoved;
-        const left = indexNow(keeper);
+        const left = indexNow(keeper, bytesOf);
         keeper.close();
         // A pack let go of is removed behind a promise, as on OPFS.
         await new Promise(resolve=>setTimeout(resolve, 0));
@@ -2111,7 +2125,7 @@ test('a save with nothing changed writes nothing, and one after a change writes 
         keeper.save();
         keeper.save();
         const { saved, savedBytes, wholeSaves } = keeper.figures();
-        assert.equal(wholeSaves, 2, 'a base into each file as the keeper opens');
+        assert.equal(wholeSaves, 1, 'a base as the keeper opens');
         assert.equal(keeper.save(), true);
         assert.equal(keeper.figures().saved, saved, 'nothing written');
         assert.equal(keeper.figures().savedBytes, savedBytes);
@@ -2119,8 +2133,8 @@ test('a save with nothing changed writes nothing, and one after a change writes 
         step(100);
         keeper.save();
         const delta = keeper.figures().savedBytes - savedBytes;
-        assert.equal(keeper.figures().wholeSaves, 2, 'a delta');
-        assert.ok(delta < 200, `${delta} bytes for one body, the base ${savedBytes / 2}`);
+        assert.equal(keeper.figures().wholeSaves, 1, 'a delta');
+        assert.ok(delta < 200, `${delta} bytes for one body, the base ${savedBytes}`);
     });
 
 test('what a saved index names is read without a keeper as a keeper opening it reads it, a torn '
@@ -2502,8 +2516,8 @@ async()=>{
     await settle();
     d.reader.put('b', bodyOf(12 * KIB, 2));
     d.step(150);
-    assert.equal(d.reader.look('b'), 'cold', 'in pack-1, flushed by the sweep');
-    const opened = base.crash();
+    assert.equal(d.reader.look('b'), 'cold', 'in pack-1');
+    const opened = base.crash(()=>true);
     assert.ok((opened.get('pack-1')?.length ?? 0) > 0);
     assert.ok(!(await noneLeft(opened, 'opening during a save')).includes('pack-1'));
 });
@@ -2519,9 +2533,9 @@ function baseOf(generation, nextPack, packs, entries){
     for (const [name, pack, length] of entries)
     {
         const units = Uint16Array.from(name, unit=>unit.charCodeAt(0));
-        writer.entry(pack, 0, length, 0, units, 0, name.length);
+        writer.entry(pack, 0, length, 0, 0, units, 0, name.length);
     }
-    return writer.finish({ kind: BASE, generation, nextPack, packs });
+    return writer.finish({ kind: BASE, generation, nextPack, packs, held: packs.map(()=>1 << 30) });
 }
 
 test('pack numbers are given from past the highest either index file names, not from the count the'
@@ -2596,7 +2610,8 @@ test('a sweep or a save flushes the packs written since their last flush, not ev
         const { reader, keeper, step } = await cacheOf({ disk, packBytes: 16 * KIB });
         for (let i = 0; i < 4; i++)
         {
-            reader.put(`n${i}`, bodyOf(12 * KIB, i));
+            // Only copies kept for the next run: what is written is flushed as the run goes.
+            reader.put(`n${i}`, bodyOf(12 * KIB, i), F_ONLY_COPY);
             step(150);
             await settle();
         }
@@ -2859,10 +2874,9 @@ async function crashedRuns(seeds, inParts = false){
                         promisesKept++;
                     }
                 }
-                const { skippedEntries, lostOnDisk } = run.keeper.figures();
-                assert.deepEqual({ skippedEntries, lostOnDisk }, { skippedEntries: 0,
-                    lostOnDisk: 0 },
-                `${where}: the index named bytes the disk did not keep`);
+                const { sumsWrong, lostOnDisk } = run.keeper.figures();
+                assert.equal(lostOnDisk, sumsWrong,
+                    `${where}: the index was sure of bytes the disk did not keep`);
                 run.keeper.close();
                 // The work goes on from the disk the crash left, as the next run would.
                 cache.keeper.close();
@@ -2918,11 +2932,139 @@ for (let first = 1; first <= 40; first += 10)
     });
 }
 
+/**
+ * What of `change` a power cut leaves: all, nothing, or some of its 512-byte pieces.
+ *
+ * @param {import('./disk.fixture.js').Change} change @param {() => number} next
+ */
+function lostOrTorn(change, next){
+    const fate = next();
+    if (fate < 0.4 || fate >= 0.7 || 'cut' in change)
+    {
+        return fate < 0.4;
+    }
+    /** @type {[number, number][]} */
+    const pieces = [];
+    for (let at = 0; at < change.bytes.length; at += 512)
+    {
+        next() < 0.6 && pieces.push([at, Math.min(at + 512, change.bytes.length)]);
+    }
+    return pieces;
+}
+
+/**
+ * Seeded runs with no only copy to keep, saved and swept a part at a time, whose power is cut:
+ * each change no flush had reached lost, kept, or kept in some of its 512-byte pieces, whatever
+ * came after it. The next run reads only bodies given under each name; it goes on from there.
+ *
+ * @param {number[]} seeds
+ */
+async function powerCuts(seeds){
+    const options = { packBytes: 48 * KIB, budget: 192 * KIB, goneAfterMs: 1e9 };
+    const seen = { cuts: 0, read: 0, wrong: 0, deaths: 0, found: 0 };
+    for (const seed of seeds)
+    {
+        const next = random(seed * 104_729);
+        let disk = crashDisk();
+        let cache = await cacheOf({ disk, ...options });
+        let version = 0;
+        /** The version of each name's body put now. @type {Map<string, number>} */
+        const has = new Map();
+        /** Those as the save under way began, and as the last one ended. */
+        let began = new Map(has);
+        let saved = new Map(has);
+        let saves = false;
+        for (let step = 0; step < 1500; step++)
+        {
+            const name = `n${Math.floor(next() * 24)}`;
+            const roll = next();
+            if (roll < 0.3)
+            {
+                cache.reader.put(name, taggedBody(name, ++version,
+                    16 + Math.floor(next() * 9 * KIB))) && has.set(name, version);
+            }
+            else if (roll < 0.33)
+            {
+                cache.reader.drop(name);
+                has.delete(name);
+            }
+            else if (roll < 0.4)
+            {
+                cache.reader.with(name, ()=>{}, { wait: true });
+            }
+            else if (roll < 0.5)
+            {
+                cache.keeper.sweepPart();
+                cache.wait(Math.floor(next() * 60));
+            }
+            else if (roll < 0.97)
+            {
+                began = saves ? began : new Map(has);
+                saves = cache.keeper.savePart() === null;
+                saved = saves ? saved : began;
+            }
+            else if (roll < 0.975)
+            {
+                cache.keeper.save();
+                [saves, saved] = [false, new Map(has)];
+            }
+            else if (roll < 0.985)
+            {
+                await settle();
+            }
+            else
+            {
+                const where = `seed ${seed}, step ${step}`;
+                const died = next() < 0.3;
+                const files = disk.crash(change=>died || lostOrTorn(change, next));
+                cache.keeper.close();
+                await settle();
+                disk = crashDisk(files);
+                cache = await cacheOf({ disk, ...options });
+                seen[died ? 'deaths' : 'cuts']++;
+                for (let i = 0; i < 24; i++)
+                {
+                    const body = cache.reader.with(`n${i}`, read=>versionOf(`n${i}`, read),
+                        { wait: true });
+                    assert.notEqual(body, null, `${where}: n${i} read bytes not its own`);
+                    seen.read += body === undefined ? 0 : 1;
+                    if (died && saved.has(`n${i}`) && saved.get(`n${i}`) === has.get(`n${i}`))
+                    {
+                        assert.equal(body, saved.get(`n${i}`), `${where}: a tab that died lost`
+                            + ` n${i}, which a save had written`);
+                        seen.found++;
+                    }
+                    body === undefined ? has.delete(`n${i}`) : has.set(`n${i}`, body ?? 0);
+                }
+                const { sumsWrong, lostOnDisk } = cache.keeper.figures();
+                assert.equal(lostOnDisk, sumsWrong, where);
+                seen.wrong += sumsWrong;
+                [saves, saved] = [false, new Map()];
+            }
+        }
+        cache.keeper.close();
+        await settle();
+    }
+    return seen;
+}
+
+for (let first = 1; first <= 20; first += 10)
+{
+    test(`seeded runs ${first} to ${first + 9} of a power cut, any of what no flush had reached`
+        + ' lost or torn in any order: no wrong byte is read; a tab that dies loses nothing a save'
+        + ' wrote', { timeout: 60_000 }, async()=>{
+        const seen = await powerCuts(Array.from({ length: 10 }, (_, k)=>first + k));
+        assert.ok(seen.cuts > 50 && seen.deaths > 20 && seen.read > 300 && seen.found > 100
+            && seen.wrong > 10, JSON.stringify(seen));
+    });
+}
+
 test('a pack flush that fails may lose what the pack took since the flush before: a body there that'
     + ' can be made again goes, never read back as the bytes written after it', async()=>{
     const disk = crashDisk();
     const { reader, keeper, step } = await cacheOf({ disk });
-    reader.put('kept', bodyOf(3000, 1));
+    // An only copy kept for the next run: what is written is flushed as the run goes.
+    reader.put('kept', bodyOf(3000, 1), F_ONLY_COPY);
     step(150);
     reader.put('block', bodyOf(3000, 2));
     disk.failing.losing.add('pack-0');
@@ -3436,11 +3578,20 @@ test('a pack left while a save in parts enters the index is not let go of by tha
     + ' entered before is found', async()=>{
     const count = 6000;
     const options = { packBytes: 100_000, budget: 16 * MIB, segmentBytes: MIB, goneAfterMs: 1e9 };
+    // With an only copy kept each save is flushed, so what a power cut leaves has all of it;
+    // with none, what a tab that dies leaves.
+    let onlyCopy = true;
     let ended = false;
-    for (let at = 0; !ended; at++)
+    for (let at = 0; !ended || onlyCopy; at++)
     {
+        if (ended)
+        {
+            at = 0;
+            onlyCopy = false;
+        }
         const disk = crashDisk();
         const { keeper, reader } = await cacheOf({ disk, ...options });
+        onlyCopy && reader.put('only', bodyOf(100, 5), F_ONLY_COPY);
         for (let n = 0; n < count; n++)
         {
             reader.put(`s/${n}`, bodyOf(100, n));
@@ -3469,7 +3620,8 @@ test('a pack left while a save in parts enters the index is not let go of by tha
         ended = parts <= at;
         // The files let go of are gone a turn later.
         await settle();
-        const next = await cacheOf({ disk: crashDisk(disk.crash()), ...options });
+        const next = await cacheOf({ disk: crashDisk(disk.crash(()=>!onlyCopy)),
+            ...options });
         assert.equal(next.keeper.figures().skippedEntries, 0, `left before part ${at}`);
         assert.equal(next.reader.look('one more'), 'cold');
         next.keeper.close();
@@ -3520,11 +3672,165 @@ test('the longest hold of the keeper\'s thread is said by kind: a save and a swe
         && parts.save === 0 && parts.sweep === 0 && parts.bound > 0 && parts.bound < 2,
     JSON.stringify(parts));
     const { savePart, sweepPart, save } = parts.disk;
-    assert.ok(savePart !== null && savePart.ms === parts.savePart && savePart.bytes < 768 * KIB
-        && ['write', 'flush'].includes(savePart.call) && savePart.file === 'pack');
+    assert.ok(savePart !== null && savePart.ms <= parts.savePart && savePart.bytes <= 256 * KIB
+        && savePart.call === 'write' && savePart.file === 'pack', 'no flush in play');
     assert.ok(sweepPart === null || sweepPart.ms <= parts.sweepPart);
     assert.deepEqual([save, parts.step], [null, 'bodies']);
     const whole = await peaks(false);
     assert.equal(whole.step, '');
     assert.ok(whole.save > 20 && whole.savePart === 0, JSON.stringify(whole));
+});
+
+/** Bodies `b/0` to `b/${count - 1}` of `length` bytes put. @param {any} reader @param {number} count @param {number} length */
+const putMany = (reader, count, length)=>{
+    for (let n = 0; n < count; n++)
+    {
+        reader.put(`b/${n}`, bodyOf(length, n));
+    }
+};
+
+test('with no only copy to keep nothing is flushed in play; a whole save and a close flush, and'
+    + ' after a close the next run flushes nothing and looks at no sum', async()=>{
+    const disk = crashDisk();
+    const options = { packBytes: 200_000, budget: 4 * MIB, goneAfterMs: 1e9,
+        hotMost: { 'b/': 100_000 } };
+    const { keeper, reader, step } = await cacheOf({ disk, ...options });
+    // One for this run only is no reason to flush.
+    reader.put('run', bodyOf(5000, 1), reserveFlags({ onlyCopy: true, disk: 'run' }));
+    for (let round = 0; round < 5; round++)
+    {
+        putMany(reader, 100, 3000 + round);
+        step(150);
+        while (keeper.sweepPart());
+        while (keeper.savePart() === null);
+        await settle();
+    }
+    assert.ok(keeper.figures().cooled > 100 && keeper.figures().saved >= 5);
+    assert.deepEqual(disk.flushes, []);
+    assert.equal(keeper.close(), true);
+    assert.ok(disk.flushes.length > 0);
+
+    const left = crashDisk(disk.crash());
+    const next = await cacheOf({ disk: left, ...options });
+    for (let n = 0; n < 100; n++)
+    {
+        assert.deepEqual(next.reader.with(`b/${n}`, body=>body.slice(), { wait: true }),
+            bodyOf(3004, n));
+    }
+    assert.deepEqual([next.keeper.figures().sumsChecked, left.flushes.length], [0, 1],
+        'the index once, no pack');
+    next.keeper.close();
+});
+
+test('what a tab that died left is flushed as the store opens and looked at once in its life',
+    async()=>{
+        const options = { packBytes: 100_000, budget: 4 * MIB, goneAfterMs: 1e9 };
+        const disk = crashDisk();
+        const { keeper, reader } = await cacheOf({ disk, ...options });
+        putMany(reader, 100, 3000);
+        while (keeper.savePart() === null);
+        const readAll = async(/** @type {Map<string, Uint8Array>} */ files)=>{
+            const left = crashDisk(files);
+            const run = await cacheOf({ disk: left, ...options });
+            for (let n = 0; n < 100; n++)
+            {
+                assert.deepEqual(run.reader.with(`b/${n}`, body=>body.slice(), { wait: true }),
+                    bodyOf(3000, n));
+            }
+            while (run.keeper.savePart() === null);
+            const { sumsChecked, sumsWrong, openFlushes } = run.keeper.figures();
+            return { left, sumsChecked, sumsWrong, openFlushes };
+        };
+        const second = await readAll(disk.crash(()=>true));
+        assert.deepEqual([second.sumsChecked, second.sumsWrong], [100, 0]);
+        assert.ok(second.openFlushes > 0);
+        const third = await readAll(second.left.crash(()=>true));
+        assert.equal(third.sumsChecked, 0, 'looked at by the run before');
+    });
+
+test('a body whose bytes the disk lost is not there: raised, read in place, or its pack compacted',
+    async()=>{
+        const options = { packBytes: 60_000, budget: 4 * MIB, goneAfterMs: 1e9 };
+        const disk = crashDisk();
+        const { keeper, reader } = await cacheOf({ disk, ...options });
+        for (let n = 0; n < 40; n++)
+        {
+            reader.put(`b/${n}`, bodyOf(5000, n));
+            // A pack each twelve: the next opens on a turn of the loop.
+            while (keeper.savePart() === null);
+            await settle();
+        }
+        const files = disk.crash(()=>true);
+        const saved = readSaved(INDEX_FILES.map(name=>files.get(name) ?? null));
+        for (const n of [0, 1, 2])
+        {
+            const body = /** @type {any} */ (saved?.bodies.get(`b/${n}`));
+            const pack = /** @type {Uint8Array} */ (files.get(`pack-${body.pack}`));
+            const bytes = pack.subarray(body.offset, body.offset + body.length);
+            assert.equal(savedBodyWhole(body, bytes), true);
+            bytes.fill(0, 512, 1024);
+            assert.equal(savedBodyWhole(body, bytes), false, 'as a reader with no keeper is told');
+        }
+        const next = await cacheOf({ disk: crashDisk(files), ...options });
+        assert.equal(next.reader.with('b/0', ()=>true, { wait: true }), undefined);
+        assert.equal(next.keeper.restore('b/1', new Uint8Array(5000)), false);
+        // The rest of their pack dropped: it is taken out of, `b/2` among what is copied.
+        for (let n = 3; n < 11; n++)
+        {
+            next.reader.drop(`b/${n}`);
+        }
+        next.step(1);
+        await settle();
+        next.step(1);
+        assert.deepEqual(['b/0', 'b/1', 'b/2'].map(name=>next.reader.look(name)),
+            [null, null, null]);
+        assert.equal(next.keeper.figures().sumsWrong, 3);
+        assert.equal(next.keeper.figures().lostOnDisk, 3);
+        next.keeper.close();
+    });
+
+test('an index file past 64 MiB no flush made sure is flushed as a save finds nothing to write, and'
+    + ' the next whole index begins the other file', async()=>{
+    const disk = memoryDisk();
+    const { keeper, reader } = await cacheOf({ disk, budget: 64 * MIB, segmentBytes: 16 * MIB });
+    const names = Array.from({ length: 100 }, (_, n)=>`${n}/${'x'.repeat(40_000)}`);
+    const longest = ()=>Math.max(...INDEX_FILES.map(name=>disk.files.get(name)?.length ?? 0));
+    let round = 0;
+    for (; longest() < 64 * MIB; round++)
+    {
+        names.forEach(name=>reader.put(name, bodyOf(20, round)));
+        while (keeper.savePart() === null);
+    }
+    assert.equal(keeper.figures().indexSettled, 0);
+    while (keeper.savePart() === null);
+    assert.equal(keeper.figures().indexSettled, 1);
+    const sizes = INDEX_FILES.map(name=>disk.files.get(name)?.length ?? 0);
+    assert.ok(Math.min(...sizes) > 0 && Math.min(...sizes) < 8 * MIB, sizes.join());
+    assert.ok(savedIndex(disk.files).entries.size === 100);
+    keeper.close();
+});
+
+test('an index of before the sums is read as sure, and written anew by the first save', async()=>{
+    // Its layout by hand: no checksum of the chunk before, no bytes of a pack, no sum.
+    const name = 'old';
+    const bytes = new Uint8Array(28 + 4 + 4 + 17 + name.length + 4);
+    const view = new DataView(bytes.buffer);
+    [0x32584943, bytes.length, BASE].forEach((word, at)=>view.setUint32(at * 4, word, true));
+    view.setFloat64(12, 7, true);
+    // Next pack, one pack, its number, one entry: pack, offset, length.
+    [1, 1, 0, 1, 0, 0, 100].forEach((word, at)=>view.setUint32(20 + at * 4, word, true));
+    view.setUint32(49, (0x80000000 | name.length) >>> 0, true);
+    bytes.set(new TextEncoder().encode(name), 53);
+    view.setUint32(bytes.length - 4, bytes.subarray(0, -4).reduce((hash, byte)=>
+        Math.imul(hash ^ byte, 0x01000193), 0x811c9dc5) >>> 0, true);
+    const disk = crashDisk(new Map([['index-a', bytes], ['pack-0', bodyOf(100, 3)]]));
+    assert.equal(readSaved([bytes, null])?.bodies.get(name)?.sum, null);
+    const { keeper, reader } = await cacheOf({ disk });
+    reader.put('new', bodyOf(100, 4));
+    while (keeper.savePart() === null);
+    assert.equal(disk.current().get('index-b')?.[0], 0x43, 'the other file');
+    assert.deepEqual(await nextRunReads(disk.crash(()=>true), [name, 'new']),
+        [[...bodyOf(100, 3)], [...bodyOf(100, 4)]]);
+    assert.equal(keeper.figures().sumsChecked, 0);
+    keeper.close();
 });

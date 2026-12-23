@@ -1,0 +1,118 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * The sum a body's entry in the saved index carries, looked at as the body is brought back in
+ * a later run: a pack is not flushed while a run goes on, so after a power cut the index may
+ * name bytes the disk never got. 32 bits: it tells what was lost or torn, not what was forged.
+ *
+ * Four lanes of 32-bit words side by side, as many as a processor takes at once, then the lanes
+ * and the length folded together. A body may be summed in parts, each but the last of whole
+ * steps (`SUM_STEP`), the lanes kept between.
+ */
+
+/** Bytes of one step of the lanes: a part of a body summed is so many times this, but the last. */
+export const SUM_STEP = 16;
+const LANES = 4;
+const PRIME = 0x9e3779b1;
+const PRIME_TWO = 0x85ebca77;
+
+/** The lanes as a sum begins. @returns {Int32Array} */
+export const newSum = ()=>beginSum(new Int32Array(LANES));
+/** `lanes` begun anew. @param {Int32Array} lanes */
+export const beginSum = lanes=>{
+    lanes[0] = 0x243f6a88;
+    lanes[1] = 0x85a308d3 | 0;
+    lanes[2] = 0x13198a2e;
+    lanes[3] = 0x03707344;
+    return lanes;
+};
+
+/** @type {{ buffer: ArrayBufferLike | null, words: Int32Array }} */
+const last = { buffer: null, words: new Int32Array(0) };
+/**
+ * All of `buffer` by whole words, made once while sums go on over it.
+ *
+ * @param {ArrayBufferLike} buffer
+ */
+const wordsOf = buffer=>{
+    if (last.buffer !== buffer || last.words.length === 0)
+    {
+        last.words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
+        last.buffer = buffer;
+    }
+    return last.words;
+};
+
+/**
+ * `bytes` added to `lanes`: whole steps of them, but for a body's last part, whose odd bytes
+ * at the end make a step filled with zeros.
+ *
+ * @param {Int32Array} lanes @param {Uint8Array} bytes
+ */
+export function addToSum(lanes, bytes){
+    let [a, b, c, d] = lanes;
+    const steps = Math.floor(bytes.length / SUM_STEP);
+    let at = 0;
+    if ((bytes.byteOffset & 3) === 0)
+    {
+        const words = wordsOf(bytes.buffer);
+        const from = bytes.byteOffset / 4;
+        const end = from + steps * LANES;
+        for (let k = from; k < end; k += LANES)
+        {
+            a = Math.imul(a ^ words[k], PRIME);
+            b = Math.imul(b ^ words[k + 1], PRIME);
+            c = Math.imul(c ^ words[k + 2], PRIME);
+            d = Math.imul(d ^ words[k + 3], PRIME);
+            a = a << 13 | a >>> 19;
+            b = b << 13 | b >>> 19;
+            c = c << 13 | c >>> 19;
+            d = d << 13 | d >>> 19;
+        }
+        at = steps * SUM_STEP;
+    }
+    const word = (/** @type {number} */ from)=>(bytes[from] | bytes[from + 1] << 8
+        | bytes[from + 2] << 16 | bytes[from + 3] << 24);
+    for (; at < bytes.length; at += SUM_STEP)
+    {
+        a = Math.imul(a ^ word(at), PRIME);
+        b = Math.imul(b ^ word(at + 4), PRIME);
+        c = Math.imul(c ^ word(at + 8), PRIME);
+        d = Math.imul(d ^ word(at + 12), PRIME);
+        a = a << 13 | a >>> 19;
+        b = b << 13 | b >>> 19;
+        c = c << 13 | c >>> 19;
+        d = d << 13 | d >>> 19;
+    }
+    lanes[0] = a;
+    lanes[1] = b;
+    lanes[2] = c;
+    lanes[3] = d;
+}
+/** The sum of a body whole. @param {Uint8Array} bytes */
+export function bodySum(bytes){
+    addToSum(beginSum(whole), bytes);
+    return endSum(whole, bytes.length);
+}
+
+/**
+ * The sum of a body of `length` bytes, all of them added to `lanes`.
+ *
+ * @param {Int32Array} lanes @param {number} length
+ */
+export const endSum = (lanes, length)=>{
+    let hash = length | 0;
+    for (let k = 0; k < LANES; k++)
+    {
+        hash = Math.imul(hash ^ lanes[k], PRIME_TWO);
+        hash ^= hash >>> 15;
+    }
+    hash = Math.imul(hash ^ hash >>> 13, PRIME);
+    return (hash ^ hash >>> 16) >>> 0;
+};
+/** `bodySum`'s lanes. */
+const whole = newSum();

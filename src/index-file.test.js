@@ -10,26 +10,33 @@ import { BASE, DELTA, chunkWriter, readChunk, readIndexFile } from './index-file
 
 const ONLY = 1;
 const MAX = 1 << 20;
+const HELD = 1000;
+
+/** A chunk's own checksum, its last word. @param {Uint8Array} bytes */
+const sumOf = bytes=>new DataView(bytes.buffer, bytes.byteOffset + bytes.length - 4)
+    .getUint32(0, true);
 
 /** @param {string} name */
 const unitsOf = name=>Uint16Array.from({ length: name.length }, (_, at)=>name.charCodeAt(at));
 
 /**
- * A chunk of `entries`, each [name, pack, offset, length, flags].
+ * A chunk of `entries`, each [name, pack, offset, length, flags], its packs' first `HELD` bytes
+ * sure on the disk, after the chunk `after`.
  *
  * @param {number} kind @param {number} generation
  * @param {[string, number, number, number, number][]} entries
- * @param {{ nextPack?: number, packs?: number[] }} [head]
+ * @param {{ nextPack?: number, packs?: number[], after?: Uint8Array | null }} [head]
  */
-function chunk(kind, generation, entries, { nextPack = 4, packs = [0, 1, 3] } = {}){
+function chunk(kind, generation, entries, { nextPack = 4, packs = [0, 1, 3], after = null } = {}){
     const writer = chunkWriter();
     for (const [name, pack, offset, length, flags] of entries)
     {
         // Each name from the middle of a longer run of units, as the shared names are.
         const units = unitsOf(`..${name}..`);
-        writer.entry(pack, offset, length, flags, units, 2, name.length);
+        writer.entry(pack, offset, length, flags, 77, units, 2, name.length);
     }
-    return writer.finish({ kind, generation, nextPack, packs });
+    return writer.finish({ kind, generation, nextPack, packs, held: packs.map(()=>HELD),
+        after: after === null ? 0 : sumOf(after) });
 }
 
 /** @param {Uint8Array[]} chunks */
@@ -57,10 +64,10 @@ test('a chunk reads back as written: names of one byte a unit and of two, a name
         assert.deepEqual(read.packs, [0, 1, 3]);
         assert.equal(read.end, bytes.length);
         assert.deepEqual(read.entries, [
-            ['blocks/0', { pack: 0, offset: 100, length: 4096, flags: 0 }],
-            [wide, { pack: 3, offset: 0, length: 9, flags: ONLY }],
-            ['gone', { pack: -1, offset: 0, length: 0, flags: 0 }],
-            ['', { pack: 1, offset: 5, length: 1, flags: 0 }],
+            ['blocks/0', { pack: 0, offset: 100, length: 4096, flags: 0, sum: 77 }],
+            [wide, { pack: 3, offset: 0, length: 9, flags: ONLY, sum: 77 }],
+            ['gone', { pack: -1, offset: 0, length: 0, flags: 0, sum: 77 }],
+            ['', { pack: 1, offset: 5, length: 1, flags: 0, sum: 77 }],
         ]);
         // One byte a unit where every unit fits one: the narrow name costs its length.
         const narrow = chunk(BASE, 1, [['a'.repeat(100), 0, 0, 1, 0]]).length;
@@ -96,16 +103,17 @@ test(
     ()=>{
         const base = chunk(BASE, 5, [['a', 0, 0, 10, ONLY], ['b', 0, 10, 10, 0]]);
         const first = chunk(DELTA, 6, [['b', -1, 0, 0, 0], ['c', 1, 0, 20, 0]],
-            { nextPack: 5, packs: [0, 1, 4] });
-        const second = chunk(DELTA, 7, [['a', 4, 0, 10, ONLY]], { nextPack: 5, packs: [1, 4] });
+            { nextPack: 5, packs: [0, 1, 4], after: base });
+        const second = chunk(DELTA, 7, [['a', 4, 0, 10, ONLY]],
+            { nextPack: 5, packs: [1, 4], after: first });
         const whole = readIndexFile(joined([base, first, second]), MAX, ONLY);
         assert.ok(whole !== null);
         assert.equal(whole.generation, 7);
         assert.equal(whole.nextPack, 5);
         assert.deepEqual(whole.packs, [1, 4]);
         assert.deepEqual([...whole.entries], [
-            ['a', { pack: 4, offset: 0, length: 10, flags: ONLY }],
-            ['c', { pack: 1, offset: 0, length: 20, flags: 0 }],
+            ['a', { pack: 4, offset: 0, length: 10, flags: ONLY, sum: 77 }],
+            ['c', { pack: 1, offset: 0, length: 20, flags: 0, sum: 77 }],
         ]);
         assert.deepEqual([...whole.onlyCopies].sort(), [0, 4],
             'every pack an only copy was named in');

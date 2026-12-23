@@ -54,7 +54,8 @@ const ROOT = [
 ];
 const ADVANCED = [
     'INDEX_FILES', 'PLACE_GRAIN', 'PLACE_WORDS', 'P_ID', 'P_MARK', 'P_OFFSET', 'P_SEGMENT',
-    'decodeValue', 'encodeInto', 'encodeValue', 'packFile', 'placeWord', 'readSaved', 'textOf',
+    'decodeValue', 'encodeInto', 'encodeValue', 'packFile', 'placeWord', 'readSaved',
+    'savedBodyWhole', 'textOf',
     'wordPlace', 'mergeByteChanges', 'createSectionStore', 'createStamps',
     'timerAt', 'waitForWake', 'createSpin', 'publish', 'ring', 'wake', 'waitFor', 'waitForAsync',
 ];

@@ -12,21 +12,33 @@
  * A file is chunks one after another. The first is a base, the whole index
  * then; each after it a delta, the entries of the names whose place changed
  * since the chunk before (a name with no body any more is an entry of pack
- * -1). A chunk carries its generation, one more than the chunk before, and a
- * checksum of its bytes: a reader takes the chunks in order and stops at the
- * first that is not whole, so a save torn mid-write leaves the index of the
- * save before it. The keeper keeps two such files and writes a base into the
- * one it does not append to (`keeper.js`), so a torn base leaves the other.
+ * -1), or a base again, which takes the place of all before it. A chunk
+ * carries its generation, a checksum of its bytes and the checksum of the
+ * chunk before it: a reader takes the chunks in order and stops at the first
+ * that is not whole or does not follow, so a save torn mid-write leaves the
+ * index of the save before it, and what a lost run left behind is never taken
+ * for this one's. The keeper keeps two such files and begins one anew only
+ * while the disk is sure to hold the other (`keeper.js`).
  *
  * Names are written as their UTF-16 units straight from the shared names, one
  * byte a unit where every unit of the name fits one: a save makes no string.
  *
  * Chunk, little-endian:
  *   u32 MAGIC, u32 its bytes, u32 kind (BASE, DELTA), f64 generation,
- *   u32 next pack number, u32 packs whose file may be on the disk, u32 each pack's number,
- *   u32 entries, each { i32 pack, u32 offset, u32 length, u8 flags,
+ *   u32 next pack number, u32 packs whose file may be on the disk,
+ *   u32 the checksum of the chunk before, 0 for a file's first,
+ *   each pack's { u32 number, u32 bytes of it the disk is sure to hold },
+ *   u32 entries, each { i32 pack, u32 offset, u32 length, u8 flags, u32 the body's sum,
  *   u32 name units (the top bit: a byte a unit), the units },
  *   u32 FNV-1a of every byte before it.
+ *
+ * A pack is not flushed while a run goes on, so after a power cut an index may name bytes the
+ * disk never got. A body past what the disk was sure to hold of its pack, or entered as in doubt
+ * (`DOUBT`: brought over from a run before and not looked at since), is there only where its
+ * bytes' sum is the entry's (`body-sum.js`).
+ *
+ * A chunk of before the sums (`MAGIC_BARE`) has no sum, no checksum of the chunk before and no
+ * bytes of a pack: its packs were flushed before it was written, so all it names is sure.
  *
  * An index saved by Cellar 0.9.0 and before (JSON, version 1) is read as a
  * base, so the bodies it names are not lost to the change of layout.
@@ -34,13 +46,20 @@
 
 import { readUnits, textOf } from './text.js';
 
-const MAGIC = 0x32584943;
+const MAGIC = 0x33584943;
+const MAGIC_BARE = 0x32584943;
 export const BASE = 1;
 export const DELTA = 2;
+/** An entry's flag: its body's bytes are looked at (`body-sum.js`) before they are used. */
+export const DOUBT = 64;
+/** An entry's bytes before its name, and in a chunk of before the sums. */
+const ENTRY_BYTES = 21;
+const ENTRY_BYTES_BARE = 17;
 /** A pack holds under 2 GiB (the keeper's `packBytes`): no body ends past it. */
 const PACK_END = 2 ** 31;
 /** Bytes of a chunk before its packs, and its checksum. */
-const HEAD_BYTES = 28;
+const HEAD_BYTES = 32;
+const HEAD_BYTES_BARE = 28;
 /** The packs a chunk's head has room kept for before its entries: more move them up once. */
 const RESERVED_PACKS = 64;
 /** The top bit of an entry's unit count: its name is one byte a unit. */
@@ -66,7 +85,7 @@ export function chunkWriter(expected = 0){
     let view = new DataView(bytes.buffer);
     // The entries go after room for the head, its count and so many packs; the head
     // is written into it at the end, so the chunk is handed as it lies, not copied.
-    let start = HEAD_BYTES + RESERVED_PACKS * 4 + 4;
+    let start = HEAD_BYTES + RESERVED_PACKS * 8 + 4;
     let top = start;
     let count = 0;
     /** @param {number} more */
@@ -87,10 +106,10 @@ export function chunkWriter(expected = 0){
          * `offset` of pack `pack`, `bodyLength` bytes; pack -1 for none.
          *
          * @param {number} pack @param {number} offset @param {number} bodyLength
-         * @param {number} flags @param {ArrayLike<number>} units @param {number} from
-         * @param {number} length
+         * @param {number} flags @param {number} sum @param {ArrayLike<number>} units
+         * @param {number} from @param {number} length
          */
-        entry(pack, offset, bodyLength, flags, units, from, length){
+        entry(pack, offset, bodyLength, flags, sum, units, from, length){
             let narrow = true;
             for (let i = from; i < from + length; i++)
             {
@@ -100,13 +119,14 @@ export function chunkWriter(expected = 0){
                     break;
                 }
             }
-            room(17 + length * (narrow ? 1 : 2));
+            room(ENTRY_BYTES + length * (narrow ? 1 : 2));
             view.setInt32(top, pack, true);
             view.setUint32(top + 4, offset, true);
             view.setUint32(top + 8, bodyLength, true);
             bytes[top + 12] = flags;
-            view.setUint32(top + 13, narrow ? (length | NARROW) >>> 0 : length, true);
-            top += 17;
+            view.setUint32(top + 13, sum, true);
+            view.setUint32(top + 17, narrow ? (length | NARROW) >>> 0 : length, true);
+            top += ENTRY_BYTES;
             if (narrow)
             {
                 for (let i = from; i < from + length; i++)
@@ -124,13 +144,15 @@ export function chunkWriter(expected = 0){
             count++;
         },
         /**
-         * The chunk, its entries those added.
+         * The chunk, its entries those added. `held`: the bytes of each of `packs` the disk is
+         * sure to hold, none where it is left out; `after`: the checksum of the chunk before.
          *
-         * @param {{ kind: number, generation: number, nextPack: number, packs: number[] }} head
+         * @param {{ kind: number, generation: number, nextPack: number, packs: number[],
+         *     held?: number[], after?: number }} head
          * @returns {Uint8Array}
          */
-        finish({ kind, generation, nextPack, packs }){
-            const headLength = HEAD_BYTES + packs.length * 4 + 4;
+        finish({ kind, generation, nextPack, packs, held = [], after = 0 }){
+            const headLength = HEAD_BYTES + packs.length * 8 + 4;
             if (headLength > start)
             {
                 // More packs than the room kept: the entries moved up once.
@@ -150,11 +172,13 @@ export function chunkWriter(expected = 0){
             words.setFloat64(12, generation, true);
             words.setUint32(20, nextPack, true);
             words.setUint32(24, packs.length, true);
+            words.setUint32(28, after, true);
             let at = HEAD_BYTES;
             for (let i = 0; i < packs.length; i++)
             {
                 words.setUint32(at, packs[i], true);
-                at += 4;
+                words.setUint32(at + 4, held[i] ?? 0, true);
+                at += 8;
             }
             words.setUint32(at, count, true);
             words.setUint32(length - 4, checksum(out, 0, length - 4), true);
@@ -164,8 +188,9 @@ export function chunkWriter(expected = 0){
 }
 
 /**
- * @typedef {{ pack: number, offset: number, length: number, flags: number }} Entry
- *     where a name's body lies; pack -1 for a name with none
+ * @typedef {{ pack: number, offset: number, length: number, flags: number, sum: number }} Entry
+ *     where a name's body lies, and its sum, 0 in an index of before the sums; pack -1 for a
+ *     name with none
  */
 
 /**
@@ -173,7 +198,10 @@ export function chunkWriter(expected = 0){
  * @property {number} kind @property {number} generation @property {number} nextPack
  * @property {number[]} packs  the numbers of the packs whose file may be on the disk when it was
  *     written: a pack let go of is listed until its file is gone
+ * @property {Map<number, number>} held  the bytes of each the disk was sure to hold
  * @property {[string, Entry][]} entries
+ * @property {number} after  the checksum of the chunk before it, -1 where it says none
+ * @property {number} sum  its own checksum
  * @property {number} end  where it ends in its file
  */
 
@@ -185,14 +213,17 @@ export function chunkWriter(expected = 0){
  * @returns {Chunk | null}
  */
 export function readChunk(bytes, at, maxPacks){
-    if (at + HEAD_BYTES + 8 > bytes.length)
+    if (at + HEAD_BYTES_BARE + 8 > bytes.length)
     {
         return null;
     }
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
     const length = view.getUint32(at + 4, true);
     const end = at + length;
-    if (view.getUint32(at, true) !== MAGIC || length < HEAD_BYTES + 8 || end > bytes.length
+    const magic = view.getUint32(at, true);
+    const bare = magic === MAGIC_BARE;
+    const headBytes = bare ? HEAD_BYTES_BARE : HEAD_BYTES;
+    if ((magic !== MAGIC && !bare) || length < headBytes + 8 || end > bytes.length
         || view.getUint32(end - 4, true) !== checksum(bytes, at, end - 4))
     {
         return null;
@@ -201,35 +232,38 @@ export function readChunk(bytes, at, maxPacks){
     const generation = view.getFloat64(at + 12, true);
     const nextPack = view.getUint32(at + 20, true);
     const packCount = view.getUint32(at + 24, true);
+    const packWords = bare ? 4 : 8;
     // A generation the next save can count on from; packs a run opens.
     if ((kind !== BASE && kind !== DELTA) || !Number.isSafeInteger(generation) || generation < 0
         || generation >= Number.MAX_SAFE_INTEGER || nextPack > maxPacks
-        || HEAD_BYTES + packCount * 4 + 8 > length)
+        || headBytes + packCount * packWords + 8 > length)
     {
         return null;
     }
-    let top = at + HEAD_BYTES;
+    let top = at + headBytes;
     /** @type {number[]} */
     const packs = [];
-    const seen = new Set();
-    for (let i = 0; i < packCount; i++, top += 4)
+    /** @type {Map<number, number>} */
+    const held = new Map();
+    for (let i = 0; i < packCount; i++, top += packWords)
     {
         const pack = view.getUint32(top, true);
         // A pack listed twice would be opened twice: no keeper writes it.
-        if (pack >= nextPack || seen.has(pack))
+        if (pack >= nextPack || held.has(pack))
         {
             return null;
         }
-        seen.add(pack);
+        held.set(pack, bare ? PACK_END : view.getUint32(top + 4, true));
         packs.push(pack);
     }
     const count = view.getUint32(top, true);
     top += 4;
+    const entryBytes = bare ? ENTRY_BYTES_BARE : ENTRY_BYTES;
     /** @type {[string, Entry][]} */
     const entries = [];
     for (let i = 0; i < count; i++)
     {
-        if (top + 17 > end - 4)
+        if (top + entryBytes > end - 4)
         {
             return null;
         }
@@ -237,10 +271,11 @@ export function readChunk(bytes, at, maxPacks){
         const offset = view.getUint32(top + 4, true);
         const bodyLength = view.getUint32(top + 8, true);
         const flags = bytes[top + 12];
-        const word = view.getUint32(top + 13, true);
+        const sum = bare ? 0 : view.getUint32(top + 13, true);
+        const word = view.getUint32(top + entryBytes - 4, true);
         const narrow = (word & NARROW) !== 0;
         const units = (word & ~NARROW) >>> 0;
-        top += 17;
+        top += entryBytes;
         const span = units * (narrow ? 1 : 2);
         if (top + span > end - 4)
         {
@@ -248,48 +283,58 @@ export function readChunk(bytes, at, maxPacks){
         }
         const name = readUnits(bytes, top, units, !narrow);
         top += span;
-        entries.push([name, { pack, offset, length: bodyLength, flags }]);
+        entries.push([name, { pack, offset, length: bodyLength, flags, sum }]);
     }
-    return top === end - 4 ? { kind, generation, nextPack, packs, entries, end } : null;
+    return top === end - 4 ? { kind, generation, nextPack, packs, held, entries, end,
+        after: bare ? -1 : view.getUint32(at + 28, true), sum: view.getUint32(end - 4, true) }
+        : null;
 }
 
 /**
  * @typedef {Object} IndexFileState
  * @property {number} generation  the last whole chunk's
  * @property {number} nextPack @property {number[]} packs  as the last whole chunk says
+ * @property {Map<number, number>} held  the bytes of each the disk was sure to hold
  * @property {Map<string, Entry>} entries  every name with a body, the chain applied: each in a
  *     pack the file lists, of a length, within what a pack holds
  * @property {Set<number>} onlyCopies  packs an entry of only copy named at any point of the
  *     chain: what the file could lead a run to, so long as it is the index read
  * @property {number} end  where the last whole chunk ends
+ * @property {number} sum  the last whole chunk's checksum
  * @property {number} skipped  entries that did not say a body
  */
 
 /**
  * Takes out of `state` the entries that do not say a body: in a pack the
  * file does not list, of no bytes, or past what a pack holds. Counted, the
- * rest of the index still the disk's.
+ * rest of the index still the disk's. One past what the disk was sure to hold
+ * of its pack is in doubt.
  *
  * @param {IndexFileState} state
  * @returns {IndexFileState}
  */
 function bodiesOnly(state){
     const listed = new Set(state.packs);
-    for (const [name, { pack, offset, length }] of state.entries)
+    for (const [name, entry] of state.entries)
     {
+        const { pack, offset, length } = entry;
         if (!listed.has(pack) || !(offset >= 0) || !(length > 0) || !(offset + length <= PACK_END))
         {
             state.entries.delete(name);
             state.skipped++;
+        }
+        else if (offset + length > (state.held.get(pack) ?? 0))
+        {
+            entry.flags |= DOUBT;
         }
     }
     return state;
 }
 
 /**
- * What one index file says: its base and every delta after it that is whole
- * and of the next generation, applied in order; null where its base is not
- * whole.
+ * What one index file says: its base and every chunk after it that is whole and follows the one
+ * before, applied in order; null where its base is not whole. A delta follows of the next
+ * generation; a base of any later one, as a delta that failed before it spent its own.
  *
  * @param {Uint8Array} bytes @param {number} maxPacks  packs a run opens at most
  * @param {number} onlyCopy  the flag of an only copy
@@ -307,13 +352,20 @@ export function readIndexFile(bytes, maxPacks, onlyCopy){
     }
     /** @type {IndexFileState} */
     const state = { generation: base.generation, nextPack: base.nextPack, packs: base.packs,
-        entries: new Map(), onlyCopies: new Set(), end: base.end, skipped: 0 };
+        held: base.held, entries: new Map(), onlyCopies: new Set(), end: base.end, sum: base.sum,
+        skipped: 0 };
     for (let chunk = /** @type {Chunk | null} */ (base); chunk !== null;
         chunk = readChunk(bytes, state.end, maxPacks))
     {
-        if (chunk !== base && (chunk.kind !== DELTA || chunk.generation !== state.generation + 1))
+        if (chunk !== base && ((chunk.after >= 0 && chunk.after !== state.sum)
+            || (chunk.kind === DELTA ? chunk.generation !== state.generation + 1
+                : chunk.generation <= state.generation)))
         {
             break;
+        }
+        if (chunk.kind === BASE)
+        {
+            state.entries.clear();
         }
         for (const [name, entry] of chunk.entries)
         {
@@ -331,7 +383,9 @@ export function readIndexFile(bytes, maxPacks, onlyCopy){
         state.generation = chunk.generation;
         state.nextPack = chunk.nextPack;
         state.packs = chunk.packs;
+        state.held = chunk.held;
         state.end = chunk.end;
+        state.sum = chunk.sum;
     }
     return bodiesOnly(state);
 }
@@ -360,8 +414,9 @@ function readVersion1(bytes, maxPacks, onlyCopy){
     }
     /** @type {IndexFileState} */
     const state = { generation: saved.generation, nextPack: saved.packs,
-        packs: Array.from({ length: saved.packs }, (_, at)=>at), entries: new Map(),
-        onlyCopies: new Set(), end: bytes.length, skipped: 0 };
+        packs: Array.from({ length: saved.packs }, (_, at)=>at), held: new Map(),
+        entries: new Map(), onlyCopies: new Set(), end: bytes.length, sum: 0, skipped: 0 };
+    state.packs.forEach(number=>state.held.set(number, PACK_END));
     for (const entry of saved.records)
     {
         // An entry that does not say a body is skipped, not trusted: the
@@ -373,7 +428,7 @@ function readVersion1(bytes, maxPacks, onlyCopy){
             continue;
         }
         const [name, pack, offset, length, flags] = entry;
-        state.entries.set(name, { pack, offset, length, flags: flags & onlyCopy });
+        state.entries.set(name, { pack, offset, length, flags: flags & onlyCopy, sum: 0 });
         if (flags & onlyCopy)
         {
             state.onlyCopies.add(pack);
