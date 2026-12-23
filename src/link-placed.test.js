@@ -15,6 +15,7 @@ import { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { replacing, test } from './test.fixture.js';
 import { createArena } from './arena.js';
+import { encodeValue } from './codec.js';
 import { LinkClosed, LinkRecordRefused, createLinkMemory, linkBytes, openLink } from './link.js';
 import { tableOf } from './identity.fixture.js';
 import { regionArena } from './link-placed.fixture.js';
@@ -231,6 +232,50 @@ test('with no arena, a record longer than the other side gathers is refused at t
     assert.ok(a.figures().sent - sent <= 1, 'but the method\'s name');
 });
 
+test('a record refused in the middle names its whole length, nothing more taken, lent or grown for'
+    + ' it; one with no end in reach, or that fails further on, a bound below', async()=>{
+    const { ends, forA } = linkInArena(1 << 20);
+    const a = open(ends.a, {}, { arena: forA });
+    /** @param {unknown} value */
+    const refusal = value=>{
+        /** @type {any} */
+        let got = null;
+        try
+        {
+            a.tell('t', 'm', [value]);
+        }
+        catch (e){
+            got = e;
+        }
+        assert.ok(got instanceof LinkRecordRefused, String(got));
+        assert.equal(forA.held(), 0);
+        return got;
+    };
+    let read = 0;
+    const parts = ()=>[1.5, 'é界'.repeat(1000), '\ud800x', new Map([[1, new Set([null])]]),
+        new TypeError('t', { cause: 2 }), new Float64Array(40), true, undefined, { get k(){
+            return ++read;
+        } }];
+    const small = encodeValue(['t', 'm', [parts()]]).length;
+    const filler = 'z'.repeat(900_000);
+    const whole = refusal([filler, ...parts()]);
+    assert.equal(whole.exact, true);
+    const alone = refusal([filler]);
+    assert.equal(whole.length - alone.length, small - encodeValue(['t', 'm', [[]]]).length);
+    assert.equal(read, 2, 'each read once an encode');
+    // Two of each level in each: 2 ** 60 values, which no walk ends.
+    let deep = /** @type {unknown[]} */ ([]);
+    for (let level = 0; level < 60; level++)
+    {
+        deep = [deep, deep];
+    }
+    const started = performance.now();
+    const endless = refusal([filler, deep]);
+    assert.ok(performance.now() - started < 2000);
+    assert.ok(!endless.exact && endless.length >= 900_000);
+    assert.equal(refusal([filler, ()=>1]).exact, false, 'what cannot cross further on');
+});
+
 test('an arena with no room refuses the record, naming the arena\'s cause, and the link goes on',
     async()=>{
         const { ends, forA, forB } = linkInArena(1 << 20);
@@ -238,9 +283,9 @@ test('an arena with no room refuses the record, naming the arena\'s cause, and t
         const b = open(ends.b, { t: { echo: (/** @type {unknown} */ value)=>value } },
             { arena: forB });
         await assert.rejects(settled(a.call('t', 'echo', [bytesOf(3_000_000, 0)]), [b, a]),
-            (/** @type {any} */ e)=>e instanceof LinkRecordRefused && !e.exact && e.limit === 8192
-                && e.length < 3_000_000
-                && /a record of more than \d+ bytes, .*: the arena has no room for \d+ bytes/
+            (/** @type {any} */ e)=>e instanceof LinkRecordRefused && e.exact && e.limit === 8192
+                && e.length > 3_000_000 && e.length < 3_000_100
+                && /a record of \d+ bytes, .*: the arena has no room for \d+ bytes/
                     .test(e.message));
         assert.equal(forA.held(), 0, 'what it took on the way given back');
         assert.equal(await settled(a.call('t', 'echo', [5]), [b, a]), 5, 'the next call answered');

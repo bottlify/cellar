@@ -88,7 +88,7 @@ use the same identity table, report the worker gone instead. A failed
 arena return is reported to `onReleaseFailure` (defaults to console.error).
 Retry `whenReleased()` after the cause has been resolved.
 
-Where the arena has no room, the record is refused at once (`LinkRecordRefused`, its message the arena's answer, a refusal the arena threw its `cause`), and nothing of it goes: a wait for room would wait for the other side to read what this side placed before, which it may not do while this side waits. The ranges are an arena's, so a range holds whole units of it (a page of the run's) and the encoder takes at least twice the last as it grows.
+Where the arena has no room, the record is refused at once (`LinkRecordRefused`, its message the arena's answer, a refusal the arena threw its `cause`; its `length` the whole record's, counted on past where the room ran out, so a caller knows what to make room for: more than the length, as the encoder grows by twice, its next range beside the last), and nothing of it goes: a wait for room would wait for the other side to read what this side placed before, which it may not do while this side waits. The ranges are an arena's, so a range holds whole units of it (a page of the run's) and the encoder takes at least twice the last as it grows.
 
 ```js
 // either side: what it sends past the other side's place goes in the run's memory

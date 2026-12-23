@@ -234,11 +234,21 @@ const NO_VIEW = new DataView(new ArrayBuffer(0));
  * link's arena, as the other side gathers no record that long). `take` answers
  * a view of `bytes` bytes, `written` of them written so far, or throws its
  * refusal; `give` hands a view `take` answered back once what it held was
- * copied on.
+ * copied on. With `refused`, the value `take` refused room for is walked on, nothing of it
+ * written, for its whole length: `refused(refusal, length, exact)` answers what is thrown,
+ * `exact` false where the length is a bound below - the walk took more than `WALK_MOST` steps,
+ * or met what cannot cross.
  *
  * @typedef {{ from: number, take: (bytes: number, written: number) => Uint8Array,
- *     give: (range: Uint8Array) => void }} Spill
+ *     give: (range: Uint8Array) => void,
+ *     refused?: (refusal: unknown, length: number, exact: boolean) => unknown }} Spill
  */
+
+/**
+ * The steps of the walk that counts a refused value: a field each, and 64 characters of a
+ * string. A value that names one part many times over is a tree with no end in reach.
+ */
+const WALK_MOST = 1 << 20;
 
 /**
  * What the encoder writes into: a buffer of its own that grows, or a range of
@@ -260,10 +270,36 @@ function createWriter(){
     let fixed = false;
     /** @type {Spill | null} */
     let spill = null;
+    /** The room for the value was refused: only counted from there on, `counted` before `length`. */
+    let counting = false;
+    /** @type {unknown} */
+    let refusal = null;
+    let counted = 0;
+    let steps = 0;
+    /**
+     * Goes on counting, each field written over the last: with no limit left, every field
+     * comes back here.
+     *
+     * @param {number} taken  the steps it is
+     */
+    const count = taken=>{
+        counted += length;
+        length = 0;
+        steps += taken;
+        if (steps > WALK_MOST)
+        {
+            throw refusal;
+        }
+    };
     /** @param {number} more */
     const room = more=>{
         if (length + more <= limit)
         {
+            return;
+        }
+        if (counting)
+        {
+            count(1);
             return;
         }
         if (fixed)
@@ -274,7 +310,23 @@ function createWriter(){
         // one the value's, as long as it needs and at least twice the last.
         if (spill !== null && length + more > spill.from)
         {
-            const range = spill.take(Math.max(limit * 2, length + more), length);
+            let range;
+            try
+            {
+                range = spill.take(Math.max(limit * 2, length + more), length);
+            }
+            catch (e){
+                if (spill.refused === undefined)
+                {
+                    throw e;
+                }
+                refusal = e;
+                giveBack();
+                counting = true;
+                limit = 0;
+                count(0);
+                return;
+            }
             range.set(bytes.subarray(0, length));
             if (bytes !== own)
             {
@@ -296,6 +348,16 @@ function createWriter(){
         own = bytes = grown;
         view = ownView = new DataView(own.buffer);
         limit = own.length;
+    };
+    /** A spill's range it holds, given back. */
+    const giveBack = ()=>{
+        if (spill !== null && bytes !== own)
+        {
+            spill.give(bytes);
+        }
+        bytes = own;
+        view = ownView;
+        base = 0;
     };
     return {
         /** @param {number} value */
@@ -339,6 +401,13 @@ function createWriter(){
                 most = 5 + (units ? value.length * 2 : exact);
             }
             room(most);
+            if (counting)
+            {
+                count(value.length >>> 6);
+                const exact = textSize(value);
+                length = 5 + (exact < 0 ? value.length * 2 : exact);
+                return;
+            }
             const written = units ? -1 : writeText(bytes, length + 5, value, limit, true);
             // A fixed range can still fit the UTF-16 form if a lone
             // surrogate follows the last complete UTF-8 character.
@@ -366,11 +435,18 @@ function createWriter(){
         /** @param {Uint8Array} value */
         raw(value){
             room(value.length);
-            bytes.set(value, length);
+            if (!counting)
+            {
+                bytes.set(value, length);
+            }
             length += value.length;
         },
         /** The value's bytes, its own (the one copy an encode makes), or where they lie in a spill's range. */
         done(){
+            if (counting)
+            {
+                throw refusal;
+            }
             if (bytes !== own)
             {
                 return bytes.subarray(0, length);
@@ -379,7 +455,14 @@ function createWriter(){
             // Copy straight to the final range, without an intermediate slice.
             if (spill !== null && length > spill.from)
             {
-                bytes = spill.take(length, length);
+                try
+                {
+                    bytes = spill.take(length, length);
+                }
+                catch (e){
+                    // Whole already: its length is known.
+                    throw spill.refused === undefined ? e : spill.refused(e, length, true);
+                }
                 bytes.set(own.subarray(0, length));
                 return bytes.subarray(0, length);
             }
@@ -387,13 +470,18 @@ function createWriter(){
         },
         /** Where it wrote to. */
         end: ()=>length,
-        /** A spill's range it holds, given back: the encode failed. */
-        giveSpilled(){
-            if (spill !== null && bytes !== own)
-            {
-                spill.give(bytes);
-                bytes = own;
-            }
+        /** Whether it only counts, the value's room refused. */
+        counts: ()=>counting,
+        /**
+         * What a failed encode throws, its range given back: `e`, or the refusal of the
+         * value's room with the length counted, `whole` where the value was walked to its end.
+         *
+         * @param {unknown} e @param {boolean} whole
+         */
+        failure(e, whole){
+            giveBack();
+            return counting && spill?.refused !== undefined
+                ? spill.refused(refusal, counted + length, whole) : e;
         },
         /**
          * Its own buffer again, empty but for `head` bytes left before the value,
@@ -409,6 +497,9 @@ function createWriter(){
             length = head;
             limit = own.length;
             fixed = false;
+            counting = false;
+            refusal = null;
+            counted = steps = 0;
             own.fill(0, 0, head);
         },
         /**
@@ -507,11 +598,12 @@ function put(out, value, depth){
             out.u8(LENT);
             out.u8(kind);
             out.u32(raw.length);
-            out.f64(place.lend(raw, out.end()));
+            // Counted alone, nothing goes: nothing is lent.
+            out.f64(out.counts() ? 0 : place.lend(raw, out.end()));
         }
         else
         {
-            if (place !== null)
+            if (place !== null && !out.counts())
             {
                 place.copied += raw.length;
             }
@@ -608,15 +700,16 @@ export function encodeValue(value, head = 0, where = null, spill = null){
     scratch = null;
     const outer = place;
     place = where;
+    let whole = false;
     try
     {
         out.reset(head, spill);
         put(out, value, 0);
+        whole = true;
         return out.done();
     }
     catch (e){
-        out.giveSpilled();
-        throw e;
+        throw out.failure(e, whole);
     }
     finally
     {

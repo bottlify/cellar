@@ -668,8 +668,10 @@ export class LinkFailureCut extends Error {
  * A record refused at its sender, none of it sent: longer than the other side gathers one
  * in (`limit`, its place to gather in or its ring's longest), with no range of the side's
  * arena to place it in - no arena, or one that refused (its refusal the `cause`).
- * `length` is the record's bytes, or where the encoder stopped short of its end a bound
- * below them (`exact` false).
+ * `length` is the record's bytes, all of them though its room was refused in the middle; the
+ * encoder grows by twice into a range beside its last, so room for that alone may not do. `exact` false, a bound below
+ * them: the record named one part so often that counting it was given up, or a string of a
+ * method's was not measured past the longest.
  */
 export class LinkRecordRefused extends RangeError {
     /**
@@ -1435,6 +1437,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** The range the encode under way last took: the record's, once the encode returned. @type {Uint8Array | null} */
     let spilled = null;
+    /** Why the arena last refused a range (`spill`). */
+    let refusedWhy = '';
     /**
      * Where a record longer than the other side gathers one in is written as it is
      * encoded (`codec.js`'s `Spill`): ranges of the arena. A refusal of the arena's
@@ -1456,12 +1460,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 at = arena.take(bytes + PLACED_HEAD, 8);
             }
             catch (e){
-                throw tooLong(written, true, `the arena refused ${bytes + PLACED_HEAD} bytes`, e);
+                refusedWhy = `the arena refused ${bytes + PLACED_HEAD} bytes`;
+                throw tooLong(written, true, refusedWhy, e);
             }
             if (at < 0)
             {
-                throw tooLong(written, true, `the arena has no room for ${bytes + PLACED_HEAD}`
-                    + ' bytes');
+                refusedWhy = `the arena has no room for ${bytes + PLACED_HEAD} bytes`;
+                throw tooLong(written, true, refusedWhy);
             }
             const range = new Uint8Array(bufferReaching(memory, at + PLACED_HEAD + bytes),
                 at + PLACED_HEAD, bytes);
@@ -1476,6 +1481,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             giveRange(range);
         },
+        refused: (e, length, exact)=>(e instanceof LinkRecordRefused
+            ? tooLong(length, !exact, refusedWhy, e.cause) : e),
     };
     /**
      * `record` copied into a range of the arena: one made apart that turned out longer than
@@ -1489,7 +1496,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             throw tooLong(record.length);
         }
-        const range = spill.take(record.length, record.length);
+        let range;
+        try
+        {
+            range = spill.take(record.length, record.length);
+        }
+        catch (e){
+            throw spill.refused?.(e, record.length, true);
+        }
         spilled = null;
         range.set(record);
         return range;
