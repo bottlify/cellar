@@ -7717,10 +7717,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * A shared ticket can also return false before the end starts.
          * With ending still false, retry close after the last reader leaves.
          * True where it closed, and ended with `end`.
+         * `left`: every thread of the space has ended, what they held - a section they were
+         * inside, their pins - let go of first (`run.endSpace`).
          *
-         * @param {{ end?: boolean }} [options] @returns {boolean}
+         * @param {{ end?: boolean, left?: boolean }} [options] @returns {boolean}
          */
-        close({ end = false } = {}){
+        close({ end = false, left = false } = {}){
             check();
             if (!end)
             {
@@ -7733,6 +7735,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // waits. A second close of an end under way lets go of nothing more.
             // Taking the lock can repair a first lend and queue its orphaned page
             // before any frame was counted as lent. Check the cache after repair.
+            if (left && Atomics.load(words, H_ENDING) === 0)
+            {
+                quiet.partAll();
+                frames.releaseAll();
+            }
             const bindings = locked(aliases);
             // Bodies of the cache mapped or their leaves waiting: only an opening given the
             // cache ends them, an end begun elsewhere and left to finish as well.
