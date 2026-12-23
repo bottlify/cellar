@@ -367,11 +367,13 @@ function endOver(memory, { spinMs, identity }, owner){
      * waitFor without blocking the thread: what a thread with an event loop
      * to keep, a page's own above all, waits with.
      *
+     * `quit.over` is told how it ended, and answers what the wait does.
+     *
      * @param {number} counter @param {number} seen @param {number} sleeps @param {number} deadline
-     * @returns {Promise<boolean>}
+     * @param {import('./bell.js').WaitQuit} quit
      */
-    const waitForAsync = (counter, seen, sleeps, deadline)=>waitWordAsync(words, counter, seen,
-        sleeps, deadline, CLOSED, bellOf(counter)).then(movedOrClosed);
+    const waitForAsync = (counter, seen, sleeps, deadline, quit)=>waitWordAsync(words, counter,
+        seen, sleeps, deadline, CLOSED, bellOf(counter), quit);
 
     let closedHere = false;
     return {
@@ -1009,19 +1011,6 @@ export function openClient(memory, options = {}){
 /** @param {Uint8Array} bytes */
 const copy = bytes=>bytes.slice();
 
-/**
- * Whether a wait on a channel's word saw it move: a close is ChannelClosed.
- *
- * @param {import('./bell.js').WaitEnd} end
- */
-const movedOrClosed = end=>{
-    if (end === 'closed')
-    {
-        throw new ChannelClosed();
-    }
-    return end !== 'timed-out';
-};
-
 /** How the answer of an ask that gave up waiting for it is read: not at all. */
 const DROPPED = ()=>undefined;
 /** Where the answer of an ask that gave up waiting for it goes: nowhere. */
@@ -1109,6 +1098,40 @@ export function openServer(memory, options = {}){
         }
     };
 
+    /**
+     * A serve on the event loop asleep: its handler, null once it is over, and `over`, what it
+     * answers as its wait ends. One is kept and used again, so a serve that sleeps makes its
+     * sleep and its answer's promise alone.
+     *
+     * @typedef {import('./bell.js').WaitQuit & { handler: Handler | null }} WaitingServe
+     */
+    /** @returns {WaitingServe} */
+    const newServe = ()=>{
+        /** @type {WaitingServe} */
+        const serve = { asleep: false, ended: false, handler: null, over: how=>{
+            const handler = /** @type {Handler} */ (serve.handler);
+            serve.handler = null;
+            spareServe = serve;
+            waitingServe = waitingServe === serve ? null : waitingServe;
+            if (how === 'closed')
+            {
+                throw new ChannelClosed();
+            }
+            return how === 'timed-out' ? 0 : answerAll(handler);
+        } };
+        return serve;
+    };
+    /** @type {WaitingServe | null} */
+    let spareServe = null;
+    /** The serve asleep now, which a blocking call of this thread has answer in place. */
+    /** @type {WaitingServe | null} */
+    let waitingServe = null;
+    /** What such a call finds this server by, from its first sleep to its close. */
+    const serveInPlace = ()=>(waitingServe === null ? 0
+        : answerAll(/** @type {Handler} */ (waitingServe.handler)));
+    /** @type {(() => void) | null} */
+    let withdraw = null;
+
     return {
         /** The bytes an answer holds at most: a slot's (`createChannel`'s `slotBytes`). */
         slotBytes: end.slotBytes,
@@ -1147,14 +1170,14 @@ export function openServer(memory, options = {}){
                 // The deadline first: a time that is no time throws before a
                 // serve here is left waiting with no wait to end it.
                 const deadline = deadlineOf(serveOptions?.timeoutMs);
-                const waited = serveHere(end.number, ()=>answerAll(handler));
-                return end.waitForAsync(ASKED, taken, SERVER_SLEEPS, deadline).then(moved=>{
-                    waited();
-                    return moved ? answerAll(handler) : 0;
-                }, e=>{
-                    waited();
-                    throw e;
-                });
+                withdraw ??= serveHere(end.number, serveInPlace);
+                const serve = spareServe ?? newServe();
+                spareServe = null;
+                serve.ended = false;
+                serve.handler = handler;
+                waitingServe = serve;
+                return /** @type {Promise<any>} */ (end.waitForAsync(ASKED, taken, SERVER_SLEEPS,
+                    deadline, serve));
             }
             catch (e){
                 return Promise.reject(e);
@@ -1168,6 +1191,8 @@ export function openServer(memory, options = {}){
         close(){
             if (end.close())
             {
+                withdraw?.();
+                withdraw = null;
                 publishUntilClosed(words, 2);
             }
         },

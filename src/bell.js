@@ -1209,12 +1209,20 @@ export function waitUntil(words, index, sleeps, ready, deadline, what, instead){
  * @returns {Promise<boolean>}
  */
 export async function waitUntilAsync(words, index, sleeps, ready, deadline){
+    checkTimes(deadline, 0);
     Atomics.add(words, sleeps, 1);
     try
     {
         for (let seen = Atomics.load(words, index); !ready(); seen = Atomics.load(words, index))
         {
-            if (await waitForAsync(words, index, seen, sleeps, deadline) === 'timed-out')
+            // Its sleep awaited here, not a promise of the wait's own over it.
+            const sleeping = lookAsync(words, index, seen, sleeps, deadline, -1, index);
+            if (typeof sleeping !== 'string')
+            {
+                await sleeping;
+                awake(words, sleeps);
+            }
+            else if (sleeping === 'timed-out')
             {
                 return ready();
             }
@@ -1320,11 +1328,11 @@ export function openDoorbell(memory){
          * `setImmediate` twice where there is one: one pass of its loop runs an
          * immediate after its I/O but its timers only at the start of the next, so a
          * timer due before a turn begun inside a timer runs only before the second
-         * (measured, Node 24). Elsewhere an async wait on this doorbell, which
-         * the thread rings itself at once: its waking is a task of its own, neither a
+         * (measured, Node 24). Elsewhere an async wait on this thread's own word, which
+         * the thread notifies itself at once: its waking is a task of its own, neither a
          * nested zero timeout, which a browser clamps to 4 ms, nor a message, which
-         * would run before the other tasks waiting. A wait sharing this doorbell is
-         * woken by that ring too, and looks again.
+         * would run before the other tasks waiting. Notified before this answers, it
+         * sleeps no more: nothing counts it, and its promise is the platform's own.
          *
          * @returns {Promise<unknown>}
          */
@@ -1333,6 +1341,15 @@ export function openDoorbell(memory){
             {
                 return new Promise(immediate);
             }
+            const word = ownWord();
+            const waited = isShared(word.buffer)
+                ? /** @type {any} */ (Atomics).waitAsync?.(word, 0, word[0]) : undefined;
+            if (waited?.async)
+            {
+                Atomics.notify(word, 0);
+                return waited.value;
+            }
+            // No waitAsync here: a turn by a timer, as such a wait's.
             const woken = waitForAsync(words, at, Atomics.load(words, at), sleeps);
             ring(words, at, sleeps);
             return woken;

@@ -1252,3 +1252,31 @@ test('a client taking its end as the server closes preserves cancellation', asyn
     assert.equal(await pending, false);
     assert.equal(await server.clientFinished(), true);
 });
+
+test('a serve on the event loop answers a blocking call of its own thread while it sleeps and not'
+    + ' after, each serve by its own handler, and one that times out or finds its channel closed'
+    + ' leaves nothing behind', async()=>{
+    const memory = createChannel({ slots: 4, slotBytes: 16 });
+    const server = openServer(memory);
+    const client = openClient(memory);
+    const one = Uint8Array.of(1);
+    for (let round = 0; round < 3; round++)
+    {
+        const served = server.serveAsync(()=>Uint8Array.of(10 + round));
+        assert.deepEqual([...client.ask(one)], [10 + round]);
+        // Its wait finds the request answered already: none of its own.
+        assert.equal(await served, 0);
+        assert.equal(await server.serveAsync(()=>one, { timeoutMs: 1 }), 0);
+        assert.throws(()=>client.ask(one, { timeoutMs: 5 }), ChannelNotAnswered,
+            'no serve asleep now');
+        assert.equal(await server.serveAsync(()=>one), 1, 'the one that ran out of time');
+    }
+    // Two asleep at once: a request is answered once, both end.
+    const both = [server.serveAsync(()=>Uint8Array.of(1)), server.serveAsync(()=>Uint8Array.of(2))];
+    const answer = await client.call(one);
+    assert.ok(answer[0] === 1 || answer[0] === 2);
+    assert.deepEqual((await Promise.all(both)).sort(), [0, 1]);
+    const asleep = server.serveAsync(()=>one);
+    server.close();
+    await assert.rejects(asleep, ChannelClosed);
+});

@@ -86,7 +86,8 @@ function takeSettlers(resolve, reject){
  *
  * @typedef {{ resolve: (this: WaitingCall, value: any) => void,
  *     reject: (this: WaitingCall, error: Error) => void, target: string, method: string,
- *     value?: any, error?: Error }} WaitingCall
+ *     value?: any, error?: Error, id?: number, timeoutMs?: number }} WaitingCall  `id` and
+ *     `timeoutMs` of one with a deadline, for its record that waits past it (`expireCall`)
  */
 /**
  * How a blocking `ask` is settled: into its call, which it reads once its wait ends.
@@ -1584,7 +1585,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * given back where the record is taken back, else once the other side read it.
      *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number, leave: number,
-     *     expire: (() => void) | null, fresh: boolean, lends: number[] | null,
+     *     expire: WaitingCall | null, fresh: boolean, lends: number[] | null,
      *     pending: any[] | null, held: number, settle: ((error?: unknown) => void) | null,
      *     range: Uint8Array | null, body: Uint8Array | null }>>}
      */
@@ -1988,7 +1989,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     unsent.shift();
                     takenBack(entry);
-                    entry.expire?.();
+                    entry.expire !== null && expireCall(entry.expire);
                     continue;
                 }
                 // Its bytes in the stash before any of it goes: no room there is as
@@ -2032,7 +2033,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                             {
                                 unsent.shift();
                                 takenBack(entry);
-                                entry.expire?.();
+                                entry.expire !== null && expireCall(entry.expire);
                                 expired = true;
                             }
                             break;
@@ -2104,7 +2105,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * `record` waiting to go: its ticket, which takes it back while none of it went.
      *
      * @param {Uint8Array} record @param {number} [until]
-     * @param {(() => void) | null} [expire]  what fails its caller if it is not begun by `until`
+     * @param {WaitingCall | null} [expire]  the call that fails if it is not begun by `until`
      * @param {any[] | null} [pending]  its bytes to lend through the stash (`unsent`)
      * @param {((error?: unknown) => void) | null} [settle]  where its sender awaits its going:
      *     then it never blocks
@@ -2164,7 +2165,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * goes (`takeUnsent`), or -1 where it went.
      *
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
-     * @param {number} [until] @param {(() => void) | null} [expire]
+     * @param {number} [until] @param {WaitingCall | null} [expire]
      * @param {((error?: unknown) => void) | null} [settle]  as `send`'s, for a record that waits
      * @param {FixedPart | null} [fixed]  the types `value` is written as, by a method's
      *     fixed schema: its bytes as they are, no codec - a burst told each (a `TELL` whose
@@ -4223,22 +4224,21 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /**
-     * What fails a call as not sent once its deadline passes before its record
-     * begins to go; the other side never runs it. A record begun is finished,
-     * its parts one stream. Made apart from `sendCall`, so that a call with no
-     * deadline carries none of what this needs.
+     * Fails a call as not sent, its deadline passed before its record began to go; the other
+     * side never runs it. A record begun is finished, its parts one stream.
      *
-     * @param {number} id @param {string} what @param {WaitingCall} call
-     * @param {number} timeoutMs
+     * @param {WaitingCall} call
      */
-    const expiring = (id, what, call, timeoutMs)=>()=>{
-        if (!waiting.has(id))
+    const expireCall = call=>{
+        const id = /** @type {number} */ (call.id);
+        if (waiting.get(id) !== call)
         {
             return;
         }
         waiting.delete(id);
         timers.clear(id);
-        call.reject(notSent(what, timeoutMs));
+        call.reject(notSent(callName(call.target, call.method),
+            /** @type {number} */ (call.timeoutMs)));
     };
     /**
      * Sends call `id` of `call`'s target and method, its answer to `call.resolve` or
@@ -4280,9 +4280,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             waiting.set(id, call);
             counts.waitingPeak = Math.max(counts.waitingPeak, waiting.size);
             const name = nameOf(target, method, null, until, timeoutMs);
-            ticket = sendRecord(CALL, id, name, args, until,
-                until === Infinity ? null : expiring(id, callName(target, method), call,
-                    timeoutMs), null, fixed === null ? null : fixed.args);
+            if (until !== Infinity)
+            {
+                call.id = id;
+                call.timeoutMs = timeoutMs;
+            }
+            ticket = sendRecord(CALL, id, name, args, until, until === Infinity ? null : call,
+                null, fixed === null ? null : fixed.args);
             return ticket;
         }
         catch (e){
@@ -4364,7 +4368,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             let ticket;
             try
             {
-                ticket = sendCall(id, args, { resolve, reject, target, method }, until, timeoutMs);
+                ticket = sendCall(id, args, { resolve, reject, target, method, id, timeoutMs },
+                    until, timeoutMs);
             }
             catch (e){
                 reject(e);
@@ -4474,7 +4479,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /**
      * @param {number} kind @param {number} first @param {number} second @param {unknown} value
-     * @param {number} [until] @param {(() => void) | null} [expire]
+     * @param {number} [until] @param {WaitingCall | null} [expire]
      * @param {((error?: unknown) => void) | null} [settle] @param {FixedPart | null} [fixed]
      */
     const sendRecord = (kind, first, second, value, until, expire, settle, fixed)=>{
@@ -4873,7 +4878,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const until = deadlineOf(timeoutMs);
             /** @type {WaitingCall} */
             const got = { resolve: askAnswered, reject: askFailed, target, method,
-                value: undefined, error: undefined };
+                value: undefined, error: undefined, id,
+                timeoutMs: until === Infinity ? 0 : timeoutMs };
             const ticket = sendCall(id, args, got, until, timeoutMs);
             try
             {
