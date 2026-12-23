@@ -3270,3 +3270,70 @@ test('a keeper whose open fails gives back every range it took of the host\'s me
         }
     }
 });
+
+test('small bodies raised in the order they were written are read many at once, and right in any'
+    + ' order, after writes to their pack too', async()=>{
+    const disk = memoryDisk();
+    let reads = 0;
+    const counting = { ...disk, open: async(/** @type {string} */ name)=>{
+        const file = await disk.open(name);
+        return { ...file, read: (/** @type {Uint8Array} */ view, /** @type {{ at: number }} */ at)=>{
+            reads += name.startsWith('pack') ? 1 : 0;
+            return file.read(view, at);
+        } };
+    } };
+    const count = 3000;
+    const options = { disk: counting, budget: 8 * MIB, segmentBytes: MIB };
+    const first = await cacheOf(options);
+    const body = (/** @type {number} */ n)=>bodyOf(300 + n % 200, n);
+    for (let n = 0; n < count; n++)
+    {
+        assert.ok(first.reader.put(`region/${n}`, body(n)));
+    }
+    assert.equal(first.keeper.close(), true);
+    const { keeper, reader } = await cacheOf(options);
+    const right = (/** @type {number} */ n)=>assert.deepEqual(
+        reader.with(`region/${n}`, view=>view.slice(), { wait: true }), body(n), `body ${n}`);
+    reads = 0;
+    for (let n = 0; n < count / 2; n++)
+    {
+        right(n);
+    }
+    assert.ok(reads < 20, `${reads} reads for ${count / 2} bodies`);
+    for (let n = 0; n < count; n++)
+    {
+        right((n * 7) % count);
+    }
+    keeper.close();
+});
+
+test('a body written where a write was cut short is read as written, not as read ahead before',
+    async()=>{
+        const disk = memoryDisk();
+        let cut = false;
+        const cutting = { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            return { ...file, write: (/** @type {Uint8Array} */ view,
+                /** @type {{ at: number }} */ at)=>file.write(cut ? view.subarray(0, 9) : view, at) };
+        } };
+        const { keeper, reader } = await cacheOf({ disk: cutting });
+        for (let n = 0; n < 3; n++)
+        {
+            reader.put(`small/${n}`, bodyOf(400, n));
+            assert.ok(keeper.coolNow(`small/${n}`));
+        }
+        reader.put('small/3', bodyOf(400, 3), reserveFlags({ onlyCopy: true }));
+        cut = true;
+        assert.equal(keeper.coolNow('small/3'), false);
+        cut = false;
+        const right = (/** @type {number} */ n, length = 400)=>assert.deepEqual(
+            reader.with(`small/${n}`, view=>view.slice(), { wait: true }), bodyOf(length, n));
+        right(0);
+        right(1);
+        // Shorter than what the cut write left, in its place.
+        reader.put('small/4', bodyOf(5, 4));
+        assert.ok(keeper.coolNow('small/4'));
+        right(2);
+        right(4, 5);
+        keeper.close();
+    });

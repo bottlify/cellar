@@ -158,6 +158,8 @@ const COOL_PASS_BYTES = 4 << 20;
  * millisecond of the keeper's thread. The rest at the next ones and at the sweeps.
  */
 const BOUND_WRITE_BYTES = 1 << 20;
+/** The bytes of a pack read at once where small bodies of it are raised one after another. */
+const READ_AHEAD_BYTES = 1 << 16;
 /** The least between two times bodies leave for a range of the index the memory refused. */
 const INDEX_MAKE_MS = 100;
 /**
@@ -1262,6 +1264,12 @@ async function keeperOf(options, taking){
     let ioScratchAt = -1;
     let ioScratchBytes = 0;
     /**
+     * What was read of a pack past the body raised last: `have` bytes from `from` of `file`.
+     * `next`: where the raise before ended, for one that goes on from there to be known.
+     */
+    const readAhead = { file: /** @type {DiskFile | null} */ (null), bytes: new Uint8Array(0),
+        from: 0, have: 0, next: 0 };
+    /**
      * The keeper's own memory beside its segments - the index's records,
      * names and table, the shared segments' room lists, the disk's piece -
      * charged as `controlKind`, so what the account says the keeper holds is
@@ -1310,6 +1318,7 @@ async function keeperOf(options, taking){
      */
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
+        + readAhead.bytes.byteLength
         + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0);
     /**
      * The control kind made to hold the keeper's own memory: run where that
@@ -3535,6 +3544,7 @@ async function keeperOf(options, taking){
 
     /** @param {DiskFile} file */
     const closeFile = file=>{
+        forgetAhead(file);
         try
         {
             file.close();
@@ -3706,12 +3716,63 @@ async function keeperOf(options, taking){
         return buffer.growable !== true && buffer.resizable !== true;
     };
     /**
+     * What is written to a file is read from it again: a write cut short is written over.
+     *
+     * @param {DiskFile | undefined} file
+     */
+    const forgetAhead = file=>{
+        if (readAhead.file === file)
+        {
+            readAhead.file = null;
+            readAhead.have = 0;
+        }
+    };
+    /**
+     * `readFrom` for a body raised: bodies are asked for in much the order they were written,
+     * so where a small one lies close after the last one raised, `READ_AHEAD_BYTES` from it are
+     * read at once and those after it are copied from there. A program's 7,300 stored regions
+     * of 400 bytes took as many reads of the disk.
+     *
+     * @param {DiskFile} file @param {number} at @param {Uint8Array} view
+     */
+    const readRaised = (file, at, view)=>{
+        const { length } = view;
+        const goesOn = readAhead.file === file && at >= readAhead.next
+            && at - readAhead.next < READ_AHEAD_BYTES;
+        const inside = readAhead.file === file && at >= readAhead.from
+            && at + length <= readAhead.from + readAhead.have;
+        if (!inside && goesOn && length <= READ_AHEAD_BYTES / 4)
+        {
+            if (readAhead.bytes.length === 0)
+            {
+                readAhead.bytes = new Uint8Array(READ_AHEAD_BYTES);
+                settleControl();
+            }
+            readAhead.have = 0;
+            readAhead.have = file.read(readAhead.bytes, { at });
+            readAhead.from = at;
+        }
+        readAhead.next = at + length;
+        if (readAhead.file !== file)
+        {
+            readAhead.file = file;
+            readAhead.have = 0;
+        }
+        if (at >= readAhead.from && at + length <= readAhead.from + readAhead.have)
+        {
+            view.set(readAhead.bytes.subarray(at - readAhead.from, at - readAhead.from + length));
+            return length;
+        }
+        return readFrom(file, at, view);
+    };
+    /**
      * Writes `view` to `file` at `at`: at once where its memory is fixed, in
      * pieces through the keeper's own otherwise. Whether all of it was.
      *
      * @param {DiskFile} file @param {number} at @param {Uint8Array} view
      */
     const writeTo = (file, at, view)=>{
+        forgetAhead(file);
         if (fixedMemory(view))
         {
             const whole = file.write(view, { at }) === view.length;
@@ -3776,6 +3837,7 @@ async function keeperOf(options, taking){
      * @param {number} fromAt @param {number} length
      */
     const copyTo = (file, at, from, fromAt, length)=>{
+        forgetAhead(file);
         for (let done = 0; done < length;)
         {
             const piece = pieceOf(length - done);
@@ -4471,7 +4533,7 @@ async function keeperOf(options, taking){
         let read = -1;
         try
         {
-            read = readFrom(/** @type {DiskFile} */ (packs.get(get(id, R_PACK))), get(id, R_PACK_OFFSET),
+            read = readRaised(/** @type {DiskFile} */ (packs.get(get(id, R_PACK))), get(id, R_PACK_OFFSET),
                 memoryAt(one.base + offset, length));
         }
         catch {
