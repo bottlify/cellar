@@ -579,6 +579,11 @@ test('a space\'s want of others\' pages ends with its wait: none given in its ti
         for (let frame = FRAMES / 2; answer === 'ok'; frame++)
         {
             answer = spaces[1].map(frame * 65536, 65536);
+            if (answer === 'ok')
+            {
+                assert.equal(spaces[1].pin(frame * 65536, 65536), 'ok');
+                theirs.push({ space: 1, at: frame * 65536, place: -1 });
+            }
         }
         assert.equal(answer, 'later');
         assert.ok(run.pages.demand() > 0, 'wanted of A');

@@ -371,6 +371,7 @@ charge, as `MEM_RESET` keeps commit: the frame stays backed, only its contents m
 source that would pass the limit answers `failed`, counted as `overCommit`, and maps nothing. A map
 `deferred` charges its frames the same and gives each its page at its first access ([Commit](frames.md#commit),
 where it says how far the charge makes that page's room and where it cannot).
+The pages the run holds for itself are left out of the limit at each charge ([Commit](frames.md#commit)).
 `figures()` reports committed against the limit: `commit.committed` is the pages' account's
 charge, in bytes.
 

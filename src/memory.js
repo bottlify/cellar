@@ -310,8 +310,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
             + ` memory to ${gib(memory.buffer.byteLength)} only: no pages for its small ranges`);
     }
     pages.placed(run.page, small / PAGE_BYTES);
-    // The commit limit the frames charge against, in pages.
-    pages.setLimit(limit / PAGE_BYTES);
+    // The commit limit the frames charge against, in pages: no frame lies in the head's.
+    pages.setLimit(limit / PAGE_BYTES - headPages);
     directory.small.page = run.page;
     const text = JSON.stringify(directory);
     const written = writeText(new Uint8Array(memory.buffer), DIRECTORY_AT, text, PARTS_AT,
