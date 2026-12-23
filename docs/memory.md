@@ -118,14 +118,15 @@ share: the run's own memory comes before a frame ([Frames](frames.md#the-frames)
 On a thread with a page file (a space its host opened there with one, the first such on that
 thread's opening of the account), the taker does not wait for any space: it puts the
 frames out itself by the run's clock (below), and where no frame of any space can go and no giver
-that is no space said it may give, it is refused at once (`'pinned'`). A thread whose spaces have no
+that is no space said it may give, it is refused at once (`'pinned'`) - but where only pins keep a
+frame there, which is waited for (below). A thread whose spaces have no
 page file puts out clean frames alone, which their source makes again; where only frames that must
 be written are left, it is refused at once if no thread of the run has a page file (the account
 says so), else it waits for one that has. A run of pages is refused at once on any thread, with frames open
 or none, where the spaces' words show no run without a page that cannot leave and the keeper said it
 can make none: no space's thread has to wake to say so. So is a page on a
-thread with no frames open, where the spaces' words show none that can leave: every one pinned, or
-written with no page file in the run. Else, on a thread with no space, the pages come at a space's
+thread with no frames open, where the spaces' words show none that can leave: every one
+written, with no page file in the run. Else, on a thread with no space, the pages come at a space's
 own next slow path, as a space's giving for the demand does, or from the keeper (below). Refused - no space holds a page and the keeper says none, the thread may not wait, nothing can go, or
 no giver made a step in time - the place or reach throws (a `RoomRefused`, a `RangeError` whose `why` says
 which: `'none'`, `'cannot-wait'`, `'pinned'`, `'timed-out'`), and leaves no demand behind.
@@ -154,6 +155,11 @@ thread wait for it.
   nothing from then on. The refusal is `'timed-out'`, and its words
   say how long it waited, when a giver last made a step, and the pages wanted, on their way and that
   the keeper may give at that moment.
+- **A pin is waited for a second.** Pins are held for a copy or a draw and end by themselves, and a
+  taker refused does not ask again: a program's call or access fails. So where a page or a run would
+  come but for frames pinned, any of the three - a thread with frames, one with none, a run's asker -
+  looks again after 2 ms, 4 and so on to 50, for a second from its ask, and is refused (`'pinned'`)
+  then. A map or a fault of a space's own is `failed` at once still, every frame pinned.
 - **What waits for this thread does not come to it.** A put-out waits for every section entered
   before it. A thread that asks from inside a section of a space would wait for itself, so its own
   look puts out no frame of that space and counts none that is on its way there: with nothing else
@@ -318,8 +324,8 @@ leave (`Arena.runOver`), as few of its own as can be, lets those segments go and
 its asker. Where there is no such row it says so for that run and lets nothing go: bodies a page
 each, with others' pages between, would empty the cache and make none. A row partly of frames and
 partly of the keeper's segments is made by neither. Once every space that holds a page refused the
-run and the keeper has nothing or said it can make none, `withRoom` throws at once (`'pinned'` or
-`'apart'`, the causes in its words); where the pages free, the frames' and the keeper's together are fewer than the run, at
+run and the keeper has nothing or said it can make none, `withRoom` throws (`'apart'` at once,
+`'pinned'` once no pin ended within a second, the causes in its words); where the pages free, the frames' and the keeper's together are fewer than the run, at
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
 run is made, or refused, once every space that holds a page answers: a space whose threads all sleep
 answers nothing, and the run ends at its bound. A run asked while another's is waits for that one to

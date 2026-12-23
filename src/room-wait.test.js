@@ -911,6 +911,60 @@ test('a thread with no frames of its own, short of a page none of the spaces\' f
     }
 });
 
+/** The three that ask `withRoom`: a thread with frames of its own, a run's, one with none. */
+const askers = /** @type {[string, (run: any, other: any) => any][]} */ ([
+    ['a page asked by a thread with frames', run=>run.pages.withRoom(1, ()=>run.pages.take(),
+        ()=>'no page')],
+    ['a run', run=>run.place(8 * F)],
+    ['a page asked by a thread with none', (_, other)=>other.withRoom(1, ()=>other.take(),
+        ()=>'no page')],
+]);
+for (const [what, ask] of askers)
+{
+    test(`${what}, every frame pinned: it comes once a pin is let go of, and is refused as pinned`
+        + ' where none is within a second', async()=>{
+        const { run, space, other } = await noFileOf(100);
+        try
+        {
+            // What its source did not fill lies free: taken, so frames alone could give.
+            while (run.pages.free() > 0)
+            {
+                run.place(F);
+            }
+            assert.equal(space.pin(0, 100 * F), 'ok');
+            const started = performance.now();
+            let letGo = 0;
+            const unserve = serveWhileWaiting(()=>{
+                if (letGo === 0 && performance.now() - started > 5)
+                {
+                    letGo = performance.now();
+                    space.release(0, 100 * F);
+                }
+                letGo > 0 && space.settle();
+            });
+            const came = ended(()=>ask(run, other));
+            unserve();
+            assert.equal(came.refused, undefined, came.refused?.message);
+            assert.ok(letGo > 0 && came.ms < 300, `${came.ms} ms`);
+            // Pinned again, as many as the pages left hold.
+            for (let frame = 0; frame < 100; frame++)
+            {
+                space.pin(frame * F, F);
+            }
+            assert.equal(space.figures().pinned, space.figures().resident);
+            const never = ended(()=>ask(run, other));
+            assert.equal(never.refused?.why, 'pinned', never.refused?.message);
+            assert.ok(never.ms > 950 && never.ms < 1400, `${never.ms} ms`);
+            assert.deepEqual([run.pages.demand(), run.pages.takersDemand(), run.pages.run()],
+                [0, 0, null]);
+        }
+        finally
+        {
+            run.close();
+        }
+    });
+}
+
 test('a run the frames cannot make and the asking thread\'s own keeper can: the wait serves the'
     + ' keeper, not kept awake by its own refusals', async()=>{
     const { run, fill } = await bodiesOf(MIB, false);

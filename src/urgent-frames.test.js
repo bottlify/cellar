@@ -191,12 +191,12 @@ test('the RAM held by a space whose put-outs nobody serves, or whose frames are 
     const { run, reader, space, frames } = await fullOfFrames();
     try
     {
-        // The asker puts frames out itself, but none can go: every one pinned. Said at once.
+        // The asker puts frames out itself, but none can go: every one pinned.
         assert.equal(space.pin(0, frames * 65536), 'ok');
         const pinned = refused(()=>reader.reserve('b', 60 * KIB, 0, URGENT));
         assert.equal(pinned.error.reason, 'nothing');
-        assert.match(pinned.error.message, /no frame of any space can be put out/);
-        assert.ok(pinned.ms < 500, `at once: ${pinned.ms} ms`);
+        assert.match(pinned.error.message, /no frame of any space can go \(pinned/);
+        assert.ok(pinned.ms > 950 && pinned.ms < 1500, `${pinned.ms} ms`);
         assert.equal(space.figures().pagesOut, 0, 'nothing put out');
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
         space.release(0, frames * 65536);
@@ -370,8 +370,9 @@ const roomRefused = work=>{
     assert.fail('placed');
 };
 
-test('a run the frames cannot make is refused at once, saying why: pinned in the way, a page'
-    + ' that cannot leave between, or fewer pages than it in all - never a wait run out', async()=>{
+test('a run the frames cannot make is refused, saying why: a page that cannot leave between, or'
+    + ' fewer pages than it in all, at once;'
+    + ' pinned in the way, once no pin ended in a second', async()=>{
     const { run, space, frames } = await scattered([34, 44, 45, 46], []);
     let unserve = ()=>{};
     try
@@ -382,7 +383,7 @@ test('a run the frames cannot make is refused at once, saying why: pinned in the
         assert.equal(pinned.error.why, 'pinned');
         assert.match(pinned.error.message, new RegExp('every run of 4 pages among the pages free'
             + ' and the spaces\' frames crosses a frame pinned there$'));
-        assert.ok(pinned.ms < 500, `at once: ${pinned.ms} ms`);
+        assert.ok(pinned.ms > 950 && pinned.ms < 1500, `a pin may end: ${pinned.ms} ms`);
         // More than the free pages and the frames' together.
         const short = roomRefused(()=>run.place(16 * MIB));
         assert.equal(short.error.why, 'short');
@@ -475,7 +476,7 @@ test('two spaces\' frames interleaved page by page: a run of 4 is made of both, 
 });
 
 test('two spaces interleaved, one\'s frames all pinned: every run of 4 crosses one, and the run'
-    + ' is refused at once as pinned, though the other space cannot see those pins', async()=>{
+    + ' is refused as pinned after a second, though the other cannot see those pins', async()=>{
     const { run, spaces, byPage, unserve } = await twoSpaces();
     try
     {
@@ -489,7 +490,7 @@ test('two spaces interleaved, one\'s frames all pinned: every run of 4 crosses o
         spaces[0].settle();
         const pinned = roomRefused(()=>run.place(200 * KIB));
         assert.equal(pinned.error.why, 'pinned', pinned.error.message);
-        assert.ok(pinned.ms < 500, `at once: ${pinned.ms} ms`);
+        assert.ok(pinned.ms > 950 && pinned.ms < 1500, `${pinned.ms} ms`);
         assert.equal(spaces[0].figures().pagesOut, 0, 'nothing put out for a run refused');
         assert.equal(run.pages.run(), null);
         for (const frame of theirs)

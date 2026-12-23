@@ -342,6 +342,8 @@ export const ROOM_ASKED = 0;
 export const ROOM_COMING = 1;
 /** The page file refused every one: tried again. */
 export const ROOM_AGAIN = 2;
+/** Nothing of any space can go but frames pinned: a pin ends by itself, and is waited for. */
+export const ROOM_PINNED = 3;
 
 /**
  * The bytes the account of `count` pages and `room` pages of address room after
@@ -389,8 +391,8 @@ const runSaid = (length, why)=>`every run of ${length} page${length === 1 ? '' :
  * What `withRoom` throws where its take found no room, and why (`why`): `'none'`, no
  * space of frames holds a page to give; `'cannot-wait'`, this thread may not wait for
  * one; `'timed-out'`, the pages asked of the spaces were not given in time; `'pinned'`
- * too where this thread puts frames out itself (a page file on it) and no frame of any space can
- * go (every one pinned or busy, and no giver that is no space said it may give). For a
+ * too where no frame of any space can go and no giver that is no space said it may give: at
+ * once, or, where only pins are in the way, once none was let go of within a second. For a
  * run: `'short'`, the pages free and the frames' together are fewer than it; `'pinned'`,
  * every run of its length crosses a frame pinned there; `'apart'`, every one crosses a
  * page that cannot leave (`RUN_PINNED`, `RUN_APART`). A
@@ -2156,6 +2158,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         let since = asked;
         let steps = row ? 0 : Atomics.load(head, H_STEPS);
         let stepped = false;
+        let pause = 1;
         waits++;
         try
         {
@@ -2237,7 +2240,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 {
                     seen = heard;
                 }
-                if ((typeof coming === 'string' || none !== 0) && !refusedAlone(refusals))
+                const stays = giver === null && !row ? whyNoPage() : 0;
+                // Only pins in the way: held for a copy or a draw, they end by themselves, and
+                // a taker refused asks no more. Waited for the time a silent giver is.
+                const pinned = coming === ROOM_PINNED || ((none | stays) & RUN_PINNED) !== 0;
+                if (pinned && performance.now() - asked < ROOM_MS)
+                {
+                    wantStill();
+                    askKeeperHere();
+                    pause = Math.min(2 * pause, LOOK_MS);
+                    waitForPin(generation, seen, pause);
+                    generation = row ? 0 : generation;
+                    continue;
+                }
+                if ((typeof coming === 'string' || none !== 0 || stays !== 0 || pinned)
+                    && !refusedAlone(refusals))
                 {
                     continue;
                 }
@@ -2250,14 +2267,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}`,
                         (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
-                if (giver === null && !row && noneCanGo())
+                if (stays !== 0 || pinned)
                 {
-                    if (!refusedAlone(refusals))
-                    {
-                        continue;
-                    }
-                    throw new RoomRefused(`${refused(a, b)}; no frame of any space can go (every`
-                        + ' one pinned, or written with no page file in the run) and the keeper'
+                    throw new RoomRefused(`${refused(a, b)}; no frame of any space can go (${
+                        pinned ? `pinned, none let go of in ${ROOM_MS} ms`
+                            : 'every one written, with no page file in the run'}) and the keeper`
                         + ' has none to give', 'pinned');
                 }
                 const comingHere = self.coming(-1, true);
@@ -2341,34 +2355,61 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
     };
     /**
-     * Whether nobody can give a page, for a thread that puts out no frames itself: the keeper
-     * has none, and the spaces' words show no frame that may go, now or once it is read back
-     * or written. So a space whose thread sleeps on such frames is not waited for. The look
+     * Sleeps `pause` ms at most where only pins keep a page or a run from coming. A run was
+     * refused for good: its ask is let go of and made anew after, so another's has the slot
+     * meanwhile, and the bell, which that rings, ends no sleep of a run's.
+     *
+     * @param {number} generation  the run's, 0 for a page
+     * @param {number} seen @param {number} pause
+     */
+    const waitForPin = (generation, seen, pause)=>{
+        const until = performance.now() + pause;
+        if (generation === 0)
+        {
+            waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, until);
+            return;
+        }
+        if (self.runAsks(generation))
+        {
+            letGoRun(generation);
+        }
+        while (performance.now() < until)
+        {
+            waitFor(head, H_ROOM, Atomics.load(head, H_ROOM), H_ROOM_SLEEPS, until);
+        }
+    };
+    /**
+     * Why nobody can give a page, for a thread that puts out no frames itself, 0 while somebody
+     * may: the keeper has none, and the spaces' words show no frame that may go, now or once it
+     * is read back or written - `RUN_PINNED` where one could but for its pins, else
+     * `RUN_APART`. So a space whose thread sleeps on such frames is not waited for. The look
      * ends at the first page that may come.
      */
-    const noneCanGo = ()=>{
+    const whyNoPage = ()=>{
         if (self.spare() > 0 || self.heldByOthers(-1) === 0)
         {
-            return false;
+            return 0;
         }
         for (let place = 0; place < spaces; place++)
         {
             // One that said no place for its words answers for itself.
             if (Atomics.load(head, H_SPACE_AT + place) > 1 && self.spaceAt(place) === null)
             {
-                return false;
+                return 0;
             }
         }
+        let why = RUN_APART;
         const kindOf = runKinds(self, 0);
         for (let page = first; page < first + count; page++)
         {
             const kind = kindOf(page);
             if (kind !== RUN_APART && kind !== RUN_PINNED)
             {
-                return false;
+                return 0;
             }
+            why = kind === RUN_PINNED ? RUN_PINNED : why;
         }
-        return true;
+        return why;
     };
     /**
      * Why nobody can make the run of `generation`, 0 while somebody may: no page of it chosen,

@@ -47,7 +47,7 @@ import { CannotWait, deadlineOf, mayBlock, serveTurn, sharedOnly, waitFor, wake,
 import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_TRIMMED,
     entryBytesFor, frameAt, frameBits, isUnmapped, mapFrame, markSeams } from './frame-table.js';
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
-    ROOM_COMING, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
+    ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
@@ -2712,7 +2712,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (state >= PIN)
         {
-            return RUN_PINNED;
+            return clean(state) || pages.filed() ? RUN_PINNED : RUN_APART;
         }
         return pageFile === null && !clean(state) ? RUN_APART : waited || -1;
     };
@@ -3145,11 +3145,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (state >= PIN)
         {
-            return LOOK_PINNED;
+            // Let go of, it goes only where a clean one or one with a file does.
+            return pageFile === null && !clean(state) ? LOOK_NO_FILE : LOOK_PINNED;
         }
         if (!mayGo())
         {
-            return goingSoon() ? LOOK_ON_WAY : LOOK_PINNED;
+            return goingSoon() ? LOOK_ON_WAY : 0;
         }
         if (pageFile === null && !clean(state))
         {
@@ -3413,9 +3414,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * This thread's way to put out frames for a take that is no space's (`Pages.giveBy`,
      * `withRoom`): the run asked made of every space's frames, or a page's worth put out
      * by the run's clock, its own frames among them. Whether room is on its way by put-outs
-     * this thread settles (`ROOM_COMING`), was refused by the page file (`ROOM_AGAIN`), or
-     * neither (`ROOM_ASKED`); where nothing of any space can go and no giver that is no
-     * space said it may give (the keeper's spare), why, in words.
+     * this thread settles (`ROOM_COMING`), was refused by the page file (`ROOM_AGAIN`), waits
+     * for a pin alone (`ROOM_PINNED`), or neither (`ROOM_ASKED`); where nothing of any space
+     * can go and no giver that is no space said it may give (the keeper's spare), why, in words.
      *
      * @param {number} wanted @param {ReturnType<import('./pages.js').Pages['run']>} run
      */
@@ -3455,7 +3456,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return ROOM_ASKED;
         }
         // Dirty frames, and no page file here: another thread's may take them.
-        if ((anyFound & 1 << LOOK_NO_FILE) !== 0)
+        const pinned = (anyFound & 1 << LOOK_PINNED) !== 0;
+        if ((anyFound & 1 << LOOK_NO_FILE) !== 0 && (pages.filed() || !pinned))
         {
             return pages.filed() ? ROOM_ASKED : 'every frame that could be put out must be written,'
                 + ' and the run has no page file';
@@ -3465,7 +3467,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return ROOM_ASKED;
         }
-        return 'no frame of any space can be put out (every one pinned, busy or of a space this'
+        if (pinned)
+        {
+            return ROOM_PINNED;
+        }
+        return 'no frame of any space can be put out (every one busy or of a space this'
             + ' thread, or another that waits for pages, is inside a section of) and no giver'
             + ' that is no space said it may give';
     };

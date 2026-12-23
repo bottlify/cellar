@@ -245,10 +245,10 @@ const NO_VIEW = new DataView(new ArrayBuffer(0));
  */
 
 /**
- * The steps of the walk that counts a refused value: a field each, and 64 characters of a
- * string. A value that names one part many times over is a tree with no end in reach.
+ * The steps of the walk that counts a refused value: a field each, and 16 characters of a
+ * string. It holds the thread that sends: 0.2 to 0.4 ms for all of them.
  */
-const WALK_MOST = 1 << 20;
+const WALK_MOST = 1 << 12;
 
 /**
  * What the encoder writes into: a buffer of its own that grows, or a range of
@@ -403,7 +403,7 @@ function createWriter(){
             room(most);
             if (counting)
             {
-                count(value.length >>> 6);
+                count(value.length >>> 4);
                 const exact = textSize(value);
                 length = 5 + (exact < 0 ? value.length * 2 : exact);
                 return;

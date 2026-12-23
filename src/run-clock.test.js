@@ -183,7 +183,7 @@ test('a thread with no page file short of pages others\' frames hold: failed at 
 });
 
 test('every frame of every space pinned: a map past the RAM fails at once, and a run is refused'
-    + ' at once as pinned', async()=>{
+    + ' as pinned once none was let go of in a second', async()=>{
     const { run, spaces: [b, a] } = await runOf([true, true]);
     try
     {
@@ -197,7 +197,8 @@ test('every frame of every space pinned: a map past the RAM fails at once, and a
         const started = performance.now();
         assert.throws(()=>run.place(200 * KIB), (/** @type {any} */ e)=>e instanceof RoomRefused
             && e.why === 'pinned', 'every run crosses a frame pinned there');
-        assert.ok(performance.now() - started < 500, 'refused at once');
+        const waited = performance.now() - started;
+        assert.ok(waited > 950 && waited < 1500, `${waited} ms`);
         a.space.release(0, mapped * F);
     }
     finally

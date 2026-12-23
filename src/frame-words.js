@@ -214,9 +214,10 @@ const frameLook = (pages, place, restoring)=>{
         {
             return 0;
         }
-        return kind === KIND_RESTORING ? restoring : kind !== RESIDENT ? RUN_APART
-            : state >= PIN ? RUN_PINNED
-                : pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE ? -1 : RUN_APART;
+        // Written, and no page file in the run: it cannot go, pinned or not.
+        return kind === KIND_RESTORING ? restoring : kind !== RESIDENT
+            || !(pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE) ? RUN_APART
+            : state >= PIN ? RUN_PINNED : -1;
     };
 };
 
