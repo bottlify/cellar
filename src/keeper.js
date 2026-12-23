@@ -161,6 +161,8 @@ const COOL_PASS_BYTES = 4 << 20;
  */
 const PART_BYTES = 1 << 18;
 const PART_RECORDS = 1 << 12;
+/** Records a part of a save enters in the index: each its name copied, half a microsecond and more. */
+const PART_ENTRIES = 1 << 10;
 /**
  * Where what is written is flushed (a store with an only copy kept for the next run), the bytes a
  * prefix's bound or a save in parts leaves unflushed at most: a flush takes one to four
@@ -6456,7 +6458,8 @@ async function keeperOf(options, taking){
         }
         if (one.step === 'enter')
         {
-            one.step = saveEntries(one, records) ? 'finish' : 'enter';
+            one.step = saveEntries(one, records === Infinity ? records : PART_ENTRIES) ? 'finish'
+                : 'enter';
             return null;
         }
         if (one.step === 'finish')
@@ -7063,7 +7066,7 @@ async function keeperOf(options, taking){
         /**
          * `save` a part at a time: one part done of the save under way, or of a new one. Null
          * while more of it is left, for the next turn of the host's loop; then what `save`
-         * answers. A part writes 256 KiB or enters 4096 records at most, or flushes one file.
+         * answers. A part writes 256 KiB or enters 1024 records at most, or flushes one file.
          * What is put or changed once it began may be the next one's. Written, not flushed, but
          * where an only copy is kept for the next run: a tab that dies loses nothing of it, a
          * power cut may, and the next run tells what it lost (`body-sum.js`).

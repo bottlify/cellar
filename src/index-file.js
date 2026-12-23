@@ -30,7 +30,7 @@
  *   each pack's { u32 number, u32 bytes of it the disk is sure to hold },
  *   u32 entries, each { i32 pack, u32 offset, u32 length, u8 flags, u32 the body's sum,
  *   u32 name units (the top bit: a byte a unit), the units },
- *   u32 FNV-1a of every byte before it.
+ *   u32 the sum of every byte before it (`body-sum.js`; by bytes, a megabyte took over a ms).
  *
  * A pack is not flushed while a run goes on, so after a power cut an index may name bytes the
  * disk never got. A body past what the disk was sure to hold of its pack, or entered as in doubt
@@ -38,15 +38,17 @@
  * bytes' sum is the entry's (`body-sum.js`).
  *
  * A chunk of before the sums (`MAGIC_BARE`) has no sum, no checksum of the chunk before and no
- * bytes of a pack: its packs were flushed before it was written, so all it names is sure.
+ * bytes of a pack, and FNV-1a at its end: its packs were flushed before it was written, so all it
+ * names is sure.
  *
  * An index saved by Cellar 0.9.0 and before (JSON, version 1) is read as a
  * base, so the bodies it names are not lost to the change of layout.
  */
 
+import { bodySum } from './body-sum.js';
 import { readUnits, textOf } from './text.js';
 
-const MAGIC = 0x33584943;
+const MAGIC = 0x34584943;
 const MAGIC_BARE = 0x32584943;
 export const BASE = 1;
 export const DELTA = 2;
@@ -65,8 +67,12 @@ const RESERVED_PACKS = 64;
 /** The top bit of an entry's unit count: its name is one byte a unit. */
 const NARROW = 0x80000000;
 
-/** @param {Uint8Array} bytes @param {number} from @param {number} to */
-const checksum = (bytes, from, to)=>{
+/**
+ * FNV-1a: the checksum of a chunk of before the sums.
+ *
+ * @param {Uint8Array} bytes @param {number} from @param {number} to
+ */
+const checksumBare = (bytes, from, to)=>{
     let hash = 0x811c9dc5;
     for (let at = from; at < to; at++)
     {
@@ -181,7 +187,7 @@ export function chunkWriter(expected = 0){
                 at += 8;
             }
             words.setUint32(at, count, true);
-            words.setUint32(length - 4, checksum(out, 0, length - 4), true);
+            words.setUint32(length - 4, bodySum(out.subarray(0, length - 4)), true);
             return out;
         },
     };
@@ -224,7 +230,8 @@ export function readChunk(bytes, at, maxPacks){
     const bare = magic === MAGIC_BARE;
     const headBytes = bare ? HEAD_BYTES_BARE : HEAD_BYTES;
     if ((magic !== MAGIC && !bare) || length < headBytes + 8 || end > bytes.length
-        || view.getUint32(end - 4, true) !== checksum(bytes, at, end - 4))
+        || view.getUint32(end - 4, true) !== (bare ? checksumBare(bytes, at, end - 4)
+            : bodySum(bytes.subarray(at, end - 4))))
     {
         return null;
     }
