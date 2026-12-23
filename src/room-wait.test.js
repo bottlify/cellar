@@ -793,7 +793,7 @@ const noFileOf = async clean=>{
         assert.equal(space.fault(frame), 'ok');
     }
     let mapped = clean;
-    return { run, space, quiet, withFile: ()=>spaceOn({ evict: ()=>true, restore: ()=>false,
+    return { run, space, quiet, other, withFile: ()=>spaceOn({ evict: ()=>true, restore: ()=>false,
         drop: ()=>true }, other), fill(){
         for (; run.pages.free() > 0; mapped++)
         {
@@ -869,6 +869,45 @@ test('a run with no page file whose thread is inside its section, and one whose 
     finally
     {
         written.run.close();
+    }
+});
+
+test('a thread with no frames of its own, short of a page none of the spaces\' frames can'
+    + ' give: refused at once, as a run is; one that may go still is waited for', async()=>{
+    const { run, space, other, withFile, fill } = await noFileOf(1);
+    const take = ()=>ended(()=>other.withRoom(1, ()=>other.take(), ()=>'no page'));
+    try
+    {
+        fill();
+        // The source's frame may go: its thread puts it out as it looks.
+        let looks = 0;
+        const unserve = serveWhileWaiting(()=>{
+            if (looks++ === 3)
+            {
+                space.settle();
+                space.map(500 * F, F);
+            }
+        });
+        const waited = take();
+        unserve();
+        assert.ok(looks > 3, 'waited for');
+        assert.ok(waited.ms < 900, `${waited.ms} ms`);
+        // Every frame written now, and no page file in the run.
+        space.unmap(0, F);
+        space.settle();
+        fill();
+        const none = take();
+        assert.equal(none.refused?.why, 'pinned');
+        assert.match(none.refused?.message ?? '', /^no page; no frame of any space can go/);
+        assert.ok(none.ms < 300, `${none.ms} ms`);
+        assert.deepEqual([other.demand(), other.takersDemand()], [0, 0]);
+        // With a page file of its own it puts one out itself.
+        withFile();
+        assert.ok(take().got?.page > 0);
+    }
+    finally
+    {
+        run.close();
     }
 });
 

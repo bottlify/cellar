@@ -28,6 +28,8 @@ export const SPACE_GIVING = 5;
 export const SPACE_KINDS = 63;
 export const KIND_EVICTING = 2;
 export const KIND_WRITING = 3;
+/** A frame being read back onto its page: it may leave once it is there. */
+export const KIND_RESTORING = 5;
 
 /** A space refuses a run: every run of its length crosses a frame pinned there. */
 export const RUN_PINNED = 1;
@@ -178,9 +180,10 @@ export const runFor = (pages, length, floor, kindOf)=>{
  * Null where no space is there. Its views are made once, for one look at many.
  *
  * @param {import('./pages.js').Pages} pages @param {number} place
+ * @param {number} restoring  what one being read back is
  * @returns {((page: number) => number) | null}
  */
-const frameLook = (pages, place)=>{
+const frameLook = (pages, place, restoring)=>{
     const space = pages.spaceAt(place);
     const { buffer } = pages.memory;
     const count = space === null ? 0 : frameCount(new Int32Array(buffer, space.at, 1));
@@ -211,8 +214,9 @@ const frameLook = (pages, place)=>{
         {
             return 0;
         }
-        return kind !== RESIDENT ? RUN_APART : state >= PIN ? RUN_PINNED
-            : pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE ? -1 : RUN_APART;
+        return kind === KIND_RESTORING ? restoring : kind !== RESIDENT ? RUN_APART
+            : state >= PIN ? RUN_PINNED
+                : pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE ? -1 : RUN_APART;
     };
 };
 
@@ -221,9 +225,11 @@ const frameLook = (pages, place)=>{
  * free or on its way, -1 a frame that can leave, else what is in the way - `RUN_WAITED` for one
  * that could leave but for a taker that waits in its space (`Pages.seeWaited` first).
  *
- * @param {import('./pages.js').Pages} pages @returns {(page: number) => number}
+ * @param {import('./pages.js').Pages} pages
+ * @param {number} [restoring]  what a frame being read back is: in a run's way by default
+ * @returns {(page: number) => number}
  */
-export const runKinds = pages=>{
+export const runKinds = (pages, restoring = RUN_APART)=>{
     /** @type {Map<number, ReturnType<typeof frameLook>>} */
     const looks = new Map();
     return page=>{
@@ -239,7 +245,7 @@ export const runKinds = pages=>{
         let look = looks.get(place);
         if (look === undefined)
         {
-            look = frameLook(pages, place);
+            look = frameLook(pages, place, restoring);
             looks.set(place, look);
         }
         const kind = look === null ? RUN_APART : look(page);

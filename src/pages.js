@@ -2248,6 +2248,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}`,
                         (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
+                if (giver === null && !row && noneCanGo())
+                {
+                    if (!refusedAlone(refusals))
+                    {
+                        continue;
+                    }
+                    throw new RoomRefused(`${refused(a, b)}; no frame of any space can go (every`
+                        + ' one pinned, or written with no page file in the run) and the keeper'
+                        + ' has none to give', 'pinned');
+                }
                 const comingHere = self.coming(-1, true);
                 // Held up by takers that wait: they are at it, or refused.
                 const atIt = held || (row && lack === 0 ? runMoves(generation)
@@ -2327,6 +2337,36 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 self.ringRoom();
             }
         }
+    };
+    /**
+     * Whether nobody can give a page, for a thread that puts out no frames itself: the keeper
+     * has none, and the spaces' words show no frame that may go, now or once it is read back
+     * or written. So a space whose thread sleeps on such frames is not waited for. The look
+     * ends at the first page that may come.
+     */
+    const noneCanGo = ()=>{
+        if (self.spare() > 0 || self.heldByOthers(-1) === 0)
+        {
+            return false;
+        }
+        for (let place = 0; place < spaces; place++)
+        {
+            // One that said no place for its words answers for itself.
+            if (Atomics.load(head, H_SPACE_AT + place) > 1 && self.spaceAt(place) === null)
+            {
+                return false;
+            }
+        }
+        const kindOf = runKinds(self, 0);
+        for (let page = first; page < first + count; page++)
+        {
+            const kind = kindOf(page);
+            if (kind !== RUN_APART && kind !== RUN_PINNED)
+            {
+                return false;
+            }
+        }
+        return true;
     };
     /**
      * Why nobody can make the run of `generation`, 0 while somebody may: no page of it chosen,

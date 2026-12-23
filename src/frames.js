@@ -87,7 +87,7 @@ const FREE = 0;
 const EVICTING = KIND_EVICTING;
 const WRITING = KIND_WRITING;
 const ON_DISK = 4;
-const RESTORING = 5;
+const RESTORING = frameWords.KIND_RESTORING;
 /**
  * Mapped, its contents let go of (`discard`, an offer taken) or never made yet
  * (a source's): no page, the next access backs it with a zeroed one as `map`
