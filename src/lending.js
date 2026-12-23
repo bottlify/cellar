@@ -771,9 +771,11 @@ function openSides(lending, source, identity, side){
         return held;
     };
     const mask = slots - 1;
-    /** One past the greatest answer: a number of 29 bits times the slots, below 2^49. */
-    const answers = (NUMBER_MASK + 1) * slots;
+    /** The greatest answer, a number of 29 bits times the slots, below 2^49: reckoned at each
+     * call, it was a number made each time. */
+    const lastLend = (NUMBER_MASK + 1) * slots - 1;
     const perSlot = 1 / slots;
+    const slotBits = 31 - Math.clz32(slots);
     const BITS = HEAD_WORDS + slots * SLOT_WORDS;
     const bitCount = bitWords(slots);
     const space = source.space ?? null;
@@ -902,16 +904,17 @@ function openSides(lending, source, identity, side){
      * @param {number} lend
      */
     const slotOfLend = lend=>{
-        whole('lending', 'a lend', lend, 0, answers - 1);
+        whole('lending', 'a lend', lend, 0, lastLend);
         return slotOf(lend & mask);
     };
     /**
-     * Lend `lend`'s number in its slot, shifted to the state word's place: a
+     * Lend `lend`'s number in its slot, shifted to the state word's place: past 31 bits a
      * product by the inverse of a power of two, exact, as a quotient by it is.
      *
      * @param {number} lend
      */
-    const numberOf = lend=>((lend - (lend & mask)) * perSlot) << 3;
+    const numberOf = lend=>(lend <= 0x7fffffff ? lend >>> slotBits
+        : (lend - (lend & mask)) * perSlot) << 3;
     /**
      * Whether slot `s`'s room, its lend in `state`, is in use: a copy read from it, or
      * held for the copy of a lend lent with its room (`ROOM_HELD`) while it is lent.
