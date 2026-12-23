@@ -189,8 +189,19 @@ const UNSTASHED = 21;
 const IDLE_WALKS = 22;
 // Total time waiting for reads, in milliseconds, including timeouts.
 const WAITED_MS = 23;
-const HEAD_WORDS = 24;
-const LENDING_LAYOUT = 0x4c454e48;
+/**
+ * Those waits by what they were for, four words each: a read in place under way, or, the
+ * copy having found no room in the stash, the read of a lend not begun. How many, their time,
+ * the longest and the bytes of the lend it was for; times in milliseconds.
+ */
+const FOR_READ = 24;
+const FOR_ROOM = 28;
+const W_COUNT = 0;
+const W_MS = 1;
+const W_LONGEST = 2;
+const W_LONGEST_BYTES = 3;
+const HEAD_WORDS = 32;
+const LENDING_LAYOUT = 0x4c454e49;
 const clock = globalThis.performance ?? Date;
 
 /**
@@ -1044,7 +1055,8 @@ function openSides(lending, source, identity, side){
         },
         /**
          * The lends out, and what was lent, refused, stashed, waited for, lost,
-         * withdrawn and dropped, the claims whose copy found no room; the stash
+         * withdrawn and dropped, the claims whose copy found no room; the waits by what
+         * they were for, a read under way or room for a copy, each with its longest; the stash
          * less the rooms copies are read from and those held for a lend's copy. A
          * lend done counts as given back, as the lender's next lend gives it back.
          * `walked`: the entries of its index this side's walks met, its own
@@ -1053,6 +1065,11 @@ function openSides(lending, source, identity, side){
          * @param {number} walked
          */
         figures: walked=>{
+            const waitsOf = (/** @type {number} */ kind)=>({
+                count: Atomics.load(words, kind + W_COUNT) >>> 0,
+                ms: Atomics.load(words, kind + W_MS) >>> 0,
+                msPeak: Atomics.load(words, kind + W_LONGEST) >>> 0,
+                msPeakBytes: Atomics.load(words, kind + W_LONGEST_BYTES) >>> 0 });
             let outstanding = 0;
             let held = 0;
             for (let w = 0; w < bitCount; w++)
@@ -1076,6 +1093,7 @@ function openSides(lending, source, identity, side){
                 stashed: Atomics.load(words, STASHED_COUNT) >>> 0,
                 waited: Atomics.load(words, WAITED) >>> 0,
                 waitedMs: Atomics.load(words, WAITED_MS) >>> 0,
+                waitedFor: { read: waitsOf(FOR_READ), room: waitsOf(FOR_ROOM) },
                 timedOut: Atomics.load(words, TIMED_OUT) >>> 0,
                 lostBegins: Atomics.load(words, LOST_BEGINS) >>> 0,
                 withdrawn: Atomics.load(words, WITHDRAWN) >>> 0,
@@ -1640,6 +1658,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 const elapsed = Math.max(0, Math.round(clock.now() - started));
                 Atomics.add(words, WAITED_MS, elapsed);
+                const kind = roomless ? FOR_ROOM : FOR_READ;
+                Atomics.add(words, kind + W_COUNT, 1);
+                Atomics.add(words, kind + W_MS, elapsed);
+                if (elapsed > Atomics.load(words, kind + W_LONGEST))
+                {
+                    Atomics.store(words, kind + W_LONGEST, elapsed);
+                    Atomics.store(words, kind + W_LONGEST_BYTES, lent);
+                }
             }
         }
         return letGoOut(s, state);

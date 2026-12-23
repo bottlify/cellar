@@ -146,8 +146,11 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
     fill(bytes(), from, 100, 2);
     assert.deepEqual(borrowed(borrower, slot), expected(100, 1));
     assert.deepEqual(lender.figures(), { outstanding: 0, lent: 1, refused: 0, stashed: 1,
-        waited: 0, waitedMs: 0, timedOut: 0, lostBegins: 0, withdrawn: 0, dropped: 0, pieced: 0,
-        roomless: 0, idleWalks: 0, walked: 1, stashFree: 4096 });
+        waited: 0, waitedMs: 0, waitedFor: {
+            read: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 },
+            room: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 } }, timedOut: 0, lostBegins: 0,
+        withdrawn: 0, dropped: 0, pieced: 0, roomless: 0, idleWalks: 0, walked: 1,
+        stashFree: 4096 });
 });
 
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
@@ -207,6 +210,10 @@ test('a claim during the read waits for it, serving meanwhile; past its limit it
             assert.throws(()=>lender.claim(from, 64), LendTimedOut);
             assert.ok(lender.figures().waitedMs - before >= 290);
             assert.equal(lender.figures().timedOut, 1, 'said, and counted');
+            const { waitedMs, waitedFor: { read, room } } = lender.figures();
+            assert.deepEqual([read.count, read.ms, read.msPeakBytes, room.count],
+                [2, waitedMs, 64, 0], 'both for a read');
+            assert.ok(read.msPeak >= 290 && read.msPeak < waitedMs, 'the longer of them');
         }
         await worker.terminate();
         // Its thread ended: said gone, so the next worker's borrower takes the side.
@@ -1193,6 +1200,9 @@ test('a lend longer than the stash: its claim still lent finds no room, sends th
     assert.equal(read.sum, sum, 'read as lent');
     assert.deepEqual([lender.figures().waited, lender.figures().stashed,
         lender.figures().roomless], [1, 0, 1]);
+    const { waitedMs, waitedFor } = lender.figures();
+    assert.deepEqual(waitedFor, { read: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 },
+        room: { count: 1, ms: waitedMs, msPeak: waitedMs, msPeakBytes: 10_000 } });
     await worker.terminate();
     table.gone(read.id);
 });
