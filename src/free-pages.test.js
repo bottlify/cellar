@@ -133,8 +133,8 @@ async()=>{
     run.close();
 });
 
-test('a segment weighed with no page to give is weighed again once it grew: the pages its next body'
-    + ' leaves before it are given, and no body goes', async()=>{
+test('a segment weighed with no page to give is weighed again: the pages its next body leaves'
+    + ' before it are the run\'s at once, those of one dropped given, and no body goes', async()=>{
     const { run, keeper, reader } = await cacheOver();
     /** Every page free, taken. */
     const fill = ()=>{
@@ -153,13 +153,17 @@ test('a segment weighed with no page to give is weighed again once it grew: the 
     taken.push(wanted());
     assert.equal(keeper.figures().hot, 1);
     taken.forEach(page=>run.pages.give(page));
-    // Its block starts four pages on: those before it had lain past the reach.
+    // Its block starts four pages on: those before it had lain past the reach, and stay out.
+    const held = keeper.figures().segmentBytes;
     assert.equal(reader.put('large', bodyOf(4 * PAGE, 3)), true);
-    assert.equal(keeper.freeInsideBytes(), 2 * PAGE);
-    taken = fill();
-    taken.push(wanted(), wanted());
-    assert.equal(keeper.figures().hot, 2, 'no body went');
+    assert.equal(keeper.figures().segmentBytes, held + 4 * PAGE);
     assert.equal(keeper.freeInsideBytes(), 0);
+    taken = fill();
+    keeper.drop('large');
+    assert.equal(keeper.freeEndBytes(), 4 * PAGE);
+    taken.push(wanted(), wanted(), wanted(), wanted());
+    assert.equal(keeper.figures().hot, 1, 'no body went');
+    assert.equal(keeper.freeEndBytes(), 0);
     taken.forEach(page=>run.pages.give(page));
     run.close();
 });
@@ -526,9 +530,10 @@ test('bodies of a block as large as a segment\'s first lists cover fill segments
     const lists = ()=>d.keeper.figures().metadataBytes;
     assert.equal(d.reader.put('first', bodyOf(length, 1), stay), true);
     assert.equal(lists(), buddyBytes(2 * MIB));
-    // The page after it another's, found so by a body its lists have a block for.
+    // The page after it another's, and the one its next block starts at, found so by a body its
+    // lists have a block for: the first alone would lie in the gap before that block.
     const hold = d.reader.lend('first');
-    const next = Math.ceil((/** @type {{ at: number }} */ (hold).at + length) / PAGE);
+    const next = (/** @type {{ at: number }} */ (hold).at + 1.5 * MIB) / PAGE;
     assert.ok(d.run.pages.takeAt(next, 1) !== null);
     assert.equal(d.reader.put('small', bodyOf(200 * KIB, 2), stay), true);
     assert.equal(d.keeper.figures().segments, 2);
