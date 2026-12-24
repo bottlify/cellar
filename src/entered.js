@@ -472,7 +472,7 @@ export function readerEntries(index, identity){
     const off = identities.onGone(identity.id, id=>{
         entries.takeOut(identities, id);
         index.takeBackOf(id);
-    });
+    }, false, 'a reader of the cache');
     return {
         enter: own.enter,
         adopt: own.adopt,

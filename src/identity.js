@@ -441,10 +441,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
      * given. Sets, so that an opening's close takes its own off at once however
      * many there are.
      *
-     * @type {Set<[number, (id: number) => void]>}
+     * @type {Set<[number, (id: number) => void, string]>}
      */
     const firstRepairs = new Set();
-    /** @type {Set<[number, (id: number) => void]>} */
+    /** @type {Set<[number, (id: number) => void, string]>} */
     const repairs = new Set();
     /** The repairs known here, in the order a gone runs them. */
     const repairsInOrder = ()=>[...firstRepairs].reverse().concat([...repairs]);
@@ -468,7 +468,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
      * The repairs a gone that threw had run, by the id it was for: the next gone of
      * it runs the rest.
      *
-     * @type {Map<number, Set<[number, (id: number) => void]>>}
+     * @type {Map<number, Set<[number, (id: number) => void, string]>>}
      */
     const cutShort = new Map();
     /** How the gone under way was told (`gone`'s `ended`, `awaits`). */
@@ -614,9 +614,10 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
          * @param {number} owner @param {(id: number) => void} repair
          * @param {boolean} [first]  run before those given before it: a repair
          *     whose records another's depends on (the frames' before the pages')
+         * @param {string} [what]  the opening's name, for `openings`
          * @returns {() => void}  the repair taken off again: an opening's `close`
          */
-        onGone(owner, repair, first = false){
+        onGone(owner, repair, first = false, what = 'an opening'){
             // An opening by a thread said gone repairs nothing: its repair would
             // refuse at its own fence when another id is said gone after. So the
             // opening is refused here, for every primitive at once.
@@ -624,14 +625,21 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             {
                 throw new Fenced(owner);
             }
-            /** @type {[number, (id: number) => void]} */
-            const entry = [owner, repair];
+            /** @type {[number, (id: number) => void, string]} */
+            const entry = [owner, repair, what];
             const set = first ? firstRepairs : repairs;
             set.add(entry);
             return ()=>{
                 set.delete(entry);
             };
         },
+        /**
+         * What is open here with `id` and not closed yet, by name, in the order opened.
+         *
+         * @param {number} id @returns {string[]}
+         */
+        openings: id=>[...firstRepairs, ...repairs].filter(([owner])=>owner === id)
+            .map(([, , what])=>what),
         /**
          * `id`'s thread ends of its own: every repair its openings gave here
          * dropped, then its place freed. Its openings should be closed first;

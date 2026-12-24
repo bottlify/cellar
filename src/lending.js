@@ -1123,7 +1123,7 @@ function openSides(lending, source, identity, side){
     const unrepair = identity === undefined ? ()=>{} : identity.identities.onGone(identity.id,
         id=>{
             sides.gone(id);
-        });
+        }, false, 'an end of a lending');
     /**
      * This side ended of its own: its repair taken off the identity's table and
      * its end given up, so the next opening takes it and the lending's range
