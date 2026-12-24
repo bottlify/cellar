@@ -261,11 +261,13 @@ const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD
 
 /**
  * Whether `flags` is a reservation's word: no bit a reservation does not ask
- * for, and no body both on the disk for this run only and never on it.
+ * for, no body both on the disk for this run only and never on it, and zero asked of memory held
+ * alone.
  *
  * @param {number} flags
  */
 export const isFlags = flags=>flags === (flags | 0) && (flags & ~ASKED) === 0
+    && (flags & (F_ZERO | F_HELD)) !== F_ZERO
     && (flags & (F_THIS_RUN | F_NO_DISK)) !== (F_THIS_RUN | F_NO_DISK);
 
 /** Throws where `flags` is no reservation's word (`isFlags`). @param {number} flags */
