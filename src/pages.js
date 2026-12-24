@@ -53,6 +53,7 @@ import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_G
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
+import { openQuiet } from './quiet.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
@@ -667,6 +668,13 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     being made freed (how many): what a maker stopped before it recorded its space
  *     left
  * @property {number} spaces  how many spaces of frames the account has words for
+ * @property {() => boolean} lookIn  {@internal} this thread is about to look at a space by its
+ *     place on the account, and to take its lock, till `lookOut`: whoever ends one waits for
+ *     that before its pages are given back. False where it was in already: no `lookOut` of its own
+ * @property {() => void} lookOut  {@internal}
+ * @property {() => number} looksTicket  {@internal} a ticket for a space just made one that ends,
+ *     and `looksPassed` whether no other thread is in that came in before it
+ * @property {(ticket: number) => boolean} looksPassed  {@internal}
  * @property {(space: number) => void} endSpace  {@internal} a space ended: its word free again;
  *     nothing for a space ended already, whoever holds its word since
  * @property {(space: number, delta: number) => void} hold  {@internal} the pages space `space`'s
@@ -2465,17 +2473,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
         let why = RUN_APART;
-        const kindOf = runKinds(self, 0);
-        for (let page = first; page < first + count; page++)
+        const began = self.lookIn();
+        try
         {
-            const kind = kindOf(page);
-            if (kind !== RUN_APART && kind !== RUN_PINNED)
+            const kindOf = runKinds(self, 0);
+            for (let page = first; page < first + count; page++)
             {
-                return 0;
+                const kind = kindOf(page);
+                if (kind !== RUN_APART && kind !== RUN_PINNED)
+                {
+                    return 0;
+                }
+                why = kind === RUN_PINNED ? RUN_PINNED : why;
             }
-            why = kind === RUN_PINNED ? RUN_PINNED : why;
+            return why;
         }
-        return why;
+        finally
+        {
+            began && self.lookOut();
+        }
     };
     /**
      * Why nobody can make the run of `generation`, 0 while somebody may: no page of it chosen,
@@ -2506,8 +2522,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return 0;
             }
         }
-        const why = Math.max(0, -runFor(self, wanted, run.floor, runKinds(self)));
-        return why === RUN_WAITED && !self.heldUp() ? 0 : why;
+        const began = self.lookIn();
+        try
+        {
+            const why = Math.max(0, -runFor(self, wanted, run.floor, runKinds(self)));
+            return why === RUN_WAITED && !self.heldUp() ? 0 : why;
+        }
+        finally
+        {
+            began && self.lookOut();
+        }
     };
     /**
      * Whether somebody is making the run of `generation`: its pages chosen and some of them
@@ -3122,8 +3146,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 reclaim(id, ()=>false);
             }
             unrepair();
+            looks.close();
             closed = true;
         },
+        lookIn(){
+            if (looks.mine())
+            {
+                return false;
+            }
+            // Another opening of this thread's may have closed, and parted its slot.
+            looks.enter(looks.join());
+            return true;
+        },
+        lookOut: ()=>looks.leave(identity.place - 1),
+        looksTicket: ()=>looks.ticket(),
+        looksPassed: ticket=>looks.passed(ticket, identity.place - 1),
         demand: ()=>Atomics.load(head, H_DEMAND),
         want: wanted=>{
             Atomics.add(head, H_DEMAND, wanted);
@@ -3753,6 +3790,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };
+    const looks = openQuiet({ ...identity.identities.looks, identity });
     // Said gone through this thread's table, the pages' repair runs too.
     const unrepair = identity.identities.onGone(id, opening=>{
         if (opening !== id)
@@ -3798,6 +3836,71 @@ export function pageArena(memory, pages, mark = PLACED){
     let memoryBytes = new Uint8Array(memory.buffer);
     /** The generation of the run this arena asked (`ask`), 0 for none. */
     let asked = 0;
+    /** `runOver`'s work: the words of the spaces' frames are read in it. @type {NonNullable<import('./arena.js').Arena['runOver']>} */
+    const runOver = (length, ranges, into, frames = true)=>{
+        // Whose each page is: a range's number, no range's, or a frame's that can go, which
+        // its space puts out once the run is chosen. One pinned is told before a body leaves.
+        const none = -1;
+        const frame = -2;
+        const owner = new Int32Array(pages.count).fill(none);
+        const kindOf = runKinds(pages);
+        pages.seeWaited();
+        let most = -1;
+        for (let i = 0; i < ranges.length; i += 3)
+        {
+            const from = Math.floor(ranges[i] / PAGE_BYTES) - pages.first;
+            const to = Math.ceil((ranges[i] + ranges[i + 1]) / PAGE_BYTES) - pages.first;
+            owner.fill(ranges[i + 2], Math.max(0, from), Math.max(0, to));
+            most = Math.max(most, ranges[i + 2]);
+        }
+        // The pages that go with each number, and how many of them the run weighed holds.
+        const weighs = new Int32Array(most + 1);
+        const inside = new Int32Array(most + 1);
+        for (let i = 0; i < ranges.length; i += 3)
+        {
+            weighs[ranges[i + 2]] += Math.ceil(ranges[i + 1] / PAGE_BYTES);
+        }
+        let best = -1;
+        let least = Infinity;
+        let goes = 0;
+        for (let index = 0, start = 0; index < pages.count; index++)
+        {
+            const kind = owner[index] === none && pages.taken(pages.first + index)
+                ? (frames ? kindOf(pages.first + index) : 1) : 0;
+            if (kind <= 0 && owner[index] === none && pages.taken(pages.first + index))
+            {
+                owner[index] = frame;
+            }
+            // A page in the way ends every run over it.
+            const past = kind > 0 ? index : index - length;
+            for (; start <= past; start++)
+            {
+                const its = start < index ? owner[start] : none;
+                goes -= its === frame ? 1 : its >= 0 && --inside[its] === 0 ? weighs[its] : 0;
+            }
+            if (kind > 0)
+            {
+                continue;
+            }
+            const its = owner[index];
+            goes += its === frame ? 1 : its >= 0 && inside[its]++ === 0 ? weighs[its] : 0;
+            if (index - start + 1 === length && goes < least)
+            {
+                best = start;
+                least = goes;
+            }
+        }
+        into.clear();
+        const end = best < 0 ? best : best + length;
+        for (let index = best; index < end; index++)
+        {
+            if (owner[index] >= 0)
+            {
+                into.add(owner[index]);
+            }
+        }
+        return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
+    };
     return {
         memory,
         // Its pages are the account's from the take: a range holds them all.
@@ -3975,68 +4078,15 @@ export function pageArena(memory, pages, mark = PLACED){
          * a page of a space is in the way, for a run its asker takes at once.
          */
         runOver(length, ranges, into, frames = true){
-            // Whose each page is: a range's number, no range's, or a frame's that can go, which
-            // its space puts out once the run is chosen. One pinned is told before a body leaves.
-            const none = -1;
-            const frame = -2;
-            const owner = new Int32Array(pages.count).fill(none);
-            const kindOf = runKinds(pages);
-            pages.seeWaited();
-            let most = -1;
-            for (let i = 0; i < ranges.length; i += 3)
+            const began = pages.lookIn();
+            try
             {
-                const from = Math.floor(ranges[i] / PAGE_BYTES) - pages.first;
-                const to = Math.ceil((ranges[i] + ranges[i + 1]) / PAGE_BYTES) - pages.first;
-                owner.fill(ranges[i + 2], Math.max(0, from), Math.max(0, to));
-                most = Math.max(most, ranges[i + 2]);
+                return runOver(length, ranges, into, frames);
             }
-            // The pages that go with each number, and how many of them the run weighed holds.
-            const weighs = new Int32Array(most + 1);
-            const inside = new Int32Array(most + 1);
-            for (let i = 0; i < ranges.length; i += 3)
+            finally
             {
-                weighs[ranges[i + 2]] += Math.ceil(ranges[i + 1] / PAGE_BYTES);
+                began && pages.lookOut();
             }
-            let best = -1;
-            let least = Infinity;
-            let goes = 0;
-            for (let index = 0, start = 0; index < pages.count; index++)
-            {
-                const kind = owner[index] === none && pages.taken(pages.first + index)
-                    ? (frames ? kindOf(pages.first + index) : 1) : 0;
-                if (kind <= 0 && owner[index] === none && pages.taken(pages.first + index))
-                {
-                    owner[index] = frame;
-                }
-                // A page in the way ends every run over it.
-                const past = kind > 0 ? index : index - length;
-                for (; start <= past; start++)
-                {
-                    const its = start < index ? owner[start] : none;
-                    goes -= its === frame ? 1 : its >= 0 && --inside[its] === 0 ? weighs[its] : 0;
-                }
-                if (kind > 0)
-                {
-                    continue;
-                }
-                const its = owner[index];
-                goes += its === frame ? 1 : its >= 0 && inside[its]++ === 0 ? weighs[its] : 0;
-                if (index - start + 1 === length && goes < least)
-                {
-                    best = start;
-                    least = goes;
-                }
-            }
-            into.clear();
-            const end = best < 0 ? best : best + length;
-            for (let index = best; index < end; index++)
-            {
-                if (owner[index] >= 0)
-                {
-                    into.add(owner[index]);
-                }
-            }
-            return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
         },
         /**
          * Where `length` pages lie one after another, each free or this arena's, with the fewest

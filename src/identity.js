@@ -85,13 +85,18 @@ export const placeOfId = id=>whole('identity', 'an id', id, 1, 0x7fffffff) & PLA
 /** How long a repair waits for a fenced thread to leave what it holds inside a call. */
 export const GONE_BOUND_MS = 1000;
 
+/** The words after a table's places, for `openQuiet` with a slot a place: its two and those. */
+const looksWords = (/** @type {number} */ count)=>2 + count;
 /**
  * The bytes a table of `count` identities takes.
  *
  * @param {{ count: number }} options
  */
-export const identitiesBytes = options=>(HEAD_WORDS + 1 + whole('identity', 'a count of places',
-    bytesOptions('identitiesBytes', '{ count }', options).count, 1, PLACE_MASK)) * 4;
+export const identitiesBytes = options=>{
+    const count = whole('identity', 'a count of places',
+        bytesOptions('identitiesBytes', '{ count }', options).count, 1, PLACE_MASK);
+    return (HEAD_WORDS + 1 + count + looksWords(count)) * 4;
+};
 
 /**
  * One end of a two-sided primitive (a link's side, a channel's client or
@@ -511,6 +516,9 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
     };
     const self = {
         count,
+        /** The words of the threads that look at another space's (`Pages.lookIn`): a quiet's.
+         * @internal */
+        looks: { memory, at: at + (HEAD_WORDS + 1 + count) * 4, slots: count },
         /**
          * A place for this thread: its identity, which every primitive it opens
          * is given. Throws where every place is taken.

@@ -97,6 +97,17 @@ export const P_OWNER = 0;
 export const P_GIVE = 1;
 export const PAGE_WORDS = 4;
 
+/**
+ * Where the space's end is, its low two bits, 0 before (`close({ end })`), and above them the
+ * ticket that says no other thread looks at it from before that (`Pages.looksTicket`), 0 till it
+ * is taken. `ENDING`: its frames let go of, gives still waiting for quiet; the next settle that
+ * finds them and the ticket passed goes on, on any opening. `ENDED`: off the account, and the
+ * pages under its head its host's to give once this ticket passed too.
+ */
+export const H_ENDING = 13;
+export const ENDING = 1;
+export const ENDED = 2;
+export const END_STEP = 3;
 /** The head's first word: its frames, under the tag of how its words lie. */
 export const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
@@ -196,6 +207,11 @@ const frameLook = (pages, place, restoring)=>{
         + pages.count * PAGE_WORDS);
     const all = new Int32Array(buffer);
     const goes = pages.filed() || pages.movesAside();
+    // Of one that ends every page is on its way back, and its frames' words with them.
+    if (Atomics.load(head, H_ENDING) !== 0)
+    {
+        return ()=>0;
+    }
     return page=>{
         if (Atomics.load(head, at + page * PAGE_WORDS + P_GIVE) !== 0)
         {

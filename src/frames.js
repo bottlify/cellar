@@ -62,8 +62,9 @@ import { openQuiet } from './quiet.js';
 
 // This module's own: the engine folds a constant of a module into its code, and reads an imported
 // one at each use, a fifth more of a map's time.
-const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
-    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
+const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, ENDED, ENDING, END_STEP,
+    FRAME_LAYOUT, FRAME_WORDS, F_STATE, H_COUNT, H_ENDING, KIND, K_AT, LENT, PAGE_WORDS, PIN,
+    P_GIVE, P_OWNER, RESIDENT, SOURCE,
     chunksOf, frameCount, runFor } = frameWords;
 
 /**
@@ -146,12 +147,6 @@ const H_SPACE = 10;
 const H_WANT = 11;
 /** The most pages this space's frames may hold (`openFrames`'s `most`); 0 for no ceiling. */
 const H_MOST = 12;
-/**
- * 1 while the space's end is under way - its frames let go of, gives still
- * waiting for quiet - which the next settle that finds them done finishes, on
- * any opening; 0 before (`close({ end })`).
- */
-const H_ENDING = 13;
 /**
  * The lock the head is made under, its maker's id (`lockOwned`): the space joined
  * and recorded, then the count said last, so a maker stopped or refused anywhere
@@ -651,7 +646,7 @@ const prefixIn = words=>{
  *     alias: (page: number) => number, clearAlias: (page: number) => void,
  *     resumeWait: (page: number, retire: boolean) => void,
  *     restoreSole: (page: number) => void, repairAliases: (dead: number) => void,
- *     refusals: () => number, open: () => boolean,
+ *     refusals: () => number, open: () => boolean, ending: () => boolean,
  *     give: (wanted: number, run: ReturnType<import('./pages.js').Pages['run']>)
  *         => string | number }} Inner
  * @type {WeakMap<object, Inner>}
@@ -1467,6 +1462,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** Run after either a blocking or a single-attempt acquisition.
      * @type {typeof coordinated} */
     const guarded = (work, a, b, c, d)=>{
+        const began = pages.lookIn();
         try
         {
             const journal = Atomics.load(all, journalAt);
@@ -1490,6 +1486,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         finally
         {
             unlockOwned(all, guard, identity);
+            began && pages.lookOut();
         }
     };
 
@@ -2965,8 +2962,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const left = pendingOut();
         // An end under way, its gives and its leaves done: finished here, whichever
         // opening settles.
-        if (left === 0 && Atomics.load(words, H_ENDING) === 1
-            && Atomics.load(words, H_LEAVING) === 0)
+        if (left === 0 && (Atomics.load(words, H_ENDING) & END_STEP) === ENDING
+            && Atomics.load(words, H_LEAVING) === 0 && unseen(ENDING))
         {
             endNow();
         }
@@ -2984,6 +2981,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * nothing here could record a give of the pages its own record lies in.
      */
     const endNow = ()=>{
+        const from = Atomics.load(words, H_ENDING);
         pages.met(Atomics.exchange(words, H_WANT, 0));
         pages.endSpace(space);
         // The state pages found by their page words, each taken again, its word cleared,
@@ -3003,8 +3001,37 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             Atomics.store(words, DIR + chunk, 0);
         }
-        Atomics.compareExchange(words, H_ENDING, 1, 2);
-        leave();
+        Atomics.compareExchange(words, H_ENDING, from, ENDED);
+        // The opening that ends it goes on till nobody looks (`close`).
+        closing || leave();
+    };
+    /** Whether this opening's `close({ end })` runs. */
+    let closing = false;
+    /** `settle` for the close that ends the space: this opening stays till that is done. */
+    const settleToEnd = ()=>{
+        closing = true;
+        try
+        {
+            return settle();
+        }
+        finally
+        {
+            closing = false;
+        }
+    };
+    /**
+     * Whether no other thread looks at this space from before its end came to `step`: a look
+     * begun after sees that it ends, or finds no space there. The ticket is taken here, once the
+     * step is said, by whoever asks first.
+     *
+     * @param {number} step
+     */
+    const unseen = step=>{
+        if (Atomics.load(words, H_ENDING) === step)
+        {
+            Atomics.compareExchange(words, H_ENDING, step, pages.looksTicket() << 2 | step);
+        }
+        return pages.looksPassed(Atomics.load(words, H_ENDING) >>> 2);
     };
     /**
      * This opening closed: its repair off its identity's table, the openings it made of
@@ -3276,14 +3303,38 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         movesNow = pages.movesAside();
         return frame < 0 || (!mayGo() && goingSoon()) ? 0 : locked(runLook, page, frame);
     };
+    /** Whether the space `otherAt` looked at last ends: every page of it is on its way back. */
+    let endsThere = false;
+    /**
+     * `work(a, b, c)` with the spaces of others looked at in it (`otherAt`).
+     *
+     * @template T @param {(a: any, b: any, c: any) => T} work
+     * @param {any} [a] @param {any} [b] @param {any} [c] @returns {T}
+     */
+    const looking = (work, a, b, c)=>{
+        const began = pages.lookIn();
+        try
+        {
+            return work(a, b, c);
+        }
+        finally
+        {
+            began && pages.lookOut();
+        }
+    };
     /**
      * The space at place `there` as this opening reaches it: itself; an opening made here
      * by that place before, while the space there is still the one it opened; else one
      * made now by its place, with this thread's page file. Null where none is there.
      *
+     * Null too where the space there ends (`endsThere`): its frames' words go with it, and it
+     * settles itself. Asked, and what it answers used, only between `pages.lookIn` and `lookOut`:
+     * the end waits for those, so the lock taken there is a space's still.
+     *
      * @param {number} there @returns {Inner | null}
      */
     const otherAt = there=>{
+        endsThere = false;
         if (there === place)
         {
             return /** @type {Inner} */ (inner.get(frames));
@@ -3310,7 +3361,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 others.set(there, known);
             }
         }
-        return known ?? null;
+        endsThere = known?.ending() ?? false;
+        return known === undefined || endsThere ? null : known;
     };
     /** What the run's clock met beside the put-outs it began: a bit a `LOOK_*`. */
     let anyFound = 0;
@@ -3329,7 +3381,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {boolean} [mine]  for a wait of this thread's: no frame of a space it is inside
      *     a section of, whose put-out would wait for this thread
      */
-    const putOutAny = (wanted, skip, mine = false)=>{
+    const putOutAny = (wanted, skip, mine = false)=>looking(putOut, wanted, skip, mine);
+    /** @param {number} wanted @param {number} skip @param {boolean} mine */
+    const putOut = (wanted, skip, mine)=>{
         anyFound = 0;
         anyRefused = 0;
         passedOver = false;
@@ -3381,7 +3435,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const there = pages.framer(page);
             const other = there < 0 || there === skip || (mine && passed(there)) ? null
                 : otherAt(there);
-            const found = other === null ? 0 : other.look(page, force, cleanOnly);
+            const found = other !== null ? other.look(page, force, cleanOnly)
+                : there >= 0 && there !== skip && endsThere ? LOOK_ON_WAY : 0;
             if (found === LOOK_BEGUN)
             {
                 begun++;
@@ -3399,9 +3454,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * (`settleOut`): written out once quiet, through this thread's page file. One with
      * nothing left waiting is let go of; the page file's refusals counted.
      */
-    const settleOthers = ()=>{
+    const settleOthers = ()=>looking(settleEach);
+    const settleEach = ()=>{
         for (const other of othersOut)
         {
+            if (otherAt(other.place) !== other)
+            {
+                othersOut.delete(other);
+                continue;
+            }
             const refused = other.refusals();
             const left = other.settleOut();
             anyRefused += other.refusals() - refused;
@@ -3424,7 +3485,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // One of a space a taker waits in, this thread too, would wait for that taker.
         const other = there < 0 || pages.waitedIn(there) ? null : otherAt(there);
         return there < 0 ? runKindOf(page) : other !== null ? other.runKind(page)
-            : pages.waitedIn(there) ? RUN_WAITED : RUN_APART;
+            : pages.waitedIn(there) ? RUN_WAITED : endsThere ? 0 : RUN_APART;
     };
     /**
      * Run `run` made by this thread from every space's frames at once: where none chose
@@ -3435,7 +3496,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      *
      * @param {{ length: number, page: number, generation: number, floor: number }} run
      */
-    const answerRunAny = run=>{
+    const answerRunAny = run=>looking(makeRunAny, run);
+    /** @param {{ length: number, page: number, generation: number, floor: number }} run */
+    const makeRunAny = run=>{
         pages.seeWaited();
         movesNow = pages.movesAside();
         let first = run.page;
@@ -3503,7 +3566,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * The other spaces with put-outs on their way settled from this thread too, as far as it
      * can without a page file: whoever began them may be asleep.
      */
-    const settleFor = ()=>{
+    const settleFor = ()=>looking(settleEveryOther);
+    const settleEveryOther = ()=>{
         for (let there = 0; there < pages.spaces; there++)
         {
             const other = there !== place && pages.coming(there) > 0 ? otherAt(there) : null;
@@ -7923,13 +7987,20 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 // Nobody reads it any more: its frames may go.
                 homes() > 0 && locked(raiseWindow, WINDOW_LEFT);
                 frames.discard(0, count * FRAME_BYTES);
-                Atomics.compareExchange(words, H_ENDING, 0, 1);
+                Atomics.compareExchange(words, H_ENDING, 0, ENDING);
             }
             // The gives that wait for quiet waited out, serving meanwhile; on a thread
             // that may not block, left to the next settle or close: the end under way.
             transferBusy = false;
-            while (settle() + Atomics.load(words, H_LEAVING) > 0)
+            let looksUntil = 0;
+            for (;;)
             {
+                const waits = settleToEnd() + Atomics.load(words, H_LEAVING);
+                if (waits === 0 && (Atomics.load(words, H_ENDING) & END_STEP) === ENDED
+                    && unseen(ENDED))
+                {
+                    break;
+                }
                 // It would wait for itself. Thrown, not `false`, where the thread may block and
                 // so expects the end done; one that may not asks again anyway.
                 if (quiet.mine() && mayBlock())
@@ -7943,8 +8014,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     return false;
                 }
+                // Another thread looks: a moment, or it is dead, and this one may be told of that
+                // only by its event loop, which an end from outside goes back to at once.
+                if (waits === 0)
+                {
+                    looksUntil ||= deadlineOf(GONE_BOUND_MS);
+                    if (left || performance.now() > looksUntil)
+                    {
+                        return false;
+                    }
+                }
                 waitFor(words, H_GIVING, Atomics.load(words, H_GIVING), H_SLEEPS,
-                    deadlineOf(5));
+                    deadlineOf(waits === 0 ? 1 : 5));
             }
             // Ended by another opening's settle: this one only closes.
             if (!closed)
@@ -7995,7 +8076,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
                 backed: 0 - inState(FREE), uncharged: frames.uncharged(),
                 shared: aliases(),
-                statePages, ending: Atomics.load(words, H_ENDING) === 1,
+                statePages, ending: (Atomics.load(words, H_ENDING) & END_STEP) === ENDING,
                 heldBy: heldBy(), held: pages.heldBy(space),
                 wanted: Atomics.load(words, H_WANT), most: Atomics.load(words, H_MOST) || Infinity,
                 away: homes() > 0 ? awayBy() : null, pages: pages.figures() };
@@ -8004,15 +8085,33 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     // Said gone through the thread's table: the frames' repair runs before the
     // account's, as the frames record pages the account would give back.
     const unrepair = identity.identities.onGone(id, opening=>{
-        if (opening !== id)
+        if (opening === id)
         {
-            frames.gone(opening);
+            return;
+        }
+        // One made by its place alone may outlive the space: there, it mends nothing.
+        const began = pages.lookIn();
+        try
+        {
+            if (opened === null)
+            {
+                frames.gone(opening);
+            }
+            else if (pages.spaceAt(place)?.space === space)
+            {
+                frames.gone(opening);
+                opened.gone(opening);
+            }
+        }
+        finally
+        {
+            began && pages.lookOut();
         }
     }, true, 'a space of frames');
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
         refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed,
-        give: giveForTake });
+        ending: ()=>Atomics.load(words, H_ENDING) !== 0, give: giveForTake });
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
     pages.insideBy(frames, place, ()=>quiet.mine());
     // The thread's way to put out frames for a take that is no space's (a place, a reach):

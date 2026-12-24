@@ -1087,6 +1087,34 @@ function handleOf(memory, directory, identities, identity, pages){
         }],
     ], ownFence);
 
+    /**
+     * One step of a space's end from outside (`endSpace`): whether it is done, and the pages under
+     * its head its host's. Off the account already (`ticket`), its words are asked nothing any
+     * more, as another that ended it too may have given them; the opening is closed.
+     *
+     * @param {import('./frames.js').Frames} frames @param {() => boolean} stands
+     * @param {number} ticket
+     */
+    const endOf = (frames, stands, ticket)=>{
+        const began = pages.lookIn();
+        try
+        {
+            if (stands())
+            {
+                return frames.close({ end: true, left: true });
+            }
+            if (ticket === 0 || !pages.looksPassed(ticket))
+            {
+                return false;
+            }
+            frames.close();
+            return true;
+        }
+        finally
+        {
+            began && pages.lookOut();
+        }
+    };
     const self = {
         /** The shared memory, to hand to other threads and to wasm that imports it. */
         memory,
@@ -1889,20 +1917,16 @@ function handleOf(memory, directory, identities, identity, pages){
                     identity.identities.gone(id, { ended: true });
                 }
                 const until = performance.now() + withinMs;
-                while (!frames.close({ end: true, left: true }))
+                for (let ticket = 0; !endOf(frames, stands, ticket);)
                 {
+                    // Off the account: what is left is that nobody looks at it from before.
+                    ticket ||= stands() ? 0 : pages.looksTicket();
                     if (performance.now() > until)
                     {
                         throw new Error(`memory: space ${space} did not end in ${withinMs} ms:`
                             + ' a thread of it not said gone holds it');
                     }
                     await turn();
-                    // Begun here, it may be finished by whichever thread settles last.
-                    if (!stands())
-                    {
-                        frames.close();
-                        return true;
-                    }
                 }
             }
             catch (e){
