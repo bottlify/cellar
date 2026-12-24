@@ -17,10 +17,15 @@ const WORD = 0xdbdbdbdb | 0;
 const SIGNED = 0x7e57ed01;
 /** In a signature's place once it was looked at: the page may go back untouched, unsigned. */
 const LOOKED = 0x7e57ed02;
+/** The run's counts of it (`Pages.watched`): pages signed, signed ones looked at, writes found. */
+export const WATCH_BYTES = 16;
 /** The words of a signature: that it is one, the opening that gave, the page's word then, when. */
 const HEAD = 4;
 /** How many words of a write are said. */
 const SHOWN = 16;
+
+/** Whether a page's words are signed. @param {Int32Array} words */
+export const isSigned = words=>words[0] === SIGNED;
 
 /**
  * @param {Int32Array} words  a page's @param {number} by  the opening that gives it

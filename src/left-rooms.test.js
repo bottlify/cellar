@@ -42,6 +42,9 @@ test('a view kept past its hold and written is told, by whose it was and where',
     assert.ok(ms >= 0 && place > 0);
     step(10);
     assert.equal(told.length, 1, 'told once');
+    const counts = keeper.figures().watched ?? { given: 0, looked: 0, found: 0 };
+    assert.ok(counts.given >= 1 && counts.looked >= 3 && counts.found === 1,
+        JSON.stringify(counts));
     // Again, and found as the next body is given the room: before it is that one's.
     view[0] = 9;
     for (let n = 0; n < 20 && told.length === 1; n++)
@@ -122,6 +125,8 @@ test('a page of the run written after it was given back is said as another takes
         new Int32Array(run.memory.buffer, at, 2).fill(5);
         assert.equal(other.place(BYTES), at);
         assert.match(String(said.mock.calls[1].arguments[0]), /its signature is written over/);
+        // Of 15 pages given one was told by its signature, one by what was left of the pattern.
+        assert.deepEqual(run.figures().pages.watched, { given: 15, looked: 14, found: 2 });
         other.close();
         run.close();
     });

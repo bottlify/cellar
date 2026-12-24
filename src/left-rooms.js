@@ -34,6 +34,7 @@ const SHOWN = 16;
 export function openLeftRooms({ bytesTo, now, told }){
     /** By where each begins; none runs into another. @type {{ from: number, end: number, start: number, name: string, since: number }[]} */
     const rooms = [];
+    const counts = { given: 0, looked: 0, found: 0 };
     /** The first room that ends past `at`. @param {number} at */
     const firstPast = at=>{
         let low = 0;
@@ -60,6 +61,7 @@ export function openLeftRooms({ bytesTo, now, told }){
      * @param {LateWrite['seen']} seen
      */
     const look = (room, from, end, seen)=>{
+        counts.looked++;
         const bytes = bytesTo(end);
         const words = new Int32Array(bytes.buffer, from, (end - from) >>> 2);
         let k = 0;
@@ -85,6 +87,7 @@ export function openLeftRooms({ bytesTo, now, told }){
             bytes: Array.from(bytes.subarray(first, Math.min(last + 1, first + SHOWN))),
             ms: now() - room.since, seen, place: first };
         bytes.fill(PATTERN, from, end);
+        counts.found++;
         told(write);
     };
     /**
@@ -112,6 +115,7 @@ export function openLeftRooms({ bytesTo, now, told }){
          * @param {number} from @param {number} end @param {string} name
          */
         left(from, end, name){
+            counts.given++;
             drop(from, end, 'grant');
             bytesTo(end).fill(PATTERN, from, end);
             rooms.splice(firstPast(from), 0, { from, end, start: from, name, since: now() });
@@ -127,6 +131,8 @@ export function openLeftRooms({ bytesTo, now, told }){
                 look(room, room.from, room.end, 'sweep');
             }
         },
+        /** Rooms given back, looks at one and writes found. */
+        counts: ()=>({ ...counts }),
         /** The rooms watched. */
         count: ()=>rooms.length,
     };
