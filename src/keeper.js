@@ -59,6 +59,7 @@ import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
 import { openBodyCounts } from './body-counts.js';
 import { hotBoundsOf, openHotCount } from './hot-bounds.js';
+import { openLeftRooms } from './left-rooms.js';
 import { placeOfId } from './identity.js';
 import { PAGE_FILE, createPageFile } from './page-file.js';
 import { INDEX_FILES, MAX_PACKS, newerIndex, packFile } from './saved-index.js';
@@ -292,6 +293,10 @@ const IO_PIECE = 1 << 20;
  *     identity (`createReader({ identity })`): `places` as many as the identities' table has,
  *     `slots` the records a reader is inside at most at once; a thread said gone is taken out
  *     of the records it read (`entered.js`). None: no reader takes an identity
+ * @property {(write: import('./left-rooms.js').LateWrite) => void} [watchLeft]  told of each write
+ *     into room a body gave back, by the name whose it was: for a test or a hunt, as each room is
+ *     filled and read once more (`left-rooms.js`). It sees what is written while the keeper has
+ *     the room, not once its pages went back to the memory
  * @property {import('./arena.js').Arena} [memory]  the memory everything the keeper holds lies
  *     in, a range of it taken and given back by the host's own `take` and `give` (a
  *     machine's RAM); without one, a memory of the keeper's own of the budget and the
@@ -394,8 +399,18 @@ async function keeperOf(options, taking){
         throw new RangeError(`cache: packs of ${packBytes} bytes: a pack holds under 2 GiB`);
     }
     /** The memory everything the keeper holds lies in. */
-    const arena = options.memory ?? createArena({ bytes: 0,
+    const under = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
+    /** The room bodies left, where it is watched (`watchLeft`). @type {ReturnType<typeof openLeftRooms> | null} */
+    const leftRooms = options.watchLeft === undefined ? null : openLeftRooms({ now,
+        bytesTo: end=>(memoryBytes = viewReaching(memoryBytes, under.memory, end)),
+        told: options.watchLeft });
+    /** @type {import('./arena.js').Arena} */
+    const arena = leftRooms === null ? under : Object.create(under, { give: {
+        value: (/** @type {number} */ at, /** @type {number} */ bytes)=>{
+            leftRooms.gone(at, at + bytes);
+            under.give(at, bytes);
+        } } });
     taking.arena = arena;
     const holds = arena.holds ?? 0;
     if (!(holds === 0 || (Number.isInteger(holds) && holds >= UNIT && holds <= 2 ** 30
@@ -3206,6 +3221,7 @@ async function keeperOf(options, taking){
         const segment = segmentOf(found);
         const to = segmentAt(segment).base + offsetOf(found);
         const was = bodyAt(id);
+        leftRooms?.granted(to, to + grainsOf(length));
         memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(to, was) + length);
         memoryBytes.copyWithin(to, was, was + length);
         giveBack(id);
@@ -3689,6 +3705,7 @@ async function keeperOf(options, taking){
      */
     const placeBody = (id, segment, offset, length, same)=>{
         const one = segmentAt(segment);
+        leftRooms?.granted(one.base + offset, one.base + offset + grainsOf(length));
         // As it lies: a segment of its own is its pages whatever its length.
         bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length), same);
         set(id, R_SEGMENT, segment);
@@ -3719,6 +3736,12 @@ async function keeperOf(options, taking){
             return;
         }
         const buddy = buddyOf(segment);
+        if (leftRooms !== null)
+        {
+            const id = buddy.ownerOf(offset);
+            leftRooms.left(one.base + offset, one.base + offset + grainsOf(length),
+                id < 0 ? '' : nameOf(id));
+        }
         buddy.give(offset, length);
         if (buddy.empty())
         {
@@ -4917,6 +4940,7 @@ async function keeperOf(options, taking){
             return place !== undefined && refusedFor(place, diskWas, notOpenWas, heldWas, id);
         }
         const one = segmentAt(segment);
+        leftRooms?.granted(one.base + offset, one.base + offset + grainsOf(length));
         /** Bytes read, -1 where the disk threw. */
         let read = -1;
         try
@@ -6243,6 +6267,7 @@ async function keeperOf(options, taking){
         {
             packNames(namesAt, namesRoom);
         }
+        leftRooms?.look();
         // An own segment went with its body.
         letGoEmpty(releaseAfterMs);
         answerDemand();
@@ -6777,6 +6802,11 @@ async function keeperOf(options, taking){
             held[state === HOT ? 'hotBytes' : 'coldBytes'] += bytes;
         }
         return held;
+    };
+    /** Record `id`'s name. @param {number} id */
+    const nameOf = id=>{
+        const at = nameAt(id);
+        return String.fromCharCode(...names.subarray(at, at + get(id, R_NAME_LENGTH)));
     };
     /** Record `id`'s name before its first `/`, '' for one of none. @param {number} id */
     const spaceOf = id=>{
