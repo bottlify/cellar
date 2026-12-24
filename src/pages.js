@@ -1539,10 +1539,26 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      *
      * @param {number} limitNow @param {number} taking  pages its asker took for the frames it
      *     charges, no space's yet; another thread's are counted for the run's a moment
+     * @param {number} [taken]  the pages taken and no space's: by the words that count them, by
+     *     default, which count those a space gave back that wait for its readers for the run's
      */
-    const framesMost = (limitNow, taking)=>{
-        const own = takenNow() - self.heldByOthers(-1) - self.spare() - taking;
+    const framesMost = (limitNow, taking, taken = takenNow() - self.heldByOthers(-1))=>{
+        const own = taken - self.spare() - taking;
         return Math.max(0, limitNow - Math.max(0, own) - (limitNow > count ? SWAPPED : 0));
+    };
+    /**
+     * The pages taken that are no space's, and those a charge needs, each asked whose it is: one a
+     * space gave back that waits for the readers inside is that space's by its word till it is
+     * free, so it is none of them. A look at every page: only where the count by words refuses.
+     */
+    const takenByOthers = ()=>{
+        let taken = Atomics.load(head, H_CHARGED);
+        for (let index = 0; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            taken += word === 0 || word === RETURNING || isFramed(word) ? 0 : 1;
+        }
+        return taken;
     };
     /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
     const freeNow = ()=>{
@@ -3493,7 +3509,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             // of them would bring it.
             const near = !past && limitNow !== 0
                 && committed() + frames > limitNow - count - SWAPPED;
-            const most = near ? framesMost(limitNow, taking) : limitNow;
+            let most = near ? framesMost(limitNow, taking) : limitNow;
+            // Refused for good by pages on their way back, a program that frees as it takes
+            // would fail; let through, its map finds no page yet and waits for them.
+            if (near && committed() + frames > most && committed() + frames <= limitNow)
+            {
+                most = framesMost(limitNow, taking, takenByOthers());
+            }
             lockAccount();
             // The commits one at a time, under the lock; a give back meanwhile only
             // lowers a space's word, so a sum read before it is high, never low: the

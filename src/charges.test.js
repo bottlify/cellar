@@ -269,3 +269,13 @@ test('charges: pages taken and given near the edge need no count: what is left f
     }
     assert.equal(words[ROUNDS], was);
 });
+
+test('a charge of frames refused at the limit counts the pages room is charged: none is promised'
+    + ' twice', ()=>{
+    // Two of the six charged, none taken.
+    const { one } = account(COUNT - 2);
+    const space = one.joinSpace();
+    one.setLimit(COUNT);
+    assert.equal(one.commit(space, COUNT - 1), false, 'one more than are left');
+    assert.equal(one.commit(space, COUNT - 2), true);
+});
