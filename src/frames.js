@@ -2970,6 +2970,25 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return left;
     };
 
+    /** Whether page `page` is a state page of this space. @param {number} page */
+    const isState = page=>{
+        const owner = Atomics.load(words, pw(page, P_OWNER));
+        return owner < 0 && owner > GROUP;
+    };
+    /**
+     * State page `page` given back, where it is one still. Under the lock, all of it: two threads
+     * may end a space at once, and one that read the record, then took the page again after the
+     * other gave it, took it from whoever had it by then, and gave that away.
+     *
+     * @param {number} page
+     */
+    const giveState = page=>{
+        if (isState(page) && pages.retake(page))
+        {
+            Atomics.store(words, pw(page, P_OWNER), 0);
+            pages.give(page);
+        }
+    };
     /**
      * The space's end, its frames let go of and their gives done: its want and its
      * count off the account, the state pages back, then the end said done; this
@@ -2990,12 +3009,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // account's to give back, as a page its taker never placed.
         for (let page = pages.first; page < pages.first + ram; page++)
         {
-            const owner = Atomics.load(words, pw(page, P_OWNER));
-            if (owner < 0 && owner > GROUP && pages.retake(page))
-            {
-                Atomics.store(words, pw(page, P_OWNER), 0);
-                pages.give(page);
-            }
+            isState(page) && locked(giveState, page);
         }
         for (let chunk = 0; chunk < chunks; chunk++)
         {

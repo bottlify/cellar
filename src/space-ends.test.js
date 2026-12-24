@@ -17,6 +17,7 @@ import { NULL_FRAME, closeTable } from './frames-space.fixture.js';
 import { openFrames } from './frames.js';
 import { createMemory, openMemory } from './memory.js';
 import { openQuiet, quietBytes } from './quiet.js';
+import { LockHeld } from './identity.js';
 
 const F = 65536;
 const MIB = 1 << 20;
@@ -160,5 +161,58 @@ test('two threads that end one space at once: each is told so, and none writes a
     looker.close();
     theirs.close();
     keeper.close();
+    run.close();
+});
+
+test('two threads at the end of one space: a page it had, another\'s by then, is not given back by'
+    + ' the one that comes second', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const theirs = openMemory(run.memory);
+    const nullFrame = run.place(F);
+    const words = run.place(FRAMES * 4);
+    const head = run.place(HEAD);
+    const table = new Uint32Array(run.memory.buffer, words, FRAMES);
+    closeTable(table);
+    const at = head + Math.ceil(quietBytes({ slots: 4 }) / 64) * 64;
+    /** @param {typeof run | typeof theirs} by */
+    const opened = by=>openFrames({ memory: run.memory, table, at, nullFrame, pages: by.pages,
+        quiet: openQuiet({ memory: run.memory, at: head, slots: 4, identity: by.identity }) });
+    const first = opened(run);
+    const second = opened(theirs);
+    assert.equal(first.map(0, 4 * F), 'ok');
+    /** Pages of the run a host took and placed as the other thread ended the space. @type {number[]} */
+    const placed = [];
+    let kept = false;
+    const { retake } = theirs.pages;
+    theirs.pages.retake = (page, mark)=>{
+        if (placed.length === 0 && !kept)
+        {
+            // It read that the page is the space's; the first thread would end the space now.
+            try
+            {
+                first.settle();
+            }
+            catch (e){
+                // Kept out till the page is given back: what is wanted.
+                assert.ok(e instanceof LockHeld);
+                kept = true;
+                return retake(page, mark);
+            }
+            for (let one = run.pages.take(); one !== null; one = run.pages.take())
+            {
+                run.pages.placed(one.page);
+                placed.push(one.page);
+            }
+            assert.ok(placed.includes(page));
+        }
+        return retake(page, mark);
+    };
+    assert.equal(second.close({ end: true }), true);
+    theirs.pages.retake = retake;
+    assert.ok(kept || placed.length > 0);
+    assert.equal(first.figures().statePages, 0, 'given back once');
+    assert.deepEqual(placed.filter(page=>!run.pages.taken(page)), [], 'the host\'s still');
+    placed.forEach(page=>run.pages.give(page));
+    theirs.close();
     run.close();
 });
