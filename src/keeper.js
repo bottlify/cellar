@@ -2054,7 +2054,8 @@ async function keeperOf(options, taking){
      */
     const clearHeld = (found, length)=>{
         const one = segmentAt(segmentOf(found));
-        // One of its own is taken for it, now.
+        // One of its own is taken for it now, all zero: memory held never takes over the segment
+        // its name had (`reuse` is a body's alone), so none comes here written.
         if (one.buddy === null && arena.takesZero === true)
         {
             return;

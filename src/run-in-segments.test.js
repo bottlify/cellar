@@ -99,7 +99,8 @@ test('every other body dropped: a run is made by moving a megabyte at most, a lo
     const at = b.run.place(MIB);
     assert.ok(at > 0);
     const { movedBytes } = b.keeper.figures();
-    assert.ok(movedBytes > 0 && movedBytes <= MIB, `${movedBytes}`);
+    // Half of each page: each body moved once, out of the run's way.
+    assert.ok(movedBytes > 0 && movedBytes <= 0.55 * MIB, `${movedBytes}`);
     new Uint8Array(b.run.memory.buffer, at, MIB).fill(0xee);
     for (let k = 0; k < n; k += 2)
     {
@@ -178,3 +179,68 @@ test('bodies that can go in whole segments, and a stretch that would be free by 
     assert.equal(b.keeper.figures().moved, 0);
     b.run.close();
 });
+
+test('of two stretches the one with less to move is taken', async()=>{
+    const b = await bottle();
+    const n = bodies(b);
+    b.fillRest();
+    const from = Math.floor(n / 8) * 4;
+    for (let k = 0; k < n; k++)
+    {
+        // Every other body, and three of four of a megabyte and a half in the middle.
+        const more = k >= from && k < from + 96 ? k % 4 !== 0 : k % 2 === 1;
+        more && b.reader.drop(`body/${k}`);
+    }
+    assert.ok(b.run.place(MIB) > 0);
+    const { movedBytes } = b.keeper.figures();
+    assert.ok(movedBytes <= 0.3 * MIB, `${movedBytes}`);
+    b.run.close();
+});
+
+test('a stretch free as it lies serves before any body leaves for it', async()=>{
+    const b = await bottle();
+    let n = 0;
+    while (b.reader.put(`goes/${n}`, new Uint8Array(16000)))
+    {
+        n++;
+        if (b.run.pages.free() === 0)
+        {
+            break;
+        }
+    }
+    for (let one = b.run.pages.take(); one !== null; one = b.run.pages.take())
+    {
+        b.run.pages.placed(one.page);
+    }
+    for (let k = 200; k < 340; k++)
+    {
+        b.reader.drop(`goes/${k}`);
+    }
+    const { gone } = b.keeper.figures();
+    assert.ok(b.run.place(2 * MIB) > 0);
+    assert.equal(b.keeper.figures().gone, gone, 'none let go of');
+    b.run.close();
+});
+
+test('bodies in the way with no place to go: the run is refused, soon, and every body is whole',
+    async()=>{
+        const b = await bottle(24 * MIB);
+        const n = bodies(b);
+        b.fillRest();
+        // The only free room is in the stretch, a page of bodies at every fourth.
+        const from = Math.floor(n / 8) * 4;
+        const dropped = (/** @type {number} */ k)=>k >= from && k < from + 64
+            && (k - from) % 16 >= 4;
+        for (let k = 0; k < n; k++)
+        {
+            dropped(k) && b.reader.drop(`body/${k}`);
+        }
+        const began = performance.now();
+        assert.throws(()=>b.run.place(MIB), { name: 'RoomRefused' });
+        assert.ok(performance.now() - began < 500);
+        for (let k = 0; k < n; k++)
+        {
+            dropped(k) || whole(b, k);
+        }
+        b.run.close();
+    });
