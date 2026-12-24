@@ -499,7 +499,9 @@ start. `await run.leave(worker)` asks it to close its part: `joined({ left })`'s
 and waited for, then its `close()` is made, tried again while time is left. `null` says it is out: its
 place free, its link's range given back, its thread running. A text says what is open still - `an end
 of a lending not closed` - or that it did not answer in `withinMs`; it is attached still, and is asked
-again once that is cured, or ended. In `left` the host
+again once that is cured, or ended. A close that stopped part way leaves its object half closed: `place`
+and the rest throw from then on, so there is nothing for it in this run but to leave or be ended. In
+`left` the host
 
 - ends every wait on a bell of that memory, `waitAsync` too: one asleep keeps the memory from being
   collected, and a thread asleep in a blocking wait does not hear the ask at all;

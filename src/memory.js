@@ -977,10 +977,10 @@ function handleOf(memory, directory, identities, identity, pages){
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
     /**
-     * The port each is asked to leave by, and what it answered last: null once it left, which
-     * may come after the ask that waited for it gave up.
+     * The port each is asked to leave by, how often it was, and what it answered the last ask:
+     * null once it left, whichever ask that answers; the text of one given up is not taken.
      *
-     * @type {Map<object, { door: MessagePort, still?: string | null }>}
+     * @type {Map<object, { door: MessagePort, asks: number, still?: string | null }>}
      */
     const doors = new Map();
     /** The ids of those not ended yet: their ends come by this thread's event loop. @type {Set<number>} */
@@ -1695,7 +1695,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 const ends = createLinkMemory({ ...shape, memory, at });
                 link = self.link(ends.a, handlers, calls);
                 workers.set(worker, end);
-                doors.set(worker, { door });
+                doors.set(worker, { door, asks: 0 });
                 listening = true;
                 if (node)
                 {
@@ -1778,12 +1778,16 @@ function handleOf(memory, directory, identities, identity, pages){
             if (asked.still !== null)
             {
                 asked.still = undefined;
-                asked.door.onmessage = ({ data })=>{
-                    asked.still = data;
+                asked.asks++;
+                asked.door.onmessage = ({ data: { ask, still: said } })=>{
+                    if (said === null || ask === asked.asks)
+                    {
+                        asked.still = said;
+                    }
                 };
                 /** @type {any} */ (asked.door).unref?.();
                 // Its own tries end before this wait does, so what is open is said by name.
-                asked.door.postMessage(withinMs / 2);
+                asked.door.postMessage({ ask: asked.asks, withinMs: withinMs / 2 });
             }
             // Its answer and an end its events say are both seen between the turns.
             while (asked.still === undefined && workers.get(worker) === end
@@ -1931,14 +1935,14 @@ const joinings = new WeakMap();
  * @param {(() => unknown) | undefined} left
  */
 const answerLeave = (door, here, left)=>{
-    door.onmessage = async({ data: withinMs })=>{
+    door.onmessage = async({ data: { ask, withinMs } })=>{
         const until = performance.now() + withinMs;
         try
         {
             await left?.();
         }
         catch (e){
-            door.postMessage(`its own leaving failed: ${messageOf(e)}`);
+            door.postMessage({ ask, still: `its own leaving failed: ${messageOf(e)}` });
             return;
         }
         for (;;)
@@ -1947,14 +1951,14 @@ const answerLeave = (door, here, left)=>{
             {
                 /** @type {{ leave: () => void }} */ (joinings.get(here)).leave();
                 door.onmessage = null;
-                door.postMessage(null);
+                door.postMessage({ ask, still: null });
                 door.close();
                 return;
             }
             catch (e){
                 if (performance.now() >= until)
                 {
-                    door.postMessage(messageOf(e));
+                    door.postMessage({ ask, still: messageOf(e) });
                     return;
                 }
             }

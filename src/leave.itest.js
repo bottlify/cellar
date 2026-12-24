@@ -158,6 +158,24 @@ test('one that left after its ask gave up is told so by the next', async()=>{
     run.close();
 });
 
+test('what an ask given up is told late is no answer to the next', async()=>{
+    const worker = new Worker(WORKER);
+    const { run, ask, close } = await runWith(worker, 'one');
+    const shape = { slots: 8, stash: 65536 };
+    const at = run.place(lendingBytes(shape));
+    createLendingMemory({ ...shape, memory: run.memory, at });
+    await ask('lend', { ...shape, at });
+    await ask('keep');
+    await ask('hang', 300);
+    // Its answer, that the lender is open, comes while the second waits, which closes it.
+    assert.match(String(await run.leave(worker, { withinMs: 100 })), /no answer in 100 ms/);
+    assert.equal(await run.leave(worker, { withinMs: 5000 }), null);
+    run.give(at);
+    close();
+    await worker.terminate();
+    run.close();
+});
+
 test('one that ends as it is asked is said to have ended', async()=>{
     const worker = new Worker(WORKER);
     const { run, ask, close } = await runWith(worker, 'one');
