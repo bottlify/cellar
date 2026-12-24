@@ -19,6 +19,9 @@ import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { bodyOf } from './cache.fixture.js';
+import { openKeeper } from './keeper.js';
+import { openPages } from './pages.js';
+import { createReader } from './reader.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
@@ -1741,3 +1744,40 @@ test('a place that does not wait answers -1 for want of room; who holds a page i
         assert.equal(run.pages.holderOf(Math.floor((lent?.at ?? 0) / 65536)).by, 'cache');
         run.close();
     });
+
+test('a table placed under a name and a body of a keeper on the run\'s arena are told apart: each'
+    + ' said for what it is, and only the body\'s page one the keeper may move out of', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+    const { pages } = run;
+    // As a host that opens its keeper on the arena of the run, and places tables of its own.
+    const keeper = await openKeeper({ memory: run.arena, disk: null, segmentBytes: MIB,
+        budget: 8 * MIB });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+    assert.equal(reader.put('body', new Uint8Array(65536)), true);
+    const body = Math.floor((reader.lend('body')?.at ?? 0) / 65536);
+    const tables = /** @type {{ page: number }} */ (pages.takeRun(4)).page;
+    pages.placed(tables, 4, pages.named('tables'));
+    const plain = /** @type {{ page: number }} */ (pages.take()).page;
+    pages.placed(plain);
+    assert.equal(pages.holderOf(body).by, 'cache');
+    assert.deepEqual(pages.holderOf(tables + 3), { by: 'placed', id: 0, name: 'tables' });
+    assert.deepEqual(pages.holderOf(plain), { by: 'placed', id: 0 });
+    assert.deepEqual([body, tables, plain].map(page=>pages.movable(page)), [true, false, false]);
+    // Of any thread's opening, by the page's word alone.
+    const other = openPages({ memory: run.memory, at: pages.at, first: pages.first,
+        count: pages.count, room: pages.room, identity: run.identity.identities.join() });
+    assert.equal(other.holderOf(tables).name, 'tables');
+    // Given back by its name, not without it.
+    assert.equal(pages.retake(tables), false);
+    assert.equal(pages.retake(tables, pages.named('tables')), true);
+    pages.give(tables);
+    assert.equal(pages.holderOf(tables).by, 'free');
+    for (const name of ['', 'toolong', 'Up', 'a1', 'a b'])
+    {
+        assert.throws(()=>pages.named(name), RangeError, name);
+    }
+    const marks = ['a', 'z', 'aa', 'az', 'ba', 'zzzzzz', 'tables', 'arena'];
+    assert.equal(new Set(marks.map(pages.named)).size, marks.length);
+    keeper.close();
+    run.close();
+});

@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **What a host places is told from the cache, by name.** `run.arena` placed its pages with no mark, as a host does its own tables: with a keeper on it `holderOf` called 23 MB of tables the cache, and a frame whose own place a table held asked the keeper to move out of it, which it never could. The arena has a mark of its own. `pages.placed(page, length, pages.named('tables'))` places pages under a name of one to six letters, and `holderOf` answers it on any thread.
 - **Memory held can be asked for zero.** `hold(name, length, { zero: true })` answers bytes that are all zero and clears only pages somebody had before. A `fill(0)` of the view writes every page, and a page written is memory its process pays for: 4 MiB held for 8 KiB of a still picture cost 4.
 - **A program that frees as it takes is not refused for the pages on their way back.** Pages a space of frames gave back wait for the readers inside, and lowered the commit limit till then as if the run held them: with no page file, 16 frames mapped and unmapped in a loop were refused for good after 62 rounds in 64 MiB. Before a charge is refused each page is asked whose it is now, and the map answers `later`, whose pages come.
 - **A refusal says what the cache held.** `figures().roomRefusal` has the bytes of the last take of the account the cache could not make room for: asked, held, in holes, free to go, and what stayed and why.

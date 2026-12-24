@@ -333,6 +333,37 @@ const RETURNING = MOST_PLACES + 1;
 /** The largest owner's mark (its size). Lower words are reserved by frames. */
 const MARK_MOST = 2 ** 31 - SPACES_MOST;
 /**
+ * The marks of names (`namedMark`), from this size: above every run's and keeper's of a memory. The
+ * name is in the mark, so any thread reads it off the page's word, and nothing keeps a list.
+ */
+export const NAMED = 2 ** 30;
+const LETTERS = 27;
+const NAME_MOST = 6;
+/** The mark of pages placed under `name`, one to six letters from a to z. @param {string} name */
+export const namedMark = name=>{
+    if (typeof name !== 'string' || !/^[a-z]+$/.test(name) || name.length > NAME_MOST)
+    {
+        throw new RangeError(`pages: a name is 1 to ${NAME_MOST} letters from a to z, not`
+            + ` ${String(name)}`);
+    }
+    let word = 0;
+    for (let i = 0; i < name.length; i++)
+    {
+        word = word * LETTERS + name.charCodeAt(i) - 96;
+    }
+    return -(NAMED + word);
+};
+/** The name in mark `mark`, '' where it is no name's. @param {number} mark */
+const nameIn = mark=>{
+    let name = '';
+    for (let word = -mark - NAMED; word > 0 && word < LETTERS ** NAME_MOST;
+        word = Math.floor(word / LETTERS))
+    {
+        name = String.fromCharCode(96 + word % LETTERS) + name;
+    }
+    return name;
+};
+/**
  * How long a taker that is no space waits with no step of any giver and none known to be
  * at it; also how long a run asked and not waited for is kept.
  */
@@ -509,10 +540,13 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     placed with no mark (the frames' among them); by mark, those placed with one (a
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
  * @property {(page: number) => { by: 'free' | 'taken' | 'frames' | 'cache' | 'placed',
- *     id: number }} holderOf  who holds one page now, for a report: nobody (`free`, as a page
- *     outside the account); an opening that took it and has not placed it yet (`taken`, `id` the
+ *     id: number, name?: string }} holderOf  who holds one page now, for a report: nobody
+ *     (`free`, as a page outside the account); an opening that took it and has not placed it yet (`taken`, `id` the
  *     opening's); a space's frames (`frames`, `id` the space's place); the keeper's cache; or it is
- *     `placed` otherwise, `id` its mark's size, 0 for none
+ *     `placed` otherwise, `id` its mark's size, 0 for none, or `name` where it was under one
+ * @property {(name: string) => number} named  the mark to place pages under a name with
+ *     (`placed`, and `retake` before they are given back), one to six letters from a to z:
+ *     what `holderOf` says they are, on any thread
  * @property {(mark: number) => void} movedBy  {@internal} the keeper's pages are placed with
  *     `mark`, and it moves out of them when asked (`clearHomes`); 0 as it closes
  * @property {(page: number) => boolean} movable  {@internal} whether page `page` is placed as those
@@ -3094,9 +3128,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return { by: 'frames', id: self.framer(page) };
             }
-            return self.movable(page) ? { by: 'cache', id: -word } : { by: 'placed',
-                id: word < PLACED ? -word : 0 };
+            if (self.movable(page))
+            {
+                return { by: 'cache', id: -word };
+            }
+            const name = nameIn(word);
+            return name === '' ? { by: 'placed', id: word < PLACED ? -word : 0 }
+                : { by: 'placed', id: 0, name };
         },
+        named: namedMark,
         movedBy(mark){
             Atomics.store(head, H_MOVES, mark);
         },

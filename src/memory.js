@@ -46,7 +46,8 @@
 import { WrongLayout, alignUp, bufferReaching, viewReaching, zero } from './bytes.js';
 import { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, lockForRepair, lockOwned,
     openIdentities, unlockOwned } from './identity.js';
-import { PAGE_BYTES, SETTLE_MS, openPages, pageArena, pagesAccountBytes } from './pages.js';
+import { NAMED, PAGE_BYTES, SETTLE_MS, namedMark, openPages, pageArena, pagesAccountBytes }
+    from './pages.js';
 import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
@@ -592,7 +593,8 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /** The first page of the address room (`reserve`): a run from it is a reservation. */
     const roomFirst = directory.pages.first + directory.pages.count;
-    const arena = pageArena(memory, pages);
+    // Of its own mark: a keeper a host opens on it is told from what else is placed (`movable`).
+    const arena = pageArena(memory, pages, namedMark('arena'));
     /** A thread's bell its joining rings (`attach`, `joined`). @param {number} place */
     const bellOf = place=>openDoorbell({ buffer: /** @type {any} */ (memory.buffer),
         index: (directory.bells.at + (place - 1) * doorbellBytes()) / 4 });
@@ -691,12 +693,12 @@ function handleOf(memory, directory, identities, identity, pages){
     /**
      * The mark of the pages of keeper opening `serial`, past every run's: the marks
      * are allotted here alone, so a run and a keeper never share one, nor two keepers
-     * opened one after another.
+     * opened one after another, and below every name's (`namedMark`).
      *
      * @param {number} serial
      */
     const keeperMarkOf = serial=>markOf(runs.length)
-        - (serial >>> 0) % (2 ** 31 - 2 - runs.length / RUN_WORDS);
+        - (serial >>> 0) % (NAMED - 2 - runs.length / RUN_WORDS);
     /**
      * The keeper claimed for this thread, under the places' lock with its opener
      * and its own mark: its mark. Throws where one is open or being opened.
@@ -1078,6 +1080,11 @@ function handleOf(memory, directory, identities, identity, pages){
                     return `page ${page} is a page of small ranges`;
                 }
                 return `page ${page} is a run of identity ${runs[n + 1]}'s`;
+            }
+            const { name } = pages.holderOf(page);
+            if (name !== undefined)
+            {
+                return `page ${page} is placed as ${name}`;
             }
             if (mark < 0)
             {
