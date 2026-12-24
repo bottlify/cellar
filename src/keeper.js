@@ -3239,6 +3239,33 @@ async function keeperOf(options, taking){
     };
 
     /**
+     * What the cache held as it last refused a take of the account, in bytes: `asked`; `held` by
+     * its segments; `holes` in them, past the bodies' blocks; `spare`, what would come back were
+     * all that can leave gone; and the bodies that could not: `memoryHeld` (`hold`), `inUse`, read
+     * or written, and `onlyHere`, those with no other place to be.
+     *
+     * @type {{ asked: number, held: number, holes: number, spare: number, memoryHeld: number,
+     *     inUse: number, onlyHere: number } | null}
+     */
+    let roomRefusal = null;
+    /** `roomRefusal` as it is now: a program's allocation failed by it. @param {number} asked */
+    const noteRefused = asked=>{
+        const said = { asked, held: heldBytes, holes: holesLeft(), spare: freeable(-1, true),
+            memoryHeld: 0, inUse: 0, onlyHere: 0 };
+        for (let id = 0; id < header[H_COUNT]; id++)
+        {
+            if (get(id, R_SEGMENT) >= 0 && !canLeave(id, -1))
+            {
+                const word = stateWordOf(id);
+                const why = (get(id, R_FLAGS) & F_HELD) !== 0 ? 'memoryHeld'
+                    : stateOf(word) !== HOT || readersOf(word) !== 0 ? 'inUse' : 'onlyHere';
+                said[why] += grainsOf(get(id, R_LENGTH));
+            }
+        }
+        roomRefusal = said;
+    };
+
+    /**
      * Room in the account for `bytes` more of what it holds beside the
      * segments: empty segments let go, then the pages no body lies in, then the
      * bodies moved together (`packPages`), then those no one reads cooled, the least
@@ -3285,11 +3312,13 @@ async function keeperOf(options, taking){
         if (!account.fits(bytes, undefined, freeable(-1, true)))
         {
             counts.roomRefused++;
+            noteRefused(bytes);
             return false;
         }
         coolFor(accountFits, bytes);
         const made = account.fits(bytes);
         counts[made ? 'roomMade' : 'roomRefused']++;
+        made || noteRefused(bytes);
         return made;
     };
     /**
@@ -8406,6 +8435,7 @@ async function keeperOf(options, taking){
                 ...counts,
                 // Why the bodies counted in `gone` went, a count a reason.
                 goneWhy: { ...goneWhy },
+                roomRefusal: roomRefusal === null ? null : { ...roomRefusal },
                 needed: neededNow(),
                 // Only copies in memory with none on the disk, as they lie: they cannot leave
                 // but by a write there.

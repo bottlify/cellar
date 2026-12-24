@@ -272,3 +272,34 @@ test('the account at its limit, beside a cache of pages half full: a take has th
     }
     run.close();
 });
+
+test('a take refused leaves what the cache held then: what was free to go, and why the rest'
+    + ' stayed', async()=>{
+    const account = createAccountMemory({ limit: 32 * MIB,
+        kinds: { cache: Infinity, guest: Infinity, control: Infinity } });
+    const run = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
+    const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null, account });
+    const reader = run.reader({ ...keeper.calls });
+    const guest = openAccount(account, { room: bytes=>keeper.makeRoom(bytes) });
+    assert.equal(keeper.figures().roomRefusal, null, 'none refused yet');
+    assert.ok(reader.hold('held', 1 * MIB));
+    for (const [name, flags] of /** @type {[string, number][]} */ ([['only', STAYS], ['read', 0],
+        ['goes', 0]]))
+    {
+        assert.equal(reader.put(name, new Uint8Array(2 * F), flags), true);
+    }
+    reader.with('read', ()=>{
+        assert.equal(guest.take(64 * MIB, 'guest'), false, 'past the limit: nobody asked');
+        assert.equal(keeper.figures().roomRefusal, null);
+        const { limit, used } = guest.figures();
+        assert.equal(guest.take(/** @type {number} */ (limit) - used + 4 * F, 'guest'), false);
+    });
+    const said = keeper.figures().roomRefusal;
+    assert.ok(said !== null);
+    const { asked, held, holes, spare, ...stays } = said;
+    assert.ok(asked >= 4 * F && holes === 0, JSON.stringify(said));
+    assert.equal(spare, 2 * F);
+    assert.deepEqual(stays, { memoryHeld: 1 * MIB, inUse: 2 * F, onlyHere: 2 * F });
+    assert.equal(held, 1 * MIB + 6 * F);
+    run.close();
+});
