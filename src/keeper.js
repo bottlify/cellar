@@ -753,6 +753,10 @@ async function keeperOf(options, taking){
     let readyPack = null;
     /** The disk refused a write since the last sweep: room is made on it then. */
     let refused = false;
+    /** The bytes of bodies needed in packs of the others, at most: moved before such a pack goes. */
+    let lentToNeeded = 0;
+    /** And one of a body that stays, for want of room in their part of it. */
+    let partRefused = false;
     /**
      * Why a body last found no way to the disk: what one that goes for it is counted under.
      *
@@ -1067,6 +1071,8 @@ async function keeperOf(options, taking){
     let aloneRoom = new Int32Array(0);
     let aloneBytes = 0;
     let stuckBytes = 0;
+    /** Whether record `id` is counted among them. @param {number} id */
+    const isAlone = id=>id < aloneRoom.length && aloneRoom[id] !== 0;
     /**
      * Record `id` counted among them as it is now: placed, left, written, or its copy lost.
      *
@@ -1115,19 +1121,23 @@ async function keeperOf(options, taking){
     };
     /** @param {number} id @param {number} state */
     const store = (id, state)=>{
-        // Only this thread makes a body cold, or takes one from there: counted here.
+        // Only this thread makes a body cold, or takes one from there. One brought back is counted
+        // out of there as it is placed, so a put pays nothing here.
         if (state === COLD)
         {
             bodies.cold(id, get(id, R_LENGTH));
         }
-        else if (stateOf(stateWordOf(id)) === COLD)
+        else if (state === GONE)
         {
-            bodies.leave(id);
+            bodies.leaveDisk(id);
         }
         Atomics.store(words, recordAt(id) + R_STATE, stateWord(state));
     };
     /** The bodies in memory and on the disk, counted as each comes and goes. */
-    const bodies = openBodyCounts((id, prefix)=>namedUnder(id, prefix));
+    const bodies = openBodyCounts((id, prefix)=>namedUnder(id, prefix), ()=>{
+        const placedBytes = keeper.placedBytes();
+        return { hotBytes: placedBytes - keeper.roundingBytes(), placedBytes };
+    });
 
     /**
      * Room for a name of `length` units more: the names packed into a range
@@ -3713,8 +3723,8 @@ async function keeperOf(options, taking){
     };
     /**
      * The bytes of only copies and of bodies needed (`need`) that would find no place on the disk
-     * now: in memory alone, past what the disk has left for those that stay. Not said spare, as a run
-     * that counts on their pages would promise a program memory nothing can back.
+     * now: in memory alone, past what the disk has left for those that stay. Not said spare, as a
+     * run that counts on their pages would promise a program memory nothing can back.
      */
     const bytesThatStay = ()=>{
         let needed = 0;
@@ -3804,7 +3814,7 @@ async function keeperOf(options, taking){
         // As it lies: a segment of its own is its pages whatever its length.
         bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length), same);
         set(id, R_SEGMENT, segment);
-        countAlone(id, length);
+        ((get(id, R_FLAGS) & F_ONLY_COPY) !== 0 || isAlone(id)) && countAlone(id, length);
         set(id, R_OFFSET, placeWord(one.base + offset));
         // A segment knows whose its bodies are: its blocks' owners, or its one.
         if (one.buddy === null)
@@ -3846,7 +3856,7 @@ async function keeperOf(options, taking){
         bodies.leave(id);
         giveRoom(get(id, R_SEGMENT), offsetIn(id), get(id, R_LENGTH));
         set(id, R_SEGMENT, -1);
-        countAlone(id);
+        isAlone(id) && countAlone(id);
     };
 
     /** The records claimed, some whose claim ended since: another thread ends one as well. */
@@ -4329,7 +4339,11 @@ async function keeperOf(options, taking){
         return true;
     };
 
-    /** The kind of pack body `id` goes to: apart where it may not be let go of. @param {number} id */
+    /**
+     * The kind of pack body `id` goes to: apart where it may not be let go of.
+     *
+     * @param {number} id
+     */
     const kindOf = id=>(apart && mustStay(id, get(id, R_FLAGS)) ? APART : TOGETHER);
     /** The pack open for `shelf`, -1 for none. @param {number} shelf */
     const packOf = shelf=>(shelf === packKind ? pack : otherPack);
@@ -4344,20 +4358,22 @@ async function keeperOf(options, taking){
             packTop = filled.get(pack) ?? 0;
         }
     };
-    /** The bytes those that stay may take of the disk yet: any pack's, where they are not apart. */
-    const stayRoom = ()=>{
+    /** What is left of the part of those that stay, whatever the others hold beside it. */
+    const partRoom = ()=>{
         let bytes = apart ? packsOwn : Infinity;
         for (const number of apart ? stayPacks : [])
         {
             bytes -= filled.get(number) ?? 0;
         }
-        return Math.min(bytes, packsMost() - onDiskBytes);
+        return bytes;
     };
+    /** The bytes those that stay may take of the disk now: any pack's, where they are not apart. */
+    const stayRoom = ()=>Math.min(partRoom(), packsMost() - onDiskBytes);
 
     /**
      * The pack bodies go to with room for `length` more bytes at its top,
      * the next one opened ahead where this one has none: false, counted
-     * (`packNotOpen`), where none is open yet. One that stays, past their part of the disk, is refused:
+     * (`packNotOpen`), where none is open yet. One that stays is refused past their part of it:
      * no pack given up would make it room. What moves from a pack (`moving`) is not, as that pack
      * goes for it.
      *
@@ -4367,13 +4383,11 @@ async function keeperOf(options, taking){
     const packFor = (length, shelf, moving = false)=>{
         const most = packsMost();
         turnTo(shelf);
-        if (shelf === APART && !moving && onDiskBytes + length <= most && stayRoom() < length)
+        if (shelf === APART && !moving && partRoom() < length)
         {
             counts.diskFull++;
             noWay = 'diskFull';
-            // Closed, it is compacted or let go of as any: open, its dead bytes would keep the
-            // part full.
-            pack = readyPack !== null ? -1 : pack;
+            partRefused = true;
             return false;
         }
         if (onDiskBytes + length > most && !(moving && shelf === APART))
@@ -4658,11 +4672,13 @@ async function keeperOf(options, taking){
      * @param {boolean} [hasName]  whether its name leads to it: a record retired is no name's
      */
     const forgetDisk = (id, hasName = true)=>{
+        let copyLost = false;
         if (get(id, R_FLAGS) & F_ON_DISK)
         {
             counts.deadDiskBytes += get(id, R_LENGTH);
             addLive(get(id, R_PACK), -get(id, R_LENGTH));
             bodies.copyGone(id);
+            copyLost = true;
             if (hasName)
             {
                 owe(id);
@@ -4670,7 +4686,8 @@ async function keeperOf(options, taking){
         }
         set(id, R_FLAGS, get(id, R_FLAGS) & ~(F_ON_DISK | F_DOUBT));
         set(id, R_PACK, -1);
-        countAlone(id);
+        // A body that had no copy there is counted as it was: nothing asked at each put.
+        copyLost && countAlone(id);
     };
 
     /**
@@ -5423,6 +5440,32 @@ async function keeperOf(options, taking){
     const packsMost = ()=>(pages === null ? diskMost
         : Math.max(packsOwn, diskMost - Math.max(pages.bytes(), diskCharged())));
     /**
+     * Pack `number`, no body's in it any more, cut to nothing at once: whether it was.
+     *
+     * @param {number} number
+     */
+    const cutEmptied = number=>{
+        const file = packs.get(number);
+        const bytes = filled.get(number) ?? 0;
+        if (file === undefined || live.get(number) !== 0 || bytes === 0)
+        {
+            return false;
+        }
+        forgetAhead(file);
+        try
+        {
+            file.truncate(0);
+        }
+        catch {
+            counts.diskFailures++;
+            return false;
+        }
+        fill(number, 0);
+        durable.set(number, 0);
+        counts.gaveWayBytes += bytes;
+        return true;
+    };
+    /**
      * The pack read longest ago whose bodies can all be made again gives them up, its file cut at
      * once: whether one did. An index that still names them finds the file short and skips them.
      *
@@ -5433,30 +5476,16 @@ async function keeperOf(options, taking){
         {
             return false;
         }
-        for (let tries = 0; tries < 2; tries++)
+        // One with no body left waits for a save to let it go: its bytes are had for nothing.
+        for (const number of packs.keys())
         {
-            const number = makeRoomOnDisk(0, must);
-            const file = packs.get(number);
-            const bytes = filled.get(number) ?? 0;
-            if (file !== undefined && live.get(number) === 0 && bytes > 0)
+            if (!isOpen(number) && !namedOnly(number) && cutEmptied(number))
             {
-                forgetAhead(file);
-                try
-                {
-                    file.truncate(0);
-                    fill(number, 0);
-                    durable.set(number, 0);
-                    counts.gaveWayBytes += bytes;
-                    return true;
-                }
-                catch {
-                    counts.diskFailures++;
-                    break;
-                }
+                return true;
             }
         }
-        packsKept = true;
-        return false;
+        packsKept = !cutEmptied(makeRoomOnDisk(0, must)) && !cutEmptied(makeRoomOnDisk(0, must));
+        return !packsKept;
     };
     /**
      * Only copies in packs of their own from now on. Those on the disk already count in their
@@ -5511,7 +5540,8 @@ async function keeperOf(options, taking){
         const both = packsOwn > 0 ? Math.max(diskMost, packsOwn + diskPromised) : diskMost;
         pages = createPageFile(pagesFile, { write: writeTo, read: readFrom,
             room(bytes){
-                const past = ()=>onDiskBytes > both - bytes
+                // Sooner by what is to be moved, whose copy is written before its pack goes.
+                const past = ()=>onDiskBytes + Math.min(lentToNeeded, packBytes) > both - bytes
                     - /** @type {NonNullable<typeof pages>} */ (pages).bytes();
                 // As many as it takes: past the bound where none can, the disk says.
                 while (past() && packGivesWay());
@@ -5534,8 +5564,8 @@ async function keeperOf(options, taking){
      * here), or, where `evict` says so and it can be made again, a cold one
      * goes and a hot one forgets its copy (memory holds it). Small ones go many at once. Stops
      * where the disk will not take a body now, or `most` bytes are moved: what is left stays.
-     * A body needed goes to the packs that stay while their part has room for it; past that it
-     * keeps its pack where the pack is given up, and goes with the others where it is not.
+     * A body needed goes to the packs that stay while their part has room for it, and past that
+     * with the others.
      *
      * @param {number} number @param {boolean} evict @param {number} most
      */
@@ -5580,12 +5610,8 @@ async function keeperOf(options, taking){
             const small = length <= GATHERED_MOST && !isKept(flags);
             let shelf = kindOf(id);
             if (shelf === APART && !stayPacks.has(number)
-                && stayRoom() < length + (carried.shelf === APART ? carried.bytes : 0))
+                && partRoom() < length + (carried.shelf === APART ? carried.bytes : 0))
             {
-                if (evict)
-                {
-                    break;
-                }
                 shelf = TOGETHER;
             }
             if (small && (carried.bytes + length > carried.view.length || carried.shelf !== shelf)
@@ -5768,8 +5794,11 @@ async function keeperOf(options, taking){
         const lastUsed = new Map();
         /** @type {Set<number>} */
         const held = new Set();
-        /** The bytes of bodies needed that are to be moved out of a pack before it goes. */
-        /** @type {Map<number, number>} */
+        /**
+         * The bytes of bodies needed that are to be moved out of a pack before it goes.
+         *
+         * @type {Map<number, number>}
+         */
         const needed = new Map();
         const at = tick();
         for (let id = 0; id < header[H_COUNT]; id++)
@@ -5795,6 +5824,10 @@ async function keeperOf(options, taking){
                 }
             }
         }
+        lentToNeeded = 0;
+        needed.forEach(bytes=>{
+            lentToNeeded += bytes;
+        });
         let oldest = -1;
         for (const [number, idle] of lastUsed)
         {
@@ -5807,15 +5840,17 @@ async function keeperOf(options, taking){
         }
         if (oldest < 0 && packOf(TOGETHER) < 0)
         {
-            // One with bodies needed, the fewest bytes to move, where the part of those that
-            // stay has room for them.
-            let least = stayRoom();
+            // One with bodies needed, where the part of those that stay has room for them: the
+            // fewest bytes to move for each given back.
+            let least = Infinity;
             for (const [number, bytes] of needed)
             {
-                if (bytes <= least && !held.has(number) && !namedOnly(number))
+                const cost = bytes / ((filled.get(number) ?? 0) - bytes);
+                if (cost < least && bytes <= partRoom() && !isOpen(number) && !held.has(number)
+                    && !namedOnly(number))
                 {
                     oldest = number;
-                    least = bytes;
+                    least = cost;
                 }
             }
             oldest >= 0 && empty(oldest, true, must ? Infinity : COMPACT_PASS_BYTES);
@@ -5832,6 +5867,52 @@ async function keeperOf(options, taking){
         }
         empty(oldest, true, most);
         return oldest;
+    };
+
+    /**
+     * Room in the part of those that stay, once it refused one: the pack of theirs with the most
+     * that does not stay - dead, or of bodies needed no more - is taken out of, those that stay
+     * moved. A quarter of it at the least, as less would be moved again and again for little.
+     */
+    const makeRoomInPart = ()=>{
+        /** @type {Map<number, number>} */
+        const staying = new Map();
+        for (let id = 0; id < header[H_COUNT]; id++)
+        {
+            const flags = get(id, R_FLAGS);
+            if ((flags & F_ON_DISK) !== 0 && mustStay(id, flags))
+            {
+                const number = get(id, R_PACK);
+                staying.set(number, (staying.get(number) ?? 0) + get(id, R_LENGTH));
+            }
+        }
+        let best = -1;
+        let most = 0;
+        for (const number of stayPacks)
+        {
+            const bytes = filled.get(number) ?? 0;
+            const gives = bytes - (staying.get(number) ?? 0);
+            // Emptied and named by an index yet, it goes at the saves.
+            const goes = !namedOnly(number) || live.get(number) !== 0;
+            if (packs.has(number) && number !== packOf(TOGETHER) && !setAside.has(number) && goes
+                && gives > most && gives >= bytes * COMPACT_LIVE)
+            {
+                best = number;
+                most = gives;
+            }
+        }
+        if (best >= 0 && best === packOf(APART))
+        {
+            // Out of the one open once another is: what moves goes there.
+            turnTo(APART);
+            pack = readyPack === null ? pack : -1;
+            readyPack === null && openNextPack();
+        }
+        if (best >= 0 && !isOpen(best))
+        {
+            empty(best, true, COMPACT_PASS_BYTES);
+            namedOnly(best) || cutEmptied(best);
+        }
     };
 
     // --- the index on the disk -----------------------------------------------
@@ -6536,6 +6617,11 @@ async function keeperOf(options, taking){
     const sweepDisk = most=>{
         packsKept = false;
         pages?.cut();
+        if (partRefused)
+        {
+            partRefused = false;
+            makeRoomInPart();
+        }
         if (refused)
         {
             refused = false;
@@ -7524,6 +7610,11 @@ async function keeperOf(options, taking){
             needs.set(name, times + 1);
             const id = times === 0 ? index.find(name) : -1;
             id >= 0 && sayNeeded(id, true);
+            if (id >= 0 && apart && (get(id, R_FLAGS) & F_ON_DISK) !== 0
+                && !stayPacks.has(get(id, R_PACK)))
+            {
+                lentToNeeded += get(id, R_LENGTH);
+            }
         },
 
         /** One `need` of `name` over. @param {string} name */

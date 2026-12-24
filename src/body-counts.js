@@ -21,6 +21,8 @@ const PLACE = 3;
 /** This run wrote the copy the disk has of it; and that copy was read since. */
 const WRITTEN = 8;
 const READ = 16;
+/** Its name is under no prefix counted: `all` alone moves for it, the way every put runs. */
+const PLAIN = 32;
 
 /** The ages brought-back bodies are counted by: the first within a second, the last past two minutes. */
 export const AGES_MS = Object.freeze([1000, 3000, 10_000, 30_000, 120_000]);
@@ -64,14 +66,17 @@ const ASKED = 1;
 
 /**
  * @param {(id: number, prefix: string) => boolean} isUnder  whether a record's name begins so
+ * @param {() => { hotBytes: number, placedBytes: number }} inMemory  the bytes of all bodies in
+ *     memory and the room they take, which the segments know: not counted at each put
  */
-export function openBodyCounts(isUnder){
+export function openBodyCounts(isUnder, inMemory){
     // By record: where it is counted, and as what, so that it leaves as it came; and the
     // prefixes its name is under, asked once a name, not at each body put under it.
     let where = new Uint8Array(64);
-    let lengths = new Uint32Array(64);
-    let rooms = new Uint32Array(64);
+    /** A record's length and its room in memory, side by side as both are read together. */
+    let sizes = new Uint32Array(128);
     let under = new Int32Array(64);
+    /** Of all: the bodies, and the bytes of those on the disk alone (`inMemory` has the rest). */
     const all = nothing();
     const allBack = noneBack();
     const allWrites = noneWritten();
@@ -87,12 +92,12 @@ export function openBodyCounts(isUnder){
         if ((where[id] & PLACE) === ON_DISK)
         {
             count.cold += by;
-            count.coldBytes += by * lengths[id];
+            count.coldBytes += by * sizes[id * 2];
             return;
         }
         count.hot += by;
-        count.hotBytes += by * lengths[id];
-        count.placedBytes += by * rooms[id];
+        count.hotBytes += by * sizes[id * 2];
+        count.placedBytes += by * sizes[id * 2 + 1];
     };
     /** The bits of the prefixes record `id`'s name is under. @param {number} id */
     const underOf = id=>{
@@ -105,6 +110,7 @@ export function openBodyCounts(isUnder){
                 bits |= one !== null && isUnder(id, one.prefix) ? 1 << bit : 0;
             }
             under[id] = bits;
+            where[id] |= bits === ASKED ? PLAIN : 0;
         }
         return under[id];
     };
@@ -120,14 +126,12 @@ export function openBodyCounts(isUnder){
     /** @param {number} records */
     const reach = records=>{
         const size = Math.max(records, where.length * 2);
-        const [w, l, r, u] = [where, lengths, rooms, under];
+        const [w, z, u] = [where, sizes, under];
         where = new Uint8Array(size);
-        lengths = new Uint32Array(size);
-        rooms = new Uint32Array(size);
+        sizes = new Uint32Array(size * 2);
         under = new Int32Array(size);
         where.set(w);
-        lengths.set(l);
-        rooms.set(r);
+        sizes.set(z);
         under.set(u);
     };
     /** @param {string} prefix */
@@ -141,7 +145,7 @@ export function openBodyCounts(isUnder){
             if (writes !== undefined)
             {
                 writes[gone ? 'unread' : 'times']++;
-                writes[gone ? 'unreadBytes' : 'bytes'] += lengths[id];
+                writes[gone ? 'unreadBytes' : 'bytes'] += sizes[id * 2];
             }
         }
     };
@@ -156,7 +160,17 @@ export function openBodyCounts(isUnder){
         },
         /** Record `id`'s body counted no more, where it was. @param {number} id */
         leave(id){
-            if (id < where.length && (where[id] & PLACE) !== NOWHERE)
+            if (id >= where.length)
+            {
+                return;
+            }
+            const was = where[id];
+            if ((was & (PLACE | PLAIN)) === (IN_MEMORY | PLAIN))
+            {
+                all.hot--;
+                where[id] = was & ~PLACE;
+            }
+            else if ((was & PLACE) !== NOWHERE)
             {
                 addToEach(id, -1);
                 where[id] &= ~PLACE;
@@ -169,11 +183,20 @@ export function openBodyCounts(isUnder){
          * @param {number} id @param {number} length @param {number} room @param {boolean} same
          */
         placed(id, length, room, same){
-            self.leave(id);
             id >= where.length && reach(id + 1);
-            where[id] = same ? where[id] | IN_MEMORY : IN_MEMORY;
-            lengths[id] = length;
-            rooms[id] = room;
+            if ((where[id] & PLACE) !== NOWHERE)
+            {
+                self.leave(id);
+            }
+            const is = (where[id] & (same ? -1 : PLAIN)) | IN_MEMORY;
+            where[id] = is;
+            sizes[id * 2] = length;
+            sizes[id * 2 + 1] = room;
+            if ((is & PLAIN) !== 0)
+            {
+                all.hot++;
+                return;
+            }
             addToEach(id, 1);
         },
         /** What is put in record `id` next is a new body, never brought back. @param {number} id */
@@ -181,7 +204,14 @@ export function openBodyCounts(isUnder){
             self.leave(id);
             if (id < where.length)
             {
-                where[id] = NOWHERE;
+                where[id] &= PLAIN;
+            }
+        },
+        /** Record `id`'s body on the disk alone, if it is there, counted no more. @param {number} id */
+        leaveDisk(id){
+            if (id < where.length && (where[id] & PLACE) === ON_DISK)
+            {
+                self.leave(id);
             }
         },
         /** And on the disk alone. @param {number} id @param {number} length */
@@ -189,7 +219,7 @@ export function openBodyCounts(isUnder){
             self.leave(id);
             id >= where.length && reach(id + 1);
             where[id] |= ON_DISK;
-            lengths[id] = length;
+            sizes[id * 2] = length;
             addToEach(id, 1);
         },
         /**
@@ -206,7 +236,7 @@ export function openBodyCounts(isUnder){
             {
                 at++;
             }
-            const length = lengths[id];
+            const length = sizes[id * 2];
             for (let bits = underOf(id); bits !== 0; bits &= bits - 1)
             {
                 const bit = 31 - Math.clz32(bits & -bits);
@@ -288,6 +318,10 @@ export function openBodyCounts(isUnder){
                 under.fill(0);
                 for (let id = 0; id < where.length; id++)
                 {
+                    where[id] &= ~PLAIN;
+                }
+                for (let id = 0; id < where.length; id++)
+                {
                     (where[id] & PLACE) !== NOWHERE && (underOf(id) & 1 << bit) !== 0
                         && add(/** @type {any} */ (counted[bit]).count, id, 1);
                 }
@@ -317,7 +351,7 @@ export function openBodyCounts(isUnder){
             {
                 return null;
             }
-            const now = { ...known };
+            const now = { ...known, ...prefix === null ? inMemory() : {} };
             for (const id of less)
             {
                 if ((where[id] & PLACE) === IN_MEMORY
@@ -329,7 +363,7 @@ export function openBodyCounts(isUnder){
             return now;
         },
         /** The bytes of the lists. */
-        bytes: ()=>where.byteLength + lengths.byteLength + rooms.byteLength + under.byteLength,
+        bytes: ()=>where.byteLength + sizes.byteLength + under.byteLength,
     };
     return self;
 }
