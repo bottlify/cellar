@@ -1,6 +1,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { createMemory, openMemory } from './memory.js';
+import { NoRoom } from './reader.js';
 
 const MIB = 1 << 20;
 const PAGE = 65536;
@@ -144,5 +145,25 @@ test('one empty page is kept beside pages part full too, and ranges gather in th
     held.forEach(at=>run.give(at));
     // The first page holds the range that filled the segment over.
     assert.equal(run.figures().places.small.pages, 2);
+    run.close();
+});
+
+test('a small range grown past all its page or its segment holds has no room after it, as any: its'
+    + ' holder places another', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB } });
+    const inSegment = run.place(4096);
+    while (run.figures().places.small.pages === 0)
+    {
+        run.place(32768);
+    }
+    const inPage = run.place(4096);
+    for (const [at, bytes] of [[inPage, 262336], [inPage, 63489], [inSegment, 2 * MIB]])
+    {
+        assert.throws(()=>run.grow(at, bytes), e=>e instanceof NoRoom && e.reason === 'after',
+            `${bytes}`);
+    }
+    assert.throws(()=>run.grow(inPage + 512, 262336), RangeError);
+    run.give(inPage);
+    run.give(inSegment);
     run.close();
 });

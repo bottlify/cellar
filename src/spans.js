@@ -636,7 +636,8 @@ export function spansOver({ memory, head, base: said, identity }){
          */
         grow(at, bytes){
             identity.check();
-            whole('spans', 'a span\'s bytes', bytes, 1, room);
+            // More than the spans hold is no room after it, as any growth its block does not hold.
+            whole('spans', 'a span\'s bytes', bytes, 1);
             /** @type {number} */
             let was;
             /** @type {boolean} */
@@ -657,7 +658,7 @@ export function spansOver({ memory, head, base: said, identity }){
                 }
                 const offset = spanOf(at);
                 was = buddy.lengthOf(offset);
-                grown = buddy.grow(offset, bytes, room);
+                grown = bytes <= room && buddy.grow(offset, bytes, room);
             }
             finally
             {
