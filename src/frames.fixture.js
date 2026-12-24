@@ -35,7 +35,8 @@ export const spaceOf = async(frames, ram, options = {})=>{
     const memory = memoryFor(frames, ram);
     const file = keeperFile(keeper);
     const its = options.wrap === undefined ? file : options.wrap(file);
-    const opened = openSpace(memory, frames, ram, its, { debug: options.debug, limit: options.limit });
+    const opened = openSpace(memory, frames, ram, its,
+        { debug: options.debug, limit: options.limit });
     closeTable(opened.table);
     return { keeper, memory, ...opened,
         /** @param {number} address */
