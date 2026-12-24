@@ -792,3 +792,15 @@ test('an urgent reserve that needs a segment of its own, its lists and its page 
         run.close();
     }
 });
+
+test('a run asked by a thread that does not wait for it, as a keeper\'s of its arena, keeps the'
+    + ' next run of that thread from no page: it gives way to it', async()=>{
+    const { run } = await fullOfFrames();
+    // Asked, and its page chosen: left to be found at a later take, as the arena leaves it.
+    assert.ok(run.pages.askRun(1) !== 0);
+    const started = performance.now();
+    const at = run.place(2 * MIB);
+    assert.ok(at > 0);
+    assert.ok(performance.now() - started < 900, `${performance.now() - started} ms`);
+    run.close();
+});
