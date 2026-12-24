@@ -573,3 +573,36 @@ test('a private slot table respects generations and refuses a shared descriptor'
     assert.throws(()=>openTable({ ...createTableMemory(shape), local: true }),
         { name: 'WrongLayout' });
 });
+
+test('an add to a cell of any sign is the sum, across its words and at the ends of what it holds',
+    ()=>{
+        for (const local of [true, false])
+        {
+            const table = openTable(createTableMemory({ rows: 1, columns: ['n'], local }));
+            let s = 7;
+            const next = (/** @type {number} */ n)=>{
+                s = Math.imul(s ^ s >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0;
+                return (s >>> 0) % n;
+            };
+            let sum = 0;
+            for (let k = 0; k < 20000; k++)
+            {
+                const amount = (next(2) ? 1 : -1) * [next(5), next(2 ** 32),
+                    2 ** 32 * next(9) + next(3)][next(3)];
+                table.add(0, 0, amount);
+                sum += amount;
+                assert.equal(table.get(0, 0), sum, `local ${local}, ${amount}`);
+            }
+            for (const end of [2 ** 53, -(2 ** 53)])
+            {
+                const one = Math.sign(end);
+                table.set(0, 0, end - 2 * one);
+                table.add(0, 0, 2 * one);
+                assert.equal(table.get(0, 0), end);
+                assert.throws(()=>table.add(0, 0, one), RangeError);
+                assert.equal(table.get(0, 0), end, 'as it was');
+            }
+            assert.throws(()=>table.add(0, 0, Number.NaN), RangeError);
+            assert.throws(()=>table.add(0, 0, Infinity), RangeError);
+        }
+    });
