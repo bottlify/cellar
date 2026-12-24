@@ -76,6 +76,7 @@ export const RANGE_UNIT = 4096;
  *     homesFrom?: number,
  *     beside?: (bytes: number) => boolean,
  *     homesEnd?: () => number,
+ *     forKeeper?: () => Arena,
  *     placeWanted?: () => ({ at: number, bytes: number } | null),
  *     placeCleared?: (place: { at: number, bytes: number }) => void,
  *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done') => void,

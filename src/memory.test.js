@@ -19,6 +19,7 @@ import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { bodyOf } from './cache.fixture.js';
+import { openKeeper } from './keeper.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
@@ -1720,3 +1721,26 @@ test('a place that does not wait answers -1 for want of room; who holds a page i
         assert.equal(run.pages.holderOf(Math.floor((lent?.at ?? 0) / 65536)).by, 'cache');
         run.close();
     });
+
+test('a page a host placed with no mark is not the cache\'s, whose keeper lies on the run\'s arena:'
+    + ' nobody waits for it to leave', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB, window: 8 * MIB }, threads: 4 });
+    const keeper = await openKeeper({ memory: run.arena, budget: 4 * MIB });
+    const tables = run.pages.takeRun(40);
+    assert.ok(tables);
+    run.pages.placed(tables.page, 40);
+    const root = Math.floor(keeper.shared.root / 65536);
+    assert.deepEqual([run.pages.holderOf(tables.page).by, run.pages.holderOf(root).by],
+        ['placed', 'cache']);
+    // The pages the keeper is asked out of are its own: where every other page of the run is
+    // taken, one as long as the host's range is none.
+    const others = [];
+    for (let one = run.pages.takeRun(1); one !== null; one = run.pages.takeRun(1))
+    {
+        others.push(one.page);
+    }
+    assert.equal(/** @type {any} */ (run.arena).forKeeper().clearable(40), -1);
+    others.forEach(page=>run.pages.give(page));
+    keeper.close();
+    run.close();
+});
