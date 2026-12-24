@@ -1894,7 +1894,14 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     joinings.set(self, { rung: ()=>bellOf(identity.place).ring(), leave: ()=>{
         leaving = true;
-        self.close();
+        try
+        {
+            self.close();
+        }
+        finally
+        {
+            leaving = false;
+        }
     } });
     return self;
 }

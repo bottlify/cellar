@@ -130,6 +130,26 @@ test('what a worker did not close is said by name, and it leaves once that is cl
     run.close();
 });
 
+test('a worker that could not leave closes its part itself, as any thread\'s close: what is open'
+    + ' still loses its repair, and is counted', async()=>{
+    const worker = new Worker(WORKER);
+    const { run, ask, id, close } = await runWith(worker, 'one');
+    const shape = { slots: 8, stash: 65536 };
+    const at = run.place(lendingBytes(shape));
+    createLendingMemory({ ...shape, memory: run.memory, at });
+    await ask('lend', { ...shape, at });
+    await ask('keep');
+    assert.match(String(await run.leave(worker, { withinMs: 400 })), /an end of a lending/);
+    const said = new Promise(resolve=>worker.once('message', resolve));
+    worker.postMessage('close');
+    assert.deepEqual(await said, { dropped: 1 });
+    assert.equal(run.identities.freed(id), true);
+    await run.end(worker);
+    run.give(at);
+    close();
+    run.close();
+});
+
 test('one that does not answer is said so in time, and is ended', async()=>{
     const worker = new Worker(WORKER);
     const { run, ask, id, close } = await runWith(worker, 'one');

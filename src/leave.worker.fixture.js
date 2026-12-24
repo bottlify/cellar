@@ -24,6 +24,8 @@ const gc = /** @type {() => void} */ (runInNewContext('gc'));
 
 /** The memories and buffers of the runs left. @type {WeakRef<object>[]} */
 const left = [];
+/** The part of the run a leave stops in (`keep`). @type {any} */
+let stopped = null;
 
 const join = async()=>{
     /** @type {any} */
@@ -70,6 +72,7 @@ const join = async()=>{
         /** The next ask to leave finds the lender open. */
         keep(){
             keeps = true;
+            stopped = here;
         },
         /** Its leaving takes so long. @param {number | null} ms  null: for good */
         hang(ms){
@@ -89,4 +92,7 @@ const join = async()=>{
     await here.parent.serve().catch(()=>{});
 };
 void join();
-parentPort?.on('message', ()=>{});
+parentPort?.on('message', what=>{
+    // By message: the link goes with the leave that stopped.
+    what === 'close' && parentPort?.postMessage({ dropped: stopped.close() });
+});
