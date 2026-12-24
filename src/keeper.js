@@ -1001,6 +1001,35 @@ async function keeperOf(options, taking){
      */
     const claimOnly = (id, state)=>state === CLAIMED
         || (state === RETIRED_WRITING && get(id, R_SEGMENT) < 0);
+    /**
+     * The names whose bodies are to stay somewhere while this run needs them (`need`), each with
+     * how often it was asked; by record, whether its name is one, for what looks at every body.
+     *
+     * @type {Map<string, number>}
+     */
+    const needs = new Map();
+    let neededIds = new Uint8Array(0);
+    /** @param {number} id @param {boolean} is */
+    const sayNeeded = (id, is)=>{
+        if (is && id >= neededIds.length)
+        {
+            const longer = new Uint8Array(Math.max(1024, id + 1, neededIds.length * 2));
+            longer.set(neededIds);
+            neededIds = longer;
+        }
+        if (id < neededIds.length)
+        {
+            neededIds[id] = is ? 1 : 0;
+        }
+    };
+    /**
+     * Whether body `id`, of `flags`, may leave memory only with a copy on the disk, and its copy
+     * there only to another place of it: an only copy, or one needed now.
+     *
+     * @param {number} id @param {number} flags
+     */
+    const mustStay = (id, flags)=>(flags & F_ONLY_COPY) !== 0
+        || (id < neededIds.length && neededIds[id] === 1);
     /** @param {number} id @param {number} state */
     const store = (id, state)=>{
         // Only this thread makes a body cold, or takes one from there: counted here.
@@ -1123,6 +1152,7 @@ async function keeperOf(options, taking){
         header[H_NAMES] += name.length;
         insert(id, a);
         namedUnits += name.length;
+        needs.size > 0 && sayNeeded(id, needs.has(name));
         return id;
     };
 
@@ -1237,7 +1267,9 @@ async function keeperOf(options, taking){
         {
             takeRetired(old);
         }
-        // The name leads to the new record: its entry is said by that one.
+        // The name leads to the new record: its entry is said by that one, and its need.
+        sayNeeded(id, old < neededIds.length && neededIds[old] === 1);
+        sayNeeded(old, false);
         oweNoMore(old);
         owe(id);
         return id;
@@ -1269,6 +1301,7 @@ async function keeperOf(options, taking){
      * @param {number} id
      */
     const giveName = id=>{
+        sayNeeded(id, false);
         set(id, R_NAME, -1);
         set(id, R_NAME_LENGTH, 0);
         free.push(id);
@@ -1563,7 +1596,7 @@ async function keeperOf(options, taking){
     const controlBytes = ()=>controlTaken
         + readAhead.bytes.byteLength + sumBytes + carried.view.byteLength
         + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0)
-        + bodies.bytes();
+        + bodies.bytes() + neededIds.byteLength;
     /**
      * The control kind made to hold the keeper's own memory: run where that
      * memory changes (the index, the names, the room lists, the disk's piece,
@@ -2257,7 +2290,7 @@ async function keeperOf(options, taking){
             return false;
         }
         const flags = get(id, R_FLAGS);
-        return (flags & F_ONLY_COPY) === 0 || (flags & (F_ON_DISK | F_DROP)) !== 0
+        return !mustStay(id, flags) || (flags & (F_ON_DISK | F_DROP)) !== 0
             || (disk !== null && (flags & F_NO_DISK) === 0);
     };
 
@@ -2271,7 +2304,7 @@ async function keeperOf(options, taking){
         const flags = get(id, R_FLAGS);
         const state = stateOf(stateWordOf(id));
         return (state === WRITING && (flags & F_HELD) !== 0)
-            || (state === HOT && (flags & F_ONLY_COPY) !== 0
+            || (state === HOT && mustStay(id, flags)
                 && (flags & (F_ON_DISK | F_DROP)) === 0
                 && (disk === null || (flags & F_NO_DISK) !== 0));
     };
@@ -2326,7 +2359,7 @@ async function keeperOf(options, taking){
         {
             const flags = get(taken[i], R_FLAGS);
             if ((flags & F_DROP) === 0 && (flags & F_ON_DISK) === 0 && !writeOut(taken[i], false)
-                && ((flags & F_ONLY_COPY) !== 0 || awaitsPack(taken[i])))
+                && (mustStay(taken[i], flags) || awaitsPack(taken[i])))
             {
                 return heldAgain(taken, held);
             }
@@ -2336,7 +2369,7 @@ async function keeperOf(options, taking){
         for (let i = 0; i < held; i++)
         {
             const flags = get(taken[i], R_FLAGS);
-            if ((flags & (F_DROP | F_ONLY_COPY)) === F_ONLY_COPY && ((flags & F_ON_DISK) === 0
+            if ((flags & F_DROP) === 0 && mustStay(taken[i], flags) && ((flags & F_ON_DISK) === 0
                 || (isKept(flags) && !flushPack(get(taken[i], R_PACK)))))
             {
                 return heldAgain(taken, held);
@@ -3596,6 +3629,23 @@ async function keeperOf(options, taking){
         arena.keeperRun?.(generation, wantWaitsForPack ? 'done' : 'none');
     };
     /**
+     * The bytes of bodies needed (`need`) that would find no place on the disk now: in memory
+     * alone, past what the disk has left for bodies. Not said spare, as a run that counts on their
+     * pages would promise a program memory nothing can back.
+     */
+    const needsStay = ()=>{
+        let bytes = 0;
+        for (const name of needs.keys())
+        {
+            const id = index.find(name);
+            const alone = id >= 0 && stateOf(stateWordOf(id)) === HOT
+                && (get(id, R_FLAGS) & (F_ON_DISK | F_DROP)) === 0;
+            bytes += alone ? grainsOf(get(id, R_LENGTH)) : 0;
+        }
+        const onDisk = disk === null || refused ? 0 : Math.max(0, packsMost() - onDiskBytes);
+        return Math.max(0, bytes - onDisk);
+    };
+    /**
      * The run's memory's demand answered from the cold bodies, a giver beside the spaces
      * of frames (`Arena.wanted`, the pages a space short of them or a taker that is no
      * space wants): at a sweep and as it rises, the pages no body lies in, then those of
@@ -3652,7 +3702,7 @@ async function keeperOf(options, taking){
                 heldMemory += heldIn(heldSegments[i]);
             }
             spareSaid = segmentStorage() === spareRefusedAt ? 0
-                : Math.floor((segmentStorage() - heldMemory) / unit);
+                : Math.max(0, Math.floor((segmentStorage() - heldMemory - needsStay()) / unit));
             arena.spare(spareSaid);
         }
     };
@@ -3995,11 +4045,11 @@ async function keeperOf(options, taking){
                 continue;
             }
             const state = stateOf(stateWordOf(id));
-            if (get(id, R_SEGMENT) >= 0 || (state !== COLD && (flags & F_ONLY_COPY) === 0))
+            if (get(id, R_SEGMENT) >= 0 || (state !== COLD && !mustStay(id, flags)))
             {
                 forgetDisk(id, state !== RETIRED);
             }
-            else if (state === COLD && (flags & F_ONLY_COPY) === 0)
+            else if (state === COLD && !mustStay(id, flags))
             {
                 drop(id, 'lost');
                 counts.lostOnDisk++;
@@ -4620,14 +4670,14 @@ async function keeperOf(options, taking){
         {
             return true;
         }
-        const onlyCopy = (get(id, R_FLAGS) & F_ONLY_COPY) !== 0;
+        const stays = mustStay(id, get(id, R_FLAGS));
         if (isKept(get(id, R_FLAGS)) && (get(id, R_FLAGS) & F_ON_DISK) !== 0)
         {
             // A flush that fails forgets the copies it may have lost.
             flushPack(get(id, R_PACK));
         }
         const onDisk = (get(id, R_FLAGS) & F_ON_DISK) !== 0;
-        if (!onDisk && (onlyCopy || awaitsPack(id)
+        if (!onDisk && (stays || awaitsPack(id)
             || (idle && refused && !packsKept && wantsDisk(id))))
         {
             store(id, HOT);
@@ -5325,7 +5375,7 @@ async function keeperOf(options, taking){
                 continue;
             }
             const flags = get(id, R_FLAGS);
-            if (evict && (flags & F_ONLY_COPY) === 0)
+            if (evict && !mustStay(id, flags))
             {
                 if (state === COLD)
                 {
@@ -5532,7 +5582,7 @@ async function keeperOf(options, taking){
                 const idle = age(at, get(id, R_TICK));
                 lastUsed.set(number, Math.min(lastUsed.get(number) ?? idle, idle));
                 const state = stateOf(stateWordOf(id));
-                if ((get(id, R_FLAGS) & F_ONLY_COPY) !== 0 && (state === HOT || state === COLD))
+                if (mustStay(id, get(id, R_FLAGS)) && (state === HOT || state === COLD))
                 {
                     held.add(number);
                 }
@@ -5550,8 +5600,9 @@ async function keeperOf(options, taking){
         }
         if (oldest < 0)
         {
-            // No other pack can be emptied: the next body opens another.
-            pack = -1;
+            // No other pack can be emptied: this one is closed, to be the next emptied, once
+            // another is open. Before that it takes what the disk will.
+            readyPack === null ? openNextPack() : pack = -1;
             return -1;
         }
         empty(oldest, true, most);
@@ -6218,7 +6269,7 @@ async function keeperOf(options, taking){
                 cooling.push(id);
                 coolingBytes += get(id, R_LENGTH);
             }
-            else if (state === COLD && (get(id, R_FLAGS) & F_ONLY_COPY) === 0
+            else if (state === COLD && !mustStay(id, get(id, R_FLAGS))
                 && age(at, get(id, R_TICK)) >= goneAfterMs)
             {
                 drop(id, 'old');
@@ -6772,6 +6823,21 @@ async function keeperOf(options, taking){
         },
         coolNow: name=>keeper.coolNow(name),
         release: prefix=>keeper.release(prefix),
+        need: name=>keeper.need(name),
+        needNoMore: name=>keeper.needNoMore(name),
+    };
+    /** What is needed now (`need`): the names, those with no body, and the bodies' bytes. */
+    const neededNow = ()=>{
+        const held = { names: needs.size, missing: 0, hotBytes: 0, coldBytes: 0 };
+        for (const name of needs.keys())
+        {
+            const id = index.find(name);
+            const state = id < 0 ? GONE : stateOf(stateWordOf(id));
+            const bytes = state === HOT || state === COLD ? get(id, R_LENGTH) : 0;
+            held.missing += state === HOT || state === COLD ? 0 : 1;
+            held[state === HOT ? 'hotBytes' : 'coldBytes'] += bytes;
+        }
+        return held;
     };
     /** Record `id`'s name before its first `/`, '' for one of none. @param {number} id */
     const spaceOf = id=>{
@@ -7196,6 +7262,41 @@ async function keeperOf(options, taking){
             checkName(name);
             const id = index.find(name);
             return id < 0 || drop(id);
+        },
+
+        /**
+         * `name`'s body stays somewhere from now on, till `needNoMore`: it goes cold as any, but
+         * only with its copy on the disk, and stays in memory where the disk refuses it, its
+         * policy has it none or there is none; no copy there goes for age or room. For a body
+         * that could be made again, but not when it is wanted. It holds for a name of no body
+         * yet and for each put under it after; a drop drops the body all the same. Counted by
+         * name, of this keeper alone: nothing of it is saved.
+         *
+         * @param {string} name
+         */
+        need(name){
+            checkName(name);
+            const times = needs.get(name) ?? 0;
+            needs.set(name, times + 1);
+            const id = times === 0 ? index.find(name) : -1;
+            id >= 0 && sayNeeded(id, true);
+        },
+
+        /** One `need` of `name` over. @param {string} name */
+        needNoMore(name){
+            const times = needs.get(name) ?? 0;
+            if (times === 0)
+            {
+                throw new Error(`cache: ${name} is not needed: a need ended twice, or never begun`);
+            }
+            if (times > 1)
+            {
+                needs.set(name, times - 1);
+                return;
+            }
+            needs.delete(name);
+            const id = index.find(name);
+            id >= 0 && sayNeeded(id, false);
         },
 
         /**
@@ -7698,6 +7799,7 @@ async function keeperOf(options, taking){
                 ...counts,
                 // Why the bodies counted in `gone` went, a count a reason.
                 goneWhy: { ...goneWhy },
+                needed: neededNow(),
                 // Bodies brought back from the disk, by how long before each was last read.
                 broughtBack: bodies.backOf(null),
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most

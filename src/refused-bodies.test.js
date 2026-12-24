@@ -218,6 +218,46 @@ test('a pack the saved index names an only copy in is not given up for room, the
         bodyOf(10 * KIB, 1));
 });
 
+test('a pack a body needed lies in is not given up for room, nor the bodies beside it: the next'
+    + ' oldest is, whether the need came before the body or after', async()=>{
+    for (const first of [true, false])
+    {
+        const cache = await cacheOf({ disk: memoryDisk(), diskBytes: 256 * KIB,
+            packBytes: 64 * KIB, goneAfterMs: 1e6 });
+        const { keeper, reader, step } = cache;
+        const names = namesOf(16);
+        first && keeper.need(names[0]);
+        for (const [n, name] of names.entries())
+        {
+            reader.put(name, bodyOf(20 * KIB, n));
+            step(200);
+            await keeper.ready();
+        }
+        !first && assert.equal(heldOf(cache, names).includes(names[0]), false, 'gone unneeded');
+        if (first)
+        {
+            assert.deepEqual(heldOf(cache, names).slice(0, 3), names.slice(0, 3));
+            assert.ok(!heldOf(cache, names).includes(names[3]), 'the next oldest gave way');
+            keeper.needNoMore(names[0]);
+        }
+        else
+        {
+            keeper.need(names[15]);
+        }
+        const kept = first ? names[3] : names[15];
+        for (let n = 0; n < 16; n++)
+        {
+            reader.put(`more/${n}/`, bodyOf(20 * KIB, n));
+            step(200);
+            await keeper.ready();
+        }
+        assert.equal(heldOf(cache, [names[0]]).length, 0, 'needed no more, it goes as any');
+        assert.equal(heldOf(cache, [kept]).length, first ? 0 : 1);
+        first || assert.deepEqual(reader.with(kept, view=>view.slice(), { wait: true }),
+            bodyOf(20 * KIB, 15));
+    }
+});
+
 test('one write the disk refused loses no body of the sweep: they go at the next', async()=>{
     const { disk, gate } = gatedDisk();
     const cache = await cacheOf({ disk });
