@@ -239,3 +239,117 @@ test('the run is not told that a body needed could give its pages where the disk
             run.close();
         }
     });
+
+/** A run with a keeper no body of which the disk takes, and its reader. */
+const crowded = async()=>{
+    const { disk, state } = refusing();
+    state.full = true;
+    const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4, small: 256 * KIB });
+    const keeper = await run.openKeeper({ disk });
+    await keeper.ready();
+    return { run, keeper, reader: run.reader({ ...keeper.calls }) };
+};
+/** Every page there is taken one by one, till none comes. @param {any} run */
+const takeAll = run=>{
+    /** @type {number[]} */
+    const taken = [];
+    for (;;)
+    {
+        try
+        {
+            taken.push(run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page').page ?? 0);
+        }
+        catch (e){
+            assert.equal(/** @type {Error} */ (e).name, 'RoomRefused');
+            return taken;
+        }
+    }
+};
+
+test('bodies that may go, put in the room of others after the keeper had none to give, are asked'
+    + ' for their pages: what it holds is as much as it was', async()=>{
+    const { run, keeper, reader } = await crowded();
+    for (const name of ['a/1', 'a/2', 'a/3'])
+    {
+        keeper.need(name);
+        assert.equal(reader.put(name, bodyOf(64 * KIB, 1)), true);
+    }
+    takeAll(run);
+    assert.equal(run.pages.spare(), 0, 'none can leave');
+    // As much held as before, and of it a page that can go.
+    keeper.needNoMore('a/2');
+    reader.drop('a/2');
+    assert.equal(reader.put('b/1', bodyOf(64 * KIB, 2)), true);
+    assert.ok(run.pages.spare() > 0, 'said');
+    assert.equal(takeAll(run).length, 1);
+    assert.equal(reader.look('b/1'), null);
+    assert.ok(reader.look('a/1') !== null && reader.look('a/3') !== null);
+    run.close();
+});
+
+test('a body read as the keeper had none to give is said again at the sweep after its reader left',
+    async()=>{
+        const { run, keeper, reader } = await crowded();
+        assert.equal(reader.put('a/1', bodyOf(64 * KIB, 1)), true);
+        reader.with('a/1', ()=>{
+            takeAll(run);
+            assert.equal(run.pages.spare(), 0);
+        });
+        keeper.sweep();
+        assert.ok(run.pages.spare() > 0);
+        assert.equal(takeAll(run).length > 0, true);
+        run.close();
+    });
+
+test('needed bodies strewn among others, the disk full: every page none of them lies in comes'
+    + ' back to those that ask', async()=>{
+    for (let seed = 1; seed < 9; seed++)
+    {
+        let s = seed;
+        const next = (/** @type {number} */ n)=>{
+            s = Math.imul(s ^ s >>> 15, 0x2c1b3c6d) + 0x9e3779b9 | 0;
+            s ^= s >>> 13;
+            return (s >>> 0) % n;
+        };
+        const { run, keeper, reader } = await crowded();
+        const needed = new Set();
+        for (let round = 0; round < 4; round++)
+        {
+            for (let k = 0; k < 150; k++)
+            {
+                const name = `a/${next(200)}`;
+                const roll = next(100);
+                if (roll < 8 && needed.size < 6 && !needed.has(name))
+                {
+                    keeper.need(name);
+                    needed.add(name);
+                }
+                else if (roll < 10 && needed.has(name))
+                {
+                    keeper.needNoMore(name);
+                    needed.delete(name);
+                }
+                else if (roll < 25 && !needed.has(name))
+                {
+                    reader.drop(name);
+                }
+                else
+                {
+                    reader.put(name, bodyOf(1 + next(next(4) ? 8 * KIB : 64 * KIB), k & 255));
+                }
+            }
+            const there = [...needed].filter(name=>reader.look(name) !== null);
+            const taken = takeAll(run);
+            // A body of 64 KiB lies in two pages at the most; beside them the room lists' own.
+            assert.ok(keeper.figures().segmentBytes <= there.length * 128 * KIB,
+                `seed ${seed}.${round}: ${keeper.figures().segmentBytes / 65536} pages held for ${
+                    there.length} bodies`);
+            for (const name of there)
+            {
+                assert.ok(reader.look(name) !== null, `seed ${seed}.${round}: ${name} is there`);
+            }
+            taken.forEach(page=>run.pages.give(page));
+        }
+        run.close();
+    }
+});
