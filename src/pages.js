@@ -237,8 +237,13 @@ const H_FOUND_MOST = 46;
  */
 const H_REFUSED = 47;
 const REFUSED = /** @type {const} */ (['by', 'wanted', 'committed', 'limit', 'taken', 'frames',
-    'others', 'spare', 'free', 'demand', 'word']);
-/** What refused: the commit limit, or that no page came. */
+    'others', 'spare', 'free', 'demand', 'word', 'cache', 'storage', 'memoryHeld', 'stays',
+    'unmarked']);
+/**
+ * Of them, of the pages of others: the keeper's; what its segments held as it last said what is
+ * spare, the memory held in them and the bodies that stay, which it took off; those placed with
+ * no mark. And what refused: the commit limit, or that no page came.
+ */
 const REFUSED_BY = ['', 'limit', 'pages'];
 /** The keeper's word at it: not asked, asked and not answered (gone, or late), answered. */
 const WORDS_SAID = ['not asked', 'no answer', 'answered'];
@@ -246,7 +251,7 @@ const WORDS_SAID = ['not asked', 'no answer', 'answered'];
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 59;
+const H_SPACE_AT = 64;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -677,7 +682,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     of pages given back did on every thread of the run, null with none (`watchLeft`)
  * @property {() => number} spare  the pages a giver that is no space (the keeper) said it
  *     may give for the demand (`setSpare`)
- * @property {(pages: number) => void} setSpare  {@internal} that giver's word said anew
+ * @property {(pages: number, storage?: number, memoryHeld?: number, stays?: number) => void}
+ *     setSpare  {@internal} that giver's word said anew, and what it is of, in pages
  * @property {(frames: number) => boolean} weighedAnew  {@internal} a charge of `frames` refused by
  *     the commit limit: the giver that is no space asked what it may give now (`spare`), as it
  *     says so at its sweeps alone, and waited for. False where the charge would pass the limit
@@ -795,7 +801,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     limit: number, runsGaveWay: number, runsOverdue: number,
  *     refused: { times: number, by: string, wanted: number, committed: number, limit: number,
  *     taken: number, frames: number, others: number, spare: number, free: number,
- *     demand: number, word: string } | null }} figures  the
+ *     demand: number, word: string, cache: number, storage: number, memoryHeld: number,
+ *     stays: number, unmarked: number } | null }} figures  the
  *     pages given ever, so held by the memory for good, and of them those free now, which cost
  *     nothing to take; the pages of the room charged ever; the grow
  *     lock's holder (0 for none), the locks broken and pages given back for openings gone,
@@ -2303,8 +2310,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const noteRefused = (by, wanted)=>{
         const stood = [by, wanted, committed(), Atomics.load(head, H_COMMIT_LIMIT), takenNow(),
             self.heldByOthers(-1), takenByOthers(), self.spare(), freeNow(),
-            Atomics.load(head, H_DEMAND), askedAnew];
+            Atomics.load(head, H_DEMAND), askedAnew, 0, 0, 0, 0, 0];
         askedAnew = 0;
+        const mark = Atomics.load(head, H_MOVES);
+        for (let index = 0; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            stood[11] += mark !== 0 && word === mark ? 1 : 0;
+            stood[15] += word === PLACED && mark !== PLACED ? 1 : 0;
+        }
+        stood[12] = Atomics.load(head, H_REFUSED + 13);
+        stood[13] = Atomics.load(head, H_REFUSED + 14);
+        stood[14] = Atomics.load(head, H_REFUSED + 15);
         for (let i = 0; i < stood.length; i++)
         {
             Atomics.store(head, H_REFUSED + 1 + i, stood[i]);
@@ -3897,7 +3914,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const who = Atomics.load(head, H_GIVER);
             return pagesSaid > 0 && who !== 0 && identity.identities.live(who) ? pagesSaid : 0;
         },
-        setSpare: pagesNow=>{
+        setSpare: (pagesNow, storage = 0, memoryHeld = 0, stays = 0)=>{
+            Atomics.store(head, H_REFUSED + 13, storage);
+            Atomics.store(head, H_REFUSED + 14, memoryHeld);
+            Atomics.store(head, H_REFUSED + 15, stays);
             whole('pages', 'a count of pages spare', pagesNow, 0, 2 ** 31 - 1);
             Atomics.store(head, H_GIVER, id);
             // None any more is an answer too: a taker that waits for it is told now.
@@ -4434,8 +4454,8 @@ export function pageArena(memory, pages, mark = PLACED){
             pages.met(given);
             pages.ringRoom();
         },
-        spare(spareNow){
-            pages.setSpare(spareNow);
+        spare(spareNow, storage, memoryHeld, stays){
+            pages.setSpare(spareNow, storage, memoryHeld, stays);
         },
         step(){
             pages.step();

@@ -4228,9 +4228,11 @@ async function keeperOf(options, taking){
                 // The pages no held body lies in can go, as those of any segment (`giveFree`).
                 heldMemory += heldIn(heldSegments[i]) - freeIn(heldSegments[i]);
             }
+            const stays = bytesThatStay();
             spareSaid = segmentStorage() === spareRefusedAt ? 0
-                : Math.max(0, Math.floor((segmentStorage() - heldMemory - bytesThatStay()) / unit));
-            arena.spare(spareSaid);
+                : Math.max(0, Math.floor((segmentStorage() - heldMemory - stays) / unit));
+            arena.spare(spareSaid, Math.ceil(segmentStorage() / unit),
+                Math.ceil(heldMemory / unit), Math.ceil(stays / unit));
         }
     };
 
