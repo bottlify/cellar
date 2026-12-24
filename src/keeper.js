@@ -3558,6 +3558,22 @@ async function keeperOf(options, taking){
     const segmentStorage = ()=>heldBytes + listsHeld(liveSegments) + listsHeld(heldSegments);
     /** The storage held when the run's memory last found the keeper could give less than it said. */
     let spareRefusedAt = -1;
+    /**
+     * A body placed or its room given: what the refusal was of is no more, though the storage held
+     * may be as it was, one body in another's room. A page is said then, for a taker to ask: it is
+     * weighed as it does.
+     */
+    const roomChanged = ()=>{
+        if (spareRefusedAt >= 0)
+        {
+            spareRefusedAt = -1;
+            if (spareSaid === 0 && !closed)
+            {
+                spareSaid = 1;
+                arena.spare?.(1);
+            }
+        }
+    };
     /** The keeper gave back `bytes` since `heldAt` was noted. @type {Enough} */
     const gaveBack = (bytes, given)=>heldAt - segmentStorage() + given >= bytes;
     /** The storage held as `answerDemand` began, or `room` for memory the run refused. */
@@ -3827,6 +3843,7 @@ async function keeperOf(options, taking){
      */
     const placeBody = (id, segment, offset, length, same)=>{
         const one = segmentAt(segment);
+        roomChanged();
         leftRooms?.granted(one.base + offset, one.base + offset + grainsOf(length));
         // As it lies: a segment of its own is its pages whatever its length.
         bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length), same);
@@ -3851,6 +3868,7 @@ async function keeperOf(options, taking){
         {
             return;
         }
+        roomChanged();
         if (one.buddy === null)
         {
             // An own segment holds no body but this one: it goes with it, as
@@ -6632,6 +6650,8 @@ async function keeperOf(options, taking){
         leftRooms?.look();
         // An own segment went with its body.
         letGoEmpty(releaseAfterMs);
+        // A body read or written as none could go tells nobody that it was left.
+        spareRefusedAt = -1;
         answerDemand();
     };
     /**
