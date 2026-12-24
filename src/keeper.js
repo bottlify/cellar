@@ -201,6 +201,11 @@ const SWEEP_PASS_RECORDS = 1 << 14;
 
 /** The most bytes a pack holds, its offsets an int32: past `packBytes` only while the next opens. */
 const MOST_PACK_BYTES = 2 ** 31 - 1;
+/**
+ * The part of the disk's room the packs leave to what else the origin keeps there: chosen, a
+ * fifth, as a quota is one for all its pages and its estimate is not exact.
+ */
+const ORIGIN_SHARE = 1 / 5;
 /** What `append` answers where it wrote nothing: no pack open yet, or the disk refused. */
 const NOT_YET = -1;
 const REFUSED = -2;
@@ -270,6 +275,10 @@ const IO_PIECE = 1 << 20;
  * @property {() => number} [diskCharged]  bytes of `diskBytes` that the run's frames may yet
  *     need (a run's memory says its commit): once the page file is open (`openPageFile`) the
  *     packs keep to what is left
+ * @property {number} [diskPromised]  bytes of the disk the run's frames were promised (a
+ *     memory's keeper: its commit limit past its RAM). Given, and the disk's room said
+ *     (`openPageFile`), the packs may hold what that room is past the promise and the share
+ *     left to the origin's others (`ORIGIN_SHARE`), past `diskBytes` too
  * @property {number} [packBytes]
  * @property {number} [coldAfterMs]  idle so long, a hot body goes to the disk
  * @property {number} [goneAfterMs]  idle so long, a cold body that can be made again goes
@@ -344,11 +353,15 @@ async function keeperOf(options, taking){
         controlKind = 'control',
         coldAfterMs = 30_000, goneAfterMs = 7 * 24 * 3600_000, releaseAfterMs = 10_000,
         abandonAfterMs = Infinity, now = ()=>performance.now(), diskBytes = Infinity,
-        diskCharged = ()=>0,
+        diskCharged = ()=>0, diskPromised = Infinity,
     } = options;
     if (!(diskBytes >= 0))
     {
         throw new RangeError(`cache: a disk of ${diskBytes} bytes at most`);
+    }
+    if (!(diskPromised >= 0))
+    {
+        throw new RangeError(`cache: ${diskPromised} bytes of the disk promised to frames`);
     }
     /** The disk, null once closed: from then on the keeper is memory's only. */
     let disk = options.disk ?? null;
@@ -5261,13 +5274,18 @@ async function keeperOf(options, taking){
     let pages = null;
     /** @type {Promise<ReturnType<typeof createPageFile> | null> | null} */
     let pagesOpening = null;
-    /** The bound: the one given, or less where the disk's room was said to be. */
+    /** The bound the frames and the packs share: the one given, or less where the disk's room is. */
     let diskMost = diskBytes;
+    /** The packs' own, beside all the frames were promised: 0 where the disk has no such room. */
+    let packsOwn = 0;
     /** No pack could give its bytes up: not looked for again until a sweep. */
     let packsKept = false;
-    /** The packs' bytes at most: the disk's bound is one, and the run's frames come first in it. */
+    /**
+     * The packs' bytes at most: their own, or what the frames leave of the bound both share,
+     * lent to the packs till the frames come for it.
+     */
     const packsMost = ()=>(pages === null ? diskMost
-        : diskMost - Math.max(pages.bytes(), diskCharged()));
+        : Math.max(packsOwn, diskMost - Math.max(pages.bytes(), diskCharged())));
     /**
      * The pack read longest ago whose bodies can all be made again gives them up, its file cut at
      * once: whether one did. An index that still names them finds the file short and skips them.
@@ -5329,10 +5347,15 @@ async function keeperOf(options, taking){
             pagesOpening = null;
             return null;
         }
-        diskMost = Math.min(diskBytes, onDiskBytes + diskRoom);
+        const held = onDiskBytes + diskRoom;
+        diskMost = Math.min(diskBytes, held);
+        // A disk that does not say its room has none to give past the bound.
+        packsOwn = Number.isFinite(held)
+            ? Math.max(0, held * (1 - ORIGIN_SHARE) - diskPromised) : 0;
+        const both = packsOwn > 0 ? Math.max(diskMost, packsOwn + diskPromised) : diskMost;
         pages = createPageFile(pagesFile, { write: writeTo, read: readFrom,
             room(bytes){
-                const past = ()=>onDiskBytes > diskMost - bytes
+                const past = ()=>onDiskBytes > both - bytes
                     - /** @type {NonNullable<typeof pages>} */ (pages).bytes();
                 // As many as it takes: past the bound where none can, the disk says.
                 while (past() && packGivesWay());
