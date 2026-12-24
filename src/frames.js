@@ -7941,7 +7941,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             frames.gone(opening);
         }
-    }, true);
+    }, true, 'a space of frames');
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
         refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed,

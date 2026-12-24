@@ -1087,7 +1087,7 @@ class SlotJournal extends Sides {
                 {
                     this.gone(id);
                 }
-            });
+            }, false, 'a journal');
         }
     }
 

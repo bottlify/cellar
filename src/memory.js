@@ -163,6 +163,8 @@ const diskRoomOf = async said=>{
 const ENVELOPE = '@bottlify/cellar attach';
 /** How long `attach` and `joined` wait for each other by default. */
 const JOIN_MS = 30_000;
+/** How long `leave` waits for a worker to have closed its part. */
+const LEAVE_MS = 10_000;
 
 /** @param {number} bytes */
 const gib = bytes=>`${(bytes / 2 ** 30).toFixed(2)} GiB`;
@@ -971,9 +973,16 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     // Before the account's repair: the runs this id recorded are given back here,
     // placed or still taken by it, so `pages.gone` finds none of them after.
-    const unrepair = identities.onGone(identity.id, reclaim, true);
+    const unrepair = identities.onGone(identity.id, reclaim, true, 'the memory');
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
+    /**
+     * The port each is asked to leave by, and what it answered last: null once it left, which
+     * may come after the ask that waited for it gave up.
+     *
+     * @type {Map<object, { door: MessagePort, still?: string | null }>}
+     */
+    const doors = new Map();
     /** The ids of those not ended yet: their ends come by this thread's event loop. @type {Set<number>} */
     const attached = new Set();
     /** The ends put off, a lock they need held by another of these (`attach`). @type {Set<() => void>} */
@@ -981,6 +990,8 @@ function handleOf(memory, directory, identities, identity, pages){
 
     /** A failure that is the thread's own fence: its step done, its gone does the rest. */
     const ownFence = (/** @type {unknown} */ e)=>e instanceof Fenced && identity.fenced();
+    /** Whether this close is one asked by `leave`, which leaves nothing open. */
+    let leaving = false;
     /** What `close` answers: the repairs the close that parted dropped. */
     let dropped = 0;
     /**
@@ -1061,6 +1072,15 @@ function handleOf(memory, directory, identities, identity, pages){
         }],
         ['ending its pages\' opening', ()=>{
             pages.close();
+        }],
+        // A worker that goes on in another run may let nothing drop: what it opened by hand
+        // would be used on in a memory it is no thread of.
+        ['what was opened by hand', ()=>{
+            const still = leaving ? identities.openings(identity.id) : [];
+            if (still.length > 0)
+            {
+                throw new Error(`${still.join(', ')} not closed`);
+            }
         }],
         ['parting', ()=>{
             dropped = identity.part();
@@ -1546,6 +1566,7 @@ function handleOf(memory, directory, identities, identity, pages){
             let at = -1;
             /** @type {import('./link.js').Link | null} */
             let link = null;
+            const { port1: door, port2: theirDoor } = new MessageChannel();
             let listening = false;
             /** @type {string | null} */
             let ended = null;
@@ -1619,6 +1640,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     }
                 }],
                 ['closing its link', ()=>{
+                    door.close();
                     if (link !== null)
                     {
                         opened.delete(link);
@@ -1657,6 +1679,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     + ' memory\'s close)') && workers.get(worker) === end)
                 {
                     workers.delete(worker);
+                    doors.delete(worker);
                 }
             };
             /** @type {import('./bell.js').Doorbell} */
@@ -1672,6 +1695,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 const ends = createLinkMemory({ ...shape, memory, at });
                 link = self.link(ends.a, handlers, calls);
                 workers.set(worker, end);
+                doors.set(worker, { door });
                 listening = true;
                 if (node)
                 {
@@ -1682,8 +1706,8 @@ function handleOf(memory, directory, identities, identity, pages){
                 {
                     worker.addEventListener?.('error', onEnd);
                 }
-                worker.postMessage({ [ENVELOPE]: { memory, id: theirs.id, extra, link: ends.b } },
-                    transfer);
+                worker.postMessage({ [ENVELOPE]: { memory, id: theirs.id, extra, link: ends.b,
+                    door: theirDoor } }, [...transfer, theirDoor]);
             }
             catch (e){
                 end(`attach failed: ${e}`);
@@ -1731,6 +1755,59 @@ function handleOf(memory, directory, identities, identity, pages){
                 await turn();
             }
             workers.get(worker) === end && end('ended by end()');
+        },
+
+        /**
+         * A worker attached here leaves the run and runs on, for another run to attach: asked
+         * to close its part (`joined`'s `left` called first), and once it has, its link closed
+         * and the link's range given back, as at its end. Answers null then; else what is still
+         * open there, by name, or that it did not answer in `withinMs` - asleep in a wait, or
+         * busy: it is attached still, and is asked again or ended (`end(worker)`).
+         *
+         * @param {AttachedWorker} worker @param {{ withinMs?: number }} [options]
+         * @returns {Promise<string | null>}
+         */
+        async leave(worker, { withinMs = LEAVE_MS } = {}){
+            const end = workers.get(worker);
+            const asked = doors.get(worker);
+            if (end === undefined || asked === undefined)
+            {
+                throw new Error('memory: that worker is not attached here');
+            }
+            const until = performance.now() + withinMs;
+            if (asked.still !== null)
+            {
+                asked.still = undefined;
+                asked.door.onmessage = ({ data })=>{
+                    asked.still = data;
+                };
+                /** @type {any} */ (asked.door).unref?.();
+                // Its own tries end before this wait does, so what is open is said by name.
+                asked.door.postMessage(withinMs / 2);
+            }
+            // Its answer and an end its events say are both seen between the turns.
+            while (asked.still === undefined && workers.get(worker) === end
+                && performance.now() < until)
+            {
+                await turn();
+            }
+            const { still } = asked;
+            if (workers.get(worker) !== end)
+            {
+                throw new Error('memory: the worker ended before it left');
+            }
+            if (still !== null)
+            {
+                return still ?? `no answer in ${withinMs} ms: its thread is asleep in a wait or`
+                    + ' busy, or its own leaving has not ended';
+            }
+            end('left by leave()');
+            while (workers.get(worker) === end && performance.now() < until)
+            {
+                await turn();
+            }
+            workers.get(worker) === end && end('left by leave()');
+            return workers.get(worker) === end ? 'this side of its link, closing still' : null;
         },
 
         /**
@@ -1897,7 +1974,10 @@ function handleOf(memory, directory, identities, identity, pages){
             return dropped;
         },
     };
-    joinings.set(self, ()=>bellOf(identity.place).ring());
+    joinings.set(self, { rung: ()=>bellOf(identity.place).ring(), leave: ()=>{
+        leaving = true;
+        self.close();
+    } });
     return self;
 }
 
@@ -1916,8 +1996,56 @@ export class RunBroken extends Error {
     }
 }
 
-/** What says a thread that took up a place `attach` took joined: its bell rung. */
+/**
+ * Of a thread that took up a place `attach` took: `rung` says that it joined, by its bell;
+ * `leave` closes all of it, or throws naming what is open still.
+ *
+ * @type {WeakMap<object, { rung: () => void, leave: () => void }>}
+ */
 const joinings = new WeakMap();
+
+/**
+ * Answers the asks to leave (`leave`) that come by `door`, the port `attach` sent: the host's
+ * own `left` first, then this thread's part closed, tried again on later turns while there is
+ * time - a link closes only once its pump has left it.
+ *
+ * @param {MessagePort} door @param {MemoryHandle} here
+ * @param {(() => unknown) | undefined} left
+ */
+const answerLeave = (door, here, left)=>{
+    door.onmessage = async({ data: withinMs })=>{
+        const until = performance.now() + withinMs;
+        try
+        {
+            await left?.();
+        }
+        catch (e){
+            door.postMessage(`its own leaving failed: ${messageOf(e)}`);
+            return;
+        }
+        for (;;)
+        {
+            try
+            {
+                /** @type {{ leave: () => void }} */ (joinings.get(here)).leave();
+                door.onmessage = null;
+                door.postMessage(null);
+                door.close();
+                return;
+            }
+            catch (e){
+                if (performance.now() >= until)
+                {
+                    door.postMessage(messageOf(e));
+                    return;
+                }
+            }
+            await turn();
+        }
+    };
+    // Node's alone: a port listened to holds no thread that is else done.
+    /** @type {any} */ (door).unref?.();
+};
 
 /**
  * This worker's part of the run, as `attach` hands it: the memory opened with the
@@ -1927,15 +2055,20 @@ const joinings = new WeakMap();
  * `attach` posts and for nothing else: every other message goes to the host's own
  * listeners as though this were not there, and the attach message reaches none
  * added after this call - so a worker calls it before it adds its own. Throws where no attach came
- * in `timeoutMs`.
+ * in `timeoutMs`; `Infinity` waits for as long as it takes.
+ *
+ * A worker is of one run after another, or of two for a time: it calls `joined()` again for the
+ * next, at any time after the one before joined, and leaves one as its `leave(worker)` asks.
  *
  * @param {{ handlers?: import('./link.js').Handlers,
  *     calls?: Omit<NonNullable<Parameters<typeof openLink>[2]>, 'identity'>,
- *     timeoutMs?: number }} [options]
+ *     timeoutMs?: number, left?: () => unknown }} [options]  `left`: called as the run asks this
+ *     worker to leave, and waited for: the host ends its waits there, gives back what it was
+ *     lent and closes what it opened by hand
  * @returns {Promise<MemoryHandle
  *     & { extra: any, parent: import('./link.js').Link }>}
  */
-export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
+export function joined({ handlers, calls, timeoutMs = JOIN_MS, left } = {}){
     const port = workerPort();
     return new Promise((resolve, reject)=>{
         /** @param {any} event */
@@ -1954,7 +2087,8 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
             {
                 here = openMemory(envelope.memory, { id: envelope.id });
                 const parent = here.link(envelope.link, handlers, calls);
-                joinings.get(here)();
+                answerLeave(envelope.door, here, left);
+                joinings.get(here)?.rung();
                 resolve(Object.assign(here, { extra: envelope.extra, parent }));
             }
             catch (e){
@@ -1972,7 +2106,7 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS } = {}){
                 reject(e);
             }
         };
-        const timer = setTimeout(()=>{
+        const timer = timeoutMs === Infinity ? undefined : setTimeout(()=>{
             port.removeEventListener('message', take);
             reject(new Error(`memory: joined() waited ${timeoutMs} ms for the message the run's`
                 + ' attach(worker) posts, and none came: was this worker attached?'));

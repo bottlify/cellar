@@ -3705,7 +3705,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         {
             self.gone(opening);
         }
-    });
+    }, false, 'the pages');
     return self;
 }
 
