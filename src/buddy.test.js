@@ -398,3 +398,20 @@ test('lists another wrote over are said where they are not whole, not walked for
     }
     assert.deepEqual(buddy.ownersWithin(0, size), [0, 1, 2]);
 });
+
+test('room in a hole: in a span that holds something, never the one named, ending within reach, the'
+    + ' free bytes of each span as they are', ()=>{
+    const SPAN = 65536;
+    const buddy = createBuddy(4 * SPAN);
+    assert.equal(buddy.place(32768), 0);
+    assert.equal(buddy.place(SPAN), SPAN);
+    assert.equal(buddy.placeAt(2 * SPAN, 32768), true);
+    const holes = new Int32Array(4);
+    assert.equal(buddy.holesIn(SPAN, 4 * SPAN, holes), 65536);
+    // The last is free whole: no hole.
+    assert.deepEqual([...holes], [32768, 0, 32768, 0]);
+    assert.equal(buddy.placeInHole(30000, SPAN, 2 * SPAN, 0), -1, 'the other lies past the reach');
+    assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, 0), 2 * SPAN + 32768);
+    assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, 0), -1);
+    assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, SPAN), 32768);
+});

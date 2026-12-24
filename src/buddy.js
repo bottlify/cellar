@@ -717,6 +717,49 @@ export function createBuddy(bytes, store){
             }
             return spans * span;
         },
+        /**
+         * The free bytes of each `span` below `below` that is not free whole, added to its place
+         * in `into`: all of them. What bodies moved together would leave.
+         *
+         * @param {number} span @param {number} below @param {Int32Array} into
+         */
+        holesIn(span, below, into){
+            const unit = log2(span / GRAIN);
+            let all = 0;
+            for (let at = 0; at < unit; at++)
+            {
+                for (let block = heads[at]; block >= 0; block = next[block])
+                {
+                    const free = block * GRAIN < below ? GRAIN << at : 0;
+                    into[block >>> unit] += free;
+                    all += free;
+                }
+            }
+            return all;
+        },
+        /**
+         * Room for `length` bytes ending at `below` in a free block smaller than `span`, so in one
+         * that holds something already, and not the one at `except`: its offset, or -1.
+         *
+         * @param {number} length @param {number} span @param {number} below @param {number} except
+         */
+        placeInHole(length, span, below, except){
+            const count = Math.ceil(length / GRAIN);
+            const last = Math.floor(below / GRAIN) - count;
+            const unit = log2(span / GRAIN);
+            for (let at = orderOf(count); at < unit; at++)
+            {
+                for (let block = heads[at]; block >= 0; block = next[block])
+                {
+                    if (block <= last && block >>> unit !== except / span)
+                    {
+                        self.placeAt(block * GRAIN, length);
+                        return block * GRAIN;
+                    }
+                }
+            }
+            return -1;
+        },
         /** No body placed: the segment can be let go whole. */
         empty: ()=>counts[GIVEN] === 0,
         /** Bytes the bodies placed take. */
