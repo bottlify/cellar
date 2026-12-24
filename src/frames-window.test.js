@@ -1172,3 +1172,20 @@ test('what never moves goes below the homes of a program that is on, the cache\'
     assert.equal(s.whole(), 64);
     run.close();
 });
+
+test('a place that does not wait has no body leave for it: it lies past the program', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    for (let n = 0; n < 150; n++)
+    {
+        assert.ok(reader.put(`b/${n}`, new Uint8Array(MIB)));
+    }
+    assert.equal(space.map(0, 64 * F), 'ok');
+    const at = run.place(60 * MIB, { wait: false });
+    assert.equal(keeper.figures().moved, 0, 'no wait for the keeper');
+    assert.ok(at / F >= run.pages.homesEnd(), 'past what the program has of the homes');
+    run.give(at);
+    run.close();
+});

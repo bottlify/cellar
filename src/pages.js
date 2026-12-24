@@ -424,8 +424,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
 
 /**
  * Whether what is taken can move when a program comes to where it lies: `'moves'`, a frame or a
- * body of the cache; `'stays'`, all others; `'stays-here'`, one of the keeper's own, which cannot
- * have its bodies leave for it while it takes.
+ * body of the cache; `'stays'`, what is held long, the cache's bodies leaving for it below a
+ * program's homes, some milliseconds waited for; `'stays-here'`, with no such wait: the keeper's
+ * own, whose bodies cannot leave while it takes, a place that does not wait, a short loan.
  *
  * @typedef {'moves' | 'stays' | 'stays-here'} TakeKind
  */
