@@ -208,7 +208,17 @@ const W_LONGEST_BYTES = 3;
  */
 const ROOM_BELL = 32;
 const ROOM_SLEEPS = 33;
-const HEAD_WORDS = 34;
+/**
+ * MEASURE ONLY, not to be merged. Of each stash, by what made it (`globalThis.stashWhy`, set
+ * by the host on the lender's thread, 0 to 4): `WHY_WORDS` words each from `WHY`.
+ */
+const WHY = 34;
+const WHYS = ['fault', 'hostWrite', 'rewritten', 'untested', 'other'];
+const WHY_FIELDS = ['stashes', 'KiB', 'read', 'readKiB', 'written', 'writtenKiB', 'changedKiB',
+    'ms', 'under1ms', 'under4ms', 'under16ms', 'under64ms', 'longer'];
+const HEAD_WORDS = WHY + WHYS.length * WHY_FIELDS.length;
+/** Hundredths of a millisecond on one clock of every thread, wrapped to a word. */
+const stampNow = ()=>Math.round((performance.timeOrigin % 1e7 + performance.now()) * 100) | 0;
 const LENDING_LAYOUT = 0x4c454e4a;
 const clock = globalThis.performance ?? Date;
 
@@ -240,7 +250,10 @@ const PIECES = 7;
  * its bytes are read where a detach moved them since and its pins let go of there.
  */
 const EPOCH = 8;
-const SLOT_WORDS = 9;
+/** MEASURE ONLY: what made the lend's stash, and when. */
+const STASH_WHY = 9;
+const STASH_AT = 10;
+const SLOT_WORDS = 11;
 /**
  * A slot's flags: its range pinned (a frame space's), its copy may be made of pieces, and
  * its room taken at the lend for its copy (`lend`'s `room`), held while it is lent.
@@ -1123,7 +1136,13 @@ function openSides(lending, source, identity, side){
                     held += roomInUse(s, state) ? roomBytesOf(s) : 0;
                 }
             }
-            return { outstanding, lent: Atomics.load(words, HEAD) >>> 0,
+            /** @type {Record<string, number>} */
+            const why = {};
+            WHYS.forEach((by, w)=>WHY_FIELDS.forEach((field, f)=>{
+                why[`stash_${by}_${field}`] = Atomics.load(words, WHY + w * WHY_FIELDS.length + f)
+                    >>> 0;
+            }));
+            return { ...why, outstanding, lent: Atomics.load(words, HEAD) >>> 0,
                 refused: Atomics.load(words, REFUSED) >>> 0,
                 stashed: Atomics.load(words, STASHED_COUNT) >>> 0,
                 waited: Atomics.load(words, WAITED) >>> 0,
@@ -1625,8 +1644,13 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return LENT;
         }
         eachPiece(s, stashPiece.at(from, words[s + EPOCH]));
+        const why = /** @type {any} */ (globalThis).stashWhy ?? 4;
+        words[s + STASH_WHY] = why;
+        words[s + STASH_AT] = stampNow();
         if (moveFrom(s, lendNumber, 1 << LENT, STASHED) === LENT)
         {
+            Atomics.add(words, WHY + why * WHY_FIELDS.length, 1);
+            Atomics.add(words, WHY + why * WHY_FIELDS.length + 1, Math.ceil(lent / 1024));
             Atomics.add(words, STASHED_COUNT, 1);
             letGo(s);
             return STASHED;
@@ -2686,6 +2710,58 @@ export function openBorrower(lending, source, { identity }){
         Atomics.add(words, LOST_BEGINS, 1);
         return -1;
     };
+    const compared = {
+        from: 0,
+        epoch: 0,
+        changed: 0,
+        /** @param {number} offset @param {number} length @param {number} at */
+        piece: (offset, length, at)=>{
+            const copy = stashAt + offset;
+            for (let done = 0; done < length;)
+            {
+                const where = pieceOf(compared.from + at + done, compared.from + at + length,
+                    compared.epoch);
+                const run = Math.min(lastPiece.length, length - done);
+                const source = lastPiece.bytes;
+                const kept = bytesNow(copy + length);
+                for (let k = 0; k < run; k += 1024)
+                {
+                    const end = Math.min(run, k + 1024);
+                    let i = k;
+                    while (i < end && source[where + i] === kept[copy + done + i])
+                    {
+                        i++;
+                    }
+                    compared.changed += i < end ? 1 : 0;
+                }
+                done += run;
+            }
+        },
+    };
+    /** Whether the source of a stashed lend being given back was written since its stash. */
+    const judgeStash = (/** @type {number} */ s, /** @type {number} */ number)=>{
+        if (!isIn(Atomics.load(words, s + STATE), number, 1 << READING_STASHED))
+        {
+            return;
+        }
+        const head = WHY + words[s + STASH_WHY] * WHY_FIELDS.length;
+        const ms = Math.max(0, (stampNow() - words[s + STASH_AT] | 0) / 100);
+        compared.from = addressOf(words, s);
+        compared.epoch = words[s + EPOCH];
+        compared.changed = 0;
+        eachPiece(s, compared.piece);
+        const kib = Math.ceil(words[s + LENGTH] / 1024);
+        Atomics.add(words, head + 2, 1);
+        Atomics.add(words, head + 3, kib);
+        if (compared.changed > 0)
+        {
+            Atomics.add(words, head + 4, 1);
+            Atomics.add(words, head + 5, kib);
+            Atomics.add(words, head + 6, compared.changed);
+        }
+        Atomics.add(words, head + 7, Math.round(ms));
+        Atomics.add(words, head + (ms < 1 ? 8 : ms < 4 ? 9 : ms < 16 ? 10 : ms < 64 ? 11 : 12), 1);
+    };
     /**
      * Lend `lend` done from one of `states` (`moveFrom`), and off the index of the
      * lends told: whether it moved.
@@ -2694,6 +2770,7 @@ export function openBorrower(lending, source, { identity }){
      */
     const doneFrom = (lend, states)=>{
         check();
+        judgeStash(slotOfLend(lend), numberOf(lend));
         // From a word of its lend, not over whatever is there: a zombie past its
         // fence whose lend the repair ended and the lender lent again in the
         // slot changes nothing.
