@@ -18,6 +18,9 @@ const ON_DISK = 2;
 /** Beside it, once a body was brought back from the disk: the next time is not its first. */
 const BROUGHT = 4;
 const PLACE = 3;
+/** This run wrote the copy the disk has of it; and that copy was read since. */
+const WRITTEN = 8;
+const READ = 16;
 
 /** The ages brought-back bodies are counted by: the first within a second, the last past two minutes. */
 export const AGES_MS = Object.freeze([1000, 3000, 10_000, 30_000, 120_000]);
@@ -38,6 +41,15 @@ export const AGES_MS = Object.freeze([1000, 3000, 10_000, 30_000, 120_000]);
  *     byAge: number[] }} BroughtBack
  */
 
+/**
+ * The copies written to the disk by this run, how many and their bytes, and of them those that
+ * left it - dropped, written anew, given up or gone by age - with no read of them there.
+ *
+ * @typedef {{ times: number, bytes: number, unread: number, unreadBytes: number }} DiskWrites
+ */
+
+/** @returns {DiskWrites} */
+const noneWritten = ()=>({ times: 0, bytes: 0, unread: 0, unreadBytes: 0 });
 /** @returns {BodyCount} */
 const nothing = ()=>({ hot: 0, hotBytes: 0, placedBytes: 0, cold: 0, coldBytes: 0 });
 /** @returns {BroughtBack} */
@@ -62,10 +74,12 @@ export function openBodyCounts(isUnder){
     let under = new Int32Array(64);
     const all = nothing();
     const allBack = noneBack();
+    const allWrites = noneWritten();
     /**
      * By bit, from 1: the prefixes counted, null for a bit free.
      *
-     * @type {({ prefix: string, count: BodyCount, back: BroughtBack, users: number } | null)[]}
+     * @type {({ prefix: string, count: BodyCount, back: BroughtBack, writes: DiskWrites,
+     *     users: number } | null)[]}
      */
     const counted = [null];
     /** @param {BodyCount} count @param {number} id @param {1 | -1} by */
@@ -118,6 +132,19 @@ export function openBodyCounts(isUnder){
     };
     /** @param {string} prefix */
     const bitOf = prefix=>counted.findIndex(one=>one !== null && one.prefix === prefix);
+    /** A copy of record `id`'s body written, or gone unread. @param {number} id @param {boolean} gone */
+    const noteWrite = (id, gone)=>{
+        for (let bits = underOf(id); bits !== 0; bits &= bits - 1)
+        {
+            const bit = 31 - Math.clz32(bits & -bits);
+            const writes = bit === 0 ? allWrites : counted[bit]?.writes;
+            if (writes !== undefined)
+            {
+                writes[gone ? 'unread' : 'times']++;
+                writes[gone ? 'unreadBytes' : 'bytes'] += lengths[id];
+            }
+        }
+    };
     const self = {
         /** Record `id` names something else from now on: no body of it is counted. @param {number} id */
         named(id){
@@ -132,7 +159,7 @@ export function openBodyCounts(isUnder){
             if (id < where.length && (where[id] & PLACE) !== NOWHERE)
             {
                 addToEach(id, -1);
-                where[id] &= BROUGHT;
+                where[id] &= ~PLACE;
             }
         },
         /**
@@ -173,7 +200,7 @@ export function openBodyCounts(isUnder){
          */
         broughtBack(id, ageMs){
             const first = (where[id] & BROUGHT) === 0;
-            where[id] |= BROUGHT;
+            where[id] |= BROUGHT | READ;
             let at = 0;
             while (at < AGES_MS.length && ageMs >= AGES_MS[at])
             {
@@ -202,6 +229,33 @@ export function openBodyCounts(isUnder){
                 }
             }
         },
+        /** Record `id`'s body, counted here, was written to the disk by this run. @param {number} id */
+        written(id){
+            where[id] = (where[id] & ~READ) | WRITTEN;
+            noteWrite(id, false);
+        },
+        /** The disk's copy of record `id`'s body was read into its caller's place. @param {number} id */
+        readThere(id){
+            where[id] |= READ;
+        },
+        /** The disk's copy of record `id`'s body is its no more. @param {number} id */
+        copyGone(id){
+            if ((where[id] & (WRITTEN | READ)) === WRITTEN)
+            {
+                noteWrite(id, true);
+            }
+            where[id] &= ~(WRITTEN | READ);
+        },
+        /**
+         * What was written under `prefix` since it is counted, all with none given; null for one
+         * not counted. A copy written before that may be among the unread.
+         *
+         * @param {string | null} prefix @returns {DiskWrites | null}
+         */
+        writesOf(prefix){
+            const writes = prefix === null ? allWrites : counted[bitOf(prefix)]?.writes;
+            return writes === undefined ? null : { ...writes };
+        },
         /**
          * What came back under `prefix` since it is counted, all with none given; null for one
          * not counted.
@@ -228,7 +282,8 @@ export function openBodyCounts(isUnder){
                 {
                     throw new RangeError(`cache: ${COUNTED_MOST} prefixes are counted already`);
                 }
-                counted[bit] = { prefix, count: nothing(), back: noneBack(), users: 0 };
+                counted[bit] = { prefix, count: nothing(), back: noneBack(),
+                    writes: noneWritten(), users: 0 };
                 // Every name asked again: one of no body now is when it has one.
                 under.fill(0);
                 for (let id = 0; id < where.length; id++)

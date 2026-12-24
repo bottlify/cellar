@@ -4339,6 +4339,14 @@ async function keeperOf(options, taking){
         && (pack < 0 || packTop + get(id, R_LENGTH) > MOST_PACK_BYTES) && wantsDisk(id);
     /** Why record `id`'s body, out of memory now, is not on the disk. @param {number} id */
     const whyNotOut = id=>(wantsDisk(id) ? noWay : 'noDisk');
+    /** The disk holds record `id`'s body of `length` now. @param {number} id @param {number} length */
+    const copyWritten = (id, length)=>{
+        set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
+        owe(id);
+        counts.written++;
+        counts.writtenBytes += length;
+        bodies.written(id);
+    };
     /** The disk refused a write: counted, and room made on it at the next sweep. */
     const writeRefused = ()=>{
         counts.diskFailures++;
@@ -4426,10 +4434,7 @@ async function keeperOf(options, taking){
             set(id, R_PACK, outgoingNow.pack);
             set(id, R_PACK_OFFSET, outgoingNow.at);
             setSum(id, endSum(outgoingNow.lanes, length));
-            set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
-            owe(id);
-            counts.written++;
-            counts.writtenBytes += length;
+            copyWritten(id, length);
         }
         return part;
     };
@@ -4521,11 +4526,8 @@ async function keeperOf(options, taking){
         set(id, R_PACK, pack);
         set(id, R_PACK_OFFSET, at);
         noteSum(id, bytes);
-        set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
         addLive(pack, length);
-        owe(id);
-        counts.written++;
-        counts.writtenBytes += length;
+        copyWritten(id, length);
         return true;
     };
 
@@ -4540,6 +4542,7 @@ async function keeperOf(options, taking){
         {
             counts.deadDiskBytes += get(id, R_LENGTH);
             addLive(get(id, R_PACK), -get(id, R_LENGTH));
+            bodies.copyGone(id);
             if (hasName)
             {
                 owe(id);
@@ -5192,6 +5195,7 @@ async function keeperOf(options, taking){
                 owe(id);
                 bodies.anew(id);
                 store(id, COLD);
+                bodies.written(id);
                 counts.pagesOut++;
                 counts.pagesOutBytes += views[i].length;
                 out++;
@@ -5264,6 +5268,7 @@ async function keeperOf(options, taking){
             setAside.add(get(id, R_PACK));
             return false;
         }
+        bodies.readThere(id);
         counts.pagesIn++;
         return true;
     };
@@ -6476,11 +6481,8 @@ async function keeperOf(options, taking){
                 set(id, R_PACK, pack);
                 set(id, R_PACK_OFFSET, at);
                 noteSum(id, memoryAt(bodyAt(id), length));
-                set(id, R_FLAGS, get(id, R_FLAGS) | F_ON_DISK);
                 addLive(pack, length);
-                owe(id);
-                counts.written++;
-                counts.writtenBytes += length;
+                copyWritten(id, length);
                 at += length;
             }
         }
@@ -7347,6 +7349,18 @@ async function keeperOf(options, taking){
         },
 
         /**
+         * What this run wrote to the disk under `prefix` since `countUnder` counts it, and of it
+         * what left the disk unread: written for nothing, but for a later run where a save named
+         * it. What is on the disk still and not read is in neither. Null for a prefix not counted.
+         *
+         * @param {string} prefix
+         */
+        diskWritesUnder(prefix){
+            checkName(prefix);
+            return bodies.writesOf(prefix);
+        },
+
+        /**
          * What the room bodies take in memory is held for, by space - a name's part before its
          * first `/`, '' for one of none: a walk of every record, for a report or a tool that
          * asks how much of the cache is in use, not for a timer.
@@ -7825,6 +7839,9 @@ async function keeperOf(options, taking){
                 needed: neededNow(),
                 // Bodies brought back from the disk, by how long before each was last read.
                 broughtBack: bodies.backOf(null),
+                // What this run wrote to the disk, and of it what left it with no read there.
+                diskWrites: /** @type {import('./body-counts.js').DiskWrites} */ (
+                    bodies.writesOf(null)),
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
                 // there were, those past its bound as none could go, the bodies that went for
                 // it, and of them those dropped as the disk refused them.
