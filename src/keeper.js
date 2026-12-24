@@ -3176,7 +3176,7 @@ async function keeperOf(options, taking){
         memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(to, was) + length);
         memoryBytes.copyWithin(to, was, was + length);
         giveBack(id);
-        placeBody(id, segment, offsetOf(found), length);
+        placeBody(id, segment, offsetOf(found), length, true);
         hotCount !== null && countHot(id);
         store(id, HOT);
         counts.moved++;
@@ -3635,11 +3635,12 @@ async function keeperOf(options, taking){
      * Record `id`'s body is at `segment` and `offset` from now on.
      *
      * @param {number} id @param {number} segment @param {number} offset @param {number} length
+     * @param {boolean} same  the body it had, not a new one
      */
-    const placeBody = (id, segment, offset, length)=>{
+    const placeBody = (id, segment, offset, length, same)=>{
         const one = segmentAt(segment);
         // As it lies: a segment of its own is its pages whatever its length.
-        bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length));
+        bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length), same);
         set(id, R_SEGMENT, segment);
         set(id, R_OFFSET, placeWord(one.base + offset));
         // A segment knows whose its bodies are: its blocks' owners, or its one.
@@ -4900,10 +4901,14 @@ async function keeperOf(options, taking){
             store(id, COLD);
             return false;
         }
-        placeBody(id, segment, offset, length);
+        placeBody(id, segment, offset, length, true);
         hotCount !== null && countHot(id);
         // Brought back now: not taken for idle since the last sweep.
-        set(id, R_TICK, tick());
+        const at = tick();
+        const was = get(id, R_TICK);
+        // A body an earlier run left has no tick of this one yet.
+        bodies.broughtBack(id, was === 0 ? -1 : age(at, was));
+        set(id, R_TICK, at);
         store(id, HOT);
         counts.raised++;
         return true;
@@ -5070,6 +5075,7 @@ async function keeperOf(options, taking){
                 set(id, R_TICK, tick());
                 addLive(pack, views[i].length);
                 owe(id);
+                bodies.anew(id);
                 store(id, COLD);
                 counts.pagesOut++;
                 counts.pagesOutBytes += views[i].length;
@@ -5848,7 +5854,7 @@ async function keeperOf(options, taking){
     const placeInClaim = (id, word, found, length, flags, place, owner, writer)=>{
         // A drop while it was claimed says the body made is old.
         set(id, R_FLAGS, flags | (get(id, R_FLAGS) & (F_DROP | F_OWNED)));
-        placeBody(id, segmentOf(found), offsetOf(found), length);
+        placeBody(id, segmentOf(found), offsetOf(found), length, false);
         set(id, R_LENGTH, length);
         set(id, R_TICK, tick());
         const mark = newMark();
@@ -5946,7 +5952,7 @@ async function keeperOf(options, taking){
         forgetDisk(id);
         set(id, R_FLAGS, flags);
         store(id, MOVING);
-        placeBody(id, segmentOf(found), offsetOf(found), length);
+        placeBody(id, segmentOf(found), offsetOf(found), length, false);
         set(id, R_LENGTH, length);
         // Now, not the last sweep's tick: a reservation's age, which
         // `abandonAfterMs` takes it back by, counts from when it was made.
@@ -7139,6 +7145,18 @@ async function keeperOf(options, taking){
         },
 
         /**
+         * The bodies under `prefix` brought back from the disk since `countUnder` counts it: how
+         * often, how many for the first time, and how long before each was last read. Null for a
+         * prefix not counted.
+         *
+         * @param {string} prefix
+         */
+        broughtBackUnder(prefix){
+            checkName(prefix);
+            return bodies.backOf(prefix);
+        },
+
+        /**
          * What is held under the names that begin with `prefix` - an owner's,
          * when its names are its own (`texels/<root>/`): the bodies and their
          * bytes, every record of such a name that is not gone counted, one a
@@ -7548,6 +7566,8 @@ async function keeperOf(options, taking){
                 pageFile: pages?.figures() ?? null,
                 liveDiskBytes: [...live.values()].reduce((sum, bytes)=>sum + bytes, 0),
                 ...counts,
+                // Bodies brought back from the disk, by how long before each was last read.
+                broughtBack: bodies.backOf(null),
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
                 // there were, those past its bound as none could go, the bodies that went for
                 // it, and of them those dropped as the disk refused them.

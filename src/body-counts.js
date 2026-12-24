@@ -15,6 +15,12 @@
 const NOWHERE = 0;
 const IN_MEMORY = 1;
 const ON_DISK = 2;
+/** Beside it, once a body was brought back from the disk: the next time is not its first. */
+const BROUGHT = 4;
+const PLACE = 3;
+
+/** The ages brought-back bodies are counted by: the first within a second, the last past two minutes. */
+export const AGES_MS = Object.freeze([1000, 3000, 10_000, 30_000, 120_000]);
 
 /**
  * `placedBytes`: the room in memory of those `hot`, their rounding with them.
@@ -23,8 +29,22 @@ const ON_DISK = 2;
  *     coldBytes: number }} BodyCount
  */
 
+/**
+ * The bodies brought back from the disk to memory: how many times and their bytes, of them the
+ * first time since the body was made (`first`), those an earlier run left and this one had not
+ * read (`unread`), and the rest by how long before each was last read (`byAge`, by `AGES_MS`).
+ *
+ * @typedef {{ times: number, bytes: number, first: number, firstBytes: number, unread: number,
+ *     byAge: number[] }} BroughtBack
+ */
+
 /** @returns {BodyCount} */
 const nothing = ()=>({ hot: 0, hotBytes: 0, placedBytes: 0, cold: 0, coldBytes: 0 });
+/** @returns {BroughtBack} */
+const noneBack = ()=>({ times: 0, bytes: 0, first: 0, firstBytes: 0, unread: 0,
+    byAge: new Array(AGES_MS.length + 1).fill(0) });
+/** @param {BroughtBack} back */
+const copyOf = back=>({ ...back, byAge: [...back.byAge] });
 
 /** The prefixes counted at once: a bit each of a record's word, the lowest that it was asked. */
 export const COUNTED_MOST = 30;
@@ -41,15 +61,16 @@ export function openBodyCounts(isUnder){
     let rooms = new Uint32Array(64);
     let under = new Int32Array(64);
     const all = nothing();
+    const allBack = noneBack();
     /**
      * By bit, from 1: the prefixes counted, null for a bit free.
      *
-     * @type {({ prefix: string, count: BodyCount, users: number } | null)[]}
+     * @type {({ prefix: string, count: BodyCount, back: BroughtBack, users: number } | null)[]}
      */
     const counted = [null];
     /** @param {BodyCount} count @param {number} id @param {1 | -1} by */
     const add = (count, id, by)=>{
-        if (where[id] === ON_DISK)
+        if ((where[id] & PLACE) === ON_DISK)
         {
             count.cold += by;
             count.coldBytes += by * lengths[id];
@@ -103,36 +124,93 @@ export function openBodyCounts(isUnder){
             if (id < under.length)
             {
                 under[id] = 0;
+                where[id] = NOWHERE;
             }
         },
         /** Record `id`'s body counted no more, where it was. @param {number} id */
         leave(id){
-            if (id < where.length && where[id] !== NOWHERE)
+            if (id < where.length && (where[id] & PLACE) !== NOWHERE)
             {
                 addToEach(id, -1);
-                where[id] = NOWHERE;
+                where[id] &= BROUGHT;
             }
         },
         /**
-         * Record `id`'s body of `length` in memory now, in `room` bytes of it.
+         * Record `id`'s body of `length` in memory now, in `room` bytes of it: a new body, or the
+         * one it had (`same`), moved or brought back.
          *
-         * @param {number} id @param {number} length @param {number} room
+         * @param {number} id @param {number} length @param {number} room @param {boolean} same
          */
-        placed(id, length, room){
+        placed(id, length, room, same){
             self.leave(id);
             id >= where.length && reach(id + 1);
-            where[id] = IN_MEMORY;
+            where[id] = same ? where[id] | IN_MEMORY : IN_MEMORY;
             lengths[id] = length;
             rooms[id] = room;
             addToEach(id, 1);
+        },
+        /** What is put in record `id` next is a new body, never brought back. @param {number} id */
+        anew(id){
+            self.leave(id);
+            if (id < where.length)
+            {
+                where[id] = NOWHERE;
+            }
         },
         /** And on the disk alone. @param {number} id @param {number} length */
         cold(id, length){
             self.leave(id);
             id >= where.length && reach(id + 1);
-            where[id] = ON_DISK;
+            where[id] |= ON_DISK;
             lengths[id] = length;
             addToEach(id, 1);
+        },
+        /**
+         * Record `id`'s body, placed, came back from the disk, last read `ageMs` before, -1 for
+         * one not read in this run.
+         *
+         * @param {number} id @param {number} ageMs
+         */
+        broughtBack(id, ageMs){
+            const first = (where[id] & BROUGHT) === 0;
+            where[id] |= BROUGHT;
+            let at = 0;
+            while (at < AGES_MS.length && ageMs >= AGES_MS[at])
+            {
+                at++;
+            }
+            const length = lengths[id];
+            for (let bits = underOf(id); bits !== 0; bits &= bits - 1)
+            {
+                const bit = 31 - Math.clz32(bits & -bits);
+                const back = bit === 0 ? allBack : counted[bit]?.back;
+                if (back === undefined)
+                {
+                    continue;
+                }
+                back.times++;
+                back.bytes += length;
+                back.first += first ? 1 : 0;
+                back.firstBytes += first ? length : 0;
+                if (ageMs < 0)
+                {
+                    back.unread++;
+                }
+                else
+                {
+                    back.byAge[at]++;
+                }
+            }
+        },
+        /**
+         * What came back under `prefix` since it is counted, all with none given; null for one
+         * not counted.
+         *
+         * @param {string | null} prefix
+         */
+        backOf(prefix){
+            const back = prefix === null ? allBack : counted[bitOf(prefix)]?.back;
+            return back === undefined ? null : copyOf(back);
         },
         /**
          * The bodies under `prefix` counted from now on, those there now with them: what ends it,
@@ -150,12 +228,12 @@ export function openBodyCounts(isUnder){
                 {
                     throw new RangeError(`cache: ${COUNTED_MOST} prefixes are counted already`);
                 }
-                counted[bit] = { prefix, count: nothing(), users: 0 };
+                counted[bit] = { prefix, count: nothing(), back: noneBack(), users: 0 };
                 // Every name asked again: one of no body now is when it has one.
                 under.fill(0);
                 for (let id = 0; id < where.length; id++)
                 {
-                    where[id] !== NOWHERE && (underOf(id) & 1 << bit) !== 0
+                    (where[id] & PLACE) !== NOWHERE && (underOf(id) & 1 << bit) !== 0
                         && add(/** @type {any} */ (counted[bit]).count, id, 1);
                 }
             }
@@ -187,7 +265,8 @@ export function openBodyCounts(isUnder){
             const now = { ...known };
             for (const id of less)
             {
-                if (where[id] === IN_MEMORY && (prefix === null || (underOf(id) & 1 << bit) !== 0))
+                if ((where[id] & PLACE) === IN_MEMORY
+                    && (prefix === null || (underOf(id) & 1 << bit) !== 0))
                 {
                     add(now, id, -1);
                 }

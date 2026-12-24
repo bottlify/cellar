@@ -24,10 +24,10 @@ const KIB = 1024;
 const COUNTED = { 'a/': 'a', 'b/': 'b' };
 
 /** A keeper with a disk, its clock by hand, and readers with identities. */
-const cacheOf = async()=>{
+const cacheOf = async({ goneAfterMs = 1000 } = {})=>{
     let clock = 0;
     const keeper = await openTestKeeper({ budget: 512 * KIB, segmentBytes: 64 * KIB,
-        coldAfterMs: 100, goneAfterMs: 1000, releaseAfterMs: 50, disk: memoryDisk(),
+        coldAfterMs: 100, goneAfterMs, releaseAfterMs: 50, disk: memoryDisk(),
         readers: { places: 32, slots: 8 }, now: ()=>clock });
     await keeper.ready();
     const identities = tableOf(32, 5);
@@ -115,6 +115,7 @@ for (const seed of SEEDS)
                 }
                 // One prefix counted from the first, one from the midst of it.
                 k === 300 && stops.push(keeper.countUnder('b/'));
+                assert.equal(keeper.figures().broughtBack?.times, keeper.figures().raised);
                 agrees(keeper, k < 300 ? { 'a/': 'a' } : COUNTED, `${what}, step ${k}`);
             }
             const figures = /** @type {any} */ (keeper.figures());
@@ -194,3 +195,48 @@ test('a prefix is counted while anyone asks for it, and what a report costs grow
         keeper.countUnder('past/');
         keeper.close();
     });
+
+test('a body brought back is counted by how long before it was read, and whether it was the first'
+    + ' time', async()=>{
+    const { keeper, readerOf, step } = await cacheOf({ goneAfterMs: 1e9 });
+    const { reader } = readerOf();
+    keeper.countUnder('a/');
+    step(10);
+    const kept = reserveFlags({ disk: 'run' });
+    ['a/1', 'a/2', 'b/1'].forEach(name=>reader.put(name, bodyOf(1000, 1), kept));
+    const back = (/** @type {string} */ name, /** @type {number} */ ms)=>{
+        keeper.coolNow(name);
+        step(ms);
+        assert.equal(keeper.raise(name), true);
+    };
+    back('a/1', 500);
+    back('a/1', 5000);
+    back('a/2', 60_000);
+    back('b/1', 200_000);
+    assert.deepEqual(keeper.broughtBackUnder('a/'), { times: 3, bytes: 3000, first: 2,
+        firstBytes: 2000, unread: 0, byAge: [1, 0, 1, 0, 1, 0] });
+    // Put anew, it is another body: its first time again.
+    reader.put('a/1', bodyOf(500, 2), kept);
+    back('a/1', 2000);
+    const { broughtBack } = keeper.figures();
+    assert.deepEqual(broughtBack, { times: 5, bytes: 4500, first: 4, firstBytes: 3500, unread: 0,
+        byAge: [1, 1, 1, 0, 1, 1] });
+    assert.equal(keeper.broughtBackUnder('b/'), null, 'not counted');
+    keeper.close();
+});
+
+test('a body an earlier run left counts as not read yet when it is brought back', async()=>{
+    const disk = memoryDisk();
+    const open = ()=>openTestKeeper({ budget: 256 * KIB, segmentBytes: 64 * KIB, disk });
+    const first = await open();
+    await first.ready();
+    const reader = createReader({ shared: first.shared, keeper: first.calls });
+    assert.equal(reader.put('a/1', bodyOf(1000, 1), reserveFlags({ disk: 'kept' })), true);
+    first.save();
+    first.close();
+    const next = await open();
+    assert.equal(next.raise('a/1'), true);
+    assert.deepEqual(next.figures().broughtBack, { times: 1, bytes: 1000, first: 1,
+        firstBytes: 1000, unread: 1, byAge: [0, 0, 0, 0, 0, 0] });
+    next.close();
+});
