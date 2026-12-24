@@ -2049,11 +2049,12 @@ async function keeperOf(options, taking){
         }
         const from = one.base + offsetOf(found);
         const unit = holdUnit || length;
+        memoryBytes = viewReaching(memoryBytes, arena.memory, from + length);
         for (let page = Math.floor(from / unit) * unit; page < from + length; page += unit)
         {
             const at = Math.max(from, page);
             const end = Math.min(from + length, page + unit);
-            zeroAt.includes(page) || memoryAt(at, end - at).fill(0);
+            zeroAt.includes(page) || zero(memoryBytes, at, end - at);
         }
     };
 
