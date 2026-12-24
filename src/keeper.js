@@ -394,7 +394,7 @@ async function keeperOf(options, taking){
         throw new RangeError(`cache: packs of ${packBytes} bytes: a pack holds under 2 GiB`);
     }
     /** The memory everything the keeper holds lies in. */
-    const arena = options.memory?.forKeeper?.() ?? options.memory ?? createArena({ bytes: 0,
+    const arena = options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
     taking.arena = arena;
     const holds = arena.holds ?? 0;

@@ -318,8 +318,6 @@ const isFramed = word=>word < FRAMED + SPACES_MOST;
 const RETURNING = MOST_PLACES + 1;
 /** The largest owner's mark (its size). Lower words are reserved by frames. */
 const MARK_MOST = 2 ** 31 - SPACES_MOST;
-/** The mark of a keeper's pages whose arena was given none (`pageArena`). */
-const KEEPS = -MARK_MOST;
 /**
  * How long a taker that is no space waits with no step of any giver and none known to be
  * at it; also how long a run asked and not waited for is kept.
@@ -3903,8 +3901,7 @@ export function pageArena(memory, pages, mark = PLACED){
         }
         return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
     };
-    /** @type {ReturnType<typeof pageArena>} */
-    const self = {
+    return {
         memory,
         // Its pages are the account's from the take: a range holds them all.
         holds: PAGE_BYTES,
@@ -4164,11 +4161,5 @@ export function pageArena(memory, pages, mark = PLACED){
             // A run its user asked and no longer takes.
             pages.dropRun();
         },
-        /**
-         * This arena for a keeper: one of no mark places its pages as a host's own are, which
-         * no keeper moves out of when asked, so a keeper's are told from them by a mark.
-         */
-        forKeeper: ()=>(mark === PLACED ? pageArena(memory, pages, KEEPS) : self),
     };
-    return self;
 }
