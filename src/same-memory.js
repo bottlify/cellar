@@ -115,8 +115,9 @@ const copyBytes = (into, source, at, from, count, up)=>{
  * @returns {boolean}
  */
 export function copyWithinRun(into, at, source, from, length){
-    if (!(at >= 0 && from >= 0 && length >= 0 && at + length <= into.length
-        && from + length <= source.length))
+    // Not by `length`, which V8 13.6's Maglev has below zero from 2 GiB on.
+    if (!(at >= 0 && from >= 0 && length >= 0 && at + length <= into.byteLength
+        && from + length <= source.byteLength))
     {
         return false;
     }

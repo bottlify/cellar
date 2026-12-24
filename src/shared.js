@@ -730,10 +730,12 @@ export function viewIndex(place){
             return false;
         }
         const from = wordAt(Atomics.load(header, H_NAMES_AT)) * 2 + nameAt;
-        if (from + name.length > names.length)
+        // In bytes: V8 13.6's Maglev has a view's `length` below zero from 2^31 on.
+        const past = (from + name.length) * 2;
+        if (past > names.byteLength)
         {
-            grown((from + name.length) * 2);
-            if (from + name.length > names.length)
+            grown(past);
+            if (past > names.byteLength)
             {
                 return false;
             }
