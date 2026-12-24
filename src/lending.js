@@ -366,6 +366,16 @@ export const lendingBytes = ({ slots = 4096, stash = 1 << 24 } = {})=>
     controlBytes(checkSlots(slots)) + alignUp(buddyBytes(checkStash(stash)), 64) + stash;
 
 /**
+ * What a side says of the lending (`figures`), its waits by what they were for.
+ *
+ * @typedef {{ count: number, ms: number, msPeak: number, msPeakBytes: number }} LendingWaits
+ * @typedef {{ outstanding: number, lent: number, refused: number, stashed: number,
+ *     waited: number, waitedMs: number, waitedFor: { read: LendingWaits, room: LendingWaits },
+ *     timedOut: number, lostBegins: number, withdrawn: number, dropped: number, pieced: number,
+ *     roomless: number, idleWalks: number, walked: number, stashFree: number }} LendingFigures
+ */
+
+/**
  * A lending's memory: a range of the one memory, `lendingBytes` long at byte
  * `at` (a multiple of 64), zeroed when made.
  *
@@ -763,7 +773,8 @@ function openSides(lending, source, identity, side){
     };
     /** The stash slot `s`'s room holds, its pieces and their list together. @param {number} s */
     const roomBytesOf = s=>{
-        const count = words[s + PIECES];
+        // Bounded: read with no lock, so of a lending let go of it may be any number.
+        const count = Math.min(words[s + PIECES] >>> 0, MOST_PIECES);
         let held = words[s + ROOM_BYTES];
         const list = (words[s + ROOM] - 1) / 4;
         for (let k = 0; k < count; k++)
@@ -1055,6 +1066,8 @@ function openSides(lending, source, identity, side){
         }
         guard.enter();
     };
+    /** What this side's figures were as it closed. @type {LendingFigures | null} */
+    let last = null;
     const sides = {
         /** The stash's lists made anew, every room free (`remakeStash`). */
         freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
@@ -1095,11 +1108,16 @@ function openSides(lending, source, identity, side){
          * less the rooms copies are read from and those held for a lend's copy. A
          * lend done counts as given back, as the lender's next lend gives it back.
          * `walked`: the entries of its index this side's walks met, its own
-         * (`createLendIndex`).
+         * (`createLendIndex`). A side closed answers its last: its place may be another's.
          *
          * @param {number} walked
+         * @returns {LendingFigures}
          */
         figures: walked=>{
+            if (last !== null)
+            {
+                return { ...last, walked };
+            }
             const waitsOf = (/** @type {number} */ kind)=>({
                 count: Atomics.load(words, kind + W_COUNT) >>> 0,
                 ms: Atomics.load(words, kind + W_MS) >>> 0,
@@ -1149,6 +1167,7 @@ function openSides(lending, source, identity, side){
      * may go back to its memory's owner.
      */
     sides.end = ()=>{
+        last = sides.figures(0);
         closed = true;
         unrepair();
         guard.release();

@@ -153,6 +153,48 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
         stashFree: 4096 });
 });
 
+test('a side closed answers its last figures and refuses the rest: its place may be another\'s',
+    ()=>{
+        const memory = new SharedArrayBuffer(1 << 17);
+        const lending = createLendingMemory({ memory, slots: 4, stash: 1 << 14, at: 0 });
+        const from = 1 << 16;
+        const lender = openLender(lending, { base: 0 }, { identity: undefined });
+        const borrower = openBorrower(lending, {}, { identity: undefined });
+        const lend = lender.lend(from, 4096);
+        assert.ok(lend >= 0);
+        lender.claim(from, 4096);
+        borrower.close();
+        lender.close();
+        const [lent, read] = [lender.figures(), borrower.figures()];
+        assert.equal(lent.lent, 1);
+        // What another writes there: every bit word full, every count of pieces past any.
+        new Uint8Array(memory, 0, from).fill(0xff);
+        assert.deepEqual(lender.figures(), lent);
+        assert.deepEqual(borrower.figures(), read);
+        /** @type {(() => unknown)[]} */
+        const calls = [()=>lender.claim(from, 1), ()=>lender.outOver(from, 1, []),
+            ()=>lender.settled(lend), ()=>lender.readsInPlace(lend), ()=>lender.lend(from, 1),
+            ()=>lender.withdraw(lend), ()=>lender.takeRoom(1), ()=>borrower.begin(lend),
+            ()=>borrower.over(from, 1, []), ()=>lender.close()];
+        for (const call of calls)
+        {
+            assert.throws(call, /this side is closed/, String(call));
+        }
+    });
+
+test('figures of a lending whose words another wrote over come to an end', ()=>{
+    const memory = new SharedArrayBuffer(1 << 17);
+    const lending = createLendingMemory({ memory, slots: 4, stash: 1 << 14, at: 0 });
+    const lender = openLender(lending, { base: 0 }, { identity: undefined });
+    const lend = lender.lend(1 << 16, 4096);
+    lender.claim(1 << 16, 4096);
+    // The stashed lend's count of pieces, some four thousand million.
+    const words = new Uint32Array(memory);
+    words[34 + lend % 4 * 9 + 7] = 0xffffffff;
+    const { outstanding } = lender.figures();
+    assert.equal(outstanding, 1);
+});
+
 test('a lend not claimed is read in place; a claim after the read does nothing', ()=>{
     const { from, bytes, lender, borrower } = lendingOf(8, 4096);
     fill(bytes(), from, 100, 3);
