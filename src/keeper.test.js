@@ -2040,13 +2040,15 @@ test('a disk that refuses for room makes it from the bodies used longest ago, no
         await settle();
         assert.equal(keeper.figures().evicted, 3, 'the pack used longest ago emptied');
         assert.equal(keeper.figures().packsRemoved, 1);
-        for (let i = 1; i <= 3; i++)
+        // The one refused is not lost: it goes to the disk with those after it.
+        for (let i = 1; i <= 2; i++)
         {
             reader.put(`new${i}`, bodyOf(10 * KIB, 10 + i));
             step(100);
             await settle();
             assert.equal(reader.look(`new${i}`), 'cold', `new${i} on the disk`);
         }
+        assert.equal(reader.look('new0'), 'cold');
         assert.deepEqual([0, 1, 2].map(i=>reader.look(`old${i}`)), [null, null, null]);
         assert.deepEqual([3, 4, 5].map(i=>reader.look(`old${i}`)), ['cold', 'cold', 'cold']);
     });
@@ -2342,7 +2344,8 @@ test('a full disk makes room from the oldest pack it can empty: not one an only 
         `${order}: the pack of the only copy kept whole`);
         assert.deepEqual(reader.with('X0', body=>[...body], { wait: true }),
             [...bodyOf(4000, '0'.charCodeAt(0))]);
-        assert.equal(keeper.figures().evicted, 4, order);
+        // The d's for the e's, then the e's for the only copies: none lost without a pack given up.
+        assert.deepEqual([keeper.figures().evicted, keeper.figures().gone], [8, 8], order);
         keeper.close();
     }
 });

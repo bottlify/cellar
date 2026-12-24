@@ -723,6 +723,14 @@ async function keeperOf(options, taking){
     /** The disk refused a write since the last sweep: room is made on it then. */
     let refused = false;
     /**
+     * Why a body last found no way to the disk: what one that goes for it is counted under.
+     *
+     * @type {'refused' | 'diskFull' | 'notOpen'}
+     */
+    let noWay = 'refused';
+    /** The last pack asked for did not open: none is waited for until one does. */
+    let openFailed = false;
+    /**
      * Records whose entry in the saved index may have changed since the last
      * save: each the record its name leads to (`replaceRecord` hands it on).
      *
@@ -875,6 +883,24 @@ async function keeperOf(options, taking){
         openFlushes: 0, openFlushMs: 0, openFlushMsPeak: 0,
         // The index flushed as its file grew long, so that the other may begin.
         indexSettled: 0, indexSettledMsPeak: 0,
+    };
+    /** Of `counts.gone`, the bodies that went for each reason: their sum is it. */
+    const goneWhy = {
+        // Dropped by name or prefix, or asked away while read.
+        asked: 0,
+        // Cold and unread for `goneAfterMs`.
+        old: 0,
+        // Out of memory with no disk to go to: none, or kept off it by its flags.
+        noDisk: 0,
+        // The disk would have had it: past its bound, a write that failed, no pack that opens.
+        diskFull: 0, refused: 0, notOpen: 0,
+        // Off the disk for newer bodies or frames, or its copy lost by a flush that failed.
+        evicted: 0, lost: 0,
+    };
+    /** A body gone for `why`, counted. @param {keyof typeof goneWhy} why */
+    const wentFor = why=>{
+        counts.gone++;
+        goneWhy[why]++;
     };
 
     /**
@@ -2284,7 +2310,7 @@ async function keeperOf(options, taking){
         {
             const flags = get(taken[i], R_FLAGS);
             if ((flags & F_DROP) === 0 && (flags & F_ON_DISK) === 0 && !writeOut(taken[i], false)
-                && (flags & F_ONLY_COPY) !== 0)
+                && ((flags & F_ONLY_COPY) !== 0 || awaitsPack(taken[i])))
             {
                 return heldAgain(taken, held);
             }
@@ -2310,7 +2336,7 @@ async function keeperOf(options, taking){
                 forgetDisk(id);
                 set(id, R_FLAGS, 0);
                 store(id, GONE);
-                counts.gone++;
+                wentFor('asked');
             }
             else if ((flags & F_ON_DISK) !== 0)
             {
@@ -2319,8 +2345,8 @@ async function keeperOf(options, taking){
             }
             else
             {
+                wentFor(whyNotOut(id));
                 store(id, GONE);
-                counts.gone++;
             }
         }
         for (let i = 0; i < count; i++)
@@ -3787,6 +3813,7 @@ async function keeperOf(options, taking){
                     const file = timedFile(opened, 'pack');
                     nextPack = null;
                     opening = -1;
+                    openFailed = false;
                     // Opened after the keeper closed: let go of here, once, and
                     // removed where the disk can; the last index lists it, for
                     // the next run to let go of where this one did not.
@@ -3819,6 +3846,7 @@ async function keeperOf(options, taking){
                     counts.diskFailures++;
                     nextPack = null;
                     opening = -1;
+                    openFailed = true;
                     packsChanged = true;
                     // No pack to give through: said, not left standing.
                     if (wantWaitsForPack)
@@ -3901,7 +3929,7 @@ async function keeperOf(options, taking){
             }
             else if (state === COLD && (flags & F_ONLY_COPY) === 0)
             {
-                drop(id);
+                drop(id, 'lost');
                 counts.lostOnDisk++;
             }
         }
@@ -4099,9 +4127,14 @@ async function keeperOf(options, taking){
      * @param {number} length
      */
     const packFor = length=>{
-        if (onDiskBytes + length > packsMost())
+        const most = packsMost();
+        if (onDiskBytes + length > most)
         {
             counts.diskFull++;
+            noWay = 'diskFull';
+            // Room is made as for a write the disk refused, else the oldest bodies keep the
+            // disk and every newer one is lost. None makes room for a body past the whole bound.
+            refused ||= length <= most;
             return false;
         }
         if (pack >= 0 && packTop + length <= packBytes)
@@ -4123,6 +4156,7 @@ async function keeperOf(options, taking){
                 return true;
             }
             counts.packNotOpen++;
+            noWay = 'notOpen';
             return false;
         }
         pack = readyPack.number;
@@ -4159,6 +4193,23 @@ async function keeperOf(options, taking){
      */
     const wantsDisk = id=>disk !== null
         && (get(id, R_FLAGS) & (F_NO_DISK | F_ON_DISK | F_DROP)) === 0;
+
+    /**
+     * Whether record `id`'s body only waits for a pack to open, no disk having refused it: it
+     * stays in memory till then, though it can be made again.
+     *
+     * @param {number} id
+     */
+    const awaitsPack = id=>readyPack === null && nextPack !== null && !openFailed
+        && (pack < 0 || packTop + get(id, R_LENGTH) > MOST_PACK_BYTES) && wantsDisk(id);
+    /** Why record `id`'s body, out of memory now, is not on the disk. @param {number} id */
+    const whyNotOut = id=>(wantsDisk(id) ? noWay : 'noDisk');
+    /** The disk refused a write: counted, and room made on it at the next sweep. */
+    const writeRefused = ()=>{
+        counts.diskFailures++;
+        noWay = 'refused';
+        refused = true;
+    };
 
     /** Record `id`'s way to the disk, where it had one, given up: its room dead. @param {number} id */
     const giveUpOutgoing = id=>{
@@ -4228,8 +4279,7 @@ async function keeperOf(options, taking){
             }
         }
         catch {
-            counts.diskFailures++;
-            refused = true;
+            writeRefused();
             giveUpOutgoing(id);
             return 0;
         }
@@ -4279,14 +4329,12 @@ async function keeperOf(options, taking){
             }
             if (written !== true)
             {
-                counts.diskFailures++;
-                refused = true;
+                writeRefused();
                 return REFUSED;
             }
         }
         catch {
-            counts.diskFailures++;
-            refused = true;
+            writeRefused();
             return REFUSED;
         }
         const at = packTop;
@@ -4294,6 +4342,7 @@ async function keeperOf(options, taking){
         fill(pack, Math.max(packTop, filled.get(pack) ?? 0));
         if (flush && !flushPack(pack))
         {
+            noWay = 'refused';
             refused = true;
             return REFUSED;
         }
@@ -4457,7 +4506,7 @@ async function keeperOf(options, taking){
             forgetDisk(id);
             set(id, R_FLAGS, 0);
             store(id, GONE);
-            counts.gone++;
+            wentFor('asked');
             return true;
         }
         if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
@@ -4488,11 +4537,13 @@ async function keeperOf(options, taking){
      * The second half: the pack of an only copy the next run is to have flushed, once for every
      * body a cool wrote there (a pack flushed since is not flushed again), then the
      * body out of memory - cold, or gone where it can be made again; an only
-     * copy the disk does not hold is hot again, and the answer false.
+     * copy the disk does not hold, and a body whose pack is still opening, is hot again, and
+     * the answer false. So is an `idle` one the disk refused while room may be made there: the
+     * sweep that found it idle makes it next, and one after it writes the body.
      *
-     * @param {number} id
+     * @param {number} id @param {boolean} [idle]  no room is wanted now
      */
-    const finishCooling = id=>{
+    const finishCooling = (id, idle = false)=>{
         if (stateOf(stateWordOf(id)) === GONE)
         {
             return true;
@@ -4504,7 +4555,8 @@ async function keeperOf(options, taking){
             flushPack(get(id, R_PACK));
         }
         const onDisk = (get(id, R_FLAGS) & F_ON_DISK) !== 0;
-        if (!onDisk && onlyCopy)
+        if (!onDisk && (onlyCopy || awaitsPack(id)
+            || (idle && refused && !packsKept && wantsDisk(id))))
         {
             store(id, HOT);
             return false;
@@ -4517,8 +4569,8 @@ async function keeperOf(options, taking){
         }
         else
         {
+            wentFor(whyNotOut(id));
             store(id, GONE);
-            counts.gone++;
         }
         return true;
     };
@@ -4692,9 +4744,9 @@ async function keeperOf(options, taking){
      * go once committed (`F_DROP`), or read now, its name leading to no body
      * from now on and its room going when its last reader leaves.
      *
-     * @param {number} id
+     * @param {number} id @param {keyof typeof goneWhy} [why]  what it is counted under
      */
-    const drop = id=>{
+    const drop = (id, why = 'asked')=>{
         const word = stateWordOf(id);
         const state = stateOf(word);
         if (state === WRITING || state === CLAIMED)
@@ -4719,7 +4771,7 @@ async function keeperOf(options, taking){
         forgetDisk(id);
         set(id, R_FLAGS, 0);
         store(id, GONE);
-        counts.gone++;
+        wentFor(why);
         return true;
     };
 
@@ -4743,7 +4795,7 @@ async function keeperOf(options, taking){
             counts.dropMarked++;
             return false;
         }
-        counts.gone++;
+        wentFor('asked');
         if (stateWordOf(id) === stateWord(GONE))
         {
             return true;
@@ -5060,7 +5112,7 @@ async function keeperOf(options, taking){
             counts.raiseFailed++;
             if ((get(id, R_FLAGS) & F_ONLY_COPY) === 0)
             {
-                drop(id);
+                drop(id, 'lost');
                 counts.lostOnDisk++;
             }
             return false;
@@ -5200,7 +5252,7 @@ async function keeperOf(options, taking){
             {
                 if (state === COLD)
                 {
-                    drop(id);
+                    drop(id, 'evicted');
                     counts.evicted++;
                 }
                 else
@@ -5372,13 +5424,17 @@ async function keeperOf(options, taking){
         }
     };
 
+    /** Whether an index file names an only copy in pack `number`. @param {number} number */
+    const namedOnly = number=>slots.some(slot=>slot.onlyCopies.has(number));
     /**
      * After the disk refused a write: the bodies used longest ago make room
      * for the newer ones, not the other way round. Of the packs that can be
      * emptied without a write, the one whose last used body is the oldest is
      * taken out of, what can be made again in it going (`empty`); a pack
      * holding an only copy is not one of them, since the copy cannot move
-     * while the disk refuses, and what went for it would free nothing. The
+     * while the disk refuses, and what went for it would free nothing; nor one
+     * an index file names an only copy in, moved out of it since, which the
+     * next run reads there till both files are written anew. The
      * pack bodies go to is closed to new ones first where no other can be
      * emptied, so that it can be.
      *
@@ -5409,6 +5465,7 @@ async function keeperOf(options, taking){
         for (const [number, idle] of lastUsed)
         {
             if (number !== pack && !held.has(number)
+                && !namedOnly(number)
                 && (oldest < 0 || idle > /** @type {number} */ (lastUsed.get(oldest))))
             {
                 oldest = number;
@@ -5592,12 +5649,10 @@ async function keeperOf(options, taking){
         openFlushed(start);
         generation = saved.generation;
         counts.skippedEntries += saved.skipped;
-        /** @param {number} number */
-        const spokenFor = number=>slots.some(slot=>slot.onlyCopies.has(number));
         const withBodies = new Set([...saved.entries.values()].map(entry=>entry.pack));
         for (const number of saved.packs)
         {
-            if (disk.remove !== undefined && !withBodies.has(number) && !spokenFor(number))
+            if (disk.remove !== undefined && !withBodies.has(number) && !namedOnly(number))
             {
                 // A pack no entry names is let go of by its name, unopened:
                 // opening would make again a file the run before removed.
@@ -5649,7 +5704,7 @@ async function keeperOf(options, taking){
         // file, which a torn save leaves to the next run, names an only copy there.
         for (const number of [...packs.keys()])
         {
-            if (live.get(number) === 0 && !spokenFor(number))
+            if (live.get(number) === 0 && !namedOnly(number))
             {
                 removePack(number);
             }
@@ -6089,7 +6144,7 @@ async function keeperOf(options, taking){
             else if (state === COLD && (get(id, R_FLAGS) & F_ONLY_COPY) === 0
                 && age(at, get(id, R_TICK)) >= goneAfterMs)
             {
-                drop(id);
+                drop(id, 'old');
             }
         }
         sweepAt = total === 0 ? 0 : (from + looked) % total;
@@ -6102,7 +6157,7 @@ async function keeperOf(options, taking){
         }
         for (const id of cooling)
         {
-            finishCooling(id);
+            finishCooling(id, true);
         }
         passBytes = coolingBytes;
         answerDemand();
@@ -6120,14 +6175,19 @@ async function keeperOf(options, taking){
         letGoEmpty(releaseAfterMs);
         answerDemand();
     };
-    /** Room on the disk after a refusal, or one pack's live bytes moved. @param {number} most */
+    /**
+     * Room on the disk after a refusal, or live bytes of one pack moved.
+     *
+     * @param {number} most  bytes moved
+     */
     const sweepDisk = most=>{
         packsKept = false;
         pages?.cut();
         if (refused)
         {
             refused = false;
-            makeRoomOnDisk(most);
+            // Cut at once: freed by a save alone, every sweep before it would empty one more.
+            packGivesWay();
         }
         else if (saving === null)
         {
@@ -7467,6 +7527,8 @@ async function keeperOf(options, taking){
                 pageFile: pages?.figures() ?? null,
                 liveDiskBytes: [...live.values()].reduce((sum, bytes)=>sum + bytes, 0),
                 ...counts,
+                // Why the bodies counted in `gone` went, a count a reason.
+                goneWhy: { ...goneWhy },
                 // By bounded prefix (`hotMost`): its bodies' bytes in memory now and the most
                 // there were, those past its bound as none could go, the bodies that went for
                 // it, and of them those dropped as the disk refused them.
