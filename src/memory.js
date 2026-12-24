@@ -1777,7 +1777,8 @@ function handleOf(memory, directory, identities, identity, pages){
          * failed, before it ended its own. Its frames' pages, its commit and its copies in the
          * page file are given back; the memory its host placed for it - the table, the head,
          * quiet - is the host's still. Said once every thread of it has ended for certain: one
-         * that ran on would write into pages given to others.
+         * that ran on would write into pages given to others. One thread's to say, the run's: of
+         * two asked at once there, one ends it.
          *
          * @param {number} space  its number (`spaceOf`), asked while it stood
          * @param {{ threads?: number[], pageFile?: import('./frames.js').PageFile | null,
@@ -1790,11 +1791,14 @@ function handleOf(memory, directory, identities, identity, pages){
             const { threads: theirs = [], pageFile = null,
                 withinMs = 10 * GONE_BOUND_MS } = options;
             const place = space % pages.spaces;
-            if (pages.spaceAt(place)?.space !== space)
+            const { openFrames } = await import('./frames.js');
+            // By its number and not its place, which is given again once it ends: asked with
+            // nothing awaited between it and what goes by the place, at each turn anew.
+            const stands = ()=>pages.spaceAt(place)?.space === space;
+            if (!stands())
             {
                 return false;
             }
-            const { openFrames } = await import('./frames.js');
             // Opened first: a thread said gone is mended in what is opened here.
             const frames = openFrames({ pages, space: place, pageFile });
             for (const id of theirs)
@@ -1811,6 +1815,12 @@ function handleOf(memory, directory, identities, identity, pages){
                         + ' of it not said gone holds it');
                 }
                 await turn();
+                // Begun here, it may be finished by whichever thread settles last.
+                if (!stands())
+                {
+                    frames.close();
+                    return true;
+                }
             }
             return true;
         },

@@ -15,7 +15,10 @@ import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { createChannel } from './channel.js';
 import { memoryDisk } from './disk.fixture.js';
+import { mapFrame } from './frame-table.js';
+import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
+import { openQuiet, quietBytes } from './quiet.js';
 import { answerKeeper, serveKeeperChannel } from './remote.js';
 
 const F = 65536;
@@ -46,6 +49,41 @@ const killed = async({ at, frames = 64 })=>{
     };
     return { run, keeper, pageFile, start };
 };
+
+test('a space that ended while its end was asked, its place given to another since: the other'
+    + ' stands; and of two ends asked at once one ends it', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB, limit: 32 * MIB }, threads: 8 });
+    const nullFrame = run.place(F);
+    /** A space of this thread's, `backed` frames of it written. @param {number} backed */
+    const made = backed=>{
+        const table = new Uint32Array(run.memory.buffer, run.place(64 * 4), 64);
+        for (let frame = 0; frame < 64; frame++)
+        {
+            mapFrame(table, nullFrame, frame, -1);
+        }
+        const quiet = openQuiet({ memory: run.memory, slots: 4, identity: run.identity,
+            at: run.place(quietBytes({ slots: 4 })) });
+        const at = run.place(framesBytes({ count: 64, pageCount: run.pages.count }));
+        const frames = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages,
+            quiet, at });
+        assert.equal(frames.map(0, backed * F), 'ok');
+        return { frames, space: run.spaceOf(at) };
+    };
+    const first = made(8);
+    // Asked, and before it goes on the space ends by its own thread and another is made.
+    const late = run.endSpace(first.space);
+    first.frames.close({ end: true });
+    const second = made(5);
+    assert.equal(second.space % run.pages.spaces, first.space % run.pages.spaces);
+    assert.equal(await late, false);
+    assert.deepEqual([run.pages.figures().spaces, run.pages.figures().committed], [1, 5]);
+    assert.equal(second.frames.map(8 * F, F), 'ok', 'it lives');
+    second.frames.close();
+    const both = await Promise.all([run.endSpace(second.space), run.endSpace(second.space)]);
+    assert.deepEqual(both.sort(), [false, true]);
+    assert.deepEqual([run.pages.figures().spaces, run.pages.figures().committed], [0, 0]);
+    run.close();
+});
 
 for (const at of ['inside', 'fault', 'locked'])
 {

@@ -53,6 +53,9 @@ Four sizes, each saying one thing:
   everywhere, so a host's code is one. The keeper's disk budget is `limit - hot`
   (`openKeeper({ diskBytes })`), the frames' first ([The run's page file](cache.md#the-runs-page-file)):
   a body that would pass what they leave stays hot, counted as `diskFull`.
+  Within a few pages of the limit a refusal may be for a moment: what the run holds for itself is
+  left out of it, and a page another thread took and has not placed yet counts as such. A host that
+  would take one refusal for final asks once more on a later turn.
 - **a space** - what a program sees: the guest addresses a frame space covers
   ([Frames](frames.md)), up to 2^20 frames (64 GiB), whatever the memory's kind. A space past
   4 GiB needs no memory64: only hot RAM past 4 GiB does. A 12 GiB space over 4 GiB of hot RAM is
