@@ -11,9 +11,10 @@
  * `RUNS` times in this process, the median printed: the gate weighs each
  * against the same workload of the reference, none against a sum.
  *
- *   node scripts/bench-workloads.mjs <root> [workload, ...]
+ *   node scripts/bench-workloads.mjs <root> [--list | --short] [workload, ...]
  *
- * Prints one JSON object: ns an operation by workload.
+ * Prints one JSON object: ns an operation by workload. `--list`: their names alone. `--short`:
+ * a few operations of each, which times nothing and shows that each still runs on that tree.
  */
 
 import { Worker } from 'node:worker_threads';
@@ -23,11 +24,13 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 // A path made a file URL: a URL's pathname is no path on Windows (`/C:/...`).
 const root = pathToFileURL(`${process.argv[2]
     ?? fileURLToPath(new URL('..', import.meta.url))}/`).href;
-const only = new Set(process.argv.slice(3));
+const short = process.argv.includes('--short');
+const only = new Set(process.argv.slice(3).filter(one=>!one.startsWith('--')));
 const lib = await import(`${root}src/index.js`);
 // The stamps' table over a range, where the tree has one (a reference may not).
 const stampsTables = await import(`${root}src/stamps.js`).catch(()=>null);
-const RUNS = 5;
+const RUNS = short ? 1 : 5;
+const SHORT = 8;
 // Sizes by an options object from 2.0.0; a reference tree before it takes numbers.
 const objectSizes = typeof lib.createSpansMemory === 'function';
 /** @param {number} count */
@@ -45,9 +48,10 @@ const SUM_METHODS = { k: { add: { args: ['f64', 'f64', 'f64'], answer: 'f64' } }
  * The median ns an operation of `step` over `count` operations, after a
  * warm-up of as many.
  *
- * @param {number} count @param {(i: number) => void} step
+ * @param {number} asked  `count` @param {(i: number) => void} step
  */
-const timed = (count, step)=>{
+const timed = (asked, step)=>{
+    const count = short ? Math.min(asked, SHORT) : asked;
     for (let i = 0; i < count; i++)
     {
         step(i);
@@ -716,7 +720,8 @@ const workloads = {
             threads: 4 });
         const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, budget: 128 * MIB,
             disk: null });
-        const reader = run.reader({ ...keeper.calls });
+        // A reference from before the keeper handed out its calls is given them one by one.
+        const reader = run.reader({ ...keeper.calls ?? directCalls(keeper) });
         const body = new Uint8Array(300_000);
         let n = 0;
         const put = ()=>reader.put(`past/${n++}`, body);
@@ -1791,6 +1796,11 @@ const workloads = {
     },
 };
 
+if (process.argv.includes('--list'))
+{
+    process.stdout.write(`${JSON.stringify(Object.keys(workloads))}\n`);
+    process.exit(0);
+}
 /** @type {Record<string, number>} */
 const measured = {};
 for (const [name, workload] of Object.entries(workloads))
