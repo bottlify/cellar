@@ -47,7 +47,7 @@
  * the hints and counts made again from the words.
  */
 
-import { deadlineOf, mayBlock, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { deadlineOf, mayBlock, publish, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
     SPACE_KINDS, runFor, runKinds } from './frame-words.js';
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
@@ -69,7 +69,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50900000;
+const PAGES_LAYOUT = -0x50a00000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -218,10 +218,17 @@ const H_PLACE = 40;
 /** The mark the keeper's pages are placed with, 0 while there is no keeper to move out of one. */
 const H_MOVES = 41;
 /**
+ * The last want (`H_WANTS`) the giver that is no space answered whole, with its sleepers: what a
+ * charge refused waits on (`weighedAnew`). Not the room bell: that one says there is room, and an
+ * answer may be that there is none.
+ */
+const H_ANSWERED = 42;
+const H_ANSWERED_SLEEPS = 43;
+/**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 42;
+const H_SPACE_AT = 44;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -610,6 +617,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => number} spare  the pages a giver that is no space (the keeper) said it
  *     may give for the demand (`setSpare`)
  * @property {(pages: number) => void} setSpare  {@internal} that giver's word said anew
+ * @property {(frames: number) => boolean} weighedAnew  {@internal} a charge of `frames` refused by
+ *     the commit limit: the giver that is no space asked what it may give now (`spare`), as it
+ *     says so at its sweeps alone, and waited for. False where the charge would pass the limit
+ *     whatever it said, there is no such giver, or this thread may not wait for one of another
+ * @property {(want: number) => void} answered  {@internal} that giver answered every want up to
+ *     `want` (`wants`), whatever it had to give
  * @property {(place: number) => ({ space: number, at: number } | null)} spaceAt  {@internal} the
  *     space at place `place` and where its head lies, for any thread to open it by its place
  *     (`openFrames({ pages, space })`); null where none is joined there
@@ -1110,10 +1123,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             keptTo = keptFrom;
         }
     };
-    /** The want rose: the giver that is no space woken to answer it (`onWanted`). */
+    /** The want rose: the giver that is no space woken to answer it (`onWanted`). Which it is. */
     const wanting = ()=>{
-        Atomics.add(head, H_WANTS, 1);
+        const want = Atomics.add(head, H_WANTS, 1) + 1 | 0;
         Atomics.notify(head, H_WANTS);
+        return want;
     };
     /**
      * Whether the run asked is older than `ROOM_MS`, on the one clock of every thread, and
@@ -3678,6 +3692,38 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 self.ringRoom();
             }
         },
+        weighedAnew(frames){
+            const who = Atomics.load(head, H_GIVER);
+            if (committed() + frames > Atomics.load(head, H_COMMIT_LIMIT) || who === 0
+                || !identity.identities.live(who) || (keeperHere === null && !mayBlock()))
+            {
+                return false;
+            }
+            const want = wanting();
+            if (keeperHere !== null)
+            {
+                askKeeperHere();
+                return true;
+            }
+            // An answer to a want before this one may have looked too early: waited past it.
+            const deadline = deadlineOf(ROOM_MS);
+            for (;;)
+            {
+                const answered = Atomics.load(head, H_ANSWERED);
+                if ((answered - want | 0) >= 0)
+                {
+                    return true;
+                }
+                if (waitFor(head, H_ANSWERED, answered, H_ANSWERED_SLEEPS, deadline)
+                    === 'timed-out')
+                {
+                    return false;
+                }
+            }
+        },
+        answered(want){
+            publish(head, H_ANSWERED, want, H_ANSWERED_SLEEPS);
+        },
         coming(place = -1, here = false){
             let pagesComing = 0;
             for (let n = place < 0 ? 0 : place; n < (place < 0 ? spaces : place + 1); n++)
@@ -4157,6 +4203,8 @@ export function pageArena(memory, pages, mark = PLACED){
             };
         },
         wantsAt: ()=>pages.wantsAt(),
+        wants: ()=>pages.wants(),
+        answered: want=>pages.answered(want),
         /**
          * Gives back every page placed with this arena's mark: what its user held,
          * once it is closed and nothing reaches its memory any more (a keeper's

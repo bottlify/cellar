@@ -58,7 +58,8 @@ export const RANGE_UNIT = 4096;
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
  * `onWanted(answer, inWait)` runs `answer` on its user's thread's event loop each time that
  * want rises, and `inWait` in that thread's own waits for room, and `wantsAt()` is the word
- * that moves then, for a wait of that thread to watch.
+ * that moves then, for a wait of that thread to watch; `wants()` which want it is by now, and
+ * `answered(want)` that all up to it are answered, whether anything was given or not.
  *
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number, stays?: boolean) => number,
@@ -66,7 +67,7 @@ export const RANGE_UNIT = 4096;
  *     extend?: (offset: number, from: number, to: number, asIs?: boolean) => boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,
  *     gave?: (pages: number) => void, spare?: (pages: number) => void,
- *     step?: () => void,
+ *     step?: () => void, wants?: () => number, answered?: (want: number) => void,
  *     wantedRun?: () => { length: number, generation: number } | null,
  *     runOver?: (length: number, ranges: number[], into: Set<number>,
  *         frames?: boolean) => number,
