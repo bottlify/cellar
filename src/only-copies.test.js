@@ -5,8 +5,8 @@
  */
 
 /**
- * Only copies on a disk with little room: they keep to the packs' own part and are never lent what
- * the run's frames were promised, as they cannot be let go of when a frame comes for it. Those past
+ * Only copies and bodies needed on a disk with little room: they keep to the packs' own part and
+ * are never lent what the run's frames were promised, as they cannot be let go of for a frame. Those past
  * that part stay in memory, and a program is not told that memory could be given.
  */
 
@@ -115,7 +115,7 @@ const tight = async(options = {})=>{
         }
         return taken;
     };
-    return { ...cache, settle, commit };
+    return { ...cache, settle, commit, file, state };
 };
 
 for (const beside of [false, true])
@@ -223,6 +223,9 @@ test('a run is not told that only copies the disk has no part for could give the
             assert.ok(reader.put(`only/${i}`, full(i, MIB), F_ONLY_COPY));
         }
         assert.ok(spare() >= 4, 'all of them have a place on the disk');
+        assert.equal(keeper.figures().aloneBytes, 4 * MIB);
+        keeper.save();
+        assert.equal(keeper.figures().aloneBytes, 0, 'written: in memory, and on the disk too');
         for (let i = 4; i < 16; i++)
         {
             assert.ok(reader.put(`only/${i}`, full(i, MIB), F_ONLY_COPY));
@@ -315,6 +318,147 @@ test('the part full of packs mostly dead: what lives in them is moved and they g
         assert.equal(view[9], value);
     }
     keeper.close();
+});
+
+for (const when of ['before it is written', 'once it is on the disk'])
+{
+    test(`bodies needed ${when}, one in each pack: every frame promised is taken, the packs given`
+        + ' up without them, and each is read back from the disk; needed no more, they go',
+    async()=>{
+        const { keeper, reader, step, settle, commit } = await tight();
+        const names = Array.from({ length: 9 }, (_, i)=>`body/${i}`);
+        const needed = names.filter((_, i)=>i % 4 === 0);
+        const need = ()=>needed.forEach(name=>keeper.need(name));
+        when === 'before it is written' && need();
+        for (const [i, name] of names.entries())
+        {
+            assert.ok(reader.put(name, full(i)));
+            step(200);
+            await keeper.ready();
+        }
+        when === 'before it is written' || need();
+        assert.equal(commit(), 10);
+        assert.equal(keeper.figures().hot, 0);
+        const view = full(0);
+        for (const name of needed)
+        {
+            assert.ok(keeper.restore(name, view), name);
+            assert.equal(view[F - 1], Number(name.slice(5)));
+        }
+        needed.forEach(name=>keeper.needNoMore(name));
+        for (let i = 0; i < 12; i++)
+        {
+            reader.put(`more/${i}`, full(i));
+            await settle();
+        }
+        assert.deepEqual(needed.filter(name=>keeper.under(name).bodies > 0), []);
+        keeper.close();
+    });
+}
+
+test('bodies needed past the part of those that stay: their packs are kept, and none is lost',
+    async()=>{
+        const { keeper, reader, step, commit } = await tight();
+        for (let i = 0; i < 10; i++)
+        {
+            reader.put(`body/${i}`, full(i));
+            step(200);
+            await keeper.ready();
+        }
+        for (let i = 0; i < 10; i++)
+        {
+            keeper.need(`body/${i}`);
+        }
+        const taken = commit();
+        assert.ok(taken >= 6, `what is past the part is lent: ${taken}`);
+        const view = full(0);
+        for (let i = 0; i < 10; i++)
+        {
+            assert.ok(keeper.restore(`body/${i}`, view), `${i}`);
+            assert.equal(view[0], i);
+        }
+        keeper.close();
+    });
+
+test('over random runs of only copies, bodies needed and others with frames that come and go, none'
+    + ' that stays is lost, every frame promised is taken', async()=>{
+    for (let seed = 1; seed <= 6; seed++)
+    {
+        let s = seed;
+        const next = (/** @type {number} */ n)=>(s = Math.imul(s, 48271) >>> 1) % n;
+        const { keeper, reader, step, file, state } = await tight({ goneAfterMs: 2000 });
+        /** Each body that stays, by its length and value. @type {Map<string, [number, number]>} */
+        const there = new Map();
+        const needed = new Set();
+        const frames = new Set();
+        /** The bytes of all that stays: held under their part, so that every frame has its own. */
+        const staying = ()=>[...there].reduce((sum, [name, [length]])=>sum
+            + (name[0] === 'o' || needed.has(name) ? length : 0), 0);
+        for (let k = 0; k < 900; k++)
+        {
+            const roll = next(100);
+            const name = `${roll < 25 ? 'o' : 'r'}/${next(20)}/`;
+            if (roll < 55)
+            {
+                const length = 1 + next(roll % 2 === 0 ? F : F / 16);
+                if (name[0] === 'r' && !needed.has(name) || staying() + length < 3 * F)
+                {
+                    assert.ok(reader.put(name, full(k & 255, length), name[0] === 'o'
+                        ? F_ONLY_COPY : 0));
+                    there.set(name, [length, k & 255]);
+                }
+            }
+            else if (roll < 62)
+            {
+                const length = there.get(name)?.[0] ?? F;
+                if (!needed.has(name) && keeper.under(name).bodies > 0
+                    && staying() + length < 3 * F)
+                {
+                    keeper.need(name);
+                    needed.add(name);
+                }
+            }
+            else if (roll < 68)
+            {
+                needed.delete(name) && keeper.needNoMore(name);
+            }
+            else if (roll < 72)
+            {
+                keeper.drop(name);
+                there.delete(name);
+            }
+            else if (roll < 85)
+            {
+                const frame = `f/${next(10)}`;
+                frames.add(frame);
+                state.charged = Math.max(state.charged, frames.size * F);
+                assert.ok(file.evict(frame, full(k & 255)), `${seed}:${k} ${frame} of`
+                    + ` ${frames.size}, ${staying() / F} staying`);
+            }
+            else if (roll < 88)
+            {
+                frames.forEach(frame=>file.drop(frame));
+                frames.clear();
+                state.charged = 0;
+            }
+            else
+            {
+                step(next(400));
+                roll % 3 === 0 && keeper.save();
+                await keeper.ready();
+            }
+        }
+        for (const [name, [length, value]] of there)
+        {
+            if (name[0] === 'o' || needed.has(name))
+            {
+                const view = full(0, length);
+                assert.ok(keeper.restore(name, view), `${seed}: ${name}`);
+                assert.deepEqual([view[0], view[length - 1]], [value, value]);
+            }
+        }
+        keeper.close();
+    }
 });
 
 test('an installer writes past the packs\' part of a small disk, then the program takes all the'
