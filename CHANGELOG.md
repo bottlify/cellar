@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **Small ranges share pages past the first segment.** Once the 1 MiB for small ranges was full, each `run.place` of a few bytes took a whole 64 KiB page: a game that names its Direct3D objects held 167 MB of pages for 0.04 MB of names. A range of up to 32 KiB goes into a page of small ranges now, taken as the last has no block free and given back with its last range, one such page kept at the most for the next. `figures().places.small.pages` counts them. The memory's layout is 6.
 - **A thread that left its wait as the keeper counted who waits.** The keeper read that an entry waits, then whose it was: left between the two it was nobody's, and nobody asked whether it lives was an error (`identity: an id 0`) thrown out of the keeper's answer. Read once now; so is who says what the keeper may give.
 - **A ring closed between two waits leaves nothing.** A reader waiting on its event loop watches its writer's thread, and only a close that met it waiting ended the watch: closed at another moment, by either side, the watch stood for as long as the writer lived, and kept the ring and the ended run's whole memory. It ends with the reader's `close`, with its next wait and as it sees the ring closed.
 - **Who writes into room given back.** `openKeeper({ watchLeft })` tells of each write into a body's room after it was let go of, by the name whose the room was: such a write lands in another's body or in the keeper's own lists, and fails far from who made it.
