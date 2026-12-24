@@ -57,6 +57,7 @@ import { BASE, DELTA, DOUBT, chunkWriter, readIndexFile } from './index-file.js'
 import { isShared } from './memory64.js';
 import { serveWhileWaiting } from './bell.js';
 import { enteredBytes, openEntries } from './entered.js';
+import { openBodyCounts } from './body-counts.js';
 import { hotBoundsOf, openHotCount } from './hot-bounds.js';
 import { placeOfId } from './identity.js';
 import { PAGE_FILE, createPageFile } from './page-file.js';
@@ -975,7 +976,20 @@ async function keeperOf(options, taking){
     const claimOnly = (id, state)=>state === CLAIMED
         || (state === RETIRED_WRITING && get(id, R_SEGMENT) < 0);
     /** @param {number} id @param {number} state */
-    const store = (id, state)=>Atomics.store(words, recordAt(id) + R_STATE, stateWord(state));
+    const store = (id, state)=>{
+        // Only this thread makes a body cold, or takes one from there: counted here.
+        if (state === COLD)
+        {
+            bodies.cold(id, get(id, R_LENGTH));
+        }
+        else if (stateOf(stateWordOf(id)) === COLD)
+        {
+            bodies.leave(id);
+        }
+        Atomics.store(words, recordAt(id) + R_STATE, stateWord(state));
+    };
+    /** The bodies in memory and on the disk, counted as each comes and goes. */
+    const bodies = openBodyCounts((id, prefix)=>namedUnder(id, prefix));
 
     /**
      * Room for a name of `length` units more: the names packed into a range
@@ -1141,6 +1155,7 @@ async function keeperOf(options, taking){
         set(id, R_HASH_B, b);
         set(id, R_NAME, namePlace);
         set(id, R_NAME_LENGTH, nameLength);
+        bodies.named(id);
         set(id, R_SEGMENT, -1);
         set(id, R_PACK, -1);
         set(id, R_FLAGS, 0);
@@ -1521,7 +1536,8 @@ async function keeperOf(options, taking){
     const ownHeld = new Set();
     const controlBytes = ()=>controlTaken
         + readAhead.bytes.byteLength + sumBytes + carried.view.byteLength
-        + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0);
+        + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0)
+        + bodies.bytes();
     /**
      * The control kind made to hold the keeper's own memory: run where that
      * memory changes (the index, the names, the room lists, the disk's piece,
@@ -2890,6 +2906,7 @@ async function keeperOf(options, taking){
             }
             // The segment the new body's from now on: not let go of with the old one.
             hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
+            bodies.leave(id);
             set(id, R_SEGMENT, -1);
             one.length = length;
             return segment * segmentBytes;
@@ -3159,7 +3176,7 @@ async function keeperOf(options, taking){
         memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(to, was) + length);
         memoryBytes.copyWithin(to, was, was + length);
         giveBack(id);
-        placeBody(id, segment, offsetOf(found));
+        placeBody(id, segment, offsetOf(found), length);
         hotCount !== null && countHot(id);
         store(id, HOT);
         counts.moved++;
@@ -3617,10 +3634,12 @@ async function keeperOf(options, taking){
     /**
      * Record `id`'s body is at `segment` and `offset` from now on.
      *
-     * @param {number} id @param {number} segment @param {number} offset
+     * @param {number} id @param {number} segment @param {number} offset @param {number} length
      */
-    const placeBody = (id, segment, offset)=>{
+    const placeBody = (id, segment, offset, length)=>{
         const one = segmentAt(segment);
+        // As it lies: a segment of its own is its pages whatever its length.
+        bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length));
         set(id, R_SEGMENT, segment);
         set(id, R_OFFSET, placeWord(one.base + offset));
         // A segment knows whose its bodies are: its blocks' owners, or its one.
@@ -3660,10 +3679,62 @@ async function keeperOf(options, taking){
     const giveBack = id=>{
         giveUpOutgoing(id);
         hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
+        bodies.leave(id);
         giveRoom(get(id, R_SEGMENT), offsetIn(id), get(id, R_LENGTH));
         set(id, R_SEGMENT, -1);
     };
 
+    /** The records claimed, some whose claim ended since: another thread ends one as well. */
+    const claimed = new Set();
+    let claimsLooked = 64;
+    /** @param {number} id */
+    const noteClaim = id=>{
+        claimed.add(id);
+        if (claimed.size > claimsLooked)
+        {
+            claimsNow();
+            claimsLooked = Math.max(64, claimed.size * 2);
+        }
+    };
+    /** The claims held now, and how long the oldest has been, -1 for none. */
+    const claimsNow = ()=>{
+        const at = tick();
+        let oldest = -1;
+        for (const id of claimed)
+        {
+            if (stateOf(stateWordOf(id)) === CLAIMED)
+            {
+                oldest = Math.max(oldest, age(at, get(id, R_TICK)));
+            }
+            else
+            {
+                claimed.delete(id);
+            }
+        }
+        return { claiming: claimed.size, oldest };
+    };
+    /**
+     * The records whose room other threads gave up and the keeper has not taken back yet
+     * (`takeLetGo`): counted in memory still, and no body. Looked at only, nothing taken.
+     */
+    const givenUp = ()=>{
+        /** @type {number[]} */
+        const ids = [];
+        if (Atomics.load(header, H_LET_GO) === letGoSeen)
+        {
+            return ids;
+        }
+        for (let first = 0; first < header[H_COUNT]; first += 32)
+        {
+            for (let word = Atomics.load(words, index.letGoWordOf(first)); word !== 0;
+                word &= word - 1)
+            {
+                const id = first + 31 - Math.clz32(word & -word);
+                id < header[H_COUNT] && stateOf(stateWordOf(id)) === GONE && ids.push(id);
+            }
+        }
+        return ids;
+    };
     /** The count of reservations let go of (`H_LET_GO`) as the keeper last gave their room back. */
     let letGoSeen = 0;
     /**
@@ -4829,7 +4900,7 @@ async function keeperOf(options, taking){
             store(id, COLD);
             return false;
         }
-        placeBody(id, segment, offset);
+        placeBody(id, segment, offset, length);
         hotCount !== null && countHot(id);
         // Brought back now: not taken for idle since the last sweep.
         set(id, R_TICK, tick());
@@ -5777,7 +5848,7 @@ async function keeperOf(options, taking){
     const placeInClaim = (id, word, found, length, flags, place, owner, writer)=>{
         // A drop while it was claimed says the body made is old.
         set(id, R_FLAGS, flags | (get(id, R_FLAGS) & (F_DROP | F_OWNED)));
-        placeBody(id, segmentOf(found), offsetOf(found));
+        placeBody(id, segmentOf(found), offsetOf(found), length);
         set(id, R_LENGTH, length);
         set(id, R_TICK, tick());
         const mark = newMark();
@@ -5875,7 +5946,7 @@ async function keeperOf(options, taking){
         forgetDisk(id);
         set(id, R_FLAGS, flags);
         store(id, MOVING);
-        placeBody(id, segmentOf(found), offsetOf(found));
+        placeBody(id, segmentOf(found), offsetOf(found), length);
         set(id, R_LENGTH, length);
         // Now, not the last sweep's tick: a reservation's age, which
         // `abandonAfterMs` takes it back by, counts from when it was made.
@@ -6636,6 +6707,23 @@ async function keeperOf(options, taking){
         coolNow: name=>keeper.coolNow(name),
         release: prefix=>keeper.release(prefix),
     };
+    /**
+     * What `figures()` answers has for its prototype: how many bodies a reader is in now - read,
+     * or kept (`Reader.keep`), so one kept and never let go of stays here - found by a walk of
+     * every record when it is asked for, as a count kept would cost each read two more writes.
+     */
+    const enteredNow = {
+        get entered(){
+            let entered = 0;
+            for (let id = 0; id < header[H_COUNT]; id++)
+            {
+                const word = stateWordOf(id);
+                entered += readersOf(word) > 0 && (stateOf(word) === HOT
+                    || stateOf(word) === RETIRED) ? 1 : 0;
+            }
+            return entered;
+        },
+    };
     const keeper = {
         shared,
 
@@ -6869,6 +6957,7 @@ async function keeperOf(options, taking){
             set(id, R_TICK, tick());
             const mark = newMark();
             Atomics.store(words, recordAt(id) + R_STATE, stateWord(CLAIMED, mark));
+            noteClaim(id);
             if (grantedGone(id, stateWord(CLAIMED, mark), owner))
             {
                 counts.claimsRefused++;
@@ -7038,6 +7127,18 @@ async function keeperOf(options, taking){
         },
 
         /**
+         * What is held under `prefix` counted from now on as each body comes and goes, so that
+         * `under(prefix)` answers it with no walk: for one asked often. A name is compared
+         * with the prefixes once, at its first body. Answers what ends it.
+         *
+         * @param {string} prefix @returns {() => void}
+         */
+        countUnder(prefix){
+            checkName(prefix);
+            return bodies.count(prefix);
+        },
+
+        /**
          * What is held under the names that begin with `prefix` - an owner's,
          * when its names are its own (`texels/<root>/`): the bodies and their
          * bytes, every record of such a name that is not gone counted, one a
@@ -7046,12 +7147,20 @@ async function keeperOf(options, taking){
          * of the blocks they take there (`placedBytes`): what the owner's
          * bodies cost the segments, their rounding the difference.
          *
+         * A walk of every record and its name, but for a prefix that `countUnder` counts.
+         *
          * @param {string} prefix
          * @returns {{ bodies: number, bytes: number, hotBytes: number, placedBytes: number }}
          */
         under(prefix){
             checkName(prefix);
-            let bodies = 0;
+            const known = bodies.of(prefix, givenUp());
+            if (known !== null)
+            {
+                return { bodies: known.hot + known.cold, bytes: known.hotBytes + known.coldBytes,
+                    hotBytes: known.hotBytes, placedBytes: known.placedBytes };
+            }
+            let found = 0;
             let bytes = 0;
             let hotBytes = 0;
             let placedBytes = 0;
@@ -7062,7 +7171,7 @@ async function keeperOf(options, taking){
                 if (state !== GONE && !claimOnly(id, state) && namedUnder(id, prefix))
                 {
                     const length = get(id, R_LENGTH);
-                    bodies++;
+                    found++;
                     bytes += length;
                     if (state === HOT || state === WRITING || state === RETIRED
                         || state === RETIRED_WRITING)
@@ -7076,7 +7185,7 @@ async function keeperOf(options, taking){
                     }
                 }
             }
-            return { bodies, bytes, hotBytes, placedBytes };
+            return { bodies: found, bytes, hotBytes, placedBytes };
         },
 
         /**
@@ -7094,7 +7203,7 @@ async function keeperOf(options, taking){
             checkName(prefix);
             // Reservations let go of, this owner's among them: their room back now.
             takeLetGo();
-            let bodies = 0;
+            let gone = 0;
             let bytes = 0;
             let waiting = 0;
             for (let id = 0; id < header[H_COUNT]; id++)
@@ -7112,7 +7221,7 @@ async function keeperOf(options, taking){
                     takeBack(id, word);
                     continue;
                 }
-                bodies++;
+                gone++;
                 bytes += get(id, R_LENGTH);
                 // A reservation the owner made and never committed, and memory
                 // it held, are its alone and nobody reads them: the owner
@@ -7138,9 +7247,9 @@ async function keeperOf(options, taking){
                     waiting++;
                 }
             }
-            counts.released += bodies;
+            counts.released += gone;
             counts.releasedBytes += bytes;
-            return { bodies, bytes, waiting };
+            return { bodies: gone, bytes, waiting };
         },
 
         /**
@@ -7386,45 +7495,15 @@ async function keeperOf(options, taking){
                 throw new Error(`cache: ${onDiskBytes} bytes counted on the disk, its packs`
                     + ` hold ${summed}`);
             }
-            let hotBytes = 0;
-            let coldBytes = 0;
-            let hot = 0;
-            let cold = 0;
-            let entered = 0;
-            let claiming = 0;
-            let oldestClaim = -1;
-            const at = tick();
-            for (let id = 0; id < header[H_COUNT]; id++)
-            {
-                const state = stateOf(stateWordOf(id));
-                entered += readersOf(stateWordOf(id)) > 0 && (state === HOT || state === RETIRED)
-                    ? 1 : 0;
-                if (state === CLAIMED)
-                {
-                    claiming++;
-                    oldestClaim = Math.max(oldestClaim, age(at, get(id, R_TICK)));
-                }
-                else if ((state === HOT || state === WRITING || state === RETIRED
-                    || state === RETIRED_WRITING) && !claimOnly(id, state))
-                {
-                    hot++;
-                    hotBytes += get(id, R_LENGTH);
-                }
-                else if (state === COLD)
-                {
-                    cold++;
-                    coldBytes += get(id, R_LENGTH);
-                }
-            }
+            const { hot, hotBytes, cold, coldBytes } = /** @type {import('./body-counts.js')
+                .BodyCount} */ (bodies.of(null, givenUp()));
+            const { claiming, oldest } = claimsNow();
             const sharedOnes = [...liveSegments, ...heldSegments];
             const shares = sharedOnes.map(buddyOf);
             const ownSegments = /** @type {NonNullable<typeof segments[0]>[]} */ (
                 segments.filter(one=>one?.buddy === null));
-            return {
+            const figures = {
                 records: header[H_COUNT], names: named, freeRecords: free.length, hot, hotBytes,
-                // Bodies a reader is in now: read, or kept (`Reader.keep`) - one kept and
-                // never let go of stays here.
-                entered,
                 cold,
                 coldBytes,
                 // Every one held holds memory of the budget's: none is taken ahead.
@@ -7446,7 +7525,7 @@ async function keeperOf(options, taking){
                 // Claims held now (`claim`), and how long the oldest has been held,
                 // in the keeper's clock: one never lifted shows here.
                 claiming,
-                oldestClaimMs: oldestClaim < 0 ? null : oldestClaim,
+                oldestClaimMs: oldest < 0 ? null : oldest,
                 // Claims and reservations of threads said gone, taken back by another
                 // thread (the repair of a gone, or a claim that found its claimer gone).
                 takenBackGone: Atomics.load(header, H_TAKEN_BACK),
@@ -7454,6 +7533,8 @@ async function keeperOf(options, taking){
                 metadataBytes: shares.reduce((sum, one)=>sum + one.metadataBytes(), 0),
                 // The list of the oldest bodies: 12 bytes a record it has room for.
                 listBytes: oldestKeys.byteLength + oldestTicks.byteLength,
+                // What each body is counted as (`countUnder`): 13 bytes a record there is room for.
+                countBytes: bodies.bytes(),
                 // All of the keeper's own memory, charged to its kind beside the segments.
                 controlBytes: control.held(),
                 packs: packs.size,
@@ -7487,6 +7568,8 @@ async function keeperOf(options, taking){
                 ...entries?.figures() ?? { entriesTakenOut: 0, entriesUndecided: 0 },
                 account: account.figures(),
             };
+            return /** @type {typeof figures & { readonly entered: number }} */ (
+                Object.assign(Object.create(enteredNow), figures));
         },
     };
     if (hotCount !== null)

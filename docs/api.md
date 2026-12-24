@@ -69,4 +69,4 @@ What a primitive counts it answers from one method, `figures()`: the keeper, a r
 - the most a measure reached is that measure's name and `Peak` (`usedPeak`, `segmentBytesPeak`, `waitingPeak`), never a leading `peak`;
 - a loss is said as one (`lostAtClose`, `lostOnDisk`), never as a count among others' events.
 
-`figures()` is a snapshot made of separate reads: each number is one the primitive held, not all of them at one instant. A keeper's walks its records and makes objects; a hot path does not call it at each step.
+`figures()` is a snapshot made of separate reads: each number is one the primitive held, not all of them at one instant. A keeper's makes objects and walks its segments and packs, never its records, so its cost does not grow with the bodies held; a hot path does not call it at each step. One field of it, `entered` (the bodies a reader is in now), is counted by a walk of every record when it is asked for, and is no field of a copy (`{ ...figures }`, `JSON.stringify`).

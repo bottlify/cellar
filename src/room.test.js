@@ -82,8 +82,8 @@ test('room asked of the cache for what the account could not hold were every bod
         {
             assert.equal(reader.put(`b/${n}`, bytes(4096, n)), true);
         }
-        // 32 KiB taken, 4 bodies in a 16 KiB reach: 48 KiB more never fits, all of them gone.
-        assert.equal(guest.take(48 * KIB, 'guest'), false);
+        // 32 KiB taken, 4 bodies in a 16 KiB reach: 56 KiB more never fits, all of them gone.
+        assert.equal(guest.take(56 * KIB, 'guest'), false);
         assert.equal(guest.take(128 * KIB, 'guest'), false, 'past the limit itself');
         assert.deepEqual([0, 1, 2, 3].map(n=>reader.look(`b/${n}`)), ['hot', 'hot', 'hot', 'hot']);
         assert.equal(guest.take(32 * KIB, 'guest'), true,
