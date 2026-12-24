@@ -93,6 +93,63 @@ export function observe(answers){
 }
 
 /**
+ * One wait of `waitForWake`, a listener of its answers: what it was asked, and what it is
+ * answered by, null once it is. Made with the functions it hands out, and used again by a later
+ * wait once its short wait has settled too, which may be after an answer won.
+ *
+ * @typedef {Listener & { wakes: readonly Promise<unknown>[],
+ *     resolve: ((value: any) => void) | null, reject: ((error: unknown) => void) | null,
+ *     looked: (value: any) => void, lookFailed: (error: unknown) => void }} Waiter
+ */
+
+/** The records of waits that are over. @type {Waiter[]} */
+const spareWaiters = [];
+/** @type {readonly Promise<unknown>[]} */
+const NONE = [];
+
+/**
+ * `waiter`'s answer told, once: with `value`, or `failed` with it. Its listener is taken off
+ * here and not by a `finally`, which is two promises more a wait.
+ *
+ * @param {Waiter} waiter @param {boolean} failed @param {any} value
+ */
+const answer = (waiter, failed, value)=>{
+    const { resolve, reject, wakes } = waiter;
+    if (resolve === null)
+    {
+        return;
+    }
+    waiter.resolve = waiter.reject = null;
+    waiter.wakes = NONE;
+    stopListening(wakes, waiter);
+    failed ? /** @type {(error: unknown) => void} */ (reject)(value) : resolve(value);
+};
+
+/** @returns {Waiter} */
+const newWaiter = ()=>{
+    /** @type {Waiter} */
+    const waiter = { wakes: NONE, resolve: null, reject: null,
+        wake: ()=>answer(waiter, false, 'woke'), fail: error=>answer(waiter, true, error),
+        looked: value=>{
+            answer(waiter, false, value);
+            spareWaiters.push(waiter);
+        },
+        lookFailed: error=>{
+            answer(waiter, true, error);
+            spareWaiters.push(waiter);
+        } };
+    return waiter;
+};
+
+/** The wait whose promise is being made: one function takes its two ends, for them all. */
+let taking = /** @type {Waiter} */ (/** @type {unknown} */ (null));
+/** @param {(value: any) => void} resolve @param {(error: unknown) => void} reject */
+const take = (resolve, reject)=>{
+    taking.resolve = resolve;
+    taking.reject = reject;
+};
+
+/**
  * A short, one-shot wait alongside longer lived host answers. Drop this
  * wait's subscriptions on any outcome. The caller owns the short wait and
  * cancels it when an answer wins.
@@ -107,20 +164,11 @@ export function waitForWake(look, wakes){
     {
         return look;
     }
-    // Its listener taken off as it settles, not by a `finally`: that is two promises more a wait.
-    return new Promise((resolve, reject)=>{
-        /** @type {Listener} */
-        const listener = { wake: ()=>{
-            stopListening(wakes, listener);
-            resolve('woke');
-        }, fail: error=>{
-            stopListening(wakes, listener);
-            reject(error);
-        } };
-        look.then(value=>{
-            stopListening(wakes, listener);
-            resolve(value);
-        }, listener.fail);
-        listen(wakes, listener);
-    });
+    const waiter = spareWaiters.pop() ?? newWaiter();
+    taking = waiter;
+    const answered = new Promise(take);
+    waiter.wakes = wakes;
+    look.then(waiter.looked, waiter.lookFailed);
+    listen(wakes, waiter);
+    return answered;
 }
