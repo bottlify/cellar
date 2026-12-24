@@ -385,7 +385,8 @@ test('a needed body comes back from the disk, and a new one is made, though anot
             // Nothing: all there is.
         }
     }
-    const most = guest.figures().used + 256 * KIB;
+    // A body's page, and the one its segment's lists take.
+    const most = guest.figures().used + 128 * KIB;
     for (let turn = 0; turn < 3; turn++)
     {
         for (let k = 0; k < 4; k++)

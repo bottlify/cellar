@@ -2934,7 +2934,13 @@ async function keeperOf(options, taking){
         try
         {
             const found = placeNow(length, flags);
-            counts.pastBudget += found < 0 ? 0 : 1;
+            if (found >= 0)
+            {
+                counts.pastBudget++;
+                // This tick found nothing that may leave: this one may, once it is read.
+                fruitless.clear();
+                fruitlessAt = -1;
+            }
             return found;
         }
         finally
