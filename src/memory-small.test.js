@@ -100,7 +100,7 @@ test('a thread gone leaves the others\' ranges in its small pages, and its own a
         run.give(mine);
         const more = Array.from({ length: 300 }, ()=>run.place(64));
         more.forEach(at=>run.give(at));
-        assert.ok(heldOf(run) <= held);
+        assert.ok(heldOf(run) <= held + 1, 'one empty page kept');
         run.close();
     });
 
@@ -119,5 +119,30 @@ test('a small range with no page free is as a run with none: -1 where it does no
     assert.throws(()=>run.place(512), /no room for 512 bytes/);
     run.give(runs[3]);
     assert.ok(run.place(512, { wait: false }) >= 0);
+    run.close();
+});
+
+test('one empty page is kept beside pages part full too, and ranges gather in those', async()=>{
+    const run = await fullRun();
+    // Two pages, each with 4 KiB free at the most: no block of 32 KiB.
+    const held = Array.from({ length: 28 }, ()=>run.place(4096));
+    const first = run.place(32768);
+    const page = Math.floor(first / PAGE);
+    run.give(first);
+    const before = heldOf(run);
+    for (let i = 0; i < 50; i++)
+    {
+        const at = run.place(32768);
+        assert.equal(Math.floor(at / PAGE), page, 'the page kept, not one taken anew');
+        run.give(at);
+        assert.equal(heldOf(run), before);
+    }
+    const small = run.place(512);
+    assert.notEqual(Math.floor(small / PAGE), page, 'in a page part full');
+    run.give(small);
+    // Whatever goes in whatever order, one is kept at the most.
+    held.forEach(at=>run.give(at));
+    // The first page holds the range that filled the segment over.
+    assert.equal(run.figures().places.small.pages, 2);
     run.close();
 });

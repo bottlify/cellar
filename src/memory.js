@@ -549,9 +549,24 @@ function handleOf(memory, directory, identities, identity, pages){
         const n = (Math.floor(at / PAGE_BYTES) - firstPage) * RUN_WORDS;
         return n >= 0 && n < runs.length && runs[n + 1] !== 0 && runs[n + 2] >= KIND_SMALL ? n : -1;
     };
-    /** The small page of record `n` put first in the list. Under the lock. @param {number} n */
+    /** Whether the list's first page is empty: the one kept so, if any is. Under the lock. */
+    const emptyFirst = ()=>head[H_SMALL_PAGES] !== 0
+        && smallOf(head[H_SMALL_PAGES] - 1).empty();
+    /**
+     * The small page of record `n` put first in the list, or right after the empty one, which
+     * stays first. Under the lock.
+     *
+     * @param {number} n
+     */
     const listSmall = n=>{
-        Atomics.store(runs, n + 2, KIND_SMALL + 1 + head[H_SMALL_PAGES]);
+        const first = head[H_SMALL_PAGES] - 1;
+        if (emptyFirst())
+        {
+            Atomics.store(runs, n + 2, runs[first + 2]);
+            Atomics.store(runs, first + 2, KIND_SMALL + 1 + n + 1);
+            return;
+        }
+        Atomics.store(runs, n + 2, KIND_SMALL + 1 + first + 1);
         Atomics.store(head, H_SMALL_PAGES, n + 1);
     };
     /** The small page of record `n`, listed, out of the list. Under the lock. @param {number} n */
@@ -798,25 +813,38 @@ function handleOf(memory, directory, identities, identity, pages){
         giveRun(n, by);
     };
     /**
+     * `bytes`, whole grains, in the small page of record `n`, listed; -1 where it has no block
+     * for them. Under the lock.
+     *
+     * @param {number} n @param {number} bytes
+     */
+    const placeIn = (n, bytes)=>{
+        const spans = smallOf(n);
+        const at = spans.spare() < bytes ? -1 : spans.placeIfRoom(bytes);
+        at >= 0 && spans.spare() === 0 && unlistSmall(n);
+        return at;
+    };
+    /**
      * `bytes`, whole grains, in a small page that has a block for them, -1 where none of those
-     * looked at does. Under the lock.
+     * looked at does: the empty one last, so ranges gather in the others. Under the lock.
      *
      * @param {number} bytes
      */
     const placeSmallLocked = bytes=>{
-        for (let one = head[H_SMALL_PAGES], looks = 0; one !== 0 && looks < SMALL_LOOKS; looks++)
+        const first = head[H_SMALL_PAGES];
+        const empty = emptyFirst();
+        for (let one = empty ? runs[first - 1 + 2] - KIND_SMALL - 1 : first, looks = 0;
+            one !== 0 && looks < SMALL_LOOKS; looks++)
         {
             const n = one - 1;
-            const spans = smallOf(n);
-            const at = spans.placeIfRoom(bytes);
+            const at = placeIn(n, bytes);
             if (at >= 0)
             {
-                spans.full() && unlistSmall(n);
                 return at;
             }
             one = runs[n + 2] - KIND_SMALL - 1;
         }
-        return -1;
+        return empty ? placeIn(first - 1, bytes) : -1;
     };
     /**
      * A small range the head's segment has no block for: in a small page, else in a page made
@@ -848,8 +876,11 @@ function handleOf(memory, directory, identities, identity, pages){
         lock();
         try
         {
-            listSmall(recordAt(page));
-            return placeSmallLocked(bytes);
+            const n = recordAt(page);
+            Atomics.store(runs, n + 2, KIND_SMALL);
+            const at = smallOf(n).placeIfRoom(bytes);
+            listSmall(n);
+            return at;
         }
         finally
         {
@@ -858,7 +889,7 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /**
      * The range at `at` of the small page of record `n` given back; whether one was placed there.
-     * The page goes with its last range, kept only where no other has a grain free: a range
+     * The page goes with its last range where another is empty already: with none kept, a range
      * placed and given in turn would take a page and give it back each time.
      *
      * @param {number} at @param {number} n
@@ -873,11 +904,11 @@ function handleOf(memory, directory, identities, identity, pages){
                 return false;
             }
             runs[n + 2] === KIND_SMALL && listSmall(n);
-            const alone = head[H_SMALL_PAGES] === n + 1 && runs[n + 2] === KIND_SMALL + 1;
-            if (spans.empty() && !alone)
+            // The first already, it stays: only the first is ever empty.
+            if (spans.empty() && head[H_SMALL_PAGES] !== n + 1)
             {
                 unlistSmall(n);
-                giveSmallPage(n, identity.id);
+                emptyFirst() ? giveSmallPage(n, identity.id) : listSmall(n);
             }
             return true;
         }
@@ -938,7 +969,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     {
                         giveSmallPage(n, id);
                     }
-                    else if (!spans.full())
+                    else if (spans.spare() > 0)
                     {
                         listSmall(n);
                     }

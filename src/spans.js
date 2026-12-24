@@ -764,8 +764,8 @@ export function spansOver({ memory, head, base: said, identity }){
         },
         /** Whether no span is placed. */
         empty: ()=>buddy.empty(),
-        /** Whether not a grain is free. */
-        full: ()=>buddy.used() === room,
+        /** The bytes of the grains free, one after another or not. */
+        spare: ()=>room - buddy.used(),
         /**
          * The owners of the spans placed, each once. @returns {Set<number>}
          */
