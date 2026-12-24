@@ -17,6 +17,7 @@
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
+import { agrees } from './body-counts.fixture.js';
 import { openTestKeeper } from './cache.fixture.js';
 import { createChannel } from './channel.js';
 import { identitiesBytes, openIdentities } from './identity.js';
@@ -317,6 +318,51 @@ test('a claim or a reserve whose worker was terminated and said gone before the 
             assert.equal(gate.reader.claim(name), 'claimed', `${op}: no grant left to the dead`);
             assert.equal(gate.reader.put(name, Uint8Array.of(1, 2, 3)), true);
         }
+    }
+    finally
+    {
+        await gate.end();
+    }
+});
+
+test('the keeper\'s counts of bodies hold after workers wrote, gave up and dropped the same names'
+    + ' at once, and after two of them died holding some', async()=>{
+    const gate = await gateOf();
+    const { keeper } = gate;
+    try
+    {
+        ['a/', 'b/'].forEach(prefix=>keeper.countUnder(prefix));
+        const workers = await Promise.all([1, 2, 3, 4].map(()=>gate.workerOf()));
+        const counted = { 'a/': 'a', 'b/': 'b' };
+        for (let round = 0; round < 6; round++)
+        {
+            await Promise.all(workers.map((worker, n)=>worker.run('churn',
+                { seed: 100 * round + n + 1, names: 12, steps: 300 })));
+            // No thread writes now: what is counted is what lies there.
+            const { hot } = agrees(keeper, counted, `round ${round}`);
+            assert.ok(hot > 0);
+        }
+        const dying = workers.slice(0, 2);
+        dying.forEach((worker, n)=>worker.send('churn', { seed: 7 + n, names: 12, steps: 300,
+            mortal: true }));
+        const others = workers.slice(2).map((worker, n)=>worker.run('churn',
+            { seed: 70 + n, names: 12, steps: 300 }));
+        for (const worker of dying)
+        {
+            assert.deepEqual((await worker.next()).dying.left, ['claimed', true, true]);
+        }
+        await Promise.all(others);
+        assert.equal(agrees(keeper, counted, 'two hanging').claiming, 2);
+        for (const { id, worker } of dying)
+        {
+            await worker.terminate();
+            gate.identities.gone(id);
+        }
+        assert.equal(agrees(keeper, counted, 'both said gone').claiming, 0);
+        keeper.sweep();
+        agrees(keeper, counted, 'their room taken back');
+        assert.equal(keeper.figures().entered, 0);
+        assert.ok(keeper.figures().takenBackGone >= 4);
     }
     finally
     {

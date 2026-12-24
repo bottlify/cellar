@@ -83,6 +83,50 @@ const ops = {
         hang();
     },
     /**
+     * Steps over names every worker writes at once: bodies put, claimed, reserved and given up,
+     * held, dropped. A mortal thread ends the run hanging, with a claim, a reservation and a
+     * kept body.
+     */
+    churn: ({ seed, names, steps, mortal })=>{
+        const next = random(seed);
+        const nameOf = ()=>`${next() < 0.5 ? 'a' : 'b'}/${Math.floor(next() * names)}`;
+        let refused = 0;
+        for (let step = 0; step < steps; step++)
+        {
+            const name = nameOf();
+            const roll = next();
+            if (roll < 0.4)
+            {
+                refused += reader.put(name, bodyOf(step, 1 + Math.floor(next() * 9000))) ? 0 : 1;
+            }
+            else if (roll < 0.6)
+            {
+                reader.reserve(name, 1 + Math.floor(next() * 9000)) && reader.abandon(name);
+            }
+            else if (roll < 0.8)
+            {
+                reader.claim(name) === 'claimed' && reader.abandon(name);
+            }
+            else if (roll < 0.9)
+            {
+                reader.keep(name) && reader.unkeep(name);
+            }
+            else
+            {
+                reader.drop(name);
+            }
+        }
+        if (mortal)
+        {
+            const left = [reader.claim(`a/claimed ${seed}`), reader.reserve(`b/begun ${seed}`, 5000)
+                !== null, reader.put(`a/kept ${seed}`, bodyOf(1, 3000))
+                && reader.keep(`a/kept ${seed}`)];
+            port.postMessage({ dying: { left } });
+            hang();
+        }
+        return { refused };
+    },
+    /**
      * Steps of a seeded program over `names` names until every name has a body
      * or `steps` ran: a claim with a wait; a body found read and checked; a name
      * claimed put after a while, given up, or - a mortal thread, once - held

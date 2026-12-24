@@ -38,6 +38,10 @@
  * no reordering - a reader between the writer's two stores is enough - so its
  * matched control tears on any machine.
  *
+ * And a space's end (`space-ends-race.fixture.js`): a thread that ends spaces, whose words'
+ * place is another's at once, races two that take the lock of any space they find. Its tear, a
+ * look come late, needs no reordering.
+ *
  * A case answers `{ said, fail?, notMeasured? }` and each host turns that
  * into its own pass, failure or skip.
  */
@@ -50,6 +54,7 @@ import { createRingMemory } from './ring.js';
 import { FRAME_BYTES, mapFrame } from './frame-table.js';
 import { createStampsTable, stampsTableBytes } from './stamps.js';
 import { RACE_PAGES, raceMemory } from './stamps-race.fixture.js';
+import { endsMemory } from './space-ends-race.fixture.js';
 
 /** @typedef {import('./verdict.fixture.js').Verdict} Verdict */
 
@@ -92,6 +97,10 @@ const STAMPS_MET = 1000;
 const STAMPS_MARKERS = 2;
 const WIDE = 'an 8-byte frame table never gives a reader a place half of one mapping and half of'
     + ' another, readers in JS and in wasm racing a writer that remaps it';
+const ENDS = 'a space that ended is written by no thread that looked at it before, two short of'
+    + ' pages racing one that ends spaces and gives their words\' place away';
+/** The frames of others the lookers must put out, or the race showed nothing. */
+const ENDS_MET = 100;
 /** The wide table's frames, and the null frame its entries were made whole at. */
 export const WIDE_FRAMES = 64;
 export const WIDE_NULL = 15 * FRAME_BYTES;
@@ -158,6 +167,10 @@ export const mutants = [
     // raised the coarser words first; a page raised before them breaks that.
     { name: 'stamps: a mark raises its pages before their tops and blocks', case: STAMPS,
         cut: ['stampsFinestFirst'], required: true },
+    { name: 'a space\'s end: a thread does not say that it looks', case: ENDS,
+        cut: ['endsLook'], required: true },
+    { name: 'a space\'s end: done with no look asked after', case: ENDS, cut: ['endsAsk'],
+        required: true },
 ];
 
 /**
@@ -249,6 +262,11 @@ export const mutantCases = {
             + ` ${bare.laps} laps`], torn: bare.torn, read: bare.read };
     } },
     [STAMPS]: { ms: MUTANT_RACE_MS, reordering: false, control: ms=>stampsRace(ms, true) },
+    [ENDS]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
+        const bare = await race('endsBare', await endsMemory(), ms);
+        return { said: [`looks at spaces not said: ${bare.torn} late of ${bare.read}`],
+            torn: bare.torn, read: bare.read };
+    } },
     [WIDE]: { ms: MUTANT_RACE_MS, reordering: false, async control(ms){
         const bare = await race('wideBare', wideMemory(), ms);
         return { said: [`wide entries stored high half first, no FRAME_CHECK: ${bare.torn} torn`
@@ -286,6 +304,12 @@ const SIDES = {
     stampsRecheck: { file: 'stamps.js',
         line: '            if (now === stamp && stamp !== 0)\n',
         with: '            if (stamp !== 0)\n' },
+    endsLook: { file: 'pages.js',
+        line: '            looks.enter(looks.join());\n            return true;\n',
+        with: '            return false;\n' },
+    endsAsk: { file: 'pages.js',
+        line: '        looksPassed: ticket=>looks.passed(ticket, identity.place - 1),\n',
+        with: '        looksPassed: ()=>true,\n' },
     stampsPage: storedAt('this.#pageWords', '0', 'page'),
     stampsBlock: storedAt('this.#blocks', 'BLOCK_SHIFT', 'first'),
     stampsTop: storedAt('this.#tops', 'TOP_SHIFT', 'first'),
@@ -455,8 +479,8 @@ async function start(data){
 async function race(shape, memory, ms, writers = 1, readerCount = READERS){
     const control = new SharedArrayBuffer(4);
     const stop = new Int32Array(control);
-    const readers = Array.from({ length: readerCount }, ()=>start({ role: `${shape}Reader`, memory,
-        control }));
+    const readers = Array.from({ length: readerCount }, (_, id)=>start({ role: `${shape}Reader`,
+        memory, control, id }));
     const writing = Array.from({ length: writers }, (_, id)=>start({ role: `${shape}Writer`, memory,
         control, id }));
     for (const end = performance.now() + ms; Atomics.load(stop, 0) === 0
@@ -469,7 +493,8 @@ async function race(shape, memory, ms, writers = 1, readerCount = READERS){
     const r = await Promise.all(readers);
     /** @param {Record<string, number>[]} all @param {string} key */
     const sum = (all, key)=>all.reduce((n, x)=>n + (x[key] ?? 0), 0);
-    return { written: sum(w, 'written'), read: sum(r, 'read'), torn: sum(r, 'torn'),
+    return { written: sum(w, 'written'), read: sum(r, 'read'),
+        torn: sum(w, 'torn') + sum(r, 'torn'),
         missed: sum(r, 'missed'), fronts: sum(r, 'fronts'), laps: sum(r, 'laps'),
         met: sum(r, 'met') };
 }
@@ -529,6 +554,15 @@ export const orderingCases = {
                     + ` ${MANY_RING_FRONTS}: the race showed nothing` : undefined };
     },
     [STAMPS]: ms=>stampsRace(ms, false),
+    async [ENDS](ms){
+        const ends = await race('ends', await endsMemory(), ms);
+        const said = [`spaces ended: ${ends.torn} written or met after of ${ends.written}, looked`
+            + ` for room ${ends.read} times, ${ends.met} frames put out for others`];
+        return { said, torn: ends.torn, read: ends.read,
+            fail: ends.torn > 0 ? `${ends.torn} looks came late to a space that had ended`
+                : ends.met < ENDS_MET ? `${ends.met} frames put out for others: the race showed`
+                    + ' nothing' : undefined };
+    },
     async [WIDE](ms){
         const wide = await race('wide', wideMemory(), ms);
         const said = [`wide table: ${wide.torn} torn of ${wide.read} reads, ${wide.written}`

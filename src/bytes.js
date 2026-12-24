@@ -285,7 +285,8 @@ const eightsOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 3 : Math.floor(bytes / 8))
  */
 export function zero(bytes, at, length){
     const view = ArrayBuffer.isView(bytes);
-    const size = view ? bytes.length : bytes.byteLength;
+    // A view's `length` too: V8 13.6's Maglev has it below zero from 2 GiB on.
+    const size = bytes.byteLength;
     whole('bytes', 'a place', at, 0, size);
     whole('bytes', 'a length', length, 0, size - at);
     const buffer = view ? bytes.buffer : bytes;
@@ -300,7 +301,7 @@ export function zero(bytes, at, length){
     // Made again only where the buffer grew past the views: a range ending in a last few
     // bytes that are no eight reuses them (those bytes go by the byte view).
     if (kept === undefined || (count > 0 && first + count > kept.eights.length)
-        || (!view && tail > 0 && at + length > kept.bytes.length))
+        || (!view && tail > 0 && at + length > kept.bytes.byteLength))
     {
         kept = { bytes: new Uint8Array(buffer),
             eights: new Float64Array(buffer, 0, Math.floor(buffer.byteLength / 8)) };

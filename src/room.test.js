@@ -78,12 +78,15 @@ test('room asked of the cache for what the account could not hold were every bod
         const { keeper, reader } = await cacheOf({ account: memory });
         const guest = openAccount(memory, { room: wanted=>keeper.makeRoom(wanted) });
         assert.equal(guest.take(32 * KIB, 'guest'), true);
+        // What the limit has with no body in the cache, 32 KiB taken.
+        const { limit, used } = guest.figures();
+        const most = /** @type {number} */ (limit) - used;
         for (let n = 0; n < 4; n++)
         {
             assert.equal(reader.put(`b/${n}`, bytes(4096, n)), true);
         }
-        // 32 KiB taken, 4 bodies in a 16 KiB reach: 48 KiB more never fits, all of them gone.
-        assert.equal(guest.take(48 * KIB, 'guest'), false);
+        // A page more than that never fits, every body gone.
+        assert.equal(guest.take(most + 4 * KIB, 'guest'), false);
         assert.equal(guest.take(128 * KIB, 'guest'), false, 'past the limit itself');
         assert.deepEqual([0, 1, 2, 3].map(n=>reader.look(`b/${n}`)), ['hot', 'hot', 'hot', 'hot']);
         assert.equal(guest.take(32 * KIB, 'guest'), true,

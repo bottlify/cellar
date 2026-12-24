@@ -62,8 +62,9 @@ import { openQuiet } from './quiet.js';
 
 // This module's own: the engine folds a constant of a module into its code, and reads an imported
 // one at each use, a fifth more of a map's time.
-const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, FRAME_LAYOUT, FRAME_WORDS,
-    F_STATE, H_COUNT, KIND, K_AT, LENT, PAGE_WORDS, PIN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
+const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, ENDED, ENDING, END_STEP,
+    FRAME_LAYOUT, FRAME_WORDS, F_STATE, H_COUNT, H_ENDING, KIND, K_AT, LENT, PAGE_WORDS, PIN,
+    P_GIVE, P_OWNER, RESIDENT, SOURCE,
     chunksOf, frameCount, runFor } = frameWords;
 
 /**
@@ -146,12 +147,6 @@ const H_SPACE = 10;
 const H_WANT = 11;
 /** The most pages this space's frames may hold (`openFrames`'s `most`); 0 for no ceiling. */
 const H_MOST = 12;
-/**
- * 1 while the space's end is under way - its frames let go of, gives still
- * waiting for quiet - which the next settle that finds them done finishes, on
- * any opening; 0 before (`close({ end })`).
- */
-const H_ENDING = 13;
 /**
  * The lock the head is made under, its maker's id (`lockOwned`): the space joined
  * and recorded, then the count said last, so a maker stopped or refused anywhere
@@ -651,7 +646,7 @@ const prefixIn = words=>{
  *     alias: (page: number) => number, clearAlias: (page: number) => void,
  *     resumeWait: (page: number, retire: boolean) => void,
  *     restoreSole: (page: number) => void, repairAliases: (dead: number) => void,
- *     refusals: () => number, open: () => boolean,
+ *     refusals: () => number, open: () => boolean, ending: () => boolean,
  *     give: (wanted: number, run: ReturnType<import('./pages.js').Pages['run']>)
  *         => string | number }} Inner
  * @type {WeakMap<object, Inner>}
@@ -1467,6 +1462,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** Run after either a blocking or a single-attempt acquisition.
      * @type {typeof coordinated} */
     const guarded = (work, a, b, c, d)=>{
+        const began = pages.lookIn();
         try
         {
             const journal = Atomics.load(all, journalAt);
@@ -1490,6 +1486,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         finally
         {
             unlockOwned(all, guard, identity);
+            began && pages.lookOut();
         }
     };
 
@@ -2965,14 +2962,33 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const left = pendingOut();
         // An end under way, its gives and its leaves done: finished here, whichever
         // opening settles.
-        if (left === 0 && Atomics.load(words, H_ENDING) === 1
-            && Atomics.load(words, H_LEAVING) === 0)
+        if (left === 0 && (Atomics.load(words, H_ENDING) & END_STEP) === ENDING
+            && Atomics.load(words, H_LEAVING) === 0 && unseen(ENDING))
         {
             endNow();
         }
         return left;
     };
 
+    /** Whether page `page` is a state page of this space. @param {number} page */
+    const isState = page=>{
+        const owner = Atomics.load(words, pw(page, P_OWNER));
+        return owner < 0 && owner > GROUP;
+    };
+    /**
+     * State page `page` given back, where it is one still. Under the lock, all of it: two threads
+     * may end a space at once, and one that read the record, then took the page again after the
+     * other gave it, took it from whoever had it by then, and gave that away.
+     *
+     * @param {number} page
+     */
+    const giveState = page=>{
+        if (isState(page) && pages.retake(page))
+        {
+            Atomics.store(words, pw(page, P_OWNER), 0);
+            pages.give(page);
+        }
+    };
     /**
      * The space's end, its frames let go of and their gives done: its want and its
      * count off the account, the state pages back, then the end said done; this
@@ -2984,6 +3000,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * nothing here could record a give of the pages its own record lies in.
      */
     const endNow = ()=>{
+        const from = Atomics.load(words, H_ENDING);
         pages.met(Atomics.exchange(words, H_WANT, 0));
         pages.endSpace(space);
         // The state pages found by their page words, each taken again, its word cleared,
@@ -2992,19 +3009,43 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // account's to give back, as a page its taker never placed.
         for (let page = pages.first; page < pages.first + ram; page++)
         {
-            const owner = Atomics.load(words, pw(page, P_OWNER));
-            if (owner < 0 && owner > GROUP && pages.retake(page))
-            {
-                Atomics.store(words, pw(page, P_OWNER), 0);
-                pages.give(page);
-            }
+            isState(page) && locked(giveState, page);
         }
         for (let chunk = 0; chunk < chunks; chunk++)
         {
             Atomics.store(words, DIR + chunk, 0);
         }
-        Atomics.compareExchange(words, H_ENDING, 1, 2);
-        leave();
+        Atomics.compareExchange(words, H_ENDING, from, ENDED);
+        // The opening that ends it goes on till nobody looks (`close`).
+        closing || leave();
+    };
+    /** Whether this opening's `close({ end })` runs. */
+    let closing = false;
+    /** `settle` for the close that ends the space: this opening stays till that is done. */
+    const settleToEnd = ()=>{
+        closing = true;
+        try
+        {
+            return settle();
+        }
+        finally
+        {
+            closing = false;
+        }
+    };
+    /**
+     * Whether no other thread looks at this space from before its end came to `step`: a look
+     * begun after sees that it ends, or finds no space there. The ticket is taken here, once the
+     * step is said, by whoever asks first.
+     *
+     * @param {number} step
+     */
+    const unseen = step=>{
+        if (Atomics.load(words, H_ENDING) === step)
+        {
+            Atomics.compareExchange(words, H_ENDING, step, pages.looksTicket() << 2 | step);
+        }
+        return pages.looksPassed(Atomics.load(words, H_ENDING) >>> 2);
     };
     /**
      * This opening closed: its repair off its identity's table, the openings it made of
@@ -3276,14 +3317,38 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         movesNow = pages.movesAside();
         return frame < 0 || (!mayGo() && goingSoon()) ? 0 : locked(runLook, page, frame);
     };
+    /** Whether the space `otherAt` looked at last ends: every page of it is on its way back. */
+    let endsThere = false;
+    /**
+     * `work(a, b, c)` with the spaces of others looked at in it (`otherAt`).
+     *
+     * @template T @param {(a: any, b: any, c: any) => T} work
+     * @param {any} [a] @param {any} [b] @param {any} [c] @returns {T}
+     */
+    const looking = (work, a, b, c)=>{
+        const began = pages.lookIn();
+        try
+        {
+            return work(a, b, c);
+        }
+        finally
+        {
+            began && pages.lookOut();
+        }
+    };
     /**
      * The space at place `there` as this opening reaches it: itself; an opening made here
      * by that place before, while the space there is still the one it opened; else one
      * made now by its place, with this thread's page file. Null where none is there.
      *
+     * Null too where the space there ends (`endsThere`): its frames' words go with it, and it
+     * settles itself. Asked, and what it answers used, only between `pages.lookIn` and `lookOut`:
+     * the end waits for those, so the lock taken there is a space's still.
+     *
      * @param {number} there @returns {Inner | null}
      */
     const otherAt = there=>{
+        endsThere = false;
         if (there === place)
         {
             return /** @type {Inner} */ (inner.get(frames));
@@ -3310,7 +3375,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 others.set(there, known);
             }
         }
-        return known ?? null;
+        endsThere = known?.ending() ?? false;
+        return known === undefined || endsThere ? null : known;
     };
     /** What the run's clock met beside the put-outs it began: a bit a `LOOK_*`. */
     let anyFound = 0;
@@ -3329,7 +3395,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {boolean} [mine]  for a wait of this thread's: no frame of a space it is inside
      *     a section of, whose put-out would wait for this thread
      */
-    const putOutAny = (wanted, skip, mine = false)=>{
+    const putOutAny = (wanted, skip, mine = false)=>looking(putOut, wanted, skip, mine);
+    /** @param {number} wanted @param {number} skip @param {boolean} mine */
+    const putOut = (wanted, skip, mine)=>{
         anyFound = 0;
         anyRefused = 0;
         passedOver = false;
@@ -3381,7 +3449,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const there = pages.framer(page);
             const other = there < 0 || there === skip || (mine && passed(there)) ? null
                 : otherAt(there);
-            const found = other === null ? 0 : other.look(page, force, cleanOnly);
+            const found = other !== null ? other.look(page, force, cleanOnly)
+                : there >= 0 && there !== skip && endsThere ? LOOK_ON_WAY : 0;
             if (found === LOOK_BEGUN)
             {
                 begun++;
@@ -3399,9 +3468,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * (`settleOut`): written out once quiet, through this thread's page file. One with
      * nothing left waiting is let go of; the page file's refusals counted.
      */
-    const settleOthers = ()=>{
+    const settleOthers = ()=>looking(settleEach);
+    const settleEach = ()=>{
         for (const other of othersOut)
         {
+            if (otherAt(other.place) !== other)
+            {
+                othersOut.delete(other);
+                continue;
+            }
             const refused = other.refusals();
             const left = other.settleOut();
             anyRefused += other.refusals() - refused;
@@ -3424,7 +3499,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // One of a space a taker waits in, this thread too, would wait for that taker.
         const other = there < 0 || pages.waitedIn(there) ? null : otherAt(there);
         return there < 0 ? runKindOf(page) : other !== null ? other.runKind(page)
-            : pages.waitedIn(there) ? RUN_WAITED : RUN_APART;
+            : pages.waitedIn(there) ? RUN_WAITED : endsThere ? 0 : RUN_APART;
     };
     /**
      * Run `run` made by this thread from every space's frames at once: where none chose
@@ -3435,7 +3510,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      *
      * @param {{ length: number, page: number, generation: number, floor: number }} run
      */
-    const answerRunAny = run=>{
+    const answerRunAny = run=>looking(makeRunAny, run);
+    /** @param {{ length: number, page: number, generation: number, floor: number }} run */
+    const makeRunAny = run=>{
         pages.seeWaited();
         movesNow = pages.movesAside();
         let first = run.page;
@@ -3503,7 +3580,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * The other spaces with put-outs on their way settled from this thread too, as far as it
      * can without a page file: whoever began them may be asleep.
      */
-    const settleFor = ()=>{
+    const settleFor = ()=>looking(settleEveryOther);
+    const settleEveryOther = ()=>{
         for (let there = 0; there < pages.spaces; there++)
         {
             const other = there !== place && pages.coming(there) > 0 ? otherAt(there) : null;
@@ -4014,7 +4092,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         catch {
             // Account only for a current read. Rollback rechecks under the lock.
-            if (!restoreState(frame, generation, NOT_THROWN))
+            if (!restoreState(frame, generation))
             {
                 return null;
             }
@@ -4059,12 +4137,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /**
      * Under the lock, only this reader may publish or release its claim.
      * A replacement can stop after unread but before advancing the generation.
-     * Rollback passes NOT_THROWN because it only releases unfinished reads.
-     * @param {number} frame @param {number} generation @param {unknown} error
+     * @param {number} frame @param {number} generation
      */
-    const restoreState = (frame, generation, error)=>{
+    const restoreState = (frame, generation)=>{
         const state = stateOf(frame);
-        return error === NOT_THROWN && (state & ~FLAGS) === RESTORING
+        return (state & ~FLAGS) === RESTORING
             && sameGeneration(frame, generation) && get(frame, F_TICKET) === id ? state : 0;
     };
 
@@ -4113,6 +4190,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const HOW_READ = 1;
     const HOW_LATER = 2;
     const HOW_DIRTY = 4;
+    /** A read that did not come, counted: whether its bytes are on their way or it failed.
+     * @param {boolean} filling @param {number} how */
+    const notRead = (filling, how)=>{
+        const later = filling && (how & HOW_LATER) !== 0;
+        count1(later ? 'fillLater' : filling ? 'fillFailed' : 'restoreFailed');
+        return later ? READ_LATER : READ_FAILED;
+    };
     /** What a charge threw in `publishRead` (the account's lock held), for its caller. @type {unknown} */
     let chargeThrew = NOT_THROWN;
     /**
@@ -4123,7 +4207,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} frame @param {number} generation @param {number} page @param {number} how
      */
     const publishRead = (frame, generation, page, how)=>{
-        const state = restoreState(frame, generation, NOT_THROWN);
+        const state = restoreState(frame, generation);
         if (!state)
         {
             pages.give(page);
@@ -4157,12 +4241,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return READ_THREW;
             }
-            const later = filling && (how & HOW_LATER) !== 0;
-            if (!full)
-            {
-                count1(later ? 'fillLater' : filling ? 'fillFailed' : 'restoreFailed');
-            }
-            return full || later ? READ_LATER : READ_FAILED;
+            return full ? READ_LATER : notRead(filling, how);
         }
         setPage(frame, page);
         own(page, frame);
@@ -4174,6 +4253,47 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         advanceGeneration(frame);
         count1(filling ? 'filled' : 'pagesIn');
         return READ_DONE;
+    };
+    /**
+     * The bytes of frame `frame`, claimed to be read, put on `page`: from the page file, or by
+     * its source. What came of it, `HOW_READ` and the rest; a frame stale meanwhile is left
+     * unread, as `publishRead` says. A read that throws is one that did not come.
+     *
+     * @param {number} frame @param {number} generation @param {number} page
+     */
+    const readInto = (frame, generation, page)=>{
+        // Its flags do not change while it is read.
+        const filling = clean(stateOf(frame));
+        /** @type {boolean | 'later'} */
+        let read = false;
+        let dirty = false;
+        try
+        {
+            if (!sameGeneration(frame, generation))
+            {
+                return 0;
+            }
+            if (!filling)
+            {
+                read = restoreFromFile(frame, generation, page);
+            }
+            else
+            {
+                // Asked before the fill: a `writable` that throws leaves the frame
+                // unfilled, never a frame the program may write taken as clean.
+                const source = sourcedAt(frame)?.source ?? null;
+                dirty = source !== null && source.writable(frame);
+                if (source !== null && sameGeneration(frame, generation))
+                {
+                    read = source.fill(frame, bytesOfPage(page));
+                }
+            }
+        }
+        catch {
+            // Said by what it answers.
+        }
+        return (read === true ? HOW_READ : read === 'later' ? HOW_LATER : 0)
+            | (dirty ? HOW_DIRTY : 0);
     };
     /**
      * Frame `frame`, claimed (`claimDisk`, `claimOne`), read back from the page file or filled
@@ -4201,47 +4321,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
                 countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got,
-                read: false, dirty: false });
+                how: 0 });
         }
         const page = got[0].page;
-        /** @type {boolean | 'later'} */
-        let read = false;
-        let dirty = false;
-        try
-        {
-            // Stale meanwhile: left unread, released below.
-            if (!sameGeneration(frame, generation))
-            {
-                read = false;
-            }
-            else if (!filling)
-            {
-                read = restoreFromFile(frame, generation, page);
-            }
-            else
-            {
-                // `writable` before the fill, as in `restoreRun`.
-                const source = sourcedAt(frame)?.source ?? null;
-                dirty = source !== null && sameGeneration(frame, generation)
-                    && source.writable(frame);
-                if (source !== null && sameGeneration(frame, generation))
-                {
-                    read = source.fill(frame, bytesOfPage(page));
-                }
-            }
-        }
-        catch {
-            // Not read: said below.
-        }
-        const how = (read === true ? HOW_READ : read === 'later' ? HOW_LATER : 0)
-            | (dirty ? HOW_DIRTY : 0);
+        const how = readInto(frame, generation, page);
         const done = rollback !== null ? 0
             : locked(publishRead, frame, generation, page, how, 0);
         if (done === 0)
         {
             return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
-                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got, read,
-                dirty });
+                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got, how });
         }
         if (done === READ_THREW)
         {
@@ -4308,14 +4397,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     if (candidate)
                     {
                         const mapped = locked(mapPrepared, first, generation, candidate,
-                            error, null);
+                            undefined, null);
                         if (mapped === 'later')
                         {
                             return 'later';
                         }
                         if (mapped)
                         {
-                            return sameGeneration(first, (generation + 1) | 0) ? 'ok' : 'later';
+                            return 'ok';
                         }
                         if (mapped === false)
                         {
@@ -4333,7 +4422,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 return restoreRun(first, { expected: [generation], budget: budget ?? { waited: 0 },
                     countedRefusal: false }, { candidate, error, threw: NOT_THROWN, got: null,
-                    read: false, dirty: false });
+                    how: 0 });
             }
             return restoreRun(first, { expected: [generation], budget: budget ?? { waited: 0 },
                 countedRefusal: false });
@@ -4362,11 +4451,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** @param {number} first
      * @param {{ expected: number[], budget: { waited: number }, countedRefusal: boolean }} run
      * @param {{ candidate: ReturnType<typeof prepareOne>, error: unknown,
-     *     threw: unknown, got: { page: number, given: boolean }[] | null,
-     *     read: boolean | 'later', dirty: boolean }} [resume]
+     *     threw: unknown, got: { page: number, given: boolean }[] | null, how: number }} [resume]
      *     a frame claimed already: what a lookup found for it, or what taking its page `threw`,
-     *     or the page taken for it (`got`, empty where none was at hand), whether it was `read`
-     *     into it, and `dirty`
+     *     or the page taken for it (`got`, empty where none was at hand) and `how` it was read
      * @returns {FrameAnswer} */
     const restoreRun = (first, run, resume)=>{
         const { expected, budget } = run;
@@ -4422,8 +4509,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             answer = combine(answer, 'failed');
         }
-        /** @type {unknown} */
-        let thrown = NOT_THROWN;
         /** @type {{ page: number, given: boolean }[]} */
         let got = [];
         let next = 0;
@@ -4438,12 +4523,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return false;
         };
         let rollingBack = false;
-        /** @param {(error: unknown) => boolean | 'later'} work */
+        /** @param {() => boolean | 'later'} work */
         const finish = work=>{
             let entered = false;
             const publish = ()=>{
                 entered = true;
-                const result = work(thrown);
+                const result = work();
                 if (result === 'later')
                 {
                     // A lost claim ends the attempt while we still hold the lock.
@@ -4550,15 +4635,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 return combine(answer, lent);
             }
-            for (let k = 0; k < length; k++)
-            {
-                if (!sameGeneration(first + k, expected[k]))
-                {
-                    generations[k] = NOT_READ;
-                    remapped = true;
-                    answer = combine(answer, 'later');
-                }
-            }
         }
         const wanted = generations.filter(one=>one !== NOT_READ).length;
         if (wanted === 0)
@@ -4606,136 +4682,36 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const frame = first + k;
             const generation = generations[k];
             const page = got[next].page;
-            // Its flags do not change while it is read: a frame stale meanwhile is read
-            // for nothing, whichever way.
             const filling = clean(stateOf(frame));
-            /** @type {boolean | 'later'} */
-            let read = false;
-            let dirty = false;
-            try
-            {
-                if (!sameGeneration(frame, generation))
-                {
-                    // Leave a stale read for finish to release.
-                }
-                else if (resume?.got)
-                {
-                    ({ read, dirty } = resume);
-                }
-                else if (filling)
-                {
-                    // Asked before the fill: a `writable` that throws leaves the frame
-                    // unfilled, never a frame the program may write taken as clean.
-                    const source = sourcedAt(frame)?.source ?? null;
-                    if (source && sameGeneration(frame, generation))
-                    {
-                        dirty = source.writable(frame);
-                        if (sameGeneration(frame, generation))
-                        {
-                            read = source.fill(frame, bytesOfPage(page));
-                        }
-                    }
-                }
-                else
-                {
-                    read = restoreFromFile(frame, generation, page);
-                }
-            }
-            catch {
-                // Said below.
-            }
+            const how = resume?.got ? resume.how : readInto(frame, generation, page);
+            let done = 0;
             // cold loop: a page read back from disk or filled by the source
-            const result = finish(error=>{
-                const state = restoreState(frame, generation, error);
-                if (!state)
-                {
-                    return 'later';
-                }
-                // A frame its program may write is its own from its first fill: dirty, as
-                // is one made its own while it was filled, and charged from now where it
-                // was not - in the step that makes it dirty, so no repair comes between.
-                // A charge that throws (the account's lock held) is a fill rolled back.
-                dirty ||= (state & OWN) !== 0;
-                const filledAs = (state & ~KIND) | RESIDENT | (dirty ? DIRTY : 0);
-                const full = read === true && !fits(1);
-                if (full)
-                {
-                    read = false;
-                }
-                if (read === true && charged(filledAs) && !charged(state))
-                {
-                    try
-                    {
-                        read = chargeFor(1, false, 1);
-                    }
-                    catch (e){
-                        thrown = e;
-                        return undo();
-                    }
-                }
-                if (read === true)
-                {
-                    setPage(frame, page);
-                    own(page, frame);
-                    pages.placed(page, 1, framed);
-                    mapTo(frame, page, frameBits(table, frame) & FRAME_CLOSED);
-                    setState(frame, filledAs);
-                    // A generation of its own: the next eviction's copy is not the one
-                    // this thread drops below, after the lock is let go.
-                    advanceGeneration(frame);
-                    count1(filling ? 'filled' : 'pagesIn');
-                }
-                else
-                {
-                    pages.give(page);
-                    unread(frame);
-                    if (full)
-                    {
-                        answer = combine(answer, 'later');
-                    }
-                    else if (read === 'later' && filling)
-                    {
-                        count1('fillLater');
-                        answer = combine(answer, 'later');
-                    }
-                    else
-                    {
-                        count1(filling ? 'fillFailed' : 'restoreFailed');
-                        answer = combine(answer, 'failed');
-                    }
-                }
-                return false;
+            const result = finish(()=>{
+                done = publishRead(frame, generation, page, how);
+                // The page is the frame's or given back: only those after it are to undo.
+                next++;
+                generations[k] = NOT_READ;
+                return done === READ_STALE ? 'later' : done === READ_THREW && undo();
             });
-            if (thrown !== NOT_THROWN)
+            if (done === READ_THREW)
             {
-                throw thrown;
+                throw chargeThrew;
             }
             if (result === null)
             {
-                // Snapshot for accounting only. Deferred undo checks again under lock.
-                if (read !== true && restoreState(frame, generation, thrown))
-                {
-                    if (read === 'later' && filling)
-                    {
-                        count1('fillLater');
-                    }
-                    else
-                    {
-                        count1(filling ? 'fillFailed' : 'restoreFailed');
-                        answer = combine(answer, 'failed');
-                    }
-                }
-                answer = combine(answer, 'later');
-                break;
+                // Given up for the lock, and what the read came to is said all the same.
+                return combine((how & HOW_READ) === 0 && restoreState(frame, generation)
+                    && notRead(filling, how) === READ_FAILED ? 'failed' : answer, 'later');
             }
             if (result === 'later')
             {
-                count1('stale');
                 return combine(answer, 'later');
             }
-            next++;
-            generations[k] = NOT_READ;
-            if (read === true && !filling)
+            if (done !== READ_DONE)
+            {
+                answer = combine(answer, done === READ_FAILED ? 'failed' : 'later');
+            }
+            else if (!filling)
             {
                 // The copy on the disk is of no use now: the frame is in memory.
                 try
@@ -4764,7 +4740,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         for (let k = 0; k < generations.length; k++)
         {
             if (generations[k] !== NOT_READ
-                && restoreState(first + k, generations[k], NOT_THROWN))
+                && restoreState(first + k, generations[k]))
             {
                 unread(first + k);
             }
@@ -4777,7 +4753,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * outside the lock. A reader enters and publishes under it with a transfer mark.
      *
      * @param {number} first @param {number[]} generations @param {number[]} expected
-     * @param {(work: (error: unknown) => boolean | 'later') => boolean | 'later' | null} finish
+     * @param {(work: () => boolean | 'later') => boolean | 'later' | null} finish
      * @param {ReturnType<typeof prepareOne>} [prepared]
      * @returns {'ok' | 'failed' | 'later'}
      */
@@ -4791,8 +4767,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         let k = 0;
         /** @type {Parameters<typeof mapPrepared>[2]} */
         let candidate;
-        /** @param {unknown} error */
-        const publish = error=>mapPrepared(first + k, generations[k], candidate, error);
+        const publish = ()=>mapPrepared(first + k, generations[k], candidate);
         for (; k < length; k++)
         {
             const frame = first + k;
@@ -4834,11 +4809,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} frame @param {number} generation
      * @param {{ found: { id: number, nameAt: number, epoch: number },
      *     name: string, offset: number }} candidate
-     * @param {unknown} error
      * @returns {boolean | 'later'}
      */
-    const mapPrepared = (frame, generation, { found, name, offset }, error)=>{
-        const state = restoreState(frame, generation, error);
+    const mapPrepared = (frame, generation, { found, name, offset })=>{
+        const state = restoreState(frame, generation);
         if (!state)
         {
             return 'later';
@@ -7916,6 +7890,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     throw new Error('frames: release shared bindings before ending the space');
                 }
+                // Before the end is said: from then on the other spaces ask this one for no
+                // binding (`otherAt`), so a page it shared, still read here by a mapping from
+                // before its release, would go back under that reader.
                 if (!coordinated(drainAliases, false, true))
                 {
                     return false;
@@ -7923,13 +7900,20 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 // Nobody reads it any more: its frames may go.
                 homes() > 0 && locked(raiseWindow, WINDOW_LEFT);
                 frames.discard(0, count * FRAME_BYTES);
-                Atomics.compareExchange(words, H_ENDING, 0, 1);
+                Atomics.compareExchange(words, H_ENDING, 0, ENDING);
             }
             // The gives that wait for quiet waited out, serving meanwhile; on a thread
             // that may not block, left to the next settle or close: the end under way.
             transferBusy = false;
-            while (settle() + Atomics.load(words, H_LEAVING) > 0)
+            let looksUntil = 0;
+            for (;;)
             {
+                const waits = settleToEnd() + Atomics.load(words, H_LEAVING);
+                if (waits === 0 && (Atomics.load(words, H_ENDING) & END_STEP) === ENDED
+                    && unseen(ENDED))
+                {
+                    break;
+                }
                 // It would wait for itself. Thrown, not `false`, where the thread may block and
                 // so expects the end done; one that may not asks again anyway.
                 if (quiet.mine() && mayBlock())
@@ -7943,8 +7927,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     return false;
                 }
+                // Another thread looks: a moment, or it is dead, and this one may be told of that
+                // only by its event loop, which an end from outside goes back to at once.
+                if (waits === 0)
+                {
+                    looksUntil ||= deadlineOf(GONE_BOUND_MS);
+                    if (left || performance.now() > looksUntil)
+                    {
+                        return false;
+                    }
+                }
                 waitFor(words, H_GIVING, Atomics.load(words, H_GIVING), H_SLEEPS,
-                    deadlineOf(5));
+                    deadlineOf(waits === 0 ? 1 : 5));
             }
             // Ended by another opening's settle: this one only closes.
             if (!closed)
@@ -7995,7 +7989,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 pass: Atomics.load(words, H_PASS), lockedBy: Atomics.load(words, H_LOCK),
                 backed: 0 - inState(FREE), uncharged: frames.uncharged(),
                 shared: aliases(),
-                statePages, ending: Atomics.load(words, H_ENDING) === 1,
+                statePages, ending: (Atomics.load(words, H_ENDING) & END_STEP) === ENDING,
                 heldBy: heldBy(), held: pages.heldBy(space),
                 wanted: Atomics.load(words, H_WANT), most: Atomics.load(words, H_MOST) || Infinity,
                 away: homes() > 0 ? awayBy() : null, pages: pages.figures() };
@@ -8004,15 +7998,33 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     // Said gone through the thread's table: the frames' repair runs before the
     // account's, as the frames record pages the account would give back.
     const unrepair = identity.identities.onGone(id, opening=>{
-        if (opening !== id)
+        if (opening === id)
         {
-            frames.gone(opening);
+            return;
+        }
+        // One made by its place alone may outlive the space: there, it mends nothing.
+        const began = pages.lookIn();
+        try
+        {
+            if (opened === null)
+            {
+                frames.gone(opening);
+            }
+            else if (pages.spaceAt(place)?.space === space)
+            {
+                frames.gone(opening);
+                opened.gone(opening);
+            }
+        }
+        finally
+        {
+            began && pages.lookOut();
         }
     }, true, 'a space of frames');
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
         refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed,
-        give: giveForTake });
+        ending: ()=>Atomics.load(words, H_ENDING) !== 0, give: giveForTake });
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
     pages.insideBy(frames, place, ()=>quiet.mine());
     // The thread's way to put out frames for a take that is no space's (a place, a reach):

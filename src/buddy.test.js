@@ -377,3 +377,24 @@ test('lists grown to a larger segment keep every body and free block, the room p
         assert.equal(whole.largest(), size);
         assert.throws(()=>whole.grown(size, { buffer: memory, at: 0 }), RangeError);
     });
+
+test('lists another wrote over are said where they are not whole, not walked for ever', ()=>{
+    const size = 64 * 1024;
+    const memory = new SharedArrayBuffer(buddyBytes(size));
+    const buddy = createBuddy(size, { buffer: memory, at: 0, fresh: true });
+    const offsets = [3000, 600, 9000].map((length, owner)=>buddy.place(length, size, owner));
+    const whole = new Uint8Array(memory).slice();
+    // As a page of them zeroed by its next taker leaves them: a body placed, of no length.
+    for (const length of [0, -1, 4000])
+    {
+        const words = new Int32Array(memory);
+        const lengths = words.length - 3 - size / GRAIN - size / GRAIN / 4;
+        words[lengths + offsets[1] / GRAIN] = length;
+        assert.throws(()=>buddy.ownersWithin(0, size), new RegExp(
+            `room lists are not whole at ${offsets[1]} of ${size} bytes: mark 32, length ${length},`
+            + ' owner 1'));
+        assert.throws(()=>buddy.end(), /not whole/);
+        new Uint8Array(memory).set(whole);
+    }
+    assert.deepEqual(buddy.ownersWithin(0, size), [0, 1, 2]);
+});

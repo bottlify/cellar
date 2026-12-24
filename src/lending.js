@@ -822,7 +822,8 @@ function openSides(lending, source, identity, side){
      * @param {number} end
      */
     const windowNow = end=>{
-        if (inWindow.length < end)
+        // Not by `length`, which V8 13.6's Maglev has below zero from 2 GiB on.
+        if (inWindow.byteLength < end)
         {
             const buffer = bufferReaching(memory, windowAt + end);
             inWindow = new Uint8Array(buffer, windowAt,

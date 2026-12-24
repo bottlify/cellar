@@ -12,7 +12,7 @@
  * reader of the frame table's 8-byte entries, with the writer's shape with no
  * FRAME_CHECK beside it; and the writers and the reader of a ring of many
  * writers (`words-guest.fixture.js`); and the stamps' markers and taker
- * (`stamps-race.fixture.js`). The same file is a
+ * (`stamps-race.fixture.js`); and a space's end (`space-ends-race.fixture.js`). The same file is a
  * node worker (its role in `workerData`) and a browser's module worker (its
  * role in the first message).
  */
@@ -25,6 +25,7 @@ import { FRAME_BYTES, FRAME_SEAM, mapFrame, placeOf } from './frame-table.js';
 import { WIDE_FRAMES, WIDE_NULL, widePlace } from './ordering.cases.fixture.js';
 import { reading, writing } from './words-guest.fixture.js';
 import { marking, taking } from './stamps-race.fixture.js';
+import { ending, lookingOn } from './space-ends-race.fixture.js';
 
 /**
  * A wasm reader of the wide table as generated code reads it: `entry(frame)` is
@@ -469,6 +470,15 @@ const roles = {
      * @param {() => void} stop
      */
     stampsBareReader: (memory, stopped, _, stop)=>taking(memory, stopped, stop),
+    // A space's end and those short of pages, their looks said or, bare, not.
+    /** @param {any} memory @param {() => boolean} stopped */
+    endsWriter: (memory, stopped)=>ending(memory, stopped),
+    /** @param {any} memory @param {() => boolean} stopped @param {number} id */
+    endsReader: (memory, stopped, id = 0)=>lookingOn(memory, stopped, id, false),
+    /** @param {any} memory @param {() => boolean} stopped */
+    endsBareWriter: (memory, stopped)=>ending(memory, stopped),
+    /** @param {any} memory @param {() => boolean} stopped @param {number} id */
+    endsBareReader: (memory, stopped, id = 0)=>lookingOn(memory, stopped, id, true),
     // The ring of many writers: writer 0 in JS, the others the guest's sequence in wasm.
     /** @param {any} memory @param {() => boolean} stopped @param {number} id */
     manyRingWriter: (memory, stopped, id = 0)=>({ written: writing({ ...memory, id,

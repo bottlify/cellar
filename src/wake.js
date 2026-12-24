@@ -152,7 +152,7 @@ const take = (resolve, reject)=>{
 /**
  * A short, one-shot wait alongside longer lived host answers. Drop this
  * wait's subscriptions on any outcome. The caller owns the short wait and
- * cancels it when an answer wins.
+ * cancels it when an answer wins. `wakes` stays as given until the wait is over.
  *
  * @template T
  * @param {Promise<T>} look

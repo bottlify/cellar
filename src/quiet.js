@@ -61,7 +61,9 @@ const before = (a, b)=>((a - b) & ERA_MASK) > ERA_MASK >>> 1;
  * Opened with `joins: false`, the opening only takes tickets and asks whether they
  * passed: it has no slot (its thread's place may be past the slots), never enters, and
  * its close parts no slot - what a thread that puts out another's frames opens, beside
- * an opening of its own of the same words it may be inside a section with.
+ * an opening of its own of the same words it may be inside a section with. It mends nothing by
+ * itself as a thread is said gone either: the words may be another's by then, and who opened it
+ * knows whether they are, and says `gone`.
  *
  * @param {{ memory: WebAssembly.Memory | ArrayBufferLike, at: number, slots: number,
  *     identity: import('./identity.js').Identity, joins?: boolean }} where
@@ -138,10 +140,10 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
          * repair taken off the identity's table. Calls after it throw.
          */
         close(){
-            check();
-            if (own >= 0)
+            if (closed || !identity.fenced())
             {
-                Atomics.store(words, wordOf(own), 0);
+                check();
+                own >= 0 && Atomics.store(words, wordOf(own), 0);
             }
             unrepair();
             closed = true;
@@ -255,13 +257,13 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
          * Whether ticket `ticket` has passed: every thread inside a section now
          * entered at its era or later. Any thread asks it.
          *
-         * @param {number} ticket
+         * @param {number} ticket @param {number} [but]  a slot not asked after
          */
-        passed(ticket){
+        passed(ticket, but = -1){
             for (let slot = 0; slot < slots; slot++)
             {
                 const word = Atomics.load(words, HEAD_WORDS + slot);
-                if ((word & 1) !== 0 && before(word >>> 1, ticket))
+                if (slot !== but && (word & 1) !== 0 && before(word >>> 1, ticket))
                 {
                     return false;
                 }
@@ -292,6 +294,11 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
         gone(id){
             check();
             const slot = placeOfId(id) - 1;
+            if (!joins && slot >= slots)
+            {
+                // A thread of the run that these words have no slot for.
+                return;
+            }
             const word = wordOf(slot);
             if (slot === own)
             {
@@ -307,7 +314,7 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
             Atomics.store(words, word, 0);
         },
     };
-    const unrepair = identity.identities.onGone(identity.id, id=>{
+    const unrepair = !joins ? ()=>{} : identity.identities.onGone(identity.id, id=>{
         if (placeOfId(id) - 1 !== own && placeOfId(id) <= slots)
         {
             self.gone(id);

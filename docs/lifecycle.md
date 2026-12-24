@@ -72,6 +72,35 @@ Each opening made with an identity gives its thread's table a repair (`onGone`, 
 
 What a primitive cannot take back safely it does not take back: a body pinned by a reader that ended, a slot cut in its claim. These are losses the host sees (a count, an error), never a reuse of memory someone may still touch.
 
+## Who writes, who reads, when it is free again
+
+Each layout in the shared memory, by the store that makes what was written seen: what lies before that store is whole to whoever loaded it. A layout itself is the host's: its range is free once every opening of it is closed, or its thread repaired.
+
+| Layout | Who writes | Who reads | How it is published | When its room is used again |
+| --- | --- | --- | --- | --- |
+| [Cache](cache.md): the index and the bodies | The keeper's thread the records and the names; a body, whoever reserved it | Any thread | The writer's compare-exchange of the record's state word, from its reservation's mark to hot | The body's: once it went cold, was dropped or was written anew, and the state word counts no reader. The record's: when its name no longer leads to it |
+| Cache: the readers' entries | Each reader those of its identity; a repair those of a thread gone | A repair, the keeper's report | The entry's own word, which says whether the record's count is being raised, is held or is being lowered | As the hold ends, or is taken out for a thread gone |
+| [Account](account.md) | Any thread | Any thread | Each total a word of its own, moved by a compare-exchange: not one snapshot of them all | A holder's part at its give or `release(holder)` |
+| [Pages](cache.md#pages-of-one-memory) | Any thread | Any thread | The page's word, one atomic step at a time: free, a taker's id, placed. The bit sets are a hint | At the give; a frame's page once the quiet ticket taken at its unmapping has passed |
+| [Frames](frames.md): the table | Whoever holds the space's lock | Any thread, generated code too, inside a section of quiet | The entry's store, its low half last where it has two | An entry is never given back; the page it led to, as above |
+| Quiet | Each thread its own slot; the taker of a ticket the era | Whoever holds a ticket | The slot's word on entering and leaving; the era's add, after the change it is for | A ticket: once every section entered before it ended. A slot: at `part` |
+| [Ring](ring.md) | One writer | One reader | The count of bytes written, stored after the record | Once the reader stored its count of bytes read past it |
+| [Ring of many writers](words.md) | Any thread or guest code, each its own reservation | One reader | The record's length, stored after its body; the reservation is a compare-exchange | As a ring's: the reader zeroes what it read, then moves its count |
+| [Journal](journal.md) | One writer | Any thread, each its own copy | The count of records, stored after the record | At any time: the oldest is written over, and a reader checks after its copy whether it was |
+| [Journal](journal.md) of many writers | Any thread, each the slot it claimed | Any thread, each its own copy | The slot's stamp, from at work to done | A lap later, by whoever claims the slot |
+| [Channel](channel.md) | The asker its requests, the server its answers | The other side | The side's count, stored after the slot | A slot: once its answer was read |
+| [Link](link.md) | Each side its ring, its calls in place and its stash | The other side | As a ring's, a channel's and a lending's | As theirs |
+| [Lending](lending.md) | The lender the lend and the copy in the stash; the borrower that it reads and is done | The borrower the bytes, both the state | The slot's word, the state and the lend's number in one, by a compare-exchange on each side | The range may be written once the lend is done or claimed; the stash's room and the slot once it is done |
+| [Spans](spans.md) | Any thread under the spans' lock; a span's bytes, its owner | Whoever its owner told | The lock's release; for the bytes, whatever tells the reader of them | At its owner's give, or as the owner is said gone; one lent returns to its lender then |
+| [Dictionary](dictionary.md) | Any thread under the writers' lock | Any thread | The count of entries, stored after the entry | Never: it only grows |
+| [Seqlock](seqlock.md) | One writer at a time, a second refused | Any thread, each its own copy | The generation, odd while a write is under way and even after it | Every write writes over the last; a copy of two loads that differ is made again |
+| [Stamps](stamps.md) | Any thread marks; a take moves the clock | Any watcher | The page's stamp, raised to the clock after its block's and its top's | A stamp is only raised |
+| [Table](table.md) | One thread a row; of slots, the row's holder | Any thread | A cell alone is whole, a row is not; a row filled before a count is seen by who loaded the count | A slot: at its release, under a new generation |
+| [Words](words.md) | Any thread and guest code | Any thread and guest code | Each word's own store | The host's |
+| Identities | Each thread its place as it joins; any thread that says one gone | Any thread | The place's word: a generation and a state | A place: once every repair for its thread ran, under a new generation |
+
+A count of sleepers lies beside most of these words ([Bell](bell.md)): whoever moves the word loads the count after its store, whoever sleeps raises it before its last look, so one of the two sees the other.
+
 ## A keeper that does not open
 
 `openKeeper` reads its saved index before it holds anything of the account: a disk that refuses an index file, or one it cannot read, fails the open with the account as it was and every file it opened closed (a pack still opening is let go of where it opens). What the fault model leaves out is a failure after the keeper's own memory is charged - the engine refusing memory partway through an open: the run is restarted, as after a thread that died in the middle of an account update. No fallback hides it.
