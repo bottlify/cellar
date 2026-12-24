@@ -2259,6 +2259,37 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const anyRun = (length, unit, kind = 'stays')=>(homes.count > 0
         ? besideHomes(length, unit, kind) : lowestRun(0, count, length, unit));
     /**
+     * The giver that is no space asked what it may give now, and its answer waited for: whether it
+     * came. False where there is none, or this thread may not wait for one of another.
+     */
+    const giverAnew = ()=>{
+        const who = Atomics.load(head, H_GIVER);
+        if (who === 0 || !identity.identities.live(who) || (keeperHere === null && !mayBlock()))
+        {
+            return false;
+        }
+        const want = wanting();
+        if (keeperHere !== null)
+        {
+            askKeeperHere();
+            return true;
+        }
+        // An answer to a want before this one may have looked too early: waited past it.
+        const deadline = deadlineOf(ROOM_MS);
+        for (;;)
+        {
+            const answered = Atomics.load(head, H_ANSWERED);
+            if ((answered - want | 0) >= 0)
+            {
+                return true;
+            }
+            if (waitFor(head, H_ANSWERED, answered, H_ANSWERED_SLEEPS, deadline) === 'timed-out')
+            {
+                return false;
+            }
+        }
+    };
+    /**
      * `withRoom` past a take that found nothing: a function of its own, so a take that finds
      * its page runs none of it.
      *
@@ -2271,9 +2302,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         // Asked only where a space or the keeper could give and this thread waits for
         // it: a demand nobody takes would have the spaces evict for nothing. The keeper's
         // pages (`spare`) count as the frames do: its bodies leave for the want too.
-        const frames = self.heldByOthers(-1);
-        const spare = self.spare();
-        if (frames === 0 && spare === 0)
+        let frames = self.heldByOthers(-1);
+        let spare = self.spare();
+        // No refusal by an old word of the keeper's: once it had less than was wanted it says it
+        // may give one page, or none, till it is asked, whatever was let go of since.
+        if ((frames === 0 && spare === 0)
+            || (wanted > 1 && freeNow() + frames + spare < wanted))
+        {
+            giverAnew();
+            frames = self.heldByOthers(-1);
+            spare = self.spare();
+        }
+        if (frames === 0 && spare === 0 && freeNow() < wanted)
         {
             throw noneHeld(refused(a, b));
         }
@@ -3779,33 +3819,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         weighedAnew(frames){
-            const who = Atomics.load(head, H_GIVER);
-            if (committed() + frames > Atomics.load(head, H_COMMIT_LIMIT) || who === 0
-                || !identity.identities.live(who) || (keeperHere === null && !mayBlock()))
-            {
-                return false;
-            }
-            const want = wanting();
-            if (keeperHere !== null)
-            {
-                askKeeperHere();
-                return true;
-            }
-            // An answer to a want before this one may have looked too early: waited past it.
-            const deadline = deadlineOf(ROOM_MS);
-            for (;;)
-            {
-                const answered = Atomics.load(head, H_ANSWERED);
-                if ((answered - want | 0) >= 0)
-                {
-                    return true;
-                }
-                if (waitFor(head, H_ANSWERED, answered, H_ANSWERED_SLEEPS, deadline)
-                    === 'timed-out')
-                {
-                    return false;
-                }
-            }
+            return committed() + frames <= Atomics.load(head, H_COMMIT_LIMIT) && giverAnew();
         },
         answered(want){
             publish(head, H_ANSWERED, want, H_ANSWERED_SLEEPS);

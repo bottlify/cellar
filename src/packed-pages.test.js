@@ -303,3 +303,59 @@ test('a take refused leaves what the cache held then: what was free to go, and w
     assert.equal(held, 1 * MIB + 6 * F);
     run.close();
 });
+
+for (const [what, drops] of /** @type {[string, (n: number, of: number) => boolean][]} */ ([
+    ['every other body', n=>n % 2 === 1], ['the last half', (n, of)=>n >= of / 2]]))
+{
+    for (const frames of [1, 16])
+    {
+        test(`a place refused in a run full to its last page, then ${what} dropped: a program that`
+            + ` commits ${frames} frames at a time asks again, and has the room`, async()=>{
+            const b = await full(()=>16000);
+            // To the last page: what the first map meets is no page free, not the limit.
+            let { bodies } = b;
+            while (b.reader.put(`body/${bodies}`, new Uint8Array(16000).fill(bodies), STAYS))
+            {
+                bodies++;
+            }
+            for (let one = b.run.pages.take(); one !== null; one = b.run.pages.take())
+            {
+                b.run.pages.placed(one.page);
+            }
+            assert.throws(()=>b.run.place(MIB), { name: 'RoomRefused' });
+            let left = 0;
+            for (let n = 0; n < bodies; n++)
+            {
+                drops(n, bodies) ? b.reader.drop(`body/${n}`) : left += blockOf(16000);
+            }
+            const had = b.fill(frames);
+            assert.ok(had >= (b.free - left) * 7 / 8, `${(had / MIB).toFixed(1)} MiB had of ${
+                ((b.free - left) / MIB).toFixed(1)}, ${b.run.pages.spare()} spare`);
+            for (let n = 0; n < bodies; n++)
+            {
+                drops(n, bodies) || b.whole(n);
+            }
+            b.run.close();
+        });
+    }
+}
+
+test('a place refused, then what stood in its way dropped: the next has its run', async()=>{
+    const b = await full(()=>16000);
+    let { bodies } = b;
+    while (b.reader.put(`body/${bodies}`, new Uint8Array(16000), STAYS))
+    {
+        bodies++;
+    }
+    assert.throws(()=>b.run.place(MIB), { name: 'RoomRefused' });
+    for (let n = Math.floor(bodies / 2); n < bodies; n++)
+    {
+        b.reader.drop(`body/${n}`);
+    }
+    assert.ok(b.run.place(MIB) > 0);
+    // Refused at once where the keeper, asked, has too little: no wait made for it.
+    const began = performance.now();
+    assert.throws(()=>b.run.place(48 * MIB), { name: 'RoomRefused' });
+    assert.ok(performance.now() - began < 500);
+    b.run.close();
+});

@@ -7668,8 +7668,11 @@ async function keeperOf(options, taking){
                 stateWord(HOT), stateWord(MOVING)) === stateWord(HOT);
             const memory = (flags & F_HELD) !== 0;
             const zeroed = memory && (flags & F_ZERO) !== 0;
-            zeroAsked = zeroed;
-            zeroAt.length = 0;
+            if (zeroed)
+            {
+                zeroAsked = true;
+                zeroAt.length = 0;
+            }
             // Room as it is; then the old body's own block, where no other
             // body need go; then the oldest bodies; then the old body's block
             // with those beside it gone. The name's own body is not cooled for
@@ -7692,14 +7695,18 @@ async function keeperOf(options, taking){
             {
                 found = reuse(id, length, true);
             }
-            zeroAsked = false;
+            if (zeroed)
+            {
+                zeroAsked = false;
+                flags &= ~F_ZERO;
+            }
             if (found < 0)
             {
                 return refusedRoom(id, held, place, diskWas, notOpenWas, heldWas);
             }
             zeroed && clearHeld(found, length);
-            return placeReserved(id, word, held, ownClaim, found, length, flags & ~F_ZERO, place,
-                owner, writer);
+            return placeReserved(id, word, held, ownClaim, found, length, flags, place, owner,
+                writer);
         },
 
         /**
