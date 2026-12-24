@@ -85,6 +85,37 @@ test('a space that ended while its end was asked, its place given to another sin
     run.close();
 });
 
+test('an end that throws leaves nothing of it open here: a thread\'s number that is none, and one'
+    + ' whose repair cannot be made; the space stands, and is ended after', async()=>{
+    const { run, keeper, pageFile, start } = await killed({ at: 'inside' });
+    try
+    {
+        const { space } = await start();
+        const { repairs } = run.identities.figures();
+        for (const threads of [[-1], [run.identity.id + 1e9]])
+        {
+            await assert.rejects(run.endSpace(space, { pageFile, threads }));
+            assert.equal(run.identities.figures().repairs, repairs, 'its opening closed');
+        }
+        assert.equal(run.pages.figures().spaces, 1);
+        // A lock met on the way, as `LockHeld` says it.
+        const { gone } = run.identities;
+        run.identities.gone = ()=>{
+            throw new Error('a lock held');
+        };
+        await assert.rejects(run.endSpace(space, { pageFile, threads: [1] }), /a lock held/);
+        run.identities.gone = gone;
+        assert.equal(run.identities.figures().repairs, repairs, 'nor after a gone that throws');
+        assert.equal(await run.endSpace(space, { pageFile }), true);
+        assert.deepEqual([run.pages.figures().spaces, run.pages.figures().committed], [0, 0]);
+    }
+    finally
+    {
+        keeper.close();
+        run.close();
+    }
+});
+
 for (const at of ['inside', 'fault', 'locked'])
 {
     test(`a process killed ${at === 'fault' ? 'in the middle of a fault' : at === 'locked'

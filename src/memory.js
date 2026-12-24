@@ -1882,26 +1882,33 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             // Opened first: a thread said gone is mended in what is opened here.
             const frames = openFrames({ pages, space: place, pageFile });
-            for (const id of theirs)
+            try
             {
-                identity.identities.gone(id, { ended: true });
+                for (const id of theirs)
+                {
+                    identity.identities.gone(id, { ended: true });
+                }
+                const until = performance.now() + withinMs;
+                while (!frames.close({ end: true, left: true }))
+                {
+                    if (performance.now() > until)
+                    {
+                        throw new Error(`memory: space ${space} did not end in ${withinMs} ms:`
+                            + ' a thread of it not said gone holds it');
+                    }
+                    await turn();
+                    // Begun here, it may be finished by whichever thread settles last.
+                    if (!stands())
+                    {
+                        frames.close();
+                        return true;
+                    }
+                }
             }
-            const until = performance.now() + withinMs;
-            while (!frames.close({ end: true, left: true }))
-            {
-                if (performance.now() > until)
-                {
-                    frames.close();
-                    throw new Error(`memory: space ${space} did not end in ${withinMs} ms: a thread`
-                        + ' of it not said gone holds it');
-                }
-                await turn();
-                // Begun here, it may be finished by whichever thread settles last.
-                if (!stands())
-                {
-                    frames.close();
-                    return true;
-                }
+            catch (e){
+                // Nothing here goes on with it: the space stands as it is, to be ended again.
+                frames.close();
+                throw e;
             }
             return true;
         },
