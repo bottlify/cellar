@@ -7980,6 +7980,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     throw new Error('frames: release shared bindings before ending the space');
                 }
+                // Before the end is said: from then on the other spaces ask this one for no
+                // binding (`otherAt`), so a page it shared, still read here by a mapping from
+                // before its release, would go back under that reader.
                 if (!coordinated(drainAliases, false, true))
                 {
                     return false;

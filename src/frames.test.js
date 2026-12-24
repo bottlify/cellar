@@ -1889,6 +1889,34 @@ test('frame bindings across spaces share the original pages until all readers le
     assert.equal(a.pages.figures().committed, 0);
 });
 
+test('a space ends no sooner than its readers have left the pages it shared: given back by the'
+    + ' other space meanwhile, they are not taken', async()=>{
+    const { spaces: [a, b] } = await spacesInPages(16, 20, 2);
+    assert.equal(a.space.map(F, F), 'ok');
+    assert.equal(b.space.map(4 * F, F), 'ok');
+    a.write(F, 19);
+    const page = Math.floor(placeOf(a.table, F) / F);
+    const parent = a.space.share(F, F);
+    assert.ok(parent);
+    const child = b.space.share(4 * F, F, parent);
+    assert.ok(child);
+    const slot = a.quiet.join();
+    a.quiet.enter(slot);
+    parent.release();
+    assert.equal(a.space.close({ end: true }), false);
+    assert.equal(a.space.figures().ending, false, 'the end is not said yet');
+    child.release();
+    for (let settles = 0; settles < 5; settles++)
+    {
+        b.space.settle();
+        assert.equal(b.pages.taken(page), true, 'read by a mapping of before');
+    }
+    a.quiet.leave(slot);
+    assert.equal(a.space.close({ end: true }), true);
+    b.space.settle();
+    assert.equal(b.pages.taken(page), false);
+});
+
 test('section refusals preserve private frames, pins and the first binding', async()=>{
     const s = await spaceOf(16, 8);
     const other = await spaceOf(16, 8);
