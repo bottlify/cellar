@@ -514,5 +514,80 @@ test('a thread with no space of its own puts out the cold frames of one that sle
         }
         assert.equal(new Uint32Array(run.memory.buffer)[frameAt(table, frame) / 4], 1000 + frame);
     }
+test('the commit limit leaves out the pages the run holds for itself: every frame it lets be'
+    + ' backed has its page at its first access, however full the disk is said to be', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 16 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), segmentBytes: MIB });
+    // The disk has what the limit was given for, and no more.
+    const pageFile = await keeper.openPageFile();
+    assert.ok(pageFile);
+    const file = { ...pageFile, evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>
+        pageFile.figures().frames < 128 && pageFile.evict(name, view) };
+    run.place(3 * MIB);
+    const count = 512;
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+        identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages, quiet,
+        pageFile: file, at: run.place(framesBytes({ count, pageCount: run.pages.count })) });
+    let backed = 0;
+    while (backed < count && space.map(backed * F, F, { deferred: true }) === 'ok')
+    {
+        backed++;
+    }
+    assert.ok(backed > 160 && backed < 256 - 48, `${backed} frames of 256 less 48 and the rest`);
+    assert.equal(space.figures().overCommit, 1);
+    for (let round = 0; round < 3; round++)
+    {
+        for (let frame = 0; frame < backed; frame++)
+        {
+            let answer = space.fault(frame);
+            for (let tries = 0; tries < 50 && answer === 'later'; tries++)
+            {
+                space.settle();
+                answer = space.fault(frame);
+            }
+            assert.equal(answer, 'ok', `frame ${frame} of ${backed}, round ${round}`);
+        }
+    }
+    // What leaves for a frame is not held against them: the cache's bodies.
+    space.unmap(0, backed * F);
+    space.settle();
+    const reader = run.reader({ ...keeper.calls });
+    for (let i = 0; i < 32; i++)
+    {
+        reader.put(`body/${i}`, page(i));
+    }
+    let again = 0;
+    while (again < count && space.map(again * F, F, { deferred: true }) === 'ok')
+    {
+        again++;
+    }
+    assert.ok(again > backed - 24, `${again} beside bodies, ${backed} without`);
+    run.close();
+});
+
+test('a charge near the limit counts the run\'s own pages by the word, 32 pages each: it is made'
+    + ' under the frames\' lock', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB, limit: 64 * MIB }, threads: 4 });
+    const place = run.pages.joinSpace();
+    run.pages.joined(place);
+    const { load } = Atomics;
+    let loads = 0;
+    Atomics.load = /** @type {any} */ ((/** @type {Int32Array} */ words, /** @type {number} */ at)=>{
+        loads++;
+        return load(words, at);
+    });
+    try
+    {
+        assert.equal(run.pages.commit(place, 1), true);
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+    assert.ok(loads > 32 && loads < 32 + 300, `${loads} loads for 1,024 pages and 64 spaces`);
     run.close();
 });

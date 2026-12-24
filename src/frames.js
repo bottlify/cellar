@@ -4075,7 +4075,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             try
             {
-                read = chargeFor(1);
+                read = chargeFor(1, false, 1);
             }
             catch (e){
                 chargeThrew = e;
@@ -4599,7 +4599,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     try
                     {
-                        read = chargeFor(1);
+                        read = chargeFor(1, false, 1);
                     }
                     catch (e){
                         thrown = e;
@@ -5801,9 +5801,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * and counted. Under the lock.
      *
      * @param {number} frames @param {boolean} [past]
+     * @param {number} [taking]  pages this thread took for them, not placed yet
      */
-    const chargeFor = (frames, past = false)=>{
-        if (frames > 0 && !pages.commit(space, frames))
+    const chargeFor = (frames, past = false, taking = 0)=>{
+        if (frames > 0 && !pages.commit(space, frames, false, taking))
         {
             count1('overCommit');
             return past && pages.commit(space, frames, true);
@@ -5830,9 +5831,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * and the page file's together, as a system with a page file keeps it.
      *
      * @param {number} first @param {number} end @param {number} state
+     * @param {number} [taking]  pages taken for them already
      * @returns {FrameAnswer}
      */
-    const backFrames = (first, end, state)=>{
+    const backFrames = (first, end, state, taking = 0)=>{
         let charge = 0;
         for (let frame = first; frame < end; frame++)
         {
@@ -5847,7 +5849,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             charge++;
         }
-        if (!chargeFor(charged(state) ? charge : 0))
+        if (!chargeFor(charged(state) ? charge : 0, false, taking))
         {
             return 'failed';
         }
@@ -5945,7 +5947,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (first >= 0)
         {
-            const answer = backFrames(first, end, ZERO);
+            const answer = backFrames(first, end, ZERO, got.length);
             if (answer !== 'ok')
             {
                 return answer;

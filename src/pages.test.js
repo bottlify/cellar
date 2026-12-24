@@ -16,7 +16,8 @@ import assert from 'node:assert/strict';
 import { WrongLayout } from './bytes.js';
 import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
-import { FRAMED, PAGE_BYTES, framedBy, openPages, pageArena, pagesAccountBytes } from './pages.js';
+import { FRAMED, PAGE_BYTES, SWAPPED, framedBy, openPages, pageArena, pagesAccountBytes }
+    from './pages.js';
 import { openKeeper } from './keeper.js';
 import { buddyBytes } from './buddy.js';
 import { Fenced, LockHeld, identitiesBytes, openIdentities } from './identity.js';
@@ -1202,7 +1203,8 @@ for (const race of ['an end of its space', 'a commit of another space'])
             const memory = memoryOf(8);
             const giving = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
             const other = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
-            giving.setLimit(9);
+            // Nine frames, and those no frame is promised past the RAM's eight.
+            giving.setLimit(9 + SWAPPED);
             const mine = giving.joinSpace();
             giving.joined(mine);
             const theirs = other.joinSpace();
