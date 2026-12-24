@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A refused run says how the pages lie.** How many are free, the frames' and others', in how many stretches the others' lie and the longest stretch without one: as long as the run, and frames keep it from being made; shorter, and what was placed does.
 - **A journal's wait misses no record committed as it looks.** `waitFor` and `waitForAsync` asked whether the record was committed, then whether it was begun: one committed between the two was seen by neither, and where its writer had loaded the count of waits before this one was in it, nothing rang, so the wait slept its whole time, or for good with no limit. Begun is asked first now.
 - **A thread with no space of its own makes room itself.** A place taken on it in a full run waited a second for the spaces' own threads and was refused where they slept, with their frames cold: a process starting another from a bottle nearly full. `await run.givesRoom(pageFile)` has the thread put them out itself. And `link.pump({ words: true })` runs the other side's calls of words alone, for a thread that must answer a process's page file while it waits for the very page.
 - **A full disk refuses no page a file's frame could give.** Where the page file took none of the frames put out for a page, the page was refused though frames with nothing to write, a mapped file's, lay beside them and only had not been met first. They are put out then.

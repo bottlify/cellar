@@ -1505,6 +1505,35 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return count - taken;
     };
     /**
+     * How the pages lie, for a run refused: those of others than the frames, in how many
+     * stretches, and the longest stretch with none of them. As long as the run, and it is frames
+     * that keep it from being made; shorter, and it is what was placed.
+     */
+    const lieSaid = ()=>{
+        let free = 0;
+        let framed = 0;
+        let stretches = 0;
+        let longest = 0;
+        for (let index = 0, since = 0, others = false; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            const open = word === 0 || word === RETURNING;
+            free += open ? 1 : 0;
+            framed += !open && isFramed(word) ? 1 : 0;
+            if (open || isFramed(word))
+            {
+                others = false;
+                longest = Math.max(longest, ++since);
+                continue;
+            }
+            stretches += others ? 0 : 1;
+            others = true;
+            since = 0;
+        }
+        return `. Of ${count} pages ${free} free, ${framed} the frames' and ${count - free
+            - framed} others' in ${stretches} stretches, the longest without others' ${longest}`;
+    };
+    /**
      * The bits of hint word `word` the run kept covers, to be read as taken: a take
      * passes them as it passes pages taken.
      *
@@ -2295,7 +2324,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 if (none !== 0)
                 {
-                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}`,
+                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}${lieSaid()}`,
                         (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
                 if (stays !== 0 || pinned)
