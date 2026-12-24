@@ -1274,7 +1274,7 @@ class SlotJournal extends Sides {
         {
             return false;
         }
-        identity.identities.left(()=>(Atomics.load(words, writerAt(writer)) & AT_WORK) !== 0);
+        identity.identities.left(()=>(Atomics.load(words, writerAt(writer)) & AT_WORK) !== 0, id);
         const was = Atomics.load(words, writerAt(writer));
         let said = false;
         if ((was & AT_WORK) !== 0)

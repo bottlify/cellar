@@ -55,11 +55,13 @@ test('a place joined, fenced, repaired, freed and joined again: the old id stays
 });
 
 test('a fenced thread still inside a call: waited for until it leaves, or for the bound', ()=>{
-    const table = tableOf(1);
+    const table = tableOf(2);
+    const { id } = table.join();
+    table.fence(id);
     let inside = 3;
-    assert.equal(table.left(()=>inside-- > 0), true, 'it left');
+    assert.equal(table.left(()=>inside-- > 0, id), true, 'it left');
     const started = performance.now();
-    assert.equal(table.left(()=>true, 50), false, 'it did not, within the bound');
+    assert.equal(table.left(()=>true, id, 50), false, 'it did not, within the bound');
     assert.ok(performance.now() - started >= 50);
     assert.equal(table.figures().boundsReached, 1);
     assert.equal(GONE_BOUND_MS, 1000);
@@ -241,12 +243,41 @@ test('a former owner of an end, fenced, that calls in while the owner after it i
 test('where the thread may not block, a wait for a fenced thread to leave spins with no pause',
     ()=>{
         const table = tableOf(1);
+        const { id } = table.join();
+        table.fence(id);
         let inside = 2000;
-        assert.equal(asOnAPage(()=>table.left(()=>inside-- > 0)), true,
+        assert.equal(asOnAPage(()=>table.left(()=>inside-- > 0, id)), true,
             'left, and no pause asked of a thread that may not block');
         const started = performance.now();
-        assert.equal(asOnAPage(()=>table.left(()=>true, 20)), false);
+        assert.equal(asOnAPage(()=>table.left(()=>true, id, 20)), false);
         assert.ok(performance.now() - started >= 20, 'the bound kept, spinning');
+    });
+
+test('a thread known to be over is waited for by no repair, on whichever thread: its word says it',
+    ()=>{
+        const memory = new SharedArrayBuffer(identitiesBytes({ count: 4 }));
+        const [here, there] = [0, 1].map(()=>openIdentities({ memory, at: 0, count: 4 }));
+        const dead = here.join();
+        const live = there.join();
+        const lock = new Int32Array(new SharedArrayBuffer(4));
+        lockOwned(lock, 0, dead, null, 'a lock');
+        // Another thread meets the dead one's lock while its gone is still at the repairs.
+        let took = -1;
+        here.onGone(here.join().id, ()=>{
+            const started = performance.now();
+            lockOwned(lock, 0, live, null, 'a lock');
+            took = performance.now() - started;
+        });
+        here.gone(dead.id, { ended: true });
+        assert.ok(took >= 0 && took < 100, `${took} ms`);
+        assert.equal(there.figures().boundsReached, 1, 'broken, not left');
+        assert.equal(here.live(dead.id), false);
+        assert.equal(here.freed(dead.id), true);
+        // One said gone and not known to be over is waited for, till that is told.
+        const other = here.join();
+        there.fence(other.id);
+        assert.equal(there.left(()=>true, other.id, 30), false);
+        assert.throws(()=>other.check(), Fenced);
     });
 
 /** A lock word of its own. */

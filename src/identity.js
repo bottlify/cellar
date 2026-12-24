@@ -43,7 +43,9 @@
  * another generation: a zombie still holding the old id stays fenced.
  *
  * A place's word: its generation in the upper 30 bits, and its state - free,
- * live, fenced. An id: the generation's low 19 bits above the place's number
+ * live, fenced, or fenced and over: its thread is known to run no more (`gone`'s
+ * `ended`), so no repair on any thread waits for it to leave a call. An id: the
+ * generation's low 19 bits above the place's number
  * (1 to 4095): a zombie is mistaken for a new thread only after 2^19 threads
  * joined that one place since.
  */
@@ -56,6 +58,7 @@ import { CannotWait, awake, awakeBy, mayBlock, pause, sharedOnly, waitForAsync, 
 const FREE = 0;
 const LIVE = 1;
 const FENCED = 2;
+const OVER = 3;
 const STATES = 3;
 /** The head: the places' count, then figures: the ids fenced, and the waits that ran out. */
 // Older tables released a slot without notifying waiters. An old
@@ -230,7 +233,7 @@ export const openEnd = (words, at, counter, identity, what)=>{
  * @param {Identities} identities
  */
 export const leftEnd = (words, at, id, identities)=>{
-    identities.left(()=>Atomics.load(words, at + 1) === id);
+    identities.left(()=>Atomics.load(words, at + 1) === id, id);
     Atomics.compareExchange(words, at + 1, id, 0);
 };
 
@@ -314,7 +317,7 @@ export const unlockOwned = (words, index, identity)=>Atomics.compareExchange(wor
  * @param {Identities} identities
  */
 export const breakOwned = (words, index, holder, identities)=>{
-    identities.left(()=>Atomics.load(words, index) === holder);
+    identities.left(()=>Atomics.load(words, index) === holder, holder);
     return Atomics.compareExchange(words, index, holder, 0) === holder;
 };
 
@@ -331,7 +334,7 @@ export const breakOwned = (words, index, holder, identities)=>{
  * @param {string} name
  */
 export function lockForRepair(words, index, identity, holder, repair, name){
-    identity.identities.left(()=>Atomics.load(words, index) === holder);
+    identity.identities.left(()=>Atomics.load(words, index) === holder, holder);
     if (Atomics.compareExchange(words, index, holder, identity.id) === holder)
     {
         return true;
@@ -480,12 +483,20 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
     let ended = false;
     /** @type {((holder: number) => boolean) | null} */
     let awaits = null;
+    /** `id`, fenced, said over in its own word, for a repair on any thread. @param {number} id */
+    const sayOver = id=>{
+        const word = placeOf(id);
+        const was = Atomics.load(words, word);
+        ofId(was, id) && (was & STATES) === FENCED
+            && Atomics.compareExchange(words, word, was, was | OVER);
+    };
     /** `gone`'s work. @param {number} id */
     const goneNow = id=>{
         // Fenced now, or gone before: the repairs run again either way (each
         // is the same made twice), so a host that says it again mends what
         // a zombie still did after the first.
         const fenced = self.fence(id);
+        ended && sayOver(id);
         // Each repair run once a gone: one that threw (`LockHeld`) leaves those run
         // before it done, and the gone said again goes on from it.
         const ran = cutShort.get(id) ?? new Set();
@@ -507,7 +518,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
         dropRepairsOf(id);
         const word = placeOf(id);
         const was = Atomics.load(words, word);
-        if (ofId(was, id) && (was & STATES) === FENCED)
+        if (ofId(was, id) && (was & FENCED) !== 0)
         {
             Atomics.compareExchange(words, word, was, (was & ~STATES) | FREE);
             Atomics.notify(words, word);
@@ -573,7 +584,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             for (let was = Atomics.load(words, word); ofId(was, id);
                 was = Atomics.load(words, word))
             {
-                if ((was & STATES) === FENCED)
+                if ((was & FENCED) !== 0)
                 {
                     return true;
                 }
@@ -590,19 +601,22 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             return false;
         },
         /**
-         * Waits, `GONE_BOUND_MS` at most, while `holds()` says a fenced thread is
-         * still inside a call; whether it left. A wait that ran out is counted:
-         * the repair goes on as for a thread that died there.
+         * Waits, `GONE_BOUND_MS` at most, while `holds()` says fenced thread `id` is
+         * still inside a call; whether it left. Not at all, nor any longer, once it is known
+         * to be over. A wait that ran out is counted: the repair goes on as for a thread that
+         * died there.
          *
          * @internal
-         * @param {() => boolean} holds @param {number} [boundMs]
+         * @param {() => boolean} holds @param {number} id @param {number} [boundMs]
          */
-        left(holds, boundMs = ended ? 0 : bound){
+        left(holds, id, boundMs = bound){
             const until = performance.now() + boundMs;
             const pauses = mayBlock();
+            const word = placeOf(id);
             while (holds())
             {
-                if (performance.now() > until)
+                const now = Atomics.load(words, word);
+                if ((ofId(now, id) && (now & STATES) === OVER) || performance.now() > until)
                 {
                     Atomics.add(words, H_BOUND, 1);
                     return false;
@@ -824,7 +838,7 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
             {
                 const state = Atomics.load(words, HEAD_WORDS + place) & STATES;
                 live += state === LIVE ? 1 : 0;
-                fenced += state === FENCED ? 1 : 0;
+                fenced += (state & FENCED) !== 0 ? 1 : 0;
             }
             // `repairs`: those this thread's openings gave here and still hold, so an
             // opening never closed shows.
@@ -870,7 +884,7 @@ function identityOf(words, place, mine, identities){
          */
         holds(){
             const now = Atomics.load(words, word);
-            if (now !== mine && now !== ((mine & ~STATES) | FENCED))
+            if (now !== mine && ((now & FENCED) === 0 || (now | OVER) !== (mine | OVER)))
             {
                 throw new Fenced(id);
             }
