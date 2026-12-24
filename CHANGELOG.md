@@ -12,6 +12,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A saved cache is read and written anew.** The first 2.1.0 run reads an index 2.0.0 saved. 2.0.0 reads none that 2.1.0 wrote.
 - **`run.limit` can be lower on a small disk.** The commit limit counts half of the disk's room for the page file, where it counted all of it, so that files a program writes have room beside it. This shows where the disk has less than four times the RAM.
 - **`keeper.figures()` copied has no `entered`.** `{ ...figures }` and `JSON.stringify(figures)` leave it out; `figures.entered` answers as before. It walks every record, and the rest of the report no longer does.
+- **Give pages of `run.arena` back through it.** They are placed with a mark of the arena's own, so `pages.retake(page)` with no mark answers false for one; `arena.give` takes them back as before.
 - **Give `openFrames` the page file of its own.** `await keeper.openPageFile()` uses a slot of the disk again once its frame is back. Frames put out through the keeper's `evict`, `restore` and `drop` still work, and fill the disk with copies long out of date. On another thread it is the remote client's `pageFile`, served by `answerKeeper({ pageFile })`.
 
 ### New: a run's memory
@@ -48,7 +49,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Changed
 
-- **A wait for room lasts as long as somebody is making it.** `withRoom`, an urgent `reserve` or `hold`, a `place` and a frame's fault used to give up after a second whatever was under way. They wait now while a giver makes progress, and are refused at once where nobody can give. A run of pages is bounded by 5 s. The reasons are those of 2.0.0.
+- **A wait for room lasts as long as somebody is making it.** `withRoom`, an urgent `reserve` or `hold`, a `place` and a frame's fault used to give up after a second whatever was under way. They wait now while a giver makes progress, and are refused at once where nobody can give; so a take refused at once before may wait up to a second for the cache's answer, on a thread that may block. A run of pages is bounded by 5 s. The reasons are those of 2.0.0.
 - **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart.
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
