@@ -271,6 +271,29 @@ export function createBuddy(bytes, store){
         }
     }
 
+    /**
+     * The grains to where the next body or free block starts from `at`, where one starts. Lists
+     * another wrote over have a length or a mark no list has: said here with what lies there, as
+     * a walk that went on by them would stand still or go back, and never end.
+     *
+     * @param {number} at
+     */
+    const stepAt = at=>{
+        const mark = orders[at];
+        const step = mark === BODY ? lengths[at] : (mark & FREE) !== 0 && mark > 0
+            ? 1 << (mark & ORDER) : 0;
+        if (step > 0 && step <= grains - at)
+        {
+            return step;
+        }
+        const near = (/** @type {Int32Array | Int8Array} */ list)=>
+            Array.from(list.subarray(Math.max(0, at - 4), at + 5)).join(' ');
+        throw new Error(`cache: a segment's room lists are not whole at ${at * GRAIN} of ${bytes}`
+            + ` bytes: mark ${mark}, length ${lengths[at]}, owner ${owners[at]}; about it marks`
+            + ` ${near(orders)}, lengths ${near(lengths)}, owners ${near(owners)}; ${
+                counts[GIVEN]} bodies of ${counts[USED]} bytes counted`);
+    };
+
     const self = {
         bytes,
         /**
@@ -511,12 +534,8 @@ export function createBuddy(bytes, store){
                 if (orders[at] === BODY)
                 {
                     found[count++] = owners[at];
-                    at += lengths[at];
                 }
-                else
-                {
-                    at += 1 << (orders[at] & ORDER);
-                }
+                at += stepAt(at);
             }
             return count;
         },
@@ -677,15 +696,9 @@ export function createBuddy(bytes, store){
             let end = 0;
             for (let at = 0; at < grains;)
             {
-                if (orders[at] === BODY)
-                {
-                    at += lengths[at];
-                    end = at;
-                }
-                else
-                {
-                    at += 1 << (orders[at] & ORDER);
-                }
+                const placed = orders[at] === BODY;
+                at += stepAt(at);
+                end = placed ? at : end;
             }
             return end * GRAIN;
         },
