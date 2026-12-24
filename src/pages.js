@@ -567,7 +567,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     (`free`, as a page outside the account); an opening that took it and has not placed it yet
  *     (`taken`, `id` the opening's); a space's frames (`frames`, `id` the space's place); the
  *     keeper's cache; or it is `placed` otherwise, `id` its mark's size, 0 for none, or `name`
- *     where it was under one
+ *     where it was under one (`named`, or a memory's `place` and `spans` by their `name`)
+ * @property {(names: (mark: number) => number) => void} nameBy  {@internal} what says the name's
+ *     mark a page placed with `mark` is under, 0 for none: the memory's, by a run's record
  * @property {(name: string) => number} named  the mark to place pages under a name with
  *     (`placed`, and `retake` before they are given back), one to six letters from a to z:
  *     what `holderOf` says they are, on any thread
@@ -1061,6 +1063,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** The name's mark of a page placed with `mark` (`nameBy`). @type {(mark: number) => number} */
+    let nameOf = ()=>0;
     /** How often this opening rang the room bell. */
     let rungHere = 0;
     /** The ticket this opening takes by now: a waiting taker's in its own look, else 0. */
@@ -3261,11 +3265,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return { by: 'cache', id: -word };
             }
-            const name = nameIn(word);
+            const name = nameIn(word) || nameIn(nameOf(word));
             return name === '' ? { by: 'placed', id: word < PLACED ? -word : 0 }
-                : { by: 'placed', id: 0, name };
+                : { by: 'placed', id: word > -NAMED ? -word : 0, name };
         },
         named: namedMark,
+        nameBy: names=>{
+            nameOf = names;
+        },
         movedBy(mark){
             Atomics.store(head, H_MOVES, mark);
         },
