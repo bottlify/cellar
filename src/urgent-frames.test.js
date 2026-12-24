@@ -382,7 +382,7 @@ test('a run the frames cannot make is refused, saying why: a page that cannot le
         const pinned = roomRefused(()=>run.place(200 * KIB));
         assert.equal(pinned.error.why, 'pinned');
         assert.match(pinned.error.message, new RegExp('every run of 4 pages among the pages free'
-            + ' and the spaces\' frames crosses a frame pinned there$'));
+            + ' and the spaces\' frames crosses a frame pinned there\\. Of \\d+ pages '));
         assert.ok(pinned.ms > 950 && pinned.ms < 1500, `a pin may end: ${pinned.ms} ms`);
         // More than the free pages and the frames' together.
         const short = roomRefused(()=>run.place(16 * MIB));
@@ -397,6 +397,18 @@ test('a run the frames cannot make is refused, saying why: a page that cannot le
         const apart = roomRefused(()=>run.place(80 * 64 * KIB));
         assert.equal(apart.error.why, 'apart');
         assert.match(apart.error.message, /crosses a page that cannot leave/);
+        // How they lie, counted here from the outside.
+        const kinds = Array.from({ length: run.pages.count }, (_, k)=>{
+            const page = run.pages.first + k;
+            return !run.pages.taken(page) ? 'free' : run.pages.framed(page) ? 'frame' : 'other';
+        });
+        const stretches = kinds.join(' ').split(/other(?: other)*/);
+        const longest = Math.max(...stretches.map(one=>one.split(' ').filter(Boolean).length));
+        const of = (/** @type {string} */ kind)=>kinds.filter(one=>one === kind).length;
+        assert.ok(longest < 80);
+        assert.ok(apart.error.message.endsWith(`. Of ${kinds.length} pages ${of('free')} free, ${
+            of('frame')} the frames' and ${of('other')} others' in ${stretches.length - 1}`
+            + ` stretches, the longest without others' ${longest}`), apart.error.message);
         assert.ok(apart.ms < 500, `at once: ${apart.ms} ms`);
         assert.equal(space.figures().pagesOut, 0, 'no frame put out for a run refused');
         run.give(split);

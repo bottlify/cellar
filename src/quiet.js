@@ -312,7 +312,7 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
         {
             self.gone(id);
         }
-    });
+    }, false, 'a quiet');
     return self;
 }
 
