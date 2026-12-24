@@ -294,6 +294,8 @@ const addressOf = (words, s)=>(words[s + ADDRESS] >>> 0) + words[s + ADDRESS_HIG
 const NO_BYTES = new Uint8Array(0);
 /** The longest copy a reader makes byte by byte: past it, one copy of the run. */
 const SHORT_COPY = 64;
+/** The last place a word holds without its sign. */
+const WORD_MOST = 2 ** 31 - 1;
 /** No array: where the lender's `found` rests between its `outOver`s, holding no caller's. @type {number[]} */
 const NO_FOUND = [];
 
@@ -845,7 +847,24 @@ function openSides(lending, source, identity, side){
     const copyFrom = (all, from, length, target, to)=>{
         if (length <= SHORT_COPY)
         {
-            for (let k = 0; k < length; k++)
+            let k = 0;
+            // Eight at a time, by places that fit a word of 31 bits: one byte a turn, by a
+            // place that may not, took twice as long as the view this copy does without.
+            const eights = Math.max(from, to) + length <= WORD_MOST ? length - 7 : 0;
+            for (; k < eights; k += 8)
+            {
+                const f = from + k | 0;
+                const t = to + k | 0;
+                target[t] = all[f];
+                target[t + 1] = all[f + 1];
+                target[t + 2] = all[f + 2];
+                target[t + 3] = all[f + 3];
+                target[t + 4] = all[f + 4];
+                target[t + 5] = all[f + 5];
+                target[t + 6] = all[f + 6];
+                target[t + 7] = all[f + 7];
+            }
+            for (; k < length; k++)
             {
                 target[to + k] = all[from + k];
             }

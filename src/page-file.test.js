@@ -14,10 +14,12 @@ import { test } from './test.fixture.js';
 import { cacheOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { STOPPED, closeTable, openSpace, problemsOf } from './frames-space.fixture.js';
-import { spaceOf } from './frames.fixture.js';
+import { fileSource, spaceOf } from './frames.fixture.js';
+import { frameAt } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
 import { PAGE_FILE } from './page-file.js';
+import { openPages } from './pages.js';
 import { answerKeeper, openKeeperClient } from './remote.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
@@ -408,3 +410,187 @@ for (const [mib, bodies] of [[11, 0], [13, 0], [15, 0], [21, 0], [15, 10], [21, 
         assert.ok(most <= 16 * MIB, `${most} bytes of the disk`);
     });
 }
+
+for (const first of ['clean', 'written'])
+{
+    test(`a page file that takes no more: every frame of a file goes for a page, with the ${first}`
+        + ' ones met first; then it is refused', async()=>{
+        let refuses = false;
+        const s = await spaceOf(128, 32, { wrap: file=>({ ...file,
+            evict: (name, view)=>!refuses && file.evict(name, view) }) });
+        const { source } = fileSource();
+        const fill = [()=>{
+            assert.equal(s.space.source(0, 12 * F, source), 'ok');
+            for (let frame = 0; frame < 12; frame++)
+            {
+                assert.equal(s.space.fault(frame), 'ok');
+            }
+        }, ()=>assert.equal(s.space.map(64 * F, 20 * F), 'ok')];
+        (first === 'clean' ? fill : fill.reverse()).forEach(one=>one());
+        refuses = true;
+        /** @param {import('./frames.js').Frames} space @param {number} count */
+        const answers = (space, count)=>Array.from({ length: count },
+            (_, k)=>space.map((100 + k) * F, F));
+        assert.deepEqual(answers(s.space, 8), Array(8).fill('ok'));
+        assert.deepEqual(answers(s.space, 14).slice(8),
+            ['ok', 'ok', 'ok', 'ok', 'failed', 'failed']);
+    });
+}
+
+test('a page file that takes no more: another space\'s frames of a file go for a page, behind'
+    + ' written ones of its own', async()=>{
+    const run = await createMemory({ memory: { hot: 4 * MIB, limit: 8 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    run.place(F);
+    const pageFile = { evict: ()=>false, restore: ()=>false, drop: ()=>true };
+    const [theirs, ours] = [0, 1].map(n=>{
+        const table = new Uint32Array(run.memory.buffer, run.place(128 * 4), 128);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, slots: 8, identity: run.identity,
+            at: run.place(quietBytes({ slots: 8 })) });
+        return openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages, quiet,
+            pageFile, prefix: `s${n}/`,
+            at: run.place(framesBytes({ count: 128, pageCount: run.pages.count })) });
+    });
+    const { source } = fileSource();
+    assert.equal(theirs.map(64 * F, 12 * F), 'ok');
+    assert.equal(theirs.source(0, 12 * F, source), 'ok');
+    for (let frame = 0; frame < 12; frame++)
+    {
+        assert.equal(theirs.fault(frame), 'ok');
+    }
+    let mapped = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(ours.map(mapped++ * F, F), 'ok');
+    }
+    let given = 0;
+    while (given < 20 && ours.map(mapped * F, F) === 'ok')
+    {
+        mapped++;
+        given++;
+    }
+    assert.equal(given, 12, 'each of theirs that has nothing to write');
+    run.close();
+});
+
+test('a thread with no space of its own puts out the cold frames of one that sleeps for a place it'
+    + ' takes, itself and at once', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), segmentBytes: MIB });
+    const pageFile = await keeper.openPageFile();
+    assert.ok(pageFile);
+    run.place(F);
+    // Another thread's: its opening of the account is its own, and it does nothing from here on.
+    const theirs = openPages({ identity: run.identity.identities.join(), memory: run.memory,
+        at: run.pages.at, first: run.pages.first, count: run.pages.count,
+        spaces: run.pages.spaces, room: run.pages.room });
+    const count = 128;
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+        identity: theirs.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: theirs, quiet,
+        pageFile, at: run.place(framesBytes({ count, pageCount: run.pages.count })) });
+    let mapped = 0;
+    while (theirs.free() > 0)
+    {
+        assert.equal(space.map(mapped * F, F), 'ok');
+        new Uint32Array(run.memory.buffer)[frameAt(table, mapped) / 4] = 1000 + mapped++;
+    }
+    assert.throws(()=>run.place(20 * F), { name: 'RoomRefused' });
+    await run.givesRoom(pageFile);
+    const began = performance.now();
+    const at = run.place(20 * F);
+    assert.ok(performance.now() - began < 500, 'nobody waited for');
+    assert.ok(pageFile.figures().frames >= 20);
+    new Uint8Array(run.memory.buffer, at, 20 * F).fill(0xee);
+    for (let frame = 0; frame < mapped; frame++)
+    {
+        while (space.fault(frame) === 'later')
+        {
+            space.settle();
+        }
+        assert.equal(new Uint32Array(run.memory.buffer)[frameAt(table, frame) / 4], 1000 + frame);
+    }
+    run.close();
+});
+
+test('the commit limit leaves out the pages the run holds for itself: every frame it lets be'
+    + ' backed has its page at its first access, however full the disk is said to be', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 16 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), segmentBytes: MIB });
+    // The disk has what the limit was given for, and no more.
+    const pageFile = await keeper.openPageFile();
+    assert.ok(pageFile);
+    const file = { ...pageFile, evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>
+        pageFile.figures().frames < 128 && pageFile.evict(name, view) };
+    run.place(3 * MIB);
+    const count = 512;
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+        identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages, quiet,
+        pageFile: file, at: run.place(framesBytes({ count, pageCount: run.pages.count })) });
+    let backed = 0;
+    while (backed < count && space.map(backed * F, F, { deferred: true }) === 'ok')
+    {
+        backed++;
+    }
+    assert.ok(backed > 160 && backed < 256 - 48, `${backed} frames of 256 less 48 and the rest`);
+    assert.equal(space.figures().overCommit, 1);
+    for (let round = 0; round < 3; round++)
+    {
+        for (let frame = 0; frame < backed; frame++)
+        {
+            let answer = space.fault(frame);
+            for (let tries = 0; tries < 50 && answer === 'later'; tries++)
+            {
+                space.settle();
+                answer = space.fault(frame);
+            }
+            assert.equal(answer, 'ok', `frame ${frame} of ${backed}, round ${round}`);
+        }
+    }
+    // What leaves for a frame is not held against them: the cache's bodies.
+    space.unmap(0, backed * F);
+    space.settle();
+    const reader = run.reader({ ...keeper.calls });
+    for (let i = 0; i < 32; i++)
+    {
+        reader.put(`body/${i}`, page(i));
+    }
+    let again = 0;
+    while (again < count && space.map(again * F, F, { deferred: true }) === 'ok')
+    {
+        again++;
+    }
+    assert.ok(again > backed - 24, `${again} beside bodies, ${backed} without`);
+    run.close();
+});
+
+test('a charge near the limit counts the run\'s own pages by the word, 32 pages each: it is made'
+    + ' under the frames\' lock', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB, limit: 64 * MIB }, threads: 4 });
+    const place = run.pages.joinSpace();
+    run.pages.joined(place);
+    const { load } = Atomics;
+    let loads = 0;
+    Atomics.load = /** @type {any} */ ((/** @type {Int32Array} */ words, /** @type {number} */ at)=>{
+        loads++;
+        return load(words, at);
+    });
+    try
+    {
+        assert.equal(run.pages.commit(place, 1), true);
+    }
+    finally
+    {
+        Atomics.load = load;
+    }
+    assert.ok(loads > 32 && loads < 32 + 300, `${loads} loads for 1,024 pages and 64 spaces`);
+    run.close();
+});

@@ -312,8 +312,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
             + ` memory to ${gib(memory.buffer.byteLength)} only: no pages for its small ranges`);
     }
     pages.placed(run.page, small / PAGE_BYTES);
-    // The commit limit the frames charge against, in pages.
-    pages.setLimit(limit / PAGE_BYTES);
+    // The commit limit the frames charge against, in pages: no frame lies in the head's.
+    pages.setLimit(limit / PAGE_BYTES - headPages);
     directory.small.page = run.page;
     const text = JSON.stringify(directory);
     const written = writeText(new Uint8Array(memory.buffer), DIRECTORY_AT, text, PARTS_AT,
@@ -977,10 +977,10 @@ function handleOf(memory, directory, identities, identity, pages){
     /** The workers attached here, each with what ends it. @type {Map<object, (why: string) => void>} */
     const workers = new Map();
     /**
-     * The port each is asked to leave by, and what it answered last: null once it left, which
-     * may come after the ask that waited for it gave up.
+     * The port each is asked to leave by, how often it was, and what it answered the last ask:
+     * null once it left, whichever ask that answers; the text of one given up is not taken.
      *
-     * @type {Map<object, { door: MessagePort, still?: string | null }>}
+     * @type {Map<object, { door: MessagePort, asks: number, still?: string | null }>}
      */
     const doors = new Map();
     /** The ids of those not ended yet: their ends come by this thread's event loop. @type {Set<number>} */
@@ -1695,7 +1695,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 const ends = createLinkMemory({ ...shape, memory, at });
                 link = self.link(ends.a, handlers, calls);
                 workers.set(worker, end);
-                doors.set(worker, { door });
+                doors.set(worker, { door, asks: 0 });
                 listening = true;
                 if (node)
                 {
@@ -1778,12 +1778,16 @@ function handleOf(memory, directory, identities, identity, pages){
             if (asked.still !== null)
             {
                 asked.still = undefined;
-                asked.door.onmessage = ({ data })=>{
-                    asked.still = data;
+                asked.asks++;
+                asked.door.onmessage = ({ data: { ask, still: said } })=>{
+                    if (said === null || ask === asked.asks)
+                    {
+                        asked.still = said;
+                    }
                 };
                 /** @type {any} */ (asked.door).unref?.();
                 // Its own tries end before this wait does, so what is open is said by name.
-                asked.door.postMessage(withinMs / 2);
+                asked.door.postMessage({ ask: asked.asks, withinMs: withinMs / 2 });
             }
             // Its answer and an end its events say are both seen between the turns.
             while (asked.still === undefined && workers.get(worker) === end
@@ -1808,6 +1812,98 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             workers.get(worker) === end && end('left by leave()');
             return workers.get(worker) === end ? 'this side of its link, closing still' : null;
+        },
+
+        /**
+         * This thread puts out cold frames of the run's spaces itself where a take of its own -
+         * a place, a link's to a worker - finds no room, though it has no space of frames: the
+         * threads that have may all sleep. Asked for once, by each thread that places memory
+         * and may have no space; a space opened here is used before it.
+         *
+         * @param {import('./frames.js').PageFile | null} [pageFile]  this thread's way to the
+         *     page file; none, only frames with nothing to write go
+         */
+        async givesRoom(pageFile = null){
+            open();
+            const { giveOver } = await import('./frames.js');
+            open();
+            const stop = giveOver(pages, pageFile);
+            const one = { close: ()=>{
+                stop();
+                opened.delete(one);
+            } };
+            opened.add(one);
+        },
+
+        /**
+         * The number of the space whose head lies at `at` (`openFrames({ at })`), -1 where none
+         * stands there. Its place is given again once it ends, its number is not.
+         *
+         * @param {number} at
+         */
+        spaceOf(at){
+            for (let place = 0; place < pages.spaces; place++)
+            {
+                const found = pages.spaceAt(place);
+                if (found?.at === at)
+                {
+                    return found.space;
+                }
+            }
+            return -1;
+        },
+
+        /**
+         * Ends a space no thread of which is left: a process whose worker was terminated, or
+         * failed, before it ended its own. Its frames' pages, its commit and its copies in the
+         * page file are given back; the memory its host placed for it - the table, the head,
+         * quiet - is the host's still. Said once every thread of it has ended for certain: one
+         * that ran on would write into pages given to others. One thread's to say, the run's: of
+         * two asked at once there, one ends it.
+         *
+         * @param {number} space  its number (`spaceOf`), asked while it stood
+         * @param {{ threads?: number[], pageFile?: import('./frames.js').PageFile | null,
+         *     withinMs?: number }} [options]  `threads`: the ids of its threads nobody said gone
+         *     yet, workers of its worker's; `pageFile`: this thread's way to its copies
+         * @returns {Promise<boolean>}  false where it had ended already. Throws where it did not
+         *     end in `withinMs`: a thread not named holds it
+         */
+        async endSpace(space, options = {}){
+            const { threads: theirs = [], pageFile = null,
+                withinMs = 10 * GONE_BOUND_MS } = options;
+            const place = space % pages.spaces;
+            const { openFrames } = await import('./frames.js');
+            // By its number and not its place, which is given again once it ends: asked with
+            // nothing awaited between it and what goes by the place, at each turn anew.
+            const stands = ()=>pages.spaceAt(place)?.space === space;
+            if (!stands())
+            {
+                return false;
+            }
+            // Opened first: a thread said gone is mended in what is opened here.
+            const frames = openFrames({ pages, space: place, pageFile });
+            for (const id of theirs)
+            {
+                identity.identities.gone(id, { ended: true });
+            }
+            const until = performance.now() + withinMs;
+            while (!frames.close({ end: true, left: true }))
+            {
+                if (performance.now() > until)
+                {
+                    frames.close();
+                    throw new Error(`memory: space ${space} did not end in ${withinMs} ms: a thread`
+                        + ' of it not said gone holds it');
+                }
+                await turn();
+                // Begun here, it may be finished by whichever thread settles last.
+                if (!stands())
+                {
+                    frames.close();
+                    return true;
+                }
+            }
+            return true;
         },
 
         /**
@@ -1938,14 +2034,14 @@ const joinings = new WeakMap();
  * @param {(() => unknown) | undefined} left
  */
 const answerLeave = (door, here, left)=>{
-    door.onmessage = async({ data: withinMs })=>{
+    door.onmessage = async({ data: { ask, withinMs } })=>{
         const until = performance.now() + withinMs;
         try
         {
             await left?.();
         }
         catch (e){
-            door.postMessage(`its own leaving failed: ${messageOf(e)}`);
+            door.postMessage({ ask, still: `its own leaving failed: ${messageOf(e)}` });
             return;
         }
         for (;;)
@@ -1954,14 +2050,14 @@ const answerLeave = (door, here, left)=>{
             {
                 /** @type {{ leave: () => void }} */ (joinings.get(here)).leave();
                 door.onmessage = null;
-                door.postMessage(null);
+                door.postMessage({ ask, still: null });
                 door.close();
                 return;
             }
             catch (e){
                 if (performance.now() >= until)
                 {
-                    door.postMessage(messageOf(e));
+                    door.postMessage({ ask, still: messageOf(e) });
                     return;
                 }
             }

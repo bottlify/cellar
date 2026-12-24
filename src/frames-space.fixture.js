@@ -15,7 +15,8 @@
 import { FRAME_BYTES, FRAME_OUT, frameAt, frameBits, isUnmapped, mapFrame,
     placeOf } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
-import { openPages, pagesAccountBytes } from './pages.js';
+import { CHUNK_FRAMES } from './frame-words.js';
+import { SWAPPED, openPages, pagesAccountBytes } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 
@@ -86,7 +87,7 @@ export function openSpace(memory, frames, ram, pageFile, options = {}){
         count: accountOf(frames, ram), identity });
     if (options.limit !== undefined)
     {
-        pages.setLimit(options.limit);
+        pages.setLimit(limitFor(options.limit, pages.count, frames));
     }
     const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
     const table = new Uint32Array(memory.buffer, tableAt, frames);
@@ -170,6 +171,18 @@ const terminate = ()=>{
 
 /** What an opening told to stop throws where it stops (`openSpace`'s `stop`). */
 export const STOPPED = new Error('frames fixture: stopped here, as a thread terminated');
+
+/**
+ * The commit limit under which `most` frames of a space may be backed and no more: beside them
+ * the account's own pages, the state pages of the chunks they lie in, and those no frame is
+ * promised where the limit counts a page file (`Pages.commit`).
+ *
+ * @param {number} most @param {number} count  the account's pages @param {number} frames
+ */
+const limitFor = (most, count, frames)=>{
+    const limit = most + Math.ceil(frames / CHUNK_FRAMES);
+    return limit + SWAPPED > count ? limit + SWAPPED : limit;
+};
 
 /**
  * The table made whole the first time: every frame unmapped (FRAME_CHECK at the null frame).
@@ -377,7 +390,8 @@ export const farSpaceOf = ({ frames, hot, pageFile, limit = 0 })=>{
     const open = stop=>{
         const identity = identities.join();
         const pages = openPages({ memory, at: 0, first, count: account, identity });
-        pages.setLimit(limit);
+        // A chunk more than the limit's own: a test's frame past them.
+        pages.setLimit(limit && limitFor(limit, account, limit + 1));
         const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
         const stopping = stop === undefined ? pages : { ...pages, [stop]: ()=>{
             throw STOPPED;

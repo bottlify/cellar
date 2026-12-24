@@ -3242,7 +3242,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * the handler where this side has one (else it waits for `takeWords`), a call of a
      * method by its handler, once the records its side sent before it are handled - as
      * a value call it is, in order with the others. How many. With `only`, only calls of
-     * the methods it names, past the records before them it leaves taken (`pumpOnly`).
+     * the methods it names, past the records before them it leaves taken (`pumpOnly`), and of
+     * words where `onlyWords`.
      *
      * @param {Record<string, string[]> | null} [only]
      */
@@ -3270,6 +3271,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
         }
     };
+    /** Whether the pump under way of only some calls runs the calls of words too. */
+    let onlyWords = false;
     /** `serveSlots`'s pass itself. */
     /** @param {Record<string, string[]> | null} only */
     const serveSlotsIn = only=>{
@@ -3285,7 +3288,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const method = words[slot.at + METHOD];
             if (method === 0)
             {
-                if (wordsHandler === undefined || only !== null)
+                if (wordsHandler === undefined || (only !== null && !onlyWords))
                 {
                     break;
                 }
@@ -3540,27 +3543,36 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * calls in place answered included; nothing else is looked at - a close, answers to
      * this side's calls, failures kept - until a full pump.
      *
-     * @param {Record<string, string[]>} only
+     * @param {Record<string, string[]>} only @param {boolean} withWords  the calls of words too
      */
-    const pumpOnly = only=>{
+    const pumpOnly = (only, withWords)=>{
         flushUnlessClosed();
         inbound.drainAt(take);
         let count = takenAt < takenEnd ? handleOnly(only) : 0;
-        if (words[CALLS_METHODS_AT + 1 - end.side] !== 0)
+        if (withWords || words[CALLS_METHODS_AT + 1 - end.side] !== 0)
         {
-            count += serveSlots(only);
+            const outer = onlyWords;
+            onlyWords = withWords;
+            try
+            {
+                count += serveSlots(only);
+            }
+            finally
+            {
+                onlyWords = outer;
+            }
         }
         return count;
     };
     /**
      * A pump's `only`, null where its options name none; throws where `only` names no
-     * methods: an object of targets, each a list of method names.
+     * methods: an object of targets, each a list of method names. `words` alone names none.
      *
-     * @param {{ only?: unknown } | null} options
+     * @param {{ only?: unknown, words?: boolean } | null} options
      * @returns {Record<string, string[]> | null}
      */
     const onlyOf = options=>{
-        const only = options?.only;
+        const only = options?.only === undefined && options?.words === true ? {} : options?.only;
         if (only === undefined)
         {
             return null;
@@ -4532,9 +4544,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /**
      * Handles what the other side sent - with `only` (`{ target: [method, ...] }`), only
-     * the calls of the methods it names (`pumpOnly`). How many.
+     * the calls of the methods it names (`pumpOnly`), with `words` the calls of words, alone
+     * or with them. How many.
      *
-     * @param {{ only?: Record<string, string[]> }} [options]
+     * @param {{ only?: Record<string, string[]>, words?: boolean }} [options]
      */
     const pump = options=>{
         const only = options === undefined ? null : onlyOf(options);
@@ -4546,7 +4559,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         enterSide();
         try
         {
-            return only === null ? pumpIn() : pumpOnly(only);
+            return only === null ? pumpIn() : pumpOnly(only, options?.words === true);
         }
         finally
         {

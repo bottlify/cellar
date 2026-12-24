@@ -74,7 +74,7 @@ export const COUNTERS = /** @type {const} */ ([
     'overCommit', 'detached', 'detachRefused', 'movedLooks', 'aliasesLost',
     'lent', 'copiedOnWrite', 'lendNoRoom', 'lentEvicted',
     'zeroFaults', 'fallbackPages', 'alternatePages', 'homeWaits', 'homeWaitUs',
-    'homeWaitMostUs', 'wentHome']);
+    'homeWaitMostUs', 'wentHome', 'movedAside']);
 export const C_AT = K_AT + LENT + 1;
 /** The directory: for each chunk the page its frames' words lie in, 0 for none. */
 export const D_AT = C_AT + COUNTERS.length;
@@ -195,6 +195,7 @@ const frameLook = (pages, place, restoring)=>{
     const head = new Int32Array(buffer, space.at, D_AT + chunksOf(count)
         + pages.count * PAGE_WORDS);
     const all = new Int32Array(buffer);
+    const goes = pages.filed() || pages.movesAside();
     return page=>{
         if (Atomics.load(head, at + page * PAGE_WORDS + P_GIVE) !== 0)
         {
@@ -214,9 +215,9 @@ const frameLook = (pages, place, restoring)=>{
         {
             return 0;
         }
-        // Written, and no page file in the run: it cannot go, pinned or not.
+        // Written, no page file in the run and no page to move it to: it cannot go, pinned or not.
         return kind === KIND_RESTORING ? restoring : kind !== RESIDENT
-            || !(pages.filed() || (state & (SOURCE | DIRTY)) === SOURCE) ? RUN_APART
+            || !(goes || (state & (SOURCE | DIRTY)) === SOURCE) ? RUN_APART
             : state >= PIN ? RUN_PINNED : -1;
     };
 };

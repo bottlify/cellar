@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_CHECK, frameAt, frameBits, isUnmapped, mapFrame }
     from './frame-table.js';
+import { serveWhileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createMemory } from './memory.js';
@@ -893,6 +894,52 @@ test('lends counted from a window follow its top as it grows, on either side', a
         assert.equal(borrower.copyInto(kept, target), true);
         assert.ok(target.every(one=>one === (frame & 255)));
     }
+    run.close();
+});
+
+test('frames moved out of a run\'s way lie away from their homes, their readers told, and are home'
+    + ' again once the run is given back', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space, table } = s;
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 2048 * 16);
+    const homes = 64 * MIB / F;
+    assert.equal(space.map(0, homes * F), 'ok');
+    s.others();
+    for (let frame = 0; frame < homes; frame++)
+    {
+        frame % 3 === 0 ? space.unmap(frame * F, F) : s.writes(frame * F + 9, 1 + frame % 250);
+    }
+    space.settle();
+    const unserve = serveWhileWaiting(()=>space.settle());
+    const at = run.place(200 * F);
+    new Uint8Array(run.memory.buffer, at, 200 * F).fill(0xee);
+    const { movedAside } = /** @type {any} */ (space.figures());
+    const awayNow = ()=>Array.from({ length: homes }, (_, frame)=>frame).filter(frame=>
+        frame % 3 !== 0 && frameAt(table, frame) !== s.home + frame * F);
+    const away = awayNow();
+    assert.ok(movedAside > 100 && away.length === movedAside, `${away.length} of ${movedAside}`);
+    assert.equal(s.state(), 1);
+    assert.ok(away.every(frame=>(flags[frame * 16] & AWAY) !== 0));
+    const holds = ()=>Array.from({ length: homes }, (_, frame)=>frame % 3 === 0
+        || new Uint8Array(run.memory.buffer)[frameAt(table, frame) + 9] === 1 + frame % 250);
+    assert.ok(holds().every(Boolean));
+    // While the run stands on their homes they stay away.
+    for (let turn = 0; turn < 10; turn++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        space.settle();
+    }
+    assert.ok(awayNow().length >= 100);
+    run.give(at);
+    for (let turn = 0; turn < 1000 && awayNow().length > 0; turn++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        space.settle();
+    }
+    assert.deepEqual(awayNow(), []);
+    assert.ok(away.every(frame=>(flags[frame * 16] & AWAY) === 0));
+    assert.ok(holds().every(Boolean));
+    unserve();
     run.close();
 });
 

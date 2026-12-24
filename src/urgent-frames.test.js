@@ -273,7 +273,8 @@ test('a run of pages the RAM has only scattered: a place of 200 KiB with pages 3
         assert.equal(run.pages.free(), 4);
         unserve = serveWhileWaiting(()=>space.settle());
         assert.equal(run.place(200 * KIB), places[44], 'placed in the run the frames made');
-        assert.equal(space.figures().pagesOut, 1, 'one frame put out: the one in the run');
+        const { pagesOut, movedAside } = /** @type {any} */ (space.figures());
+        assert.deepEqual([pagesOut, movedAside], [0, 1], 'one frame moved: the one in the run');
         for (const loose of [5, 10, 20, 30])
         {
             assert.ok(placeOfFrame(byPage[loose]) >= 0, `the frame at ${loose} stays`);
@@ -382,7 +383,7 @@ test('a run the frames cannot make is refused, saying why: a page that cannot le
         const pinned = roomRefused(()=>run.place(200 * KIB));
         assert.equal(pinned.error.why, 'pinned');
         assert.match(pinned.error.message, new RegExp('every run of 4 pages among the pages free'
-            + ' and the spaces\' frames crosses a frame pinned there$'));
+            + ' and the spaces\' frames crosses a frame pinned there\\. Of \\d+ pages '));
         assert.ok(pinned.ms > 950 && pinned.ms < 1500, `a pin may end: ${pinned.ms} ms`);
         // More than the free pages and the frames' together.
         const short = roomRefused(()=>run.place(16 * MIB));
@@ -397,6 +398,18 @@ test('a run the frames cannot make is refused, saying why: a page that cannot le
         const apart = roomRefused(()=>run.place(80 * 64 * KIB));
         assert.equal(apart.error.why, 'apart');
         assert.match(apart.error.message, /crosses a page that cannot leave/);
+        // How they lie, counted here from the outside.
+        const kinds = Array.from({ length: run.pages.count }, (_, k)=>{
+            const page = run.pages.first + k;
+            return !run.pages.taken(page) ? 'free' : run.pages.framed(page) ? 'frame' : 'other';
+        });
+        const stretches = kinds.join(' ').split(/other(?: other)*/);
+        const longest = Math.max(...stretches.map(one=>one.split(' ').filter(Boolean).length));
+        const of = (/** @type {string} */ kind)=>kinds.filter(one=>one === kind).length;
+        assert.ok(longest < 80);
+        assert.ok(apart.error.message.endsWith(`. Of ${kinds.length} pages ${of('free')} free, ${
+            of('frame')} the frames' and ${of('other')} others' in ${stretches.length - 1}`
+            + ` stretches, the longest without others' ${longest}`), apart.error.message);
         assert.ok(apart.ms < 500, `at once: ${apart.ms} ms`);
         assert.equal(space.figures().pagesOut, 0, 'no frame put out for a run refused');
         run.give(split);
@@ -449,7 +462,7 @@ const twoSpaces = async()=>{
 };
 
 test('two spaces\' frames interleaved page by page: a run of 4 is made of both, the asking thread'
-    + ' putting out the frames of each in the run chosen', async()=>{
+    + ' clearing the frames of each out of the run chosen', async()=>{
     const { run, spaces, byPage, unserve } = await twoSpaces();
     try
     {
@@ -462,10 +475,12 @@ test('two spaces\' frames interleaved page by page: a run of 4 is made of both, 
         spaces[1].settle();
         const at = run.place(200 * KIB);
         assert.ok(at > 0, 'placed');
-        // Each space's own count: a frame of B put out by A's thread is B's put-out.
-        const out = spaces.map(one=>one.figures().pagesOut);
-        assert.ok(out[0] >= 1 && out[1] >= 1, `frames of both put out: ${out}`);
-        assert.ok(out[0] + out[1] <= 4, `no more than the run put out: ${out}`);
+        // Each space's own count: a frame of B put out by A's thread is B's put-out. Out of the
+        // way once as many pages are free as the run is long, one is moved and not written.
+        const out = spaces.map(one=>one.figures().pagesOut
+            + /** @type {any} */ (one.figures()).movedAside);
+        assert.ok(out[0] >= 1 && out[1] >= 1, `frames of both out of the way: ${out}`);
+        assert.ok(out[0] + out[1] <= 4, `no more than the run holds: ${out}`);
         assert.equal(run.pages.run(), null);
     }
     finally
@@ -579,6 +594,11 @@ test('a space\'s want of others\' pages ends with its wait: none given in its ti
         for (let frame = FRAMES / 2; answer === 'ok'; frame++)
         {
             answer = spaces[1].map(frame * 65536, 65536);
+            if (answer === 'ok')
+            {
+                assert.equal(spaces[1].pin(frame * 65536, 65536), 'ok');
+                theirs.push({ space: 1, at: frame * 65536, place: -1 });
+            }
         }
         assert.equal(answer, 'later');
         assert.ok(run.pages.demand() > 0, 'wanted of A');

@@ -293,6 +293,11 @@ const SPACES_MOST = 1 << 16;
 /** A room page's word (`charges`): charged now; charged ever, so its memory is held. */
 const CHARGED = 1;
 const TOUCHED = 2;
+/**
+ * Pages of the commit limit no frame is promised: with the RAM and the page file full to it, a
+ * frame comes back only after another left, which needs a place there first.
+ */
+export const SWAPPED = 4;
 /** A page's word once its taker placed it. */
 const PLACED = -1;
 /**
@@ -434,6 +439,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     a page whose number is a multiple of `unit` (1 by default), the lowest such run free: its
  *     first page and those of it given before; null where none is, or the memory would not grow
  *     to it. `kind` (`'stays'` by default) says where in an account with homes
+ * @property {() => boolean} movesAside  {@internal} whether a run is asked and as many pages are
+ *     free, or given back and waiting for quiet, as it is long, wherever they lie: frames in its
+ *     way are moved to those outside it
+ * @property {() => number} takeAside  {@internal} a free page outside the run chosen, for a frame
+ *     moved out of its way, -1 where none is
  * @property {(length: number, unit?: number, limit?: number) => (number | null)}
  *     highestRun  within the first `limit` pages (default all), the first page of
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
@@ -632,12 +642,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} step  {@internal} a giver made a step (a page given, a body written):
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
- *     | null) => void} giveBy  {@internal} this
+ *     | null, spaceless?: boolean) => void} giveBy  {@internal} this
  *     opening's way to put out frames of any space
  *     itself, which `withRoom` uses before it waits (a thread's frames give it):
  *     it puts out what it can for `wanted` pages or the run asked, and answers whether that is
  *     on its way (`ROOM_COMING`), refused for now (`ROOM_AGAIN`) or neither (`ROOM_ASKED`), or
- *     why nothing can go, in words
+ *     why nothing can go, in words. `spaceless`: a thread's with no space of its own
  * @property {(generation: number, why: number, every?: boolean) => void} refuseRun  {@internal} a
  *     space can make no run of `generation`'s length, `why` saying what is in the way
  *     (`RUN_PINNED`, `RUN_APART`): once every space that holds a page refused it, `withRoom`
@@ -662,9 +672,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     frames hold moved by `delta`
  * @property {(space: number, held: number) => void} holdNow  {@internal} the pages space `space`'s
  *     frames hold, said again (its repair, from its words)
- * @property {(space: number, frames: number, past?: boolean) => boolean} commit  {@internal}
- *     `frames` frames of space `space` charged, where the charge stays within the limit, or
- *     whatever it is with `past`; false, nothing charged, where it would pass it or the space
+ * @property {(space: number, frames: number, past?: boolean, taking?: number) => boolean} commit
+ *     {@internal}
+ *     `frames` frames of space `space` charged, where the charge stays within the limit less
+ *     the pages the run holds for itself (none of which a frame can have), or
+ *     whatever it is with `past`; `taking` pages taken for them already, no space's yet; false,
+ *     nothing charged, where it would pass it or the space
  *     has ended
  * @property {(space: number, frames: number) => void} uncommit  {@internal} `frames` frames' charge
  *     given back: one step on the space's word, never a wait nor a lock; nothing where
@@ -923,9 +936,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * This opening's way to put out frames of any space for a take refused (`giveBy`):
      * a thread with a page file has one, and `withRoom` uses it before it waits.
      *
-     * @type {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null}
+     * @typedef {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null} Giver
+     * @type {Giver}
      */
     let giver = null;
+    /** The one of a space of this thread's, and the one it has without any (`giveOver`). */
+    let ownGiver = /** @type {Giver} */ (null);
+    let spacelessGiver = /** @type {Giver} */ (null);
     /**
      * What answers the want on this thread where the keeper is here (`onWanted`'s `inWait`):
      * a wait asks it itself, as it does this thread's frames (`giver`). The servers of a
@@ -1458,8 +1475,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const chargesNeed = length=>head[H_CHARGED] !== 0
         && (keptTo > keptFrom || leftOf(Atomics.load(head, H_LEFT)) < length)
         && freeNow() < length;
-    /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
-    const freeNow = ()=>{
+    /** The pages somebody took, and those a charge needs: counted by the word, 32 pages each. */
+    const takenNow = ()=>{
         let taken = Atomics.load(head, H_CHARGED);
         // The pages' words only: the room after them is no take's.
         for (let word = 0; word << 5 < count; word++)
@@ -1467,6 +1484,23 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const past = count - (word << 5);
             taken += bitsOf(Atomics.load(used, word) & (past >= 32 ? -1 : (1 << past) - 1));
         }
+        return taken;
+    };
+    /**
+     * The frames the commit limit may hold now: the limit less the pages the run holds for
+     * itself - taken, no space's frames, and none the keeper says may leave (`spare`) - and,
+     * where a page file is counted in it, less `SWAPPED` for frames to change places.
+     *
+     * @param {number} limitNow @param {number} taking  pages its asker took for the frames it
+     *     charges, no space's yet; another thread's are counted for the run's a moment
+     */
+    const framesMost = (limitNow, taking)=>{
+        const own = takenNow() - self.heldByOthers(-1) - self.spare() - taking;
+        return Math.max(0, limitNow - Math.max(0, own) - (limitNow > count ? SWAPPED : 0));
+    };
+    /** The pages nobody took and no charge needs, less those of the run kept: below 0 with it. */
+    const freeNow = ()=>{
+        let taken = takenNow();
         // The run kept is free for its asker alone.
         readKept();
         for (let index = keptFrom; index < keptTo; index++)
@@ -1474,6 +1508,35 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             taken += Atomics.load(takers, index) === 0 ? 1 : 0;
         }
         return count - taken;
+    };
+    /**
+     * How the pages lie, for a run refused: those of others than the frames, in how many
+     * stretches, and the longest stretch with none of them. As long as the run, and it is frames
+     * that keep it from being made; shorter, and it is what was placed.
+     */
+    const lieSaid = ()=>{
+        let free = 0;
+        let framed = 0;
+        let stretches = 0;
+        let longest = 0;
+        for (let index = 0, since = 0, others = false; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            const open = word === 0 || word === RETURNING;
+            free += open ? 1 : 0;
+            framed += !open && isFramed(word) ? 1 : 0;
+            if (open || isFramed(word))
+            {
+                others = false;
+                longest = Math.max(longest, ++since);
+                continue;
+            }
+            stretches += others ? 0 : 1;
+            others = true;
+            since = 0;
+        }
+        return `. Of ${count} pages ${free} free, ${framed} the frames' and ${count - free
+            - framed} others' in ${stretches} stretches, the longest without others' ${longest}`;
     };
     /**
      * The bits of hint word `word` the run kept covers, to be read as taken: a take
@@ -2266,7 +2329,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 if (none !== 0)
                 {
-                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}`,
+                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}${lieSaid()}`,
                         (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
                 if (stays !== 0 || pinned)
@@ -2591,6 +2654,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         reach: end=>holding(end - first),
+        movesAside(){
+            const run = self.run();
+            let lack = run === null ? Infinity : run.length - (count - takenNow());
+            // Those given back that wait for the readers inside are as good as free.
+            for (let place = 0; lack > 0 && lack <= count && place < spaces; place++)
+            {
+                const there = self.waitedIn(place) ? null : self.spaceAt(place);
+                lack -= there === null ? 0 : Math.max(0, Atomics.load(
+                    new Int32Array(memory.buffer, there.at, SPACE_GIVING + 1), SPACE_GIVING));
+            }
+            return lack <= 0;
+        },
+        takeAside(){
+            check();
+            readKept();
+            // Whoever waits for a page loses none: the one it leaves is given for it.
+            const one = homes.count > 0 ? besideHomes(1, 1, 'moves') : lowestRun(0, count, 1, 1);
+            return one === null ? -1 : one.page;
+        },
         takeHome(page, length = 1){
             check();
             const start = whole('pages', 'a home', page, first + homesLo, first + homesHi - 1)
@@ -3320,20 +3402,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             unlockOwned(head, H_LOCK, identity);
         },
-        commit: (space, frames, past = false)=>{
+        commit: (space, frames, past = false, taking = 0)=>{
             // The space and the count checked before the lock is taken: a throw inside
             // would keep it.
             const charge = chargeOf(space);
             framesWhole(frames);
+            const limitNow = Atomics.load(head, H_COMMIT_LIMIT);
+            // Its own pages counted only where they can matter: with the limit nearer than all
+            // of them would bring it.
+            const near = !past && limitNow !== 0
+                && committed() + frames > limitNow - count - SWAPPED;
+            const most = near ? framesMost(limitNow, taking) : limitNow;
             lockAccount();
-            const most = Atomics.load(head, H_COMMIT_LIMIT);
             // The commits one at a time, under the lock; a give back meanwhile only
             // lowers a space's word, so a sum read before it is high, never low: the
             // limit is never passed but by a charge its caller could not refuse (`past`).
             const was = committed();
             // A space ended is charged nothing: refused as past the limit is, under
             // the lock its frames may hold too (no throw inside it).
-            const within = (past || most === 0 || was + frames <= most) && !ended(space);
+            const within = (past || limitNow === 0 || was + frames <= most) && !ended(space);
             if (within)
             {
                 Atomics.add(head, charge, frames);
@@ -3659,8 +3746,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     ? { space: epoch * spaces + place, at: (headAt - 1) * 4 } : null;
             }
         },
-        giveBy: give=>{
-            giver = give;
+        giveBy: (give, spaceless = false)=>{
+            spaceless ? spacelessGiver = give : ownGiver = give;
+            giver = ownGiver ?? spacelessGiver;
         },
         free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };

@@ -53,6 +53,9 @@ Four sizes, each saying one thing:
   everywhere, so a host's code is one. The keeper's disk budget is `limit - hot`
   (`openKeeper({ diskBytes })`), the frames' first ([The run's page file](cache.md#the-runs-page-file)):
   a body that would pass what they leave stays hot, counted as `diskFull`.
+  Within a few pages of the limit a refusal may be for a moment: what the run holds for itself is
+  left out of it, and a page another thread took and has not placed yet counts as such. A host that
+  would take one refusal for final asks once more on a later turn.
 - **a space** - what a program sees: the guest addresses a frame space covers
   ([Frames](frames.md)), up to 2^20 frames (64 GiB), whatever the memory's kind. A space past
   4 GiB needs no memory64: only hot RAM past 4 GiB does. A 12 GiB space over 4 GiB of hot RAM is
@@ -308,6 +311,17 @@ only its bound would end it: a run's asker is refused at once (`apart`), and a p
 the oldest, which has the frames the others leave. `withRoom` throws a refusal once and does not ask
 again: a host refused inside a section leaves it, where it may, and asks again.
 
+**A written frame goes aside before it goes out.** Where as many pages are free as the run is long, only
+apart from each other, a written frame in its way is moved: unmapped, copied to a page free outside the
+run once no thread can be reading it, and mapped there. So a run is made in a RAM with room for it with no
+page file at all, and with one a copy of 64 KiB takes the place of a write and a read. Pages given back that
+still wait for a reader count as free. A frame pinned stays, and one touched on its way stays where it was
+and is moved after. In a space with a window a frame moved lies astray until its home is free again
+([Frames](frames.md)): code reaches it by the table and not by the one constant, the slower way, for as
+long as the run stands there, and it goes home by itself once the run is given back. The run a space makes
+is the lowest that can be made, not the one with the fewest frames to move: its choice goes up past a page
+found stuck and looks at none below again. `figures().movedAside` counts the frames moved.
+
 An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask
 where its asker does not wait for it, by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
@@ -324,7 +338,8 @@ chose for itself: it looks for pages in a row that are free or of segments whose
 leave (`Arena.runOver`), as few of its own as can be, lets those segments go and chooses the run for
 its asker. Where there is no such row it says so for that run and lets nothing go: bodies a page
 each, with others' pages between, would empty the cache and make none. A row partly of frames and
-partly of the keeper's segments is made by neither. Once every space that holds a page refused the
+partly of the keeper's segments is made by both: the keeper chooses the one with the fewest pages that
+have to go. Once every space that holds a page refused the
 run and the keeper has nothing or said it can make none, `withRoom` throws (`'apart'` at once,
 `'pinned'` once no pin ended within a second, the causes in its words); where the pages free, the frames' and the keeper's together are fewer than the run, at
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A
@@ -371,6 +386,7 @@ charge, as `MEM_RESET` keeps commit: the frame stays backed, only its contents m
 source that would pass the limit answers `failed`, counted as `overCommit`, and maps nothing. A map
 `deferred` charges its frames the same and gives each its page at its first access ([Commit](frames.md#commit),
 where it says how far the charge makes that page's room and where it cannot).
+The pages the run holds for itself are left out of the limit at each charge ([Commit](frames.md#commit)).
 `figures()` reports committed against the limit: `commit.committed` is the pages' account's
 charge, in bytes.
 
@@ -437,6 +453,8 @@ object:
 | `reader(calls)` | A reader of that keeper on this thread, with this thread's identity; closed by `close()` where it is still open then. One its holder closes leaves the object at its close: the object neither closes it again nor holds it. |
 | `link(end, handlers, options)` | Links in this memory use its arena for oversized records by default, including both ends of an attachment. An explicit arena overrides it. Links in other memories get no implicit arena. A peer still reading a placed record can make memory.close() report a link still closing. Drain or close the peer, await whenReleased(), then retry close(). A side of a link opened with this thread's identity, on every thread's object, a joined worker's too; closed by `close()` where it is still open then. One let go of - closed (inside its own pump: once that pump has left, `whenReleased`), or ended by the other side - leaves the object: the object neither closes it again nor holds it. |
 | `attach(worker, options)`, `leave(worker, { withinMs })`, `end(worker)` | A worker handed its part of the run, let go of to run on in another, or ended; see [Workers](#workers). |
+| `givesRoom(pageFile)` | This thread puts out cold frames of the run's spaces itself where a take of its own - a place, a link to a worker - finds no room, though it has no space of frames: the threads that have may all sleep, and it would wait for them a second and be refused. Asked for once a thread. `pageFile`: its way to the page file; none, only frames with nothing to write go. |
+| `spaceOf(at)`, `endSpace(space, { threads, pageFile, withinMs })` | A space's number while it stands, by where its head lies (-1: none), and the space ended from outside once every thread of it has ended without ending it, a killed process's: its frames' pages, its commit and its copies in the page file given back. `threads`: its threads nobody said gone, as workers of the worker terminated. `false` where it had ended already; a promise refused where something still holds it after `withinMs` (10 s). |
 | `figures()` | One report for the whole memory: sizes, pages, commit, identities, places (`runs`, of them `spans` the runs of spans, `runBytes`, `reservedBytes`, `small`, `foreignPages`), accounts, keeper, workers. |
 | `close()` | Ends the workers attached here (each as its own end would), closes what this thread opened through the object, gives back every range it placed - those a primitive opened by hand lives in included - ends its pages' opening, then parts its identity: steps in that order, each done once. An attach still waiting fails as ended. A step that throws stops the close there and throws, naming the step (`a close stopped at giving back its ranges, resumed by the next close`, the failure as its `cause`): the thread is closed meanwhile (`place` and the rest throw), and the next `close()` resumes at that step - so a thread parts only once every range it holds is given back, and a range a worker's repair has not finished with is never given back. A step over many - the workers, what the thread opened - runs for every one whatever another throws and is done once none is left: a worker's end not done (its repair met a lock held), what did not close, a link closed inside its own pump (this close made in one of its handlers; finished as the pump leaves, `whenReleased`), or a keeper being opened (until its open settles) stops it, and the next close resumes those alone; a worker's end made inside its own link's handler gives the link's range back once that pump has left. The thread's own `Fenced` ends its step alone, a fenced thread's close goes on to the end: a fenced thread changes nothing more, its `gone` gives its ranges and pages back. A primitive opened by hand with `{ identity: run.identity }` is its opener's to close first: its range goes back at close, and parting drops its repair, and the close that parts answers how many such repairs it dropped (0 where none, and 0 for a close done before) - a host that sees more than 0 left a primitive open whose pages and tables now have no repair. After it, `place`, `give`, `link`, `attach` and `openKeeper` throw: the thread closed it. |
 
@@ -499,7 +517,9 @@ start. `await run.leave(worker)` asks it to close its part: `joined({ left })`'s
 and waited for, then its `close()` is made, tried again while time is left. `null` says it is out: its
 place free, its link's range given back, its thread running. A text says what is open still - `an end
 of a lending not closed` - or that it did not answer in `withinMs`; it is attached still, and is asked
-again once that is cured, or ended. In `left` the host
+again once that is cured, or ended. A close that stopped part way leaves its object half closed: `place`
+and the rest throw from then on, so there is nothing for it in this run but to leave or be ended. In
+`left` the host
 
 - ends every wait on a bell of that memory, `waitAsync` too: one asleep keeps the memory from being
   collected, and a thread asleep in a blocking wait does not hear the ask at all;
