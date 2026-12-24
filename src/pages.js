@@ -541,9 +541,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
  * @property {(page: number) => { by: 'free' | 'taken' | 'frames' | 'cache' | 'placed',
  *     id: number, name?: string }} holderOf  who holds one page now, for a report: nobody
- *     (`free`, as a page outside the account); an opening that took it and has not placed it yet (`taken`, `id` the
- *     opening's); a space's frames (`frames`, `id` the space's place); the keeper's cache; or it is
- *     `placed` otherwise, `id` its mark's size, 0 for none, or `name` where it was under one
+ *     (`free`, as a page outside the account); an opening that took it and has not placed it yet
+ *     (`taken`, `id` the opening's); a space's frames (`frames`, `id` the space's place); the
+ *     keeper's cache; or it is `placed` otherwise, `id` its mark's size, 0 for none, or `name`
+ *     where it was under one
  * @property {(name: string) => number} named  the mark to place pages under a name with
  *     (`placed`, and `retake` before they are given back), one to six letters from a to z:
  *     what `holderOf` says they are, on any thread
