@@ -645,7 +645,8 @@ const prefixIn = words=>{
  * with no call of the space's public face. Never crosses a thread.
  *
  * @typedef {{ space: number, place: number, frames: { close: () => boolean },
- *     look: (page: number, force: boolean) => number, runKind: (page: number) => number,
+ *     look: (page: number, force: boolean, cleanOnly: boolean) => number,
+ *     runKind: (page: number) => number,
  *     runOut: (page: number) => number, settleOut: () => number,
  *     alias: (page: number) => number, clearAlias: (page: number) => void,
  *     resumeWait: (page: number, retire: boolean) => void,
@@ -2973,11 +2974,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * the lock alone. A resident frame not pinned is trimmed where it is not - a
      * second chance - and, where `wanted` > 0, evicted where it still is (or at once,
      * `force`: frames used again as fast as they are trimmed), until `wanted`
-     * evictions began. How many began.
+     * evictions began. How many began. `cleanOnly`: of frames with nothing to write alone.
      *
      * @param {number} wanted @param {number} looks @param {boolean} [force]
+     * @param {boolean} [cleanOnly]
      */
-    const clock = (wanted, looks, force = false)=>{
+    const clock = (wanted, looks, force = false, cleanOnly = false)=>{
         // A trim is for being idle, which nothing of a window goes for.
         if (homes() > 0 && !byTable && (wanted === 0 || !mayGo()))
         {
@@ -2986,6 +2988,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         clockPass = Atomics.load(words, H_PASS);
         clockEvicts = wanted > 0;
         clockForce = force;
+        clockClean = cleanOnly;
         let begun = 0;
         let looked = 0;
         // A trim looks at all it was given; room, until it is begun.
@@ -3087,6 +3090,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     let clockPass = 0;
     let clockEvicts = false;
     let clockForce = false;
+    /** Only frames that go with nothing written: the page file took none of the others. */
+    let clockClean = false;
     /**
      * The clock's look at page `page`, under the lock: its frame `frame` (words at
      * `its`), resident on it still, trimmed where it is not, else evicted where the
@@ -3096,7 +3101,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const clockLook = (page, frame, its)=>{
         if ((Atomics.load(all, its + F_STATE) & ~FLAGS) !== RESIDENT
-            || (Atomics.load(all, its + F_PAGE) & PAGE_MASK) !== page)
+            || (Atomics.load(all, its + F_PAGE) & PAGE_MASK) !== page
+            || (clockClean && !clean(Atomics.load(all, its + F_STATE))))
         {
             return 0;
         }
@@ -3116,9 +3122,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * look under the space's lock (`clockLook`) - one put-out, whoever asks. What it found
      * (`LOOK_*`), 0 where nothing there can go now and nothing is on its way.
      *
-     * @param {number} page @param {boolean} force
+     * @param {number} page @param {boolean} force @param {boolean} cleanOnly
      */
-    const lookFromRun = (page, force)=>{
+    const lookFromRun = (page, force, cleanOnly)=>{
         if (returning(page))
         {
             return LOOK_ON_WAY;
@@ -3155,6 +3161,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         clockPass = Atomics.load(words, H_PASS);
         clockEvicts = true;
         clockForce = force;
+        clockClean = cleanOnly;
         return locked(clockLook, page, frame, its) === 1 ? LOOK_BEGUN : 0;
     };
     /**
@@ -3234,6 +3241,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             count1('othersPutOut', begun);
             settleOthers();
+            // The page file took none: a frame with nothing to write may go all the same.
+            const more = anyRefused >= begun && othersOut.size === 0
+                ? lapAny(wanted, skip, ram, true, mine, true) : 0;
+            if (more > 0)
+            {
+                count1('othersPutOut', more);
+                begun += more;
+                settleOthers();
+            }
         }
         return begun;
     };
@@ -3253,9 +3269,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * One lap of the run's clock, `looks` pages at most (`putOutAny`).
      *
      * @param {number} wanted @param {number} skip @param {number} looks
-     * @param {boolean} force @param {boolean} mine
+     * @param {boolean} force @param {boolean} mine @param {boolean} [cleanOnly]
      */
-    const lapAny = (wanted, skip, looks, force, mine)=>{
+    const lapAny = (wanted, skip, looks, force, mine, cleanOnly = false)=>{
         let begun = 0;
         for (let looked = 0; looked < looks && begun < wanted; looked++)
         {
@@ -3263,7 +3279,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const there = pages.framer(page);
             const other = there < 0 || there === skip || (mine && passed(there)) ? null
                 : otherAt(there);
-            const found = other === null ? 0 : other.look(page, force);
+            const found = other === null ? 0 : other.look(page, force, cleanOnly);
             if (found === LOOK_BEGUN)
             {
                 begun++;
@@ -3473,6 +3489,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * Whether the page file refused every one of `begun` put-outs, since `refusedWas` of them,
+     * and nothing is on its way.
+     *
+     * @param {number} begun @param {number} refusedWas
+     */
+    const refusedAll = (begun, refusedWas)=>begun > 0
+        && Atomics.load(words, C('evictFailed')) - refusedWas >= begun
+        && inState(EVICTING) === 0 && inState(WRITING) === 0
+        && Atomics.load(words, H_GIVING) === 0;
+
+    /**
      * Room for `wanted` pages more: evictions begun and the work quiet allows done.
      * `ok` where the pages may be there now, `later` where room is on its way and this
      * thread can finish it (an eviction waiting for quiet, a page waiting to be given
@@ -3535,6 +3562,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             settle();
             free = roomNow();
+            // The page file took none of them: a frame with nothing to write, a file's, goes
+            // all the same, whichever the clock met first.
+            if (due > 0 && free < wanted && refusedAll(begun, refusedWas))
+            {
+                const more = clock(due, ram, true, true);
+                if (more > 0)
+                {
+                    begun += more;
+                    settle();
+                    free = roomNow();
+                }
+            }
         }
         if (free >= wanted)
         {
@@ -3550,10 +3589,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // nowhere to put a frame out (a keeper with no disk, one full), so no room of
         // this space's comes of asking again - said as the page file's refusal, and
         // never `later` for it: only another space's frames may still give.
-        const putOutRefused = begun > 0
-            && Atomics.load(words, C('evictFailed')) - refusedWas >= begun
-            && inState(EVICTING) === 0 && inState(WRITING) === 0
-            && Atomics.load(words, H_GIVING) === 0;
+        const putOutRefused = refusedAll(begun, refusedWas);
         if (putOutRefused)
         {
             count1('putOutRefused');
@@ -3593,8 +3629,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return 'ok';
         }
         // Every one the page file refused, and none waiting: no room of them on its way.
-        const refusedAll = begunAny > 0 && anyRefused >= begunAny && othersOut.size === 0;
-        if (refusedAll)
+        const refusedThem = begunAny > 0 && anyRefused >= begunAny && othersOut.size === 0;
+        if (refusedThem)
         {
             count1('putOutRefused');
         }
@@ -3602,7 +3638,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // (the keeper's cold bodies) said it may give: what the account lacks added to the
         // demand, which the settle that gives rings for. The bell's count is read before
         // the want is said, so a ring that answers the want before `waitRoom` is not lost.
-        if ((begunAny > 0 && !refusedAll) || (anyFound & 1 << LOOK_ON_WAY) !== 0
+        if ((begunAny > 0 && !refusedThem) || (anyFound & 1 << LOOK_ON_WAY) !== 0
             || pages.spare() > 0)
         {
             roomSeen = pages.roomSeen();

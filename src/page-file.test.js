@@ -14,7 +14,7 @@ import { test } from './test.fixture.js';
 import { cacheOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { STOPPED, closeTable, openSpace, problemsOf } from './frames-space.fixture.js';
-import { spaceOf } from './frames.fixture.js';
+import { fileSource, spaceOf } from './frames.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
 import { PAGE_FILE } from './page-file.js';
@@ -408,3 +408,66 @@ for (const [mib, bodies] of [[11, 0], [13, 0], [15, 0], [21, 0], [15, 10], [21, 
         assert.ok(most <= 16 * MIB, `${most} bytes of the disk`);
     });
 }
+
+for (const first of ['clean', 'written'])
+{
+    test(`a page file that takes no more: every frame of a file goes for a page, with the ${first}`
+        + ' ones met first; then it is refused', async()=>{
+        let refuses = false;
+        const s = await spaceOf(128, 32, { wrap: file=>({ ...file,
+            evict: (name, view)=>!refuses && file.evict(name, view) }) });
+        const { source } = fileSource();
+        const fill = [()=>{
+            assert.equal(s.space.source(0, 12 * F, source), 'ok');
+            for (let frame = 0; frame < 12; frame++)
+            {
+                assert.equal(s.space.fault(frame), 'ok');
+            }
+        }, ()=>assert.equal(s.space.map(64 * F, 20 * F), 'ok')];
+        (first === 'clean' ? fill : fill.reverse()).forEach(one=>one());
+        refuses = true;
+        /** @param {import('./frames.js').Frames} space @param {number} count */
+        const answers = (space, count)=>Array.from({ length: count },
+            (_, k)=>space.map((100 + k) * F, F));
+        assert.deepEqual(answers(s.space, 8), Array(8).fill('ok'));
+        assert.deepEqual(answers(s.space, 14).slice(8),
+            ['ok', 'ok', 'ok', 'ok', 'failed', 'failed']);
+    });
+}
+
+test('a page file that takes no more: another space\'s frames of a file go for a page, behind'
+    + ' written ones of its own', async()=>{
+    const run = await createMemory({ memory: { hot: 4 * MIB, limit: 8 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    run.place(F);
+    const pageFile = { evict: ()=>false, restore: ()=>false, drop: ()=>true };
+    const [theirs, ours] = [0, 1].map(n=>{
+        const table = new Uint32Array(run.memory.buffer, run.place(128 * 4), 128);
+        closeTable(table);
+        const quiet = openQuiet({ memory: run.memory, slots: 8, identity: run.identity,
+            at: run.place(quietBytes({ slots: 8 })) });
+        return openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages, quiet,
+            pageFile, prefix: `s${n}/`,
+            at: run.place(framesBytes({ count: 128, pageCount: run.pages.count })) });
+    });
+    const { source } = fileSource();
+    assert.equal(theirs.map(64 * F, 12 * F), 'ok');
+    assert.equal(theirs.source(0, 12 * F, source), 'ok');
+    for (let frame = 0; frame < 12; frame++)
+    {
+        assert.equal(theirs.fault(frame), 'ok');
+    }
+    let mapped = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(ours.map(mapped++ * F, F), 'ok');
+    }
+    let given = 0;
+    while (given < 20 && ours.map(mapped * F, F) === 'ok')
+    {
+        mapped++;
+        given++;
+    }
+    assert.equal(given, 12, 'each of theirs that has nothing to write');
+    run.close();
+});
