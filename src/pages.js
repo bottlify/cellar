@@ -439,6 +439,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     a page whose number is a multiple of `unit` (1 by default), the lowest such run free: its
  *     first page and those of it given before; null where none is, or the memory would not grow
  *     to it. `kind` (`'stays'` by default) says where in an account with homes
+ * @property {() => boolean} movesAside  {@internal} whether a run is asked and as many pages are
+ *     free, or given back and waiting for quiet, as it is long, wherever they lie: frames in its
+ *     way are moved to those outside it
+ * @property {() => number} takeAside  {@internal} a free page outside the run chosen, for a frame
+ *     moved out of its way, -1 where none is
  * @property {(length: number, unit?: number, limit?: number) => (number | null)}
  *     highestRun  within the first `limit` pages (default all), the first page of
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
@@ -2649,6 +2654,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         reach: end=>holding(end - first),
+        movesAside(){
+            const run = self.run();
+            let lack = run === null ? Infinity : run.length - (count - takenNow());
+            // Those given back that wait for the readers inside are as good as free.
+            for (let place = 0; lack > 0 && lack <= count && place < spaces; place++)
+            {
+                const there = self.waitedIn(place) ? null : self.spaceAt(place);
+                lack -= there === null ? 0 : Math.max(0, Atomics.load(
+                    new Int32Array(memory.buffer, there.at, SPACE_GIVING + 1), SPACE_GIVING));
+            }
+            return lack <= 0;
+        },
+        takeAside(){
+            check();
+            readKept();
+            // Whoever waits for a page loses none: the one it leaves is given for it.
+            const one = homes.count > 0 ? besideHomes(1, 1, 'moves') : lowestRun(0, count, 1, 1);
+            return one === null ? -1 : one.page;
+        },
         takeHome(page, length = 1){
             check();
             const start = whole('pages', 'a home', page, first + homesLo, first + homesHi - 1)

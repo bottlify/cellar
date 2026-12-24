@@ -311,6 +311,14 @@ only its bound would end it: a run's asker is refused at once (`apart`), and a p
 the oldest, which has the frames the others leave. `withRoom` throws a refusal once and does not ask
 again: a host refused inside a section leaves it, where it may, and asks again.
 
+**A written frame goes aside before it goes out.** Where as many pages are free as the run is long, only
+apart from each other, a written frame in its way is moved: unmapped, copied to a page free outside the
+run once no thread can be reading it, and mapped there. So a run is made in a RAM with room for it with no
+page file at all, and with one a copy of 64 KiB takes the place of a write and a read. Pages given back that
+still wait for a reader count as free. A frame pinned stays, and one touched on its way stays where it was
+and is moved after. In a space with a window a frame moved lies astray until its home is free again
+([Frames](frames.md)). `figures().movedAside` counts them.
+
 An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask
 where its asker does not wait for it, by any thread - an ask after it, or a take that meets its pages: the slot keeps when it was asked
@@ -327,7 +335,8 @@ chose for itself: it looks for pages in a row that are free or of segments whose
 leave (`Arena.runOver`), as few of its own as can be, lets those segments go and chooses the run for
 its asker. Where there is no such row it says so for that run and lets nothing go: bodies a page
 each, with others' pages between, would empty the cache and make none. A row partly of frames and
-partly of the keeper's segments is made by neither. Once every space that holds a page refused the
+partly of the keeper's segments is made by both: the keeper chooses the one with the fewest pages that
+have to go. Once every space that holds a page refused the
 run and the keeper has nothing or said it can make none, `withRoom` throws (`'apart'` at once,
 `'pinned'` once no pin ended within a second, the causes in its words); where the pages free, the frames' and the keeper's together are fewer than the run, at
 once too (`'short'`). Each is a `NoRoom` of `'nothing'` with those words for an urgent reserve. A

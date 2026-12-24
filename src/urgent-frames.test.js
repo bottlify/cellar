@@ -273,7 +273,8 @@ test('a run of pages the RAM has only scattered: a place of 200 KiB with pages 3
         assert.equal(run.pages.free(), 4);
         unserve = serveWhileWaiting(()=>space.settle());
         assert.equal(run.place(200 * KIB), places[44], 'placed in the run the frames made');
-        assert.equal(space.figures().pagesOut, 1, 'one frame put out: the one in the run');
+        const { pagesOut, movedAside } = /** @type {any} */ (space.figures());
+        assert.deepEqual([pagesOut, movedAside], [0, 1], 'one frame moved: the one in the run');
         for (const loose of [5, 10, 20, 30])
         {
             assert.ok(placeOfFrame(byPage[loose]) >= 0, `the frame at ${loose} stays`);
@@ -461,7 +462,7 @@ const twoSpaces = async()=>{
 };
 
 test('two spaces\' frames interleaved page by page: a run of 4 is made of both, the asking thread'
-    + ' putting out the frames of each in the run chosen', async()=>{
+    + ' clearing the frames of each out of the run chosen', async()=>{
     const { run, spaces, byPage, unserve } = await twoSpaces();
     try
     {
@@ -474,10 +475,12 @@ test('two spaces\' frames interleaved page by page: a run of 4 is made of both, 
         spaces[1].settle();
         const at = run.place(200 * KIB);
         assert.ok(at > 0, 'placed');
-        // Each space's own count: a frame of B put out by A's thread is B's put-out.
-        const out = spaces.map(one=>one.figures().pagesOut);
-        assert.ok(out[0] >= 1 && out[1] >= 1, `frames of both put out: ${out}`);
-        assert.ok(out[0] + out[1] <= 4, `no more than the run put out: ${out}`);
+        // Each space's own count: a frame of B put out by A's thread is B's put-out. Out of the
+        // way once as many pages are free as the run is long, one is moved and not written.
+        const out = spaces.map(one=>one.figures().pagesOut
+            + /** @type {any} */ (one.figures()).movedAside);
+        assert.ok(out[0] >= 1 && out[1] >= 1, `frames of both out of the way: ${out}`);
+        assert.ok(out[0] + out[1] <= 4, `no more than the run holds: ${out}`);
         assert.equal(run.pages.run(), null);
     }
     finally

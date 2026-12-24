@@ -1748,8 +1748,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return true;
         }
-        // Nor where no thread has a page file to put one out to.
-        if (awayBit === 0 || !pages.filed())
+        // Nor where no thread has a page file to put one out to and it cannot be moved.
+        if (awayBit === 0 || !(pages.filed() || pages.movesAside()))
         {
             return false;
         }
@@ -1913,14 +1913,19 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 homeward.delete(frame);
                 const home = pages.takeHome(homeOf(frame));
-                if (home !== null && !locked(moveHome, frame, home.page))
+                if (home !== null && !locked(moveTo, frame, home.page))
                 {
                     pages.give(home.page);
+                }
+                else if (home !== null)
+                {
+                    count1('wentHome');
                 }
             }
         }
         const now = performance.now();
-        if (homeward.size > 0 || now - strayedAt < STRAY_MS)
+        // Nor while a run is made: one moved out of its way would come back into it.
+        if (homeward.size > 0 || now - strayedAt < STRAY_MS || pages.run() !== null)
         {
             return;
         }
@@ -1941,7 +1946,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             // Behind the others for the next look.
             strays.add(frame);
-            if (!pages.taken(home) && locked(leaveForHome, frame))
+            if (!pages.taken(home) && locked(leaveForMove, frame))
             {
                 homeward.add(frame);
             }
@@ -1957,11 +1962,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
     /**
-     * Frame `frame`, astray, unmapped for its move home. Under the lock; made once.
+     * Frame `frame` unmapped for its move to another page. Under the lock; made once.
      *
      * @param {number} frame
      */
-    const leaveForHome = frame=>{
+    const leaveForMove = frame=>{
         if (flagless(frame) !== RESIDENT || windowWhole())
         {
             return false;
@@ -1973,30 +1978,76 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return true;
     };
     /**
-     * Frame `frame`, unmapped and read by nobody, copied to its home `home` and mapped there.
-     * False where it was touched meanwhile. Under the lock; made once.
+     * Frame `frame`, unmapped and read by nobody, copied to page `to`, taken for it, and mapped
+     * there. False where it was touched meanwhile. Under the lock; made once.
      *
-     * @param {number} frame @param {number} home
+     * @param {number} frame @param {number} to
      */
-    const moveHome = (frame, home)=>{
+    const moveTo = (frame, to)=>{
         const was = pageOf(frame);
         if (flagless(frame) !== EVICTING || !quiet.passed(get(frame, F_TICKET)))
         {
             return false;
         }
-        bytesOfPage(home).set(bytesOfPage(was));
-        setPage(frame, home);
-        own(home, frame);
+        bytesOfPage(to).set(bytesOfPage(was));
+        setPage(frame, to);
+        own(to, frame);
         own(was, -1);
-        pages.placed(home, 1, framed);
+        pages.placed(to, 1, framed);
         advanceGeneration(frame);
-        mapTo(frame, home, frameBits(table, frame) & FRAME_CLOSED);
+        mapTo(frame, to, frameBits(table, frame) & FRAME_CLOSED);
         kindTo(frame, RESIDENT);
         waitsNoMore(was);
         retakeFrame(was);
         pages.give(was);
-        count1('wentHome');
         return true;
+    };
+    /**
+     * Frame `frame`, put out of the way of the run chosen and read by nobody, moved to a page
+     * free elsewhere: whether it is off this page or need not be, false where it is in no run's
+     * way or no page is free for it.
+     *
+     * @param {number} frame
+     */
+    const moveAside = frame=>{
+        const run = pages.run();
+        const page = pageOf(frame);
+        if (run === null || run.page < 0 || page < run.page || page >= run.page + run.length
+            || !pages.movesAside())
+        {
+            return false;
+        }
+        const to = pages.takeAside();
+        if (to < 0)
+        {
+            return false;
+        }
+        if (!locked(moveTo, frame, to))
+        {
+            pages.give(to);
+            return true;
+        }
+        if (frame < homes())
+        {
+            Atomics.add(words, WINDOW_AT + W_STRAYED, 1);
+        }
+        count1('movedAside');
+        gave++;
+        return true;
+    };
+    /**
+     * Frame `frame`, unmapped to be moved and with nowhere to go any more, mapped where it lies.
+     * Under the lock; made once.
+     *
+     * @param {number} frame
+     */
+    const stayPut = frame=>{
+        if (flagless(frame) === EVICTING)
+        {
+            remap(frame, 0);
+            advanceGeneration(frame);
+            kindTo(frame, RESIDENT);
+        }
     };
     /**
      * The cache's bodies moved out of those of the `length` homes from page `start` it has: asked
@@ -2614,6 +2665,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const answerRun = run=>{
         pages.seeWaited();
+        movesNow = pages.movesAside();
+        if (!mayGo() && goingSoon())
+        {
+            // Its readers told: looked at again once those inside have left.
+            return 0;
+        }
         let page = run.page;
         if (page < 0)
         {
@@ -2696,7 +2753,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return 0;
         }
-        if (beginEvict(frame))
+        // One written is moved where there is a page for it: a copy, not a write and a read.
+        if ((!clean(state) && movesNow && state < PIN && leaveForMove(frame)) || beginEvict(frame))
         {
             return 1;
         }
@@ -2745,10 +2803,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (state >= PIN)
         {
-            return clean(state) || pages.filed() ? RUN_PINNED : RUN_APART;
+            return clean(state) || pages.filed() || movesNow ? RUN_PINNED : RUN_APART;
         }
-        return pageFile === null && !clean(state) ? RUN_APART : waited || -1;
+        return pageFile === null && !clean(state) && !movesNow ? RUN_APART : waited || -1;
     };
+    /** `Pages.movesAside` as the look at a run under way began: asked once, not a page. */
+    let movesNow = false;
     /** The room bell's count when this space last answered `later` for want of pages. */
     let roomSeen = 0;
 
@@ -2773,10 +2833,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             locked(leaveQuiet, page);
         }
         const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-        if (pageFile !== null && frame >= 0 && flagless(frame) === EVICTING
-            && !homeward.has(frame) && quiet.passed(get(frame, F_TICKET)))
+        if (frame >= 0 && flagless(frame) === EVICTING && !homeward.has(frame)
+            && quiet.passed(get(frame, F_TICKET)) && !moveAside(frame))
         {
-            writeOut(frame);
+            // Left to a thread that has a page file, where one has.
+            pageFile !== null ? writeOut(frame) : pages.filed() || locked(stayPut, frame);
         }
         refreshWait(page);
     };
@@ -2880,8 +2941,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // The pages waiting for quiet walked, not the RAM's: an unmap of one frame
         // settles in what it gave.
         const leaves = Atomics.load(words, H_LEAVING) > 0 && cacheIsTheSpaces();
-        if (Atomics.load(words, H_GIVING) > 0 || (pageFile !== null && inState(EVICTING) > 0)
-            || leaves)
+        if (Atomics.load(words, H_GIVING) > 0 || ((pageFile !== null || !pages.filed()
+            || pages.movesAside()) && inState(EVICTING) > 0) || leaves)
         {
             gave = 0;
             eachWaiting(settlePage);
@@ -3208,7 +3269,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const runOut = page=>{
         const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
-        return frame < 0 ? 0 : locked(runLook, page, frame);
+        movesNow = pages.movesAside();
+        return frame < 0 || (!mayGo() && goingSoon()) ? 0 : locked(runLook, page, frame);
     };
     /**
      * The space at place `there` as this opening reaches it: itself; an opening made here
@@ -3371,6 +3433,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const answerRunAny = run=>{
         pages.seeWaited();
+        movesNow = pages.movesAside();
         let first = run.page;
         // Without a page file of its own this thread sees dirty frames as ones that stay; one
         // that has a file may put them out, so the run is not refused here for them.
