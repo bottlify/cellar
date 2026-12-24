@@ -56,6 +56,9 @@ Four sizes, each saying one thing:
   (`openKeeper({ diskBytes })`), the frames' first ([The run's page file](cache.md#the-runs-page-file)):
   on a disk with more room than that, told as the page file opens, the cache's packs have what is
   past it, a fifth left to the origin's others. A body that would pass both is counted as `diskFull`.
+  A charge the limit refuses has the keeper asked first what its cache may give now, and is tried
+  once more: a map, a file's frame made the program's own or filled as such. It waits a second for
+  a keeper of another thread at most, and does not where its thread may not wait.
   Within a few pages of the limit a refusal may be for a moment: what the run holds for itself is
   left out of it, and a page another thread took and has not placed yet counts as such. A host that
   would take one refusal for final asks once more on a later turn.

@@ -2716,6 +2716,11 @@ async function keeperOf(options, taking){
         }
         return bytes;
     };
+    /** The whole pages of shared segment `at` no body lies in, in bytes. @param {number} at */
+    const freeIn = at=>{
+        const inside = insideOf(at);
+        return buddyOf(at).freeSpans(holdUnit, inside) + heldPast(at, inside);
+    };
 
     /**
      * The pages given back of shared segment `at` within `[from, from + bytes)` taken again,
@@ -3848,6 +3853,8 @@ async function keeperOf(options, taking){
      */
     const answerDemand = ()=>{
         wantWaitsForPack = false;
+        // What others let go of counts in what it may give, asked with no page wanted too.
+        takeLetGo();
         // Places first: a frame waits for one, and pages given go to whoever takes them.
         const place = arena.placeWanted?.() ?? null;
         if (place !== null)
@@ -3891,7 +3898,8 @@ async function keeperOf(options, taking){
             let heldMemory = listsHeld(heldSegments);
             for (let i = 0; i < heldSegments.length; i++)
             {
-                heldMemory += heldIn(heldSegments[i]);
+                // The pages no held body lies in can go, as those of any segment (`giveFree`).
+                heldMemory += heldIn(heldSegments[i]) - freeIn(heldSegments[i]);
             }
             spareSaid = segmentStorage() === spareRefusedAt ? 0
                 : Math.max(0, Math.floor((segmentStorage() - heldMemory - bytesThatStay()) / unit));
@@ -6331,6 +6339,8 @@ async function keeperOf(options, taking){
             return;
         }
         answering = true;
+        // Read before the look: a want risen while it looks is answered by the next.
+        const want = arena.wants?.() ?? 0;
         try
         {
             answerDemand();
@@ -6338,6 +6348,8 @@ async function keeperOf(options, taking){
         finally
         {
             answering = false;
+            // Told where it had nothing to give too: a charge refused waits for its word.
+            arena.answered?.(want);
         }
     };
     const answerInWait = ()=>{
