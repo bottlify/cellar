@@ -45,13 +45,14 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 ### For finding a fault
 
 - `createMemory({ watchLeft: true })` and `openKeeper({ watchLeft })` find a thread that writes into memory after it gave it back: the memory given back is filled with a pattern, and a write there is reported with whose it was. Each page and room is written and read once more, so keep it for a hunt.
-- Refusals say more. `RoomRefused` and `NoRoom` name what was free, how long the wait was and what stood in the way, and `keeper.figures()` has the last refusal (`roomRefusal`) and why bodies went (`goneWhy`).
+- Refusals say more. `RoomRefused` and `NoRoom` name what was free, how long the wait was and what stood in the way, `pages.figures().refused` has how things stood at the last take or charge refused, for any thread to read, and `keeper.figures()` has the cache's last refusal (`roomRefusal`) and why bodies went (`goneWhy`).
 
 ### Changed
 
 - **A wait for room lasts as long as somebody is making it.** `withRoom`, an urgent `reserve` or `hold`, a `place` and a frame's fault used to give up after a second whatever was under way. They wait now while a giver makes progress, and are refused at once where nobody can give; so a take refused at once before may wait up to a second for the cache's answer, on a thread that may block. A run of pages is bounded by 5 s. The reasons are those of 2.0.0.
-- **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart.
+- **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart. What a dropped body leaves is had at once too.
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
+- **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
 - **A reader forgets names it has not met lately.** It remembers two generations of 1,024 names in place of 65,536: half a megabyte a thread at the most, where it could be 8.
 - **A thread loads the part of Cellar it uses.** A build that splits its code keeps in each thread the modules that thread names, and the keeper is loaded when one is opened.

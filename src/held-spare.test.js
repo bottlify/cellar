@@ -312,3 +312,30 @@ test('a place refused as the cache is all held memory, some of it let go of sinc
     assert.ok(run.place(F) > 0);
     run.close();
 });
+
+test('a refusal leaves how things stood, for any thread to read: the limit\'s, and that of no page',
+    async()=>{
+        const b = await bottle();
+        const read = ()=>b.space.figures().pages.refused;
+        assert.equal(read(), null);
+        for (let i = 0; i < 12; i++)
+        {
+            assert.ok(b.reader.hold(`scratch/${i}`, SCRATCH));
+        }
+        b.keeper.sweep();
+        b.fill(1);
+        const limit = read();
+        assert.ok(limit !== null);
+        assert.equal(limit.by, 'limit');
+        assert.deepEqual([limit.wanted, limit.word], [1, 'answered']);
+        // Why it was refused: what is committed fills what the run's own pages leave.
+        assert.ok(limit.committed + limit.wanted > limit.limit - limit.others + limit.spare,
+            JSON.stringify(limit));
+        assert.equal(limit.committed, b.space.figures().pages.committed);
+        assert.throws(()=>b.run.place(8 * MIB), { name: 'RoomRefused' });
+        const pages = read();
+        assert.equal(pages?.by, 'pages');
+        assert.equal(pages?.wanted, 128);
+        assert.ok((pages?.times ?? 0) > limit.times);
+        b.run.close();
+    });

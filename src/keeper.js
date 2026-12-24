@@ -2054,7 +2054,8 @@ async function keeperOf(options, taking){
      */
     const clearHeld = (found, length)=>{
         const one = segmentAt(segmentOf(found));
-        // One of its own is taken for it, now.
+        // One of its own is taken for it now, all zero: memory held never takes over the segment
+        // its name had (`reuse` is a body's alone), so none comes here written.
         if (one.buddy === null && arena.takesZero === true)
         {
             return;
@@ -3710,13 +3711,17 @@ async function keeperOf(options, taking){
     /**
      * The bodies of page `page` of segment `at` moved into holes of others, all or none: a page
      * left with one is none given, and its bodies would be moved again for it. Only where each
-     * may move, and they take `bytes` at most by now. The page is given back
+     * may move, and they take `bytes` at most by now, and to none of the pages from `from` to
+     * `to`, its own by default. The page is given back
      * then. What it cost of a step.
      *
      * @param {number} at @param {number} page @param {number} bytes
+     * @param {number} [from] @param {number} [to]
+     * @param {number} [span]  they go to free blocks smaller than it: by default to no page free
+     *     whole
      */
-    const emptyPage = (at, page, bytes)=>{
-        const from = segmentAt(at).base + page;
+    const emptyPage = (at, page, bytes, from = page, to = page + holdUnit, span = holdUnit)=>{
+        const lies = segmentAt(at).base + page;
         const inside = buddyOf(at).ownersInto(page, holdUnit, clearing);
         let most = bytes;
         let cost = 0;
@@ -3734,17 +3739,17 @@ async function keeperOf(options, taking){
         rooms.length = 0;
         for (let i = 0; i < inside; i++)
         {
-            const to = placeInHole(get(clearing[i], R_LENGTH), at, page);
-            if (to < 0)
+            const goes = placeInHole(get(clearing[i], R_LENGTH), at, from, to, span);
+            if (goes < 0)
             {
                 break;
             }
-            rooms.push(to);
+            rooms.push(goes);
         }
         const all = rooms.length === inside;
         for (let i = 0; i < rooms.length; i++)
         {
-            if (!all || !moveBody(clearing[i], from, from + holdUnit, false, rooms[i]))
+            if (!all || !moveBody(clearing[i], lies, lies + holdUnit, false, rooms[i]))
             {
                 giveRoom(segmentOf(rooms[i]), offsetOf(rooms[i]), get(clearing[i], R_LENGTH));
             }
@@ -3758,17 +3763,18 @@ async function keeperOf(options, taking){
         return all ? cost : 0;
     };
     /**
-     * Room for `length` bytes in a page that holds a body already, but page `page` of segment
-     * `but`: a place as `placeIn`'s, or -1.
+     * Room for `length` bytes in a page that holds a body already, but those of segment `but` from
+     * `from` to `to`: a place as `placeIn`'s, or -1.
      *
-     * @param {number} length @param {number} but @param {number} page
+     * @param {number} length @param {number} but @param {number} from @param {number} to
+     * @param {number} span  a free block smaller than it
      */
-    const placeInHole = (length, but, page)=>{
+    const placeInHole = (length, but, from, to, span)=>{
         for (let i = 0; i < liveSegments.length; i++)
         {
             const at = liveSegments[i];
-            const offset = buddyOf(at).placeInHole(length, holdUnit, segmentAt(at).reach,
-                at === but ? page : -holdUnit);
+            const offset = buddyOf(at).placeInHole(length, span, segmentAt(at).reach,
+                at === but ? from : 0, at === but ? to : 0);
             if (offset >= 0)
             {
                 return at * segmentBytes + offset;
@@ -3854,14 +3860,12 @@ async function keeperOf(options, taking){
      * weighed as it does.
      */
     const roomChanged = ()=>{
-        if (spareRefusedAt >= 0)
+        spareRefusedAt = -1;
+        // None said is no more true, refused or weighed so: else it stood till the next sweep.
+        if (spareSaid === 0 && !closed)
         {
-            spareRefusedAt = -1;
-            if (spareSaid === 0 && !closed)
-            {
-                spareSaid = 1;
-                arena.spare?.(1);
-            }
+            spareSaid = 1;
+            arena.spare?.(1);
         }
     };
     /** The keeper gave back `bytes` since `heldAt` was noted. @type {Enough} */
@@ -4011,24 +4015,122 @@ async function keeperOf(options, taking){
         makeIndexPlace();
         return recordOf(name);
     };
+    /** What `runInside` last found: where, and the longest run free and with bodies moved. */
+    const stretch = { at: -1, free: 0, most: 0 };
     /**
-     * The run asked of the run's memory made of whole segments whose every body can leave and
-     * pages free beside them, as few of the segments' pages as can be; chosen for its asker
+     * The run of `length` pages asked at `generation` made where no segment need go whole: of pages
+     * free in the memory or in segments, or with `most` bytes of bodies in them at most, which are
+     * moved beside others, a page's all or none. Whether it was.
+     *
+     * @param {number} length @param {number} generation @param {number} most
+     */
+    const runInside = (length, generation, most)=>{
+        if (!reaching || arena.stretchOf === undefined)
+        {
+            return false;
+        }
+        /** @type {number[]} */
+        const pages = [];
+        for (const at of [...liveSegments, ...heldSegments])
+        {
+            costsOf(at, pages);
+        }
+        arena.stretchOf(length, pages, most, stretch);
+        if (stretch.at < 0)
+        {
+            return false;
+        }
+        const end = stretch.at + length * holdUnit;
+        for (const at of [...liveSegments, ...heldSegments])
+        {
+            const one = segmentAt(at);
+            const from = Math.max(0, stretch.at - one.base);
+            const to = Math.min(one.reach, end - one.base);
+            const buddy = buddyOf(at);
+            // Its free pages first, so what is free past them is a place for its bodies.
+            for (let page = from; page < to; page += holdUnit)
+            {
+                if (!buddy.away(page) && buddy.withdrawAt(page, holdUnit))
+                {
+                    gaveInside(one, page);
+                    sayTaken(-holdUnit);
+                }
+            }
+            for (let page = from; page < to; page += holdUnit)
+            {
+                buddy.bare(page, holdUnit) || emptyPage(at, page, holdUnit, from, to, 2 * one.size);
+            }
+        }
+        for (let at = stretch.at; at < end; at += holdUnit)
+        {
+            if (arena.taken?.(at) !== false)
+            {
+                return false;
+            }
+        }
+        if (!arena.chooseRun?.(generation, stretch.at))
+        {
+            return false;
+        }
+        counts.gaveForDemand += length;
+        arena.keeperRun?.(generation, 'done');
+        return true;
+    };
+    /**
+     * Into `into`, each page segment `at` holds that could be free: where it lies and the bytes of
+     * bodies to move for it, 0 for one no body lies in.
+     *
+     * @param {number} at @param {number[]} into
+     */
+    const costsOf = (at, into)=>{
+        const one = segmentAt(at);
+        for (let page = 0; page < one.reach; page += holdUnit)
+        {
+            const buddy = buddyOf(at);
+            if (buddy.away(page))
+            {
+                continue;
+            }
+            const inside = buddy.bare(page, holdUnit) ? 0
+                : buddy.ownersInto(page, holdUnit, clearing);
+            let bytes = 0;
+            for (let i = 0; i < inside && bytes <= holdUnit; i++)
+            {
+                const moves = stateWordOf(clearing[i]) === stateWord(HOT)
+                    && (get(clearing[i], R_FLAGS) & F_DROP) === 0;
+                bytes += moves ? grainsOf(get(clearing[i], R_LENGTH)) : Infinity;
+            }
+            bytes <= holdUnit && into.push(one.base + page, bytes);
+        }
+    };
+    /**
+     * The run asked of the run's memory made of a stretch free as it lies, else of whole
+     * segments whose every body can leave and pages free beside them, as few of the segments'
+     * pages as can be, else of a stretch whose bodies are moved (`runInside`); chosen for its asker
      * once they went. Said none where there is no such run: pages given apart would empty the
      * cache and make none.
      *
      * @param {{ length: number, generation: number }} run
      */
     const answerRun = ({ length, generation })=>{
+        // Free as it lies: nothing leaves and nothing is moved for it.
+        if (runInside(length, generation, 0))
+        {
+            return;
+        }
         const offset = chooseSegments(length, true);
         if (offset < 0)
         {
+            if (runInside(length, generation, PACK_STEP))
+            {
+                return;
+            }
             // Nothing can go, not a page of a segment's end: said, till what it holds changes.
-            if (!runMay)
+            if (!runMay && stretch.most === 0)
             {
                 spareRefusedAt = segmentStorage();
             }
-            arena.keeperRun?.(generation, 'none');
+            arena.keeperRun?.(generation, 'none', stretch.free, stretch.most);
             return;
         }
         arena.keeperRun?.(generation, 'making');
@@ -8533,6 +8635,9 @@ async function keeperOf(options, taking){
                 ...counts,
                 // Why the bodies counted in `gone` went, a count a reason.
                 goneWhy: { ...goneWhy },
+                // The pages it last said it may give, and whether that was as it had given less
+                // than was wanted.
+                spareSaid, spareRefused: spareRefusedAt >= 0,
                 roomRefusal: roomRefusal === null ? null : { ...roomRefusal },
                 needed: neededNow(),
                 // Only copies in memory with none on the disk, as they lie: they cannot leave
