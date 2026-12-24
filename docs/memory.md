@@ -489,7 +489,10 @@ the next one (`run.end(worker)`, the memory's `close()`), which removes it once 
 event's listener has no caller, so a step that failed there is said with `console.error`, and
 `run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
 is of no use. A browser has no event for a worker that ended otherwise, so a host there ends one with
-`run.end(worker)`, which terminates it and says it gone - the one way a browser knows. `attach`
+`run.end(worker)`, which terminates it and says it gone - the one way a browser knows. After a bare
+`worker.terminate()` there nothing here has heard of it: this side of its link stands, a `link.serve()`
+under way goes on serving, and with it the run's memory is held, until `run.end(worker)` or the memory's
+`close()` closes the link and that `serve()` settles. `attach`
 throws for a worker attached already, and where the worker ends, or does not join in `timeoutMs`,
 first; whatever it took before a throw - the place, the link's range, the listeners - its `end`
 gives back, as at the worker's end. A worker whose `joined()` fails after it opened the memory
