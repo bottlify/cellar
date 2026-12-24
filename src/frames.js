@@ -5836,6 +5836,19 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return changed;
     };
 
+    /** The frames of the charge the commit limit refused since a call that asks again began. */
+    let pastLimit = 0;
+    /**
+     * Whether what was `refused` is to be asked once more: the commit limit refused its charge,
+     * and the keeper, asked now, said what it may give anew (`Pages.weighedAnew`) - pages let go
+     * of in its segments since it last looked count as the run's own till then. Out of the frames'
+     * lock, as it may wait: a map, a frame of a file made its program's own, one filled as such.
+     *
+     * @param {boolean} refused
+     */
+    const chargedAnew = refused=>{
+        return refused && pastLimit > 0 && pages.weighedAnew(pastLimit);
+    };
     /**
      * `frames` frames more charged (`Pages.commit`), or none and counted (`overCommit`)
      * where the charge would pass the commit limit; with `past` charged all the same,
@@ -5848,6 +5861,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (frames > 0 && !pages.commit(space, frames, false, taking))
         {
             count1('overCommit');
+            pastLimit = past ? 0 : frames;
             return past && pages.commit(space, frames, true);
         }
         return true;
@@ -6959,9 +6973,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // A plain access to a home finds its page: none is left for its first access.
             if (deferred && (byTable || first >= homes()))
             {
-                return locked(backFrames, first, end, ZERO);
+                pastLimit = 0;
+                const backed = locked(backFrames, first, end, ZERO);
+                return chargedAnew(backed === 'failed')
+                    ? locked(backFrames, first, end, ZERO) : backed;
             }
-            const mapped = mapRange(first, end);
+            pastLimit = 0;
+            let mapped = mapRange(first, end);
+            mapped = chargedAnew(mapped === 'failed') ? mapRange(first, end) : mapped;
             if (mapped === 'failed' && windowWhole())
             {
                 locked(unbackEmpty, first, Math.min(end, homes()));
@@ -7207,7 +7226,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             if (elsewhere(state))
             {
-                return restore(frame, 1);
+                pastLimit = 0;
+                const answer = restore(frame, 1);
+                return chargedAnew(answer === 'failed') ? restore(frame, 1) : answer;
             }
             // A page for it, where it is still backed when one is had: another thread
             // may unmap it meanwhile, and a fault never maps.
@@ -7556,8 +7577,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return 0;
             }
             // The option read only here: with nothing to do it costs nothing.
-            const owned = locked(ownFrames, first, end, options?.past === true,
-                options?.refusal === true ? -1 : 0);
+            const past = options?.past === true;
+            const refused = options?.refusal === true ? -1 : 0;
+            pastLimit = 0;
+            let owned = locked(ownFrames, first, end, past, refused);
+            owned = chargedAnew(owned === refused) ? locked(ownFrames, first, end, past, refused)
+                : owned;
             count1('owned', Math.max(0, owned));
             return owned;
         },
