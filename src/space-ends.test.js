@@ -114,3 +114,51 @@ test('a space whose end is asked as another\'s thread is about to look at it end
         assert.equal((await stoppedAt(stop)).written, -1, `stopped at look ${stop} of ${looks}`);
     }
 });
+
+test('a thread that died in its look holds an end up till it is said gone, no longer', async()=>{
+    const { run, keeper, theirs, mine, other } = await two();
+    const space = run.spaceOf(other.at);
+    const dead = openMemory(run.memory);
+    assert.equal(dead.pages.lookIn(), true);
+    let done = false;
+    const end = run.endSpace(space).then(answer=>{
+        done = true;
+        return answer;
+    });
+    await new Promise(resolve=>setTimeout(resolve, 50));
+    assert.equal(done, false, 'its pages may be written yet');
+    // Its thread is known to have ended: its slot is let go of with no wait.
+    run.identities.gone(dead.identity.id, { ended: true });
+    const since = performance.now();
+    assert.equal(await end, true);
+    assert.ok(performance.now() - since < 500);
+    assert.equal(run.spaceOf(other.at), -1);
+    // Once told, no later end waits for it.
+    assert.equal(mine.space.close({ end: true }), true);
+    theirs.close();
+    keeper.close();
+    run.close();
+});
+
+test('two threads that end one space at once: each is told so, and none writes after', async()=>{
+    const { run, keeper, theirs, mine, other } = await two();
+    const space = run.spaceOf(other.at);
+    const looker = openMemory(run.memory);
+    assert.equal(looker.pages.lookIn(), true);
+    const both = [run.endSpace(space), theirs.endSpace(space)];
+    await new Promise(resolve=>setTimeout(resolve, 50));
+    looker.pages.lookOut();
+    // The first told gives the pages away at once, the other not told yet.
+    const wrote = both.map(one=>one.then(answer=>{
+        new Uint8Array(run.memory.buffer, other.head, HEAD).fill(0xff);
+        return answer;
+    }));
+    assert.deepEqual(await Promise.all(wrote), [true, true]);
+    assert.equal(new Uint8Array(run.memory.buffer, other.head, HEAD)
+        .findIndex(one=>one !== 0xff), -1);
+    mine.space.close({ end: true });
+    looker.close();
+    theirs.close();
+    keeper.close();
+    run.close();
+});
