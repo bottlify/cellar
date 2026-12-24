@@ -24,10 +24,10 @@ const KIB = 1024;
 const COUNTED = { 'a/': 'a', 'b/': 'b' };
 
 /** A keeper with a disk, its clock by hand, and readers with identities. */
-const cacheOf = async({ goneAfterMs = 1000 } = {})=>{
+const cacheOf = async({ goneAfterMs = 1000, coldAfterMs = 100 } = {})=>{
     let clock = 0;
     const keeper = await openTestKeeper({ budget: 512 * KIB, segmentBytes: 64 * KIB,
-        coldAfterMs: 100, goneAfterMs, releaseAfterMs: 50, disk: memoryDisk(),
+        coldAfterMs, goneAfterMs, releaseAfterMs: 50, disk: memoryDisk(),
         readers: { places: 32, slots: 8 }, now: ()=>clock });
     await keeper.ready();
     const identities = tableOf(32, 5);
@@ -239,4 +239,44 @@ test('a body an earlier run left counts as not read yet when it is brought back'
     assert.deepEqual(next.figures().broughtBack, { times: 1, bytes: 1000, first: 1,
         firstBytes: 1000, unread: 1, byAge: [0, 0, 0, 0, 0, 0] });
     next.close();
+});
+
+test('what the memory is held for: each body\'s room once, held, kept, or by how long ago it was'
+    + ' read, all of it the room placed', async()=>{
+    const { keeper, readerOf, step } = await cacheOf({ goneAfterMs: 1e9, coldAfterMs: 1e9 });
+    const { reader } = readerOf();
+    step(10);
+    const put = (/** @type {string} */ name, /** @type {number} */ length, flags = 0)=>
+        assert.equal(reader.put(name, bodyOf(length, 1), flags), true);
+    put('a/old', 1000, reserveFlags({ onlyCopy: true, disk: 'run' }));
+    put('a/read', 1000);
+    put('a/kept', 3000);
+    put('b/stays', 512, reserveFlags({ idle: 'stay' }));
+    put('b/large', 40 * KIB);
+    put('none', 100);
+    assert.ok(reader.hold('b/room', 4096));
+    assert.ok(reader.reserve('b/begun', 700));
+    assert.equal(reader.keep('a/kept'), true);
+    // Brought back from the disk: its copy lies there still.
+    assert.equal(keeper.coolNow('b/large'), true);
+    step(20_000);
+    assert.equal(keeper.raise('b/large'), true);
+    step(15_000);
+    assert.equal(reader.with('a/read', body=>body.length), 1000);
+    const held = keeper.inMemoryFor();
+    const large = keeper.under('b/large').placedBytes;
+    assert.deepEqual(held, {
+        a: { bodies: 3, held: 0, kept: 3072, byAge: [1024, 0, 1024, 0], onDisk: 0,
+            onlyCopy: 1024, stay: 0 },
+        b: { bodies: 4, held: 4096 + 1024, kept: 0, byAge: [0, large, 512, 0], onDisk: large,
+            onlyCopy: 0, stay: 512 },
+        '': { bodies: 1, held: 0, kept: 0, byAge: [0, 0, 512, 0], onDisk: 0, onlyCopy: 0,
+            stay: 0 },
+    });
+    const sum = Object.values(held).reduce((all, one)=>all + one.held + one.kept
+        + one.byAge.reduce((some, bytes)=>some + bytes, 0), 0);
+    assert.equal(sum, keeper.placedBytes());
+    assert.deepEqual(keeper.inMemoryFor([1000]).a.byAge, [1024, 1024]);
+    assert.throws(()=>keeper.inMemoryFor([5, 5]), RangeError);
+    keeper.close();
 });

@@ -6713,6 +6713,12 @@ async function keeperOf(options, taking){
         coolNow: name=>keeper.coolNow(name),
         release: prefix=>keeper.release(prefix),
     };
+    /** Record `id`'s name before its first `/`, '' for one of none. @param {number} id */
+    const spaceOf = id=>{
+        const at = nameAt(id);
+        const end = names.subarray(at, at + get(id, R_NAME_LENGTH)).indexOf(0x2f);
+        return end < 0 ? '' : String.fromCharCode(...names.subarray(at, at + end));
+    };
     /**
      * What `figures()` answers has for its prototype: how many bodies a reader is in now - read,
      * or kept (`Reader.keep`), so one kept and never let go of stays here - found by a walk of
@@ -7154,6 +7160,70 @@ async function keeperOf(options, taking){
         broughtBackUnder(prefix){
             checkName(prefix);
             return bodies.backOf(prefix);
+        },
+
+        /**
+         * What the room bodies take in memory is held for, by space - a name's part before its
+         * first `/`, '' for one of none: a walk of every record, for a report or a tool that
+         * asks how much of the cache is in use, not for a timer.
+         *
+         * Each body's room is in one of `held` (memory held, or a body being written), `kept` (a
+         * reader is in it now, or keeps it) and `byAge`: how long ago it was last read or put,
+         * within each of `agesMs` and longer, to a sweep. Of `byAge`'s sum, `onDisk` leaves
+         * memory with nothing written and `onlyCopy` is written first; the rest is written too
+         * where its disk policy has it, else made again. `stay` is what `idle: 'stay'` keeps
+         * past `coldAfterMs`.
+         *
+         * @param {number[]} [agesMs]  ascending
+         * @returns {Record<string, { bodies: number, held: number, kept: number,
+         *     byAge: number[], onDisk: number, onlyCopy: number, stay: number }>}
+         */
+        inMemoryFor(agesMs = [10_000, 30_000, 60_000]){
+            if (!agesMs.every((ms, i)=>ms > (i === 0 ? 0 : agesMs[i - 1])))
+            {
+                throw new RangeError(`cache: ages ${agesMs.join(', ')}, not each past the last`);
+            }
+            const at = tick();
+            /** @type {ReturnType<typeof keeper.inMemoryFor>} */
+            const spaces = {};
+            for (let id = 0; id < header[H_COUNT]; id++)
+            {
+                const word = stateWordOf(id);
+                const state = stateOf(word);
+                const segment = get(id, R_SEGMENT);
+                if (segment < 0 || state === GONE || state === COLD)
+                {
+                    continue;
+                }
+                const one = segmentAt(segment);
+                const bytes = one.buddy === null ? one.size : grainsOf(get(id, R_LENGTH));
+                const flags = get(id, R_FLAGS);
+                const space = spaces[spaceOf(id)] ??= {
+                    bodies: 0, held: 0, kept: 0, byAge: new Array(agesMs.length + 1).fill(0),
+                    onDisk: 0, onlyCopy: 0, stay: 0 };
+                space.bodies++;
+                if ((flags & F_HELD) !== 0 || (state !== HOT && state !== RETIRED))
+                {
+                    space.held += bytes;
+                    continue;
+                }
+                if (readersOf(word) > 0)
+                {
+                    space.kept += bytes;
+                    continue;
+                }
+                const ms = age(at, get(id, R_TICK));
+                let past = 0;
+                while (past < agesMs.length && ms >= agesMs[past])
+                {
+                    past++;
+                }
+                space.byAge[past] += bytes;
+                space.onDisk += (flags & F_ON_DISK) !== 0 ? bytes : 0;
+                space.onlyCopy += (flags & (F_ON_DISK | F_ONLY_COPY)) === F_ONLY_COPY ? bytes : 0;
+                space.stay += (flags & F_FOR_ROOM) !== 0 ? bytes : 0;
+            }
+            return spaces;
         },
 
         /**
