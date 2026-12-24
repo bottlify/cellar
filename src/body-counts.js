@@ -184,7 +184,16 @@ export function openBodyCounts(isUnder, inMemory){
          */
         placed(id, length, room, same){
             id >= where.length && reach(id + 1);
-            if ((where[id] & PLACE) !== NOWHERE)
+            const was = where[id] & (PLACE | PLAIN);
+            if (was === (IN_MEMORY | PLAIN))
+            {
+                // Over one in memory: as many bodies as there were.
+                where[id] = same ? where[id] : was;
+                sizes[id * 2] = length;
+                sizes[id * 2 + 1] = room;
+                return;
+            }
+            if ((was & PLACE) !== NOWHERE)
             {
                 self.leave(id);
             }

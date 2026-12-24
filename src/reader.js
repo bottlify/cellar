@@ -204,15 +204,21 @@ const MOVED_NOW = 3;
 /** The record is not the name's any more: it went back for another name. */
 const STALE = 4;
 
-/** Names a reader remembers the records of, at most: past it it forgets them all. */
-const KNOWN_MOST = 1 << 16;
+/**
+ * Names in each of the two generations a reader remembers the records of: half a megabyte for
+ * both. As many read round and round are all remembered; past that each read looks its name up,
+ * four times what a remembered one costs, so it is more than a program reads so at once.
+ */
+const KNOWN_MOST = 1024;
 
 /**
  * What a reader remembers of a name it found: its record, where the name
  * lies and the names' epoch it lay there in, which a record is checked
  * against once inside.
  *
- * @typedef {{ id: number, nameAt: number, epoch: number }} Found
+ * `view`: what its body was last read through, handed again while the body lies there.
+ *
+ * @typedef {{ id: number, nameAt: number, epoch: number, view: Uint8Array | undefined }} Found
  */
 
 /** Entries of ended reservations a reader keeps by name, at most (`writing`). */
@@ -304,6 +310,8 @@ export function createReader({ shared, keeper, identity, pages }){
     let unlendsRefused = 0;
     const counts = {
         hits: 0, misses: 0, cold: 0, moving: 0, raisedWaiting: 0, reserved: 0,
+        // Names found in the index, not remembered.
+        lookedUp: 0,
         refused: 0, abandoned: 0, late: 0, superseded: 0, kept: 0, unkept: 0, keepFailed: 0,
         held: 0, claimed: 0, making: 0, lent: 0, unlent: 0,
     };
@@ -355,9 +363,46 @@ export function createReader({ shared, keeper, identity, pages }){
      * once inside (`holds`): a record that is not the name's, or one the name
      * left (neither hot, cold nor moving), sends the name to the index again.
      *
+     * Two generations: a name met goes to the younger, and once that is full it is the older,
+     * whose names not met since are forgotten. So the names read lately stay, however many are
+     * read once beside them.
+     *
      * @type {Map<string, Found>}
      */
-    const known = new Map();
+    let younger = new Map();
+    /** @type {Map<string, Found>} */
+    let older = new Map();
+    /** @param {string} name @param {Found} found */
+    const remember = (name, found)=>{
+        if (younger.size >= KNOWN_MOST)
+        {
+            const forgotten = older;
+            older = younger;
+            forgotten.clear();
+            younger = forgotten;
+        }
+        younger.set(name, found);
+    };
+    /** `name` as remembered, or undefined. @param {string} name */
+    const recall = name=>{
+        const found = younger.get(name);
+        return found !== undefined ? found : recallOlder(name);
+    };
+    /** Apart, so that a name of the younger costs one look. @param {string} name */
+    const recallOlder = name=>{
+        const found = older.get(name);
+        if (found !== undefined)
+        {
+            older.delete(name);
+            remember(name, found);
+        }
+        return found;
+    };
+    /** @param {string} name */
+    const forget = name=>{
+        younger.delete(name);
+        older.delete(name);
+    };
 
     /**
      * `name` looked up in the index and remembered, or undefined.
@@ -378,12 +423,10 @@ export function createReader({ shared, keeper, identity, pages }){
         {
             return undefined;
         }
-        if (known.size >= KNOWN_MOST)
-        {
-            known.clear();
-        }
-        const found = { id, nameAt: index.matched(), epoch };
-        known.set(name, found);
+        const found = { id, nameAt: index.matched(), epoch, view: undefined };
+        forget(name);
+        remember(name, found);
+        counts.lookedUp++;
         return found;
     };
 
@@ -391,30 +434,36 @@ export function createReader({ shared, keeper, identity, pages }){
     let readValue;
 
     /**
-     * The view each record's hot body was last read through, by record id:
-     * handed again while the record's offset and length are what they were,
-     * so a read of a hot body makes no view of its own - a body read item by
-     * item (a glyph, a table entry) makes no garbage a read.
+     * The view last reserved: what is written is most often read next, through the same one.
      *
-     * @type {(Uint8Array | undefined)[]}
+     * @type {Uint8Array | undefined}
      */
-    const bodyViews = [];
+    let written;
+    /**
+     * Whether `view` is of `length` bytes at `offset` still: a view a memory of one thread's
+     * detached has no length.
+     *
+     * @param {Uint8Array} view @param {number} offset @param {number} length
+     */
+    const lies = (view, offset, length)=>view.byteOffset === offset && view.length === length;
 
     /**
-     * The view of record `id`'s room, `length` bytes at `offset` of the
-     * memory: the one made last for the record while it is over the same
-     * bytes (a view a memory of one thread's detached has no length).
+     * The view of the body of `found`, `length` bytes at `offset` of the memory: the one it was
+     * last read through while it lies there, so that a body read item by item (a glyph, a table
+     * entry) makes no garbage a read.
      *
-     * @param {number} id @param {number} offset @param {number} length
+     * @param {Found} found @param {number} offset @param {number} length
      */
-    const viewOf = (id, offset, length)=>{
-        let body = bodyViews[id];
-        if (body === undefined || body.byteOffset !== offset || body.length !== length)
+    const viewOf = (found, offset, length)=>{
+        const { view } = found;
+        if (view !== undefined && lies(view, offset, length))
         {
-            body = bytesAt(offset, length);
-            bodyViews[id] = body;
+            return view;
         }
-        return body;
+        const made = written !== undefined && lies(written, offset, length) ? written
+            : bytesAt(offset, length);
+        found.view = made;
+        return made;
     };
 
     /**
@@ -447,7 +496,8 @@ export function createReader({ shared, keeper, identity, pages }){
             }
             const words = index.words;
             const base = index.at(id);
-            readValue = read(viewOf(id, wordPlace(words[base + R_OFFSET]), words[base + R_LENGTH]));
+            readValue = read(viewOf(found, wordPlace(words[base + R_OFFSET]),
+                words[base + R_LENGTH]));
             index.stamp(id);
             if (typeof readValue?.then === 'function')
             {
@@ -966,14 +1016,18 @@ export function createReader({ shared, keeper, identity, pages }){
 
     /**
      * The place just granted kept in a slot of its own under `name`, until
-     * its reservation ends (`endOf`): a view of it to write into, made once
-     * for its record's room and handed again to a read of it (`bodyViews`).
+     * its reservation ends (`endOf`): a view of it to write into, handed again to a read of it
+     * (`written`).
      *
      * @param {string} name @param {number} length @returns {Uint8Array}
      */
     const keep = (name, length)=>{
         const slot = slotOf(name);
-        return viewOf(places[slot + P_ID], wordPlace(places[slot + P_OFFSET]), length);
+        const offset = wordPlace(places[slot + P_OFFSET]);
+        const last = younger.get(name)?.view;
+        written = last !== undefined && lies(last, offset, length) ? last
+            : bytesAt(offset, length);
+        return written;
     };
     /**
      * The place just granted kept in a slot of its own under `name`: its slot.
@@ -1097,7 +1151,7 @@ export function createReader({ shared, keeper, identity, pages }){
      * @param {string} name
      */
     const enterKept = name=>{
-        known.delete(name);
+        forget(name);
         const found = lookUp(name);
         if (found === undefined)
         {
@@ -1147,7 +1201,7 @@ export function createReader({ shared, keeper, identity, pages }){
      * @param {string} name
      */
     const making = name=>{
-        known.delete(name);
+        forget(name);
         const found = lookUp(name);
         return found !== undefined && makingAt(found, name.length);
     };
@@ -1244,14 +1298,14 @@ export function createReader({ shared, keeper, identity, pages }){
             }
             // A body where this reader last found the name is answered as `look`
             // answers it, with no lookup: a hit costs what a look's does.
-            const remembered = known.get(name);
+            const remembered = recall(name);
             const there = remembered === undefined ? undefined
                 : whereIs(remembered, name.length);
             if (there !== undefined)
             {
                 return there;
             }
-            known.delete(name);
+            forget(name);
             const found = lookUp(name);
             if (found !== undefined)
             {
@@ -1300,7 +1354,7 @@ export function createReader({ shared, keeper, identity, pages }){
         prepareLend(name){
             usable();
             checkName(name);
-            const remembered = known.get(name);
+            const remembered = recall(name);
             if (remembered && whereIs(remembered, name.length) === 'hot')
             {
                 return remembered;
@@ -1336,7 +1390,7 @@ export function createReader({ shared, keeper, identity, pages }){
         look(name){
             usable();
             checkName(name);
-            const remembered = known.get(name);
+            const remembered = recall(name);
             if (remembered !== undefined)
             {
                 const where = whereIs(remembered, name.length);
@@ -1344,7 +1398,7 @@ export function createReader({ shared, keeper, identity, pages }){
                 {
                     return where;
                 }
-                known.delete(name);
+                forget(name);
             }
             const found = lookUp(name);
             return found === undefined ? null : whereIs(found, name.length) ?? null;
@@ -1486,7 +1540,7 @@ export function createReader({ shared, keeper, identity, pages }){
         with(name, read, options){
             usable();
             checkName(name);
-            let found = known.get(name);
+            let found = recall(name);
             let got = NOT_HOT;
             if (found !== undefined)
             {
@@ -1495,7 +1549,7 @@ export function createReader({ shared, keeper, identity, pages }){
                 {
                     // Not the name's record any more, or a record the name
                     // left: the index says which is its now.
-                    known.delete(name);
+                    forget(name);
                     found = undefined;
                 }
             }
@@ -1516,7 +1570,7 @@ export function createReader({ shared, keeper, identity, pages }){
                 && raised(name, 'misses'))
             {
                 counts.raisedWaiting++;
-                known.delete(name);
+                forget(name);
                 found = lookUp(name);
                 got = found === undefined ? NOT_HOT : readHot(found, name.length, read);
             }
@@ -1538,7 +1592,7 @@ export function createReader({ shared, keeper, identity, pages }){
             }
             else if (got === STALE)
             {
-                known.delete(name);
+                forget(name);
             }
             return undefined;
         },
@@ -1943,7 +1997,7 @@ export function createReader({ shared, keeper, identity, pages }){
             checkName(name);
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
-                known.delete(name);
+                forget(name);
                 const found = lookUp(name);
                 if (found === undefined)
                 {
@@ -2051,7 +2105,9 @@ export function createReader({ shared, keeper, identity, pages }){
                 }
             }
             writing.clear();
-            known.clear();
+            younger.clear();
+            older.clear();
+            written = undefined;
         },
 
         figures(){
@@ -2061,7 +2117,8 @@ export function createReader({ shared, keeper, identity, pages }){
                 oldestHoldMs = performance.now() - since;
                 break;
             }
-            return { ...counts, keeping: counts.kept - counts.unkept, holding: holds.size,
+            return { ...counts, remembered: younger.size + older.size,
+                keeping: counts.kept - counts.unkept, holding: holds.size,
                 oldestHoldMs, leavesRefused: entries.refused() + unlendsRefused };
         },
     };

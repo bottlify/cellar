@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A reader remembers the names read lately, not all it ever read.** It kept up to 65,536 names with their records and a view of each, 7.8 MB after 30,000 bodies read once, in every thread that reads. It keeps two generations of 1,024 now, half a megabyte: a name met again stays, one read once is soon forgotten, and is looked up anew when it is read again. `reader.figures()` has `remembered` and `lookedUp`.
 - **A keeper that had nothing to give is asked again once its bodies are others.** Asked for pages and short, it said it may give none until the bytes it holds changed: a body gone and another in its room left them as they were, and a program short of memory got `no page` beside a megabyte of bodies that could go. A body placed or its room given ends the refusal.
 - **A body needed holds no room the frames were promised.** One block needed kept its whole pack, 64 MiB, from being given up for a frame. It is moved to the packs of the bodies that stay as its own goes; and a pack with nothing alive in it goes for a frame before any other, not at the next save.
 - **A put costs what it did.** The counts of bodies and of only copies made a put of 256 bytes an eighth slower and one of 4 KiB a twelfth. The bytes in memory are read off the segments as a report asks, and only copies are counted where there are any.

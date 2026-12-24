@@ -265,7 +265,8 @@ test('an only copy is counted in memory alone till it is written: by a save, or 
 
 for (const [what, options, flags] of /** @type {[string, any, any][]} */ ([
     ['no disk', { disk: null }, { onlyCopy: true }],
-    ['a disk they are kept off', { disk: memoryDisk() }, { onlyCopy: true, disk: 'never' }],
+    ['a disk they are kept off', { disk: memoryDisk(), diskBytes: 64 * MIB },
+        { onlyCopy: true, disk: 'never' }],
     ['a disk whose bound the host gave', { disk: memoryDisk(), diskBytes: 2 * MIB },
         { onlyCopy: true }]]))
 {
@@ -276,10 +277,18 @@ for (const [what, options, flags] of /** @type {[string, any, any][]} */ ([
         const reader = run.reader({ ...keeper.calls });
         for (let i = 0; i < 12; i++)
         {
+            // Over one the disk may have, and in as much room.
+            assert.ok(reader.put(`only/${i}`, full(i, MIB), F_ONLY_COPY));
             assert.ok(reader.put(`only/${i}`, full(i, MIB), reserveFlags(flags)));
         }
         keeper.sweep();
+        assert.equal(keeper.figures().aloneBytes, 12 * MIB);
         assert.ok(run.pages.spare() * F <= 3 * MIB, `${run.pages.spare() * F / MIB} MiB of 12`);
+        for (let i = 0; i < 12; i++)
+        {
+            keeper.drop(`only/${i}`);
+        }
+        assert.equal(keeper.figures().aloneBytes, 0);
         run.close();
     });
 }
