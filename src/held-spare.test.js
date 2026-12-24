@@ -285,3 +285,30 @@ test('the keeper\'s answer names the want it had read as it began: one risen whi
     assert.equal(said[0], first);
     b.run.close();
 });
+
+test('a place refused as the cache is all held memory, some of it let go of since: the next place'
+    + ' has its room, though the keeper had said none', async()=>{
+    for (const bytes of [F, MIB])
+    {
+        const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+        const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null,
+            coldAfterMs: 1e6 });
+        const reader = run.reader({ ...keeper.calls });
+        let held = 0;
+        while (reader.hold(`held/${held}`, 2 * MIB))
+        {
+            held++;
+        }
+        for (let one = run.pages.take(); one !== null; one = run.pages.take())
+        {
+            run.pages.placed(one.page);
+        }
+        keeper.sweep();
+        assert.throws(()=>run.place(bytes), { name: 'RoomRefused' });
+        assert.equal(run.pages.spare(), 0);
+        reader.abandon('held/0');
+        reader.abandon('held/1');
+        assert.ok(run.place(bytes) > 0, `${bytes} bytes`);
+        run.close();
+    }
+});
