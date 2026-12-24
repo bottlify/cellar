@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A refusal of pages says how things stood.** `figures().refused` of the pages' account, which a space's figures show too, has the last charge the limit refused or take that got no page: what was wanted, committed, taken, spare, free, and whether the keeper answered as it was asked anew. Any thread reads it.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a process's tables, a large `place` - came of whole segments alone: 1 MiB was refused beside two stretches of 2 MiB free in one. A stretch free as it lies serves now, and where no whole segment can go, one whose bodies are moved elsewhere, 1 MiB of them at most. A refusal says the longest stretch free and the longest that could be made.
 - **What a dropped body leaves is had at once.** The keeper that weighed it had nothing to give said so till its next sweep, a second at most, whatever was dropped meanwhile.
 - **A run refused once asks the keeper again.** Once short, the keeper says it may give one page till it is asked, whatever is let go of since; a take of more than a page, a program's map of 16 among them, believed the one and was refused without asking, beside 30 MiB let go of. It asks anew before it is refused.
