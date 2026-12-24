@@ -206,3 +206,23 @@ test('one that ends as it is asked is said to have ended', async()=>{
     close();
     run.close();
 });
+
+test('a worker that left has nothing mended after it, one ended has', async()=>{
+    for (const leaves of [true, false])
+    {
+        const worker = new Worker(WORKER);
+        const of = await runWith(worker, 'run');
+        /** @type {number[]} */
+        const mended = [];
+        // As a space of frames has one: a walk of every page of the RAM.
+        of.run.identities.onGone(of.run.identity.id, id=>mended.push(id));
+        leaves ? assert.equal(await of.run.leave(worker), null) : await of.run.end(worker);
+        await of.serving;
+        assert.deepEqual(mended, leaves ? [] : [of.id]);
+        assert.equal(of.run.identities.freed(of.id), true);
+        of.close();
+        await worker.terminate();
+        of.run.close();
+        assert.deepEqual(mended, leaves ? [] : [of.id], 'nor later');
+    }
+});

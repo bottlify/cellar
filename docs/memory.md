@@ -518,7 +518,9 @@ attached talk over a link a third made, with no message between them.
 A worker may outlive a run - one a page's canvas was handed to for good, one whose code is dear to
 start. `await run.leave(worker)` asks it to close its part: `joined({ left })`'s `left` is called there
 and waited for, then its `close()` is made, tried again while time is left. `null` says it is out: its
-place free, its link's range given back, its thread running. A text says what is open still - `an end
+place free, its link's range given back, its thread running. Nothing is mended after it, as
+after one that ended: a space of frames is mended by a walk of every page of the RAM, on the thread
+that asks, so a worker ended on purpose leaves first. A text says what is open still - `an end
 of a lending not closed` - or that it did not answer in `withinMs`; it is attached still, and is asked
 again once that is cured, or ended. A close that stopped part way leaves its object half closed: `place`
 and the rest throw from then on, so there is nothing for it in this run but to leave or be ended. In
