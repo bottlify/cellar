@@ -403,7 +403,9 @@ const holderOf = memory=>(isShared(memory) ? { buffer: memory }
 export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 }){
     // Placed as every primitive is (`placeIn`), its range zeroed; always in a
     // memory, as what it lends lies there.
-    const { buffer } = placeIn('lending', { memory, at }, lendingBytes({ slots, stash }));
+    const bytes = lendingBytes({ slots, stash });
+    // The stash is not: a room of it is written before anyone reads it, whatever lay there.
+    const { buffer } = placeIn('lending', { memory, at }, bytes, bytes - stash);
     const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
     createBuddy(stash, { buffer, at: at + controlBytes(slots), fresh: true });
     // The bits past the last slot taken for good: no look finds a slot there.

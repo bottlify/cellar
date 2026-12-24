@@ -181,11 +181,14 @@ export const lengthOf = memory=>(reaches(memory, Infinity), memory.buffer.byteLe
  * `memory`, a `SharedArrayBuffer` of its own. `what` names the primitive in a
  * refusal.
  *
+ * `zeroed`: how many of its first bytes are, where the rest is written before it is read: a page
+ * written is memory the process pays for.
+ *
  * @param {string} what @param {{ memory?: { buffer: ArrayBufferLike } | SharedArrayBuffer,
- *     at?: number }} place @param {number} bytes
+ *     at?: number }} place @param {number} bytes @param {number} [zeroed]  all by default
  * @returns {{ buffer: SharedArrayBuffer, at: number }}
  */
-export function placeIn(what, { memory, at = 0 }, bytes){
+export function placeIn(what, { memory, at = 0 }, bytes, zeroed = bytes){
     if (memory === undefined)
     {
         if (at !== 0)
@@ -207,7 +210,7 @@ export function placeIn(what, { memory, at = 0 }, bytes){
     }
     const buffer = sharedOnly(shared ? memory
         : /** @type {{ buffer: ArrayBufferLike }} */ (memory).buffer, what);
-    zero(buffer, at, bytes);
+    zero(buffer, at, zeroed);
     return { buffer, at };
 }
 

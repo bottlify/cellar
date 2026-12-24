@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A lending made costs no memory for its stash till a lend is copied there.** Its stash is no longer zeroed as it is made: one of 16 MiB took 16.5 MiB of the process, used or not.
 - **A refusal of pages says how things stood.** `figures().refused` of the pages' account, which a space's figures show too, has the last charge the limit refused or take that got no page: what was wanted, committed, taken, spare, free, and whether the keeper answered as it was asked anew. Any thread reads it.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a process's tables, a large `place` - came of whole segments alone: 1 MiB was refused beside two stretches of 2 MiB free in one. A stretch free as it lies serves now, and where no whole segment can go, one whose bodies are moved elsewhere, 1 MiB of them at most. A refusal says the longest stretch free and the longest that could be made.
 - **What a dropped body leaves is had at once.** The keeper that weighed it had nothing to give said so till its next sweep, a second at most, whatever was dropped meanwhile.
