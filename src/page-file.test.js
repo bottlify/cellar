@@ -514,6 +514,9 @@ test('a thread with no space of its own puts out the cold frames of one that sle
         }
         assert.equal(new Uint32Array(run.memory.buffer)[frameAt(table, frame) / 4], 1000 + frame);
     }
+    run.close();
+});
+
 test('the commit limit leaves out the pages the run holds for itself: every frame it lets be'
     + ' backed has its page at its first access, however full the disk is said to be', async()=>{
     const run = await createMemory({ memory: { hot: 8 * MIB, limit: 16 * MIB }, threads: 4,

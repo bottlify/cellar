@@ -269,6 +269,20 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
             return true;
         },
         /**
+         * Every slot parted: said by a thread that knows every other of these words has ended.
+         * `gone` leaves a slot whose place another thread was given since; none of theirs is
+         * joined here.
+         *
+         * @internal
+         */
+        partAll(){
+            check();
+            for (let slot = 0; slot < slots; slot++)
+            {
+                slot !== own && Atomics.store(words, wordOf(slot), 0);
+            }
+        },
+        /**
          * Another thread is finished (`id`, its identity's), stopped or not:
          * fenced, waited for a bounded time to leave its section, then its slot
          * parted, so the tickets it held back pass. Again, nothing more.

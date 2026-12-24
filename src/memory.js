@@ -1755,6 +1755,67 @@ function handleOf(memory, directory, identities, identity, pages){
         },
 
         /**
+         * The number of the space whose head lies at `at` (`openFrames({ at })`), -1 where none
+         * stands there. Its place is given again once it ends, its number is not.
+         *
+         * @param {number} at
+         */
+        spaceOf(at){
+            for (let place = 0; place < pages.spaces; place++)
+            {
+                const found = pages.spaceAt(place);
+                if (found?.at === at)
+                {
+                    return found.space;
+                }
+            }
+            return -1;
+        },
+
+        /**
+         * Ends a space no thread of which is left: a process whose worker was terminated, or
+         * failed, before it ended its own. Its frames' pages, its commit and its copies in the
+         * page file are given back; the memory its host placed for it - the table, the head,
+         * quiet - is the host's still. Said once every thread of it has ended for certain: one
+         * that ran on would write into pages given to others.
+         *
+         * @param {number} space  its number (`spaceOf`), asked while it stood
+         * @param {{ threads?: number[], pageFile?: import('./frames.js').PageFile | null,
+         *     withinMs?: number }} [options]  `threads`: the ids of its threads nobody said gone
+         *     yet, workers of its worker's; `pageFile`: this thread's way to its copies
+         * @returns {Promise<boolean>}  false where it had ended already. Throws where it did not
+         *     end in `withinMs`: a thread not named holds it
+         */
+        async endSpace(space, options = {}){
+            const { threads: theirs = [], pageFile = null,
+                withinMs = 10 * GONE_BOUND_MS } = options;
+            const place = space % pages.spaces;
+            if (pages.spaceAt(place)?.space !== space)
+            {
+                return false;
+            }
+            const { openFrames } = await import('./frames.js');
+            // Opened first: a thread said gone is mended in what is opened here.
+            const frames = openFrames({ pages, space: place, pageFile });
+            for (const id of theirs)
+            {
+                identity.identities.gone(id, { ended: true });
+            }
+            const until = performance.now() + withinMs;
+            while (!frames.close({ end: true, left: true }))
+            {
+                if (performance.now() > until)
+                {
+                    frames.close();
+                    throw new Error(`memory: space ${space} did not end in ${withinMs} ms: a thread`
+                        + ' of it not said gone holds it');
+                }
+                await turn();
+            }
+            return true;
+        },
+
+        /**
          * One report of the whole memory: its sizes, the pages, the commit against the
          * limit, the identities, the places, the accounts, and the keeper where this
          * thread opened it.
