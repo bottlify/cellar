@@ -5,7 +5,7 @@
  */
 
 /**
- * A program's thread (`frames-aside.itest.js`): it adds to a word of frames chosen at random,
+ * A program's thread (`frames-aside.itest.js`): it adds to its word of frames chosen by `seed`,
  * each found by the frame table once a section and written through all of it, as translated code
  * does in a loop, until told to stop; then says how much it added to each and which frame did
  * not hold its number.
@@ -19,7 +19,7 @@ import { openMemory } from './memory.js';
 import { openQuiet } from './quiet.js';
 
 const F = 65536;
-const { memory, frames, tableAt, quietAt, spaceAt, nullFrame, left } = workerData;
+const { memory, frames, tableAt, quietAt, spaceAt, nullFrame, left, word, seed } = workerData;
 /** @type {Int32Array} */
 const stop = workerData.stop;
 const run = openMemory(memory);
@@ -32,7 +32,7 @@ const added = new Map(left.map((/** @type {number} */ frame)=>[frame, 0]));
 /** @type {[number, number][]} */
 const wrong = [];
 let faults = 0;
-let state = 12345;
+let state = seed;
 parentPort?.postMessage('begun');
 while (Atomics.load(stop, 0) === 0)
 {
@@ -58,7 +58,7 @@ while (Atomics.load(stop, 0) === 0)
         for (const [frame, at] of chosen)
         {
             words[at] !== frame && wrong.length < 5 && wrong.push([frame, words[at]]);
-            words[at + 1]++;
+            words[at + word]++;
         }
     }
     chosen.forEach(([frame])=>added.set(frame, added.get(frame) + 500));

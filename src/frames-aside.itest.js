@@ -6,8 +6,8 @@
 
 /**
  * Runs made again and again of a RAM whose free pages lie apart, its frames moved out of their
- * way, while another thread reads and writes those frames: no write of it is lost, whatever it
- * was doing as a frame moved, and it finds each frame's own bytes.
+ * way, while three threads read and write those frames, each a word of its own: no write is lost,
+ * whatever a thread was doing as a frame moved, and each finds every frame's own bytes.
  */
 
 import assert from 'node:assert/strict';
@@ -23,9 +23,9 @@ const F = 65536;
 const MIB = 1 << 20;
 const FRAMES = 512;
 
-test('frames moved out of a run\'s way under a thread that writes them lose no write', {
-    timeout: 60_000 }, async()=>{
-    const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4, small: 256 * 1024 });
+/** Runs made while three threads write, each choosing its frames by `seed`. @param {number} seed */
+const movedUnder = async seed=>{
+    const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 8, small: 256 * 1024 });
     const nullFrame = run.place(F);
     const tableAt = run.place(FRAMES * 4);
     const table = new Uint32Array(run.memory.buffer, tableAt, FRAMES);
@@ -39,8 +39,10 @@ test('frames moved out of a run\'s way under a thread that writes them lose no w
     for (; run.pages.free() > 0; frames++)
     {
         assert.equal(space.map(frames * F, F), 'ok');
-        new Uint32Array(run.memory.buffer, placeOf(table, frames * F), 2).set([frames, 0]);
+        new Uint32Array(run.memory.buffer, placeOf(table, frames * F), 4)
+            .set([frames, 0, 0, 0]);
     }
+    /** @type {number[]} */
     const left = [];
     for (let frame = 0; frame < frames; frame++)
     {
@@ -48,15 +50,16 @@ test('frames moved out of a run\'s way under a thread that writes them lose no w
     }
     space.settle();
     const stop = new Int32Array(new SharedArrayBuffer(4));
-    const worker = new Worker(new URL('./frames-aside.worker.fixture.js', import.meta.url), {
-        workerData: { memory: run.memory, frames: FRAMES, tableAt, quietAt, spaceAt, nullFrame,
-            left, stop } });
-    const failed = new Promise((_, reject)=>{
+    const workers = [1, 2, 3].map(word=>new Worker(new URL('./frames-aside.worker.fixture.js',
+        import.meta.url), { workerData: { memory: run.memory, frames: FRAMES, tableAt, quietAt,
+        spaceAt, nullFrame, left, stop, word, seed: seed + word } }));
+    const failed = Promise.race(workers.map(worker=>new Promise((_, reject)=>{
         worker.once('error', reject);
-    });
-    await Promise.race([failed, new Promise(resolve=>{
+    })));
+    const toldBy = ()=>Promise.race([failed, Promise.all(workers.map(worker=>new Promise(resolve=>{
         worker.once('message', resolve);
-    })]);
+    })))]);
+    await toldBy();
     const wanted = 40;
     /** Frames pinned where the last run was: the next is made elsewhere. @type {number[]} */
     let blocks = [];
@@ -89,22 +92,26 @@ test('frames moved out of a run\'s way under a thread that writes them lose no w
         space.settle();
     }
     const { movedAside } = /** @type {any} */ (space.figures());
-    const told = new Promise(resolve=>{
-        worker.once('message', resolve);
-    });
+    const told = toldBy();
     Atomics.store(stop, 0, 1);
-    const { added, wrong, faults } = /** @type {any} */ (await Promise.race([failed, told]));
-    await worker.terminate();
-    assert.deepEqual(wrong, []);
-    assert.ok(movedAside > 200 && faults > 0, `${movedAside} moved, ${faults} faults`);
-    for (const [frame, count] of added)
-    {
+    const said = /** @type {any[]} */ (await told);
+    await Promise.all(workers.map(worker=>worker.terminate()));
+    assert.deepEqual(said.map(one=>one.wrong), [[], [], []]);
+    assert.ok(movedAside > 200 && said.every(one=>one.faults > 0), `${movedAside} moved, ${
+        said.map(one=>one.faults)} faults`);
+    said[0].added.forEach((/** @type {[number, number]} */ [frame], /** @type {number} */ k)=>{
         for (let tries = 0; (frameBits(table, frame) & FRAME_CHECK) !== 0 && tries < 50; tries++)
         {
             space.fault(frame);
         }
-        assert.deepEqual([...new Uint32Array(run.memory.buffer, placeOf(table, frame * F), 2)],
-            [frame, count >>> 0], `frame ${frame}`);
-    }
+        assert.deepEqual([...new Uint32Array(run.memory.buffer, placeOf(table, frame * F), 4)],
+            [frame, ...said.map(one=>one.added[k][1] >>> 0)], `frame ${frame}`);
+    });
     run.close();
-});
+};
+
+for (const seed of [12345, 777])
+{
+    test(`frames moved from a run's way under three threads that write lose no write: ${seed}`,
+        { timeout: 60_000 }, ()=>movedUnder(seed));
+}
