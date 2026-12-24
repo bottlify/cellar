@@ -15,9 +15,11 @@ import { cacheOf } from './cache.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { STOPPED, closeTable, openSpace, problemsOf } from './frames-space.fixture.js';
 import { fileSource, spaceOf } from './frames.fixture.js';
+import { frameAt } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory } from './memory.js';
 import { PAGE_FILE } from './page-file.js';
+import { openPages } from './pages.js';
 import { answerKeeper, openKeeperClient } from './remote.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
@@ -469,5 +471,48 @@ test('a page file that takes no more: another space\'s frames of a file go for a
         given++;
     }
     assert.equal(given, 12, 'each of theirs that has nothing to write');
+    run.close();
+});
+
+test('a thread with no space of its own puts out the cold frames of one that sleeps for a place it'
+    + ' takes, itself and at once', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB, limit: 24 * MIB }, threads: 4,
+        small: 256 * 1024 });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), segmentBytes: MIB });
+    const pageFile = await keeper.openPageFile();
+    assert.ok(pageFile);
+    run.place(F);
+    // Another thread's: its opening of the account is its own, and it does nothing from here on.
+    const theirs = openPages({ identity: run.identity.identities.join(), memory: run.memory,
+        at: run.pages.at, first: run.pages.first, count: run.pages.count,
+        spaces: run.pages.spaces, room: run.pages.room });
+    const count = 128;
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    closeTable(table);
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+        identity: theirs.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: theirs, quiet,
+        pageFile, at: run.place(framesBytes({ count, pageCount: run.pages.count })) });
+    let mapped = 0;
+    while (theirs.free() > 0)
+    {
+        assert.equal(space.map(mapped * F, F), 'ok');
+        new Uint32Array(run.memory.buffer)[frameAt(table, mapped) / 4] = 1000 + mapped++;
+    }
+    assert.throws(()=>run.place(20 * F), { name: 'RoomRefused' });
+    await run.givesRoom(pageFile);
+    const began = performance.now();
+    const at = run.place(20 * F);
+    assert.ok(performance.now() - began < 500, 'nobody waited for');
+    assert.ok(pageFile.figures().frames >= 20);
+    new Uint8Array(run.memory.buffer, at, 20 * F).fill(0xee);
+    for (let frame = 0; frame < mapped; frame++)
+    {
+        while (space.fault(frame) === 'later')
+        {
+            space.settle();
+        }
+        assert.equal(new Uint32Array(run.memory.buffer)[frameAt(table, frame) / 4], 1000 + frame);
+    }
     run.close();
 });

@@ -296,3 +296,28 @@ test('a pump of named methods whose handler pumps on its own goes on from the ne
         other.close();
     }
 });
+
+test('a pump of words alone answers the calls of words and leaves every record, and one of a'
+    + ' method in place, for the next full pump', async()=>{
+    const { a, b } = createLinkMemory({ capacity: 1 << 14, slots: 4 });
+    /** @type {string[]} */
+    const ran = [];
+    const side = openLink(a, { t: { told: ()=>ran.push('told') } }, { words: (request, answer)=>{
+        ran.push(`words ${request[0]}`);
+        answer[0] = request[0] + 1;
+        return 4;
+    } });
+    const other = openLink(b, {});
+    left.add(side);
+    left.add(other);
+    other.tell('t', 'told', []);
+    const answered = other.callBytes(new Uint8Array(Int32Array.of(7).buffer),
+        answer=>new Int32Array(answer.buffer, answer.byteOffset, 1)[0]);
+    assert.equal(side.pump({ only: { t: ['none'] } }), 0, 'not without being asked for');
+    assert.equal(side.pump({ words: true }), 1);
+    assert.deepEqual(ran, ['words 7']);
+    other.pump();
+    assert.equal(await answered, 8);
+    side.pump();
+    assert.deepEqual(ran, ['words 7', 'told']);
+});
