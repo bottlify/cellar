@@ -5,176 +5,195 @@
  */
 
 /**
- * The speed gate: every workload of `bench-workloads.mjs` on this tree and
- * on the reference commit `bench/reference.json` names, on this machine, in
- * one run, the two alternated round by round so that what the machine does
- * meanwhile falls on both alike. A number of nanoseconds is the machine's;
- * which tree is slower on it is the code's. Each workload is judged alone:
- * slower where the lower quarter of this tree's rounds is above the upper
- * quarter of the reference's and the median by more than `SLOWER` - then
- * measured again, twice the rounds,
- * and slower only where it is again. One slower fails the gate. A workload
- * the machine moves more than the gate could tell (`RESOLUTION`) is said not
- * judged, by name, not passed.
+ * The speed gate: every workload of `bench-workloads.mjs` on this tree and on the last release,
+ * the commit `bench/reference.json` names. A number of nanoseconds is the machine's; which tree
+ * is slower on it is the code's. So one workload at a time, a fresh process a value, the trees by
+ * turns within seconds, their order changing each round - and the reference twice, the second as
+ * the control: where it differs from itself the machine moved, and nothing is judged.
  *
- * A change slower on purpose (a check the code must make) moves the
- * reference to the commit that made it, its reason written beside it; a
- * change slower otherwise is not merged. The gate runs on the machine the
- * change is made on, before it is pushed (`npm run check`), not on CI's
- * shared runners, whose neighbours a gate of speed would measure.
+ * A first look of `LOOK` rounds; a workload whose median ratio is past `SLOWER` there is measured
+ * afresh, `AGAIN` rounds, and where all of the interval is past it (`bench-judge.mjs`), as many
+ * once more: slower only where that says so too. One slower fails the gate. One that fails or is
+ * not there on the reference is said not judged, by name, and never passed; one that fails on
+ * this tree fails the gate.
  *
- *   node scripts/bench-gate.mjs [rounds]
+ * Every value goes to a file with the commits and the machine. The gate runs on a quiet machine,
+ * by itself: not on CI's shared runners, whose neighbours it would measure.
+ *
+ *   node scripts/bench-gate.mjs [--against COMMIT] [--out FILE] [WORKLOAD ...]
  */
 
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpus, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { SLOWER, judge, median, weigh } from './bench-judge.mjs';
 
 const here = fileURLToPath(new URL('..', import.meta.url));
-const ROUNDS = Number(process.argv[2] ?? 7);
-/** Slower by less than this is no slower, whatever the rounds say. */
-const SLOWER = 0.03;
-/**
- * The most the middle half of the reference's own rounds may spread, a share
- * of their median, for a workload to be judged: past it the machine moves the
- * workload more than the gate could tell a change by (two threads' round
- * trip on a machine whose other work takes their cores), and the gate says
- * so rather than pass it.
- */
-const RESOLUTION = 0.2;
+const LOOK = 7;
+const AGAIN = 20;
 
-const reference = JSON.parse(readFileSync(join(here, 'bench/reference.json'), 'utf8'));
-/** @type {string} */
-let tree = '';
+const rows = process.argv.slice(2);
+/** @param {string} name @param {string} otherwise */
+const option = (name, otherwise)=>{
+    const at = rows.indexOf(name);
+    return at < 0 ? otherwise : rows.splice(at, 2)[1];
+};
+const named = JSON.parse(readFileSync(join(here, 'bench/reference.json'), 'utf8'));
+const against = option('--against', named.commit);
+const out = option('--out', join(tmpdir(), `cellar-speed-${process.pid}.jsonl`));
+
+const workloads = join(here, 'scripts/bench-workloads.mjs');
+/** @param {string} commit */
+const treeOf = commit=>{
+    const tree = mkdtempSync(join(tmpdir(), 'cellar-reference-'));
+    execFileSync('tar', ['-x', '-C', tree], { input: execFileSync('git',
+        ['-C', here, 'archive', commit, 'src'], { maxBuffer: 256 << 20 }) });
+    return tree;
+};
+/** @param {string[]} args */
+const git = args=>execFileSync('git', ['-C', here, ...args], { encoding: 'utf8' }).trim();
+
+let reference = '';
+let control = '';
 try
 {
-    tree = mkdtempSync(join(tmpdir(), 'cellar-reference-'));
-    const archive = execFileSync('git', ['-C', here, 'archive', reference.commit, 'src'],
-        { maxBuffer: 256 << 20 });
-    execFileSync('tar', ['-x', '-C', tree], { input: archive });
+    reference = treeOf(against);
+    control = treeOf(against);
 }
 catch (e){
     // No reference to weigh against is no answer, not a pass.
-    console.error(
-        `speed gate: not measured - the reference ${reference.commit} could not be read: ${e}`);
+    console.error(`speed gate: not measured - the reference ${against} could not be read: ${e}`);
     process.exit(1);
 }
-
-/** @param {string} root @param {string[]} only @returns {Record<string, number>} */
-const measure = (root, only)=>JSON.parse(execFileSync(process.execPath,
-    [join(here, 'scripts/bench-workloads.mjs'), root, ...only],
-    { encoding: 'utf8' }).trim().split('\n').at(-1) ?? '{}');
-
-/** @param {number} count @param {string[]} only */
-const rounds = (count, only)=>{
-    /** @type {Record<string, { now: number[], reference: number[] }>} */
-    const runs = {};
-    for (let round = 0; round < count; round++)
-    {
-        const order = round % 2 === 0 ? [here, tree] : [tree, here];
-        for (const root of order)
-        {
-            for (const [name, ns] of Object.entries(measure(root, only)))
-            {
-                (runs[name] ??= { now: [], reference: [] })[root === here ? 'now'
-                    : 'reference'].push(ns);
-            }
-        }
-    }
-    return runs;
-};
-
-/** The value a share `at` of the way up the sorted rounds. @param {number[]} values @param {number} at */
-const quantile = (values, at)=>[...values].sort((a,
-    b)=>a - b)[Math.round((values.length - 1) * at)];
-/** @param {number[]} values */
-const median = values=>quantile(values, 0.5);
+const arms = { now: here, reference, control };
 
 /**
- * Slower: the lower quarter of this tree's rounds above the upper quarter of
- * the reference's, and the median by more than `SLOWER`. Quarters, not the
- * extremes: one round the machine held up, on either side, decides nothing.
+ * One value of `row` on `tree`: its time, null where the tree has no such primitive, or why it
+ * failed.
  *
- * @param {{ now: number[], reference: number[] }} runs
+ * @param {string} tree @param {string} row @returns {number | null | string}
  */
-const slower = runs=>quantile(runs.now, 0.25) > quantile(runs.reference, 0.75)
-    && median(runs.now) > median(runs.reference) * (1 + SLOWER);
-/** How far the reference's middle half spreads, a share of its median. @param {{ reference: number[] }} runs */
-const spreadOf = runs=>(quantile(runs.reference, 0.75) - quantile(runs.reference,
-    0.25)) / median(runs.reference);
+const valueOf = (tree, row)=>{
+    const { status, stdout, stderr } = spawnSync(process.execPath, [workloads, tree, row],
+        { encoding: 'utf8' });
+    if (status !== 0)
+    {
+        return stderr.split('\n').find(line=>/Error/.test(line))?.trim() ?? `exit ${status}`;
+    }
+    const ns = JSON.parse(stdout.trim().split('\n').at(-1) ?? '{}')[row];
+    return ns === undefined ? null : ns > 0 && Number.isFinite(ns) ? ns : `${ns} is no time`;
+};
+
+/**
+ * `count` rounds of `row`, or why it is not measured.
+ *
+ * @param {string} row @param {number} count @param {string} stage
+ * @returns {import('./bench-judge.mjs').Rounds | { why: string, broken: boolean }}
+ */
+const roundsOf = (row, count, stage)=>{
+    /** @type {import('./bench-judge.mjs').Rounds} */
+    const got = { now: [], reference: [], control: [] };
+    const names = /** @type {(keyof typeof arms)[]} */ (Object.keys(arms));
+    for (let round = 0; round < count; round++)
+    {
+        const order = names.map((_, k)=>names[(k + round) % names.length]);
+        for (const arm of round % 2 === 1 ? order.reverse() : order)
+        {
+            const ns = valueOf(arms[arm], row);
+            if (typeof ns !== 'number')
+            {
+                return { broken: arm === 'now' && ns !== null, why: ns === null
+                    ? `not ${arm === 'now' ? 'here' : 'in the reference'}`
+                    : `fails ${arm === 'now' ? 'here' : 'on the reference'}: ${ns}` };
+            }
+            got[arm].push(ns);
+            appendFileSync(out, `${JSON.stringify({ row, stage, round, arm, ns })}\n`);
+        }
+    }
+    return got;
+};
+
+/** @param {{ ratio: number, low: number, high: number }} weighed */
+const said = ({ ratio, low, high })=>`${ratio.toFixed(3)} (${low.toFixed(2)}-${high.toFixed(2)})`;
 
 try
 {
-    const measured = rounds(ROUNDS, []);
-    // A workload of what the reference does not have (a primitive newer than it) is
-    // measured here alone: said, and not judged against nothing.
-    const absent = Object.keys(measured).filter(name=>measured[name].reference.length === 0
-        && measured[name].now.length === ROUNDS);
-    const first = Object.fromEntries(Object.entries(measured)
-        .filter(([name])=>!absent.includes(name)));
-    // A workload with a round missing or not a time on either side was not
-    // measured, and a gate that passes it says nothing about it.
-    const unmeasured = Object.keys(first).filter(name=>[first[name].now, first[name].reference]
-        .some(arm=>arm.length !== ROUNDS || !arm.every(ns=>Number.isFinite(ns) && ns > 0)));
-    if (unmeasured.length > 0 || Object.keys(first).length === 0)
+    appendFileSync(out, `${JSON.stringify({ commit: git(['rev-parse', 'HEAD']),
+        changed: git(['status', '--porcelain', '-uno']) !== '',
+        against: git(['rev-parse', against]),
+        node: process.version, cpu: cpus()[0]?.model, cores: cpus().length,
+        at: new Date().toISOString() })}\n`);
+    const all = JSON.parse(execFileSync(process.execPath, [workloads, here, '--list'],
+        { encoding: 'utf8' }));
+    const unknown = rows.filter(row=>!all.includes(row));
+    if (unknown.length > 0)
     {
-        console.error(`speed gate: not measured:`
-            + ` ${unmeasured.join(', ') || 'no workload answered'}`);
-        process.exit(1);
+        throw new Error(`speed gate: no workload ${unknown.join(', ')}`);
     }
-    const doubtful = Object.keys(first).filter(name=>slower(first[name]));
-    const again = doubtful.length > 0 ? rounds(ROUNDS * 2, doubtful) : {};
-    const failed = [];
+    console.log(`speed gate: this tree against ${against}, every value in ${out}`);
+    /** @type {string[]} */
+    const slower = [];
+    /** @type {string[]} */
     const unjudged = [];
-    console.log(`speed gate: this tree against ${reference.commit}`
-        + ` (${reference.reason}), ${ROUNDS} rounds`);
-    for (const name of absent)
+    /** @type {string[]} */
+    const broken = [];
+    const asked = rows.length > 0 ? rows : all;
+    for (const row of asked)
     {
-        console.log(`  ${name.padEnd(28)} ${median(measured[name].now).toFixed(1).padStart(9)} ns`
-            + '  not in the reference: not judged');
-    }
-    for (const [name, runs] of Object.entries(first))
-    {
-        const second = again[name];
-        const shown = second ?? runs;
-        const spread = spreadOf(shown);
-        const verdict = spread > RESOLUTION
-            ? `not judged: the reference moves ${(spread * 100).toFixed(0)}% here`
-            : second === undefined ? 'ok' : slower(second) ? 'SLOWER' : 'ok, measured again';
-        const ratio = median(shown.now) / median(shown.reference);
-        console.log(`  ${name.padEnd(28)} ${median(shown.now).toFixed(1).padStart(9)} ns`
-            + `  reference ${median(shown.reference).toFixed(1).padStart(9)} ns `
-                + ``
-            + ` ${(ratio * 100 - 100).toFixed(1).padStart(6)}%  ${verdict}`);
-        if (verdict === 'SLOWER')
+        let rounds = roundsOf(row, LOOK, 'look');
+        let verdict = 'ok';
+        let figures = '';
+        // Two stages past the look, each of fresh rounds and the second only for one slower.
+        for (const stage of ['again', 'once more'])
         {
-            failed.push(name);
+            if ('why' in rounds || (stage === 'again'
+                ? weigh(rounds.now, rounds.reference).ratio <= SLOWER : verdict !== 'slower'))
+            {
+                break;
+            }
+            rounds = roundsOf(row, AGAIN, stage);
+            if (!('why' in rounds))
+            {
+                const judged = judge(rounds);
+                verdict = judged.verdict;
+                figures = `${said(judged)}, the reference against itself ${said(judged.control)}`;
+            }
         }
-        else if (spread > RESOLUTION)
+        if ('why' in rounds)
         {
-            unjudged.push(name);
+            (rounds.broken ? broken : unjudged).push(row);
+            console.log(`  ${row.padEnd(34)} ${rounds.broken ? 'BROKEN' : 'not judged'}:`
+                + ` ${rounds.why}`);
+            continue;
         }
+        verdict === 'slower' && slower.push(row);
+        verdict === 'unjudged' && unjudged.push(row);
+        const word = { slower: 'SLOWER', unjudged: 'not judged: the machine moved', ok: 'ok' };
+        console.log(`  ${row.padEnd(34)} ${median(rounds.now).toFixed(1).padStart(10)} ns  ${
+            figures || weigh(rounds.now, rounds.reference).ratio.toFixed(3)}  ${
+            word[/** @type {keyof typeof word} */ (verdict)]}`);
     }
     if (unjudged.length > 0)
     {
-        console.log(`speed gate: not judged on this machine now, its other work moving them:`
-            + ` ${unjudged.join(', ')}`);
+        console.log(`speed gate: not judged: ${unjudged.join(', ')}`);
     }
-    if (failed.length > 0)
+    if (broken.length + slower.length > 0)
     {
-        console.error(`speed gate: slower than the reference: ${failed.join(', ')}`);
+        broken.length > 0 && console.error(`speed gate: fail here: ${broken.join(', ')}`);
+        slower.length > 0 && console.error(`speed gate: slower than ${against}: ${
+            slower.join(', ')}`);
         process.exitCode = 1;
     }
     else
     {
-        console.log(`speed gate: no workload judged slower than the reference`
-            + ` (${Object.keys(first).length - unjudged.length} of`
-                + ` ${Object.keys(first).length} judged)`);
+        console.log(`speed gate: none slower than ${against}, ${asked.length - unjudged.length} of`
+            + ` ${asked.length} judged`);
     }
 }
 finally
 {
-    rmSync(tree, { recursive: true, force: true });
+    rmSync(reference, { recursive: true, force: true });
+    rmSync(control, { recursive: true, force: true });
 }
