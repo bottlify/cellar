@@ -1474,7 +1474,10 @@ function handleOf(memory, directory, identities, identity, pages){
                 identity.check();
                 const own = pageArena(memory, pages, mark);
                 keeper = await openKeeper({ budget: self.hot, diskBytes: self.limit - self.hot,
-                    diskCharged: ()=>pages.committedNow() * PAGE_BYTES, ...options, memory: own,
+                    diskCharged: ()=>pages.committedNow() * PAGE_BYTES,
+                    // A bound the host gives is the whole of the disk it may have.
+                    diskPromised: options.diskBytes === undefined ? self.limit - self.hot
+                        : undefined, ...options, memory: own,
                     readers: { places: directory.identities.count,
                         slots: directory.readers.slots } });
                 closeKeeper = keeper.close;

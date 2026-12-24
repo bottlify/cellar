@@ -1122,6 +1122,21 @@ test('a keeper whose open fails on the memory gives back every page it took, and
         run.close();
     });
 
+test('a run\'s keeper has the packs a bound of their own on a large disk, all the frames were'
+    + ' promised left out of it; a host\'s own bound is kept', async()=>{
+    for (const [said, most] of /** @type {[{ diskBytes?: number }, number][]} */ ([
+        [{}, 80 * MIB - 8 * MIB], [{ diskBytes: 8 * MIB }, 8 * MIB]]))
+    {
+        const run = await createMemory({ memory: { hot: 8 * MIB, limit: 16 * MIB },
+            diskRoom: 100 * MIB });
+        const keeper = await run.openKeeper({ budget: 4 * MIB, segmentBytes: 256 * 1024,
+            disk: memoryDisk(), ...said });
+        await keeper.openPageFile({ diskRoom: 100 * MIB });
+        assert.equal(keeper.figures().diskMostBytes, most);
+        run.close();
+    }
+});
+
 test('a link closed while its serve sleeps lets go of its range at the close: the range placed'
     + ' again for a link of the same thread is that link\'s alone, and the old serve ends',
 async()=>{

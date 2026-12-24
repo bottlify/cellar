@@ -275,11 +275,10 @@ test('a body of its own segment cut short on the disk is no body there: it stays
     cut = true;
     assert.equal(first.reader.put('big', body, ONLY), true);
     first.step(200);
-    first.step(200);
     assert.equal(first.reader.look('big'), 'hot', 'an only copy the disk did not take whole stays');
     assert.ok(first.keeper.figures().diskFailures > 0, 'the cut said');
     cut = false;
-    // The pack the cut body was refused by is left; the next opens behind a promise.
+    // The pack it was refused by takes it still, till the next is open.
     for (let tries = 0; tries < 10 && first.reader.look('big') === 'hot'; tries++)
     {
         await new Promise(resolve=>setTimeout(resolve, 0));
