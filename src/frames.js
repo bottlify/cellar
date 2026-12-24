@@ -501,7 +501,7 @@ const makeHead = (words, pages, most, count, at, where, window)=>{
     const { identities } = pages.identity;
     lockOwned(words, H_MAKING, pages.identity, maker=>{
         identities.fence(maker);
-        identities.left(()=>Atomics.load(words, H_MAKING) === maker);
+        identities.left(()=>Atomics.load(words, H_MAKING) === maker, maker);
         if (Atomics.load(words, H_SPACE) === 0)
         {
             pages.unjoin(maker);

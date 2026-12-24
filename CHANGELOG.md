@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A thread known to be over is waited for by nobody.** `gone(id, { ended: true })` spared the wait for a dead thread to leave its calls only to the thread that said it: any other that met its lock stood a whole second, inside locks of its own, and a third gave up on that live one with `LockHeld`. The thread's own word in the table says it now, to every repair.
 - **A thread does not wait for its own run.** One run of pages is asked of the frames at a time. A run a thread asked and left, as the keeper does for its segments, kept the slot from the next run of that thread, taken for waited for since the thread waited: refused after 5 s with `waited all the while for another's run`, a process that starts among them. It gives way now.
 - **A needed body has room though the account is full.** A program that committed all it might left the cache not a page of the account, and a block of its own code, cold on the disk, was refused for ever while the program waited for it. Once nothing more can leave, a body needed (`keeper.need`) is raised, or made, past the budget, one at a time: the next takes its room. `figures().pastBudget` counts them. One not needed is refused as before.
 - **A small range grown past all its spans hold has no room, and is not a wrong size.** `run.grow` to more than the page of small ranges holds threw a `RangeError` where its caller reads `NoRoom` and places another: a process whose table grew so never started.
