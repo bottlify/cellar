@@ -1734,6 +1734,27 @@ function handleOf(memory, directory, identities, identity, pages){
         },
 
         /**
+         * This thread puts out cold frames of the run's spaces itself where a take of its own -
+         * a place, a link's to a worker - finds no room, though it has no space of frames: the
+         * threads that have may all sleep. Asked for once, by each thread that places memory
+         * and may have no space; a space opened here is used before it.
+         *
+         * @param {import('./frames.js').PageFile | null} [pageFile]  this thread's way to the
+         *     page file; none, only frames with nothing to write go
+         */
+        async givesRoom(pageFile = null){
+            open();
+            const { giveOver } = await import('./frames.js');
+            open();
+            const stop = giveOver(pages, pageFile);
+            const one = { close: ()=>{
+                stop();
+                opened.delete(one);
+            } };
+            opened.add(one);
+        },
+
+        /**
          * One report of the whole memory: its sizes, the pages, the commit against the
          * limit, the identities, the places, the accounts, and the keeper where this
          * thread opened it.

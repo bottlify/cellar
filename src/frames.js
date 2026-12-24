@@ -651,7 +651,9 @@ const prefixIn = words=>{
  *     alias: (page: number) => number, clearAlias: (page: number) => void,
  *     resumeWait: (page: number, retire: boolean) => void,
  *     restoreSole: (page: number) => void, repairAliases: (dead: number) => void,
- *     refusals: () => number, open: () => boolean }} Inner
+ *     refusals: () => number, open: () => boolean,
+ *     give: (wanted: number, run: ReturnType<import('./pages.js').Pages['run']>)
+ *         => string | number }} Inner
  * @type {WeakMap<object, Inner>}
  */
 const inner = new WeakMap();
@@ -742,6 +744,40 @@ export function openFrames(options){
         return frames;
     }
     return framesOf(options, null);
+}
+
+/**
+ * A thread's way to put out cold frames of the run's spaces for a take of its own, with no space
+ * of its own: through whichever space stands, opened by its place when room is first wanted. One
+ * of its own space's is used before it. Answers what ends it (`run.givesRoom`'s).
+ *
+ * @param {import('./pages.js').Pages} pages @param {PageFile | null} pageFile
+ * @returns {() => void}
+ */
+export function giveOver(pages, pageFile){
+    /** @type {Inner | null} */
+    let through = null;
+    const leave = ()=>{
+        through?.open() && through.frames.close();
+        through = null;
+    };
+    pages.giveBy((wanted, run)=>{
+        if (through !== null && (!through.open()
+            || pages.spaceAt(through.place)?.space !== through.space))
+        {
+            leave();
+        }
+        for (let place = 0; through === null && place < pages.spaces; place++)
+        {
+            const frames = openByPlace({ pages, space: place, pageFile });
+            through = frames && /** @type {Inner} */ (inner.get(frames));
+        }
+        return through === null ? ROOM_ASKED : through.give(wanted, run);
+    }, true);
+    return ()=>{
+        pages.giveBy(null, true);
+        leave();
+    };
 }
 
 /**
@@ -7899,7 +7935,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     }, true);
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
-        refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed });
+        refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed,
+        give: giveForTake });
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
     pages.insideBy(frames, place, ()=>quiet.mine());
     // The thread's way to put out frames for a take that is no space's (a place, a reach):

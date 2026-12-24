@@ -632,12 +632,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} step  {@internal} a giver made a step (a page given, a body written):
  *     the clock of every taker that waits begins again
  * @property {(give: ((wanted: number, run: ReturnType<Pages['run']>) => string | number)
- *     | null) => void} giveBy  {@internal} this
+ *     | null, spaceless?: boolean) => void} giveBy  {@internal} this
  *     opening's way to put out frames of any space
  *     itself, which `withRoom` uses before it waits (a thread's frames give it):
  *     it puts out what it can for `wanted` pages or the run asked, and answers whether that is
  *     on its way (`ROOM_COMING`), refused for now (`ROOM_AGAIN`) or neither (`ROOM_ASKED`), or
- *     why nothing can go, in words
+ *     why nothing can go, in words. `spaceless`: a thread's with no space of its own
  * @property {(generation: number, why: number, every?: boolean) => void} refuseRun  {@internal} a
  *     space can make no run of `generation`'s length, `why` saying what is in the way
  *     (`RUN_PINNED`, `RUN_APART`): once every space that holds a page refused it, `withRoom`
@@ -923,9 +923,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * This opening's way to put out frames of any space for a take refused (`giveBy`):
      * a thread with a page file has one, and `withRoom` uses it before it waits.
      *
-     * @type {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null}
+     * @typedef {((wanted: number, run: ReturnType<Pages['run']>) => string | number) | null} Giver
+     * @type {Giver}
      */
     let giver = null;
+    /** The one of a space of this thread's, and the one it has without any (`giveOver`). */
+    let ownGiver = /** @type {Giver} */ (null);
+    let spacelessGiver = /** @type {Giver} */ (null);
     /**
      * What answers the want on this thread where the keeper is here (`onWanted`'s `inWait`):
      * a wait asks it itself, as it does this thread's frames (`giver`). The servers of a
@@ -3659,8 +3663,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     ? { space: epoch * spaces + place, at: (headAt - 1) * 4 } : null;
             }
         },
-        giveBy: give=>{
-            giver = give;
+        giveBy: (give, spaceless = false)=>{
+            spaceless ? spacelessGiver = give : ownGiver = give;
+            giver = ownGiver ?? spacelessGiver;
         },
         free: ()=>Math.max(0, freeNow() - (anyWaits() ? before(false) : 0)),
     };
