@@ -1,0 +1,135 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * Memory held and asked for zero (`hold(name, length, { zero: true })`): every byte is, whoever
+ * had its pages before, and a page nobody ever had is not written for it, so it costs its process
+ * nothing till its holder writes there.
+ */
+
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { test } from './test.fixture.js';
+import { cacheOf } from './cache.fixture.js';
+import { createMemory } from './memory.js';
+
+const MIB = 1 << 20;
+const PAGE = 65536;
+const SMAPS = '/proc/self/smaps_rollup';
+
+const bottle = async(options = {})=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
+    const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null, ...options });
+    return { run, keeper, reader: run.reader({ ...keeper.calls }) };
+};
+/** @param {Uint8Array | null} view @param {string} said */
+const zeroIn = (view, said)=>{
+    assert.ok(view !== null, said);
+    assert.equal(view.findIndex(byte=>byte !== 0), -1, said);
+    return view;
+};
+const resident = ()=>Number(/^Rss:\s+(\d+)/m.exec(readFileSync(SMAPS, 'utf8'))?.[1]) / 1024;
+
+test('memory held for zero that nobody had costs no resident page till it is written',
+    { skip: !existsSync(SMAPS) && 'no smaps_rollup here' }, async()=>{
+        const { run, reader } = await bottle();
+        // The segment, its lists and the code that places, there already.
+        reader.hold('warm', PAGE, { zero: true });
+        resident();
+        // In a segment beside others, in one it begins, and in one of its own.
+        for (const length of [4 * MIB, 2 * MIB, 3 * MIB, 6 * MIB])
+        {
+            const before = resident();
+            const held = reader.hold(`held/${length}`, length, { zero: true });
+            const after = resident();
+            assert.ok(held !== null);
+            assert.ok(after - before < 0.8, `${after - before} MiB for ${length / MIB}`);
+            held.fill(1);
+            assert.ok(resident() - after > length / MIB * 0.8, 'the measure sees what is written');
+        }
+        run.close();
+        // The first of a run: its segment is taken for it.
+        const fresh = await bottle();
+        const before = resident();
+        assert.ok(fresh.reader.hold('first', 4 * MIB, { zero: true }) !== null);
+        assert.ok(resident() - before < 0.8, `${resident() - before} MiB for the first`);
+        fresh.run.close();
+    });
+
+test('memory held for zero over pages others had: every byte is zero', async()=>{
+    const { run, keeper, reader } = await bottle();
+    /** @type {[number, number][]} */
+    const lengths = [[3 * MIB, 3 * MIB], [100, 5000], [PAGE, PAGE], [70_000, 200_000],
+        [5 * MIB, 100], [9 * MIB, 12 * MIB], [20 * MIB, 18 * MIB]];
+    for (const [first, then] of lengths)
+    {
+        for (const zero of [false, true])
+        {
+            const said = `${first} then ${then}, the first ${zero ? '' : 'not '}asked for zero`;
+            const one = reader.hold('a', first, { zero });
+            assert.ok(one !== null, said);
+            zero && zeroIn(one, said);
+            one.fill(0xee);
+            reader.abandon('a');
+            zeroIn(reader.hold('b', then, { zero: true }), said).fill(0xdd);
+            reader.abandon('b');
+        }
+    }
+    // Pages given back to the run, another's meanwhile, and taken again.
+    const big = reader.hold('a', 6 * MIB, { zero: true });
+    big?.fill(0xcc);
+    const small = reader.hold('stays', PAGE, { zero: true });
+    small?.fill(0xbb);
+    reader.abandon('a');
+    keeper.sweep();
+    const taken = [];
+    run.pages.want(run.pages.count);
+    run.pages.waitRoom(run.pages.roomSeen(), 0);
+    for (let one = run.pages.take(); one !== null; one = run.pages.take())
+    {
+        new Uint8Array(run.memory.buffer, one.page * PAGE, PAGE).fill(0xaa);
+        taken.push(one.page);
+    }
+    taken.forEach(page=>run.pages.give(page));
+    zeroIn(reader.hold('c', 6 * MIB, { zero: true }), 'pages of others between');
+    assert.ok(small?.every(byte=>byte === 0xbb), 'what is held beside it is as it was');
+    run.close();
+});
+
+test('pages clean and never written, given back and another\'s meanwhile, are not taken for clean',
+    async()=>{
+        const { run, keeper, reader } = await bottle();
+        for (let round = 0; round < 6; round++)
+        {
+            const stays = reader.hold(`stays/${round}`, PAGE, { zero: true });
+            stays?.fill(0xbb);
+            // A gap before the block of 4 MiB, and one held and never written.
+            zeroIn(reader.hold('a', 4 * MIB, { zero: true }), `round ${round}`);
+            reader.abandon('a');
+            keeper.sweep();
+            run.pages.want(run.pages.count);
+            run.pages.waitRoom(run.pages.roomSeen(), 0);
+            const taken = [];
+            for (let one = run.pages.take(); one !== null; one = run.pages.take())
+            {
+                new Uint8Array(run.memory.buffer, one.page * PAGE, PAGE).fill(0xaa);
+                taken.push(one.page);
+            }
+            taken.forEach(page=>run.pages.give(page));
+            zeroIn(reader.hold('b', 4 * MIB, { zero: true }), `round ${round}, again`);
+            reader.abandon('b');
+        }
+        run.close();
+    });
+
+test('a keeper over an arena that says nothing of zero clears all it is asked to', async()=>{
+    const { reader } = await cacheOf({ segmentBytes: MIB, budget: 8 * MIB });
+    for (let round = 0; round < 3; round++)
+    {
+        zeroIn(reader.hold('a', 300_000, { zero: true }), `round ${round}`).fill(0xee);
+        reader.abandon('a');
+    }
+});

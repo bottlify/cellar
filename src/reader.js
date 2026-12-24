@@ -24,7 +24,8 @@
  */
 
 import {
-    CLAIMED, COLD, F_HELD, F_NO_DISK, F_OWNED, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS, H_COUNT,
+    CLAIMED, COLD, F_HELD, F_NO_DISK, F_OWNED, F_ZERO, GONE, HOT, H_COMMITS, H_COMMIT_SLEEPS,
+    H_COUNT,
     H_NAMES, H_TABLE_GENERATION, H_TICK, MOVING, PLACE_WORDS, P_ID, P_MARK, P_OFFSET,
     P_SEGMENT, REFUSED_GONE, REFUSED_HELD, REFUSED_MAKING, REFUSED_RECORD, REFUSED_THERE,
     RETIRED, RETIRED_WRITING, R_FLAGS, R_LENGTH, R_NAME, R_NAME_LENGTH, R_OFFSET,
@@ -1634,13 +1635,19 @@ export function createReader({ shared, keeper, identity, pages }){
          *
          * `urgent` as `reserve`'s.
          *
-         * @param {string} name @param {number} length @param {{ urgent?: boolean }} [options]
+         * `zero`: every byte of it zero. Only pages somebody had before are cleared: one that
+         * nobody did costs the process no memory till it is written, where a `fill(0)` of the
+         * view costs all of it.
+         *
+         * @param {string} name @param {number} length
+         * @param {{ urgent?: boolean, zero?: boolean }} [options]
          * @returns {Uint8Array | null}
          */
         hold(name, length, options){
             usable();
             checkName(name);
-            return reserveRoom(name, length, F_NO_DISK | F_HELD, options?.urgent === true)
+            const flags = F_NO_DISK | F_HELD | (options?.zero === true ? F_ZERO : 0);
+            return reserveRoom(name, length, flags, options?.urgent === true)
                 === ROOM_GRANTED ? keep(name, length) : null;
         },
 

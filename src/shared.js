@@ -249,12 +249,15 @@ export const F_OWNED = 128;
  * looked at as they are first read (`body-sum.js`). The keeper's, never asked for.
  */
 export const F_DOUBT = 256;
+/** Memory held asked for zero (`hold`'s `zero`): said to the keeper with `F_HELD`, never kept. */
+export const F_ZERO = 512;
 
 /**
  * What a reservation may ask for, as a word (`reserveFlags`): its record's own
  * flags, the keeper storing the word as it is asked. `F_HELD` is `hold`'s.
  */
-const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD;
+const ASKED = F_ONLY_COPY | F_THIS_RUN | F_NO_DISK | F_FOR_ROOM | F_HELD
+    | F_ZERO;
 
 /**
  * Whether `flags` is a reservation's word: no bit a reservation does not ask

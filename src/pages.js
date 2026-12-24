@@ -307,6 +307,12 @@ const TOUCHED = 2;
  * frame comes back only after another left, which needs a place there first.
  */
 export const SWAPPED = 4;
+/**
+ * An arena's extension asked by one that need not know which pages are zero.
+ *
+ * @type {number[]}
+ */
+const NOT_ASKED = [];
 /** A page's word once its taker placed it. */
 const PLACED = -1;
 /**
@@ -4009,6 +4015,7 @@ export function pageArena(memory, pages, mark = PLACED){
         memory,
         // Its pages are the account's from the take: a range holds them all.
         holds: PAGE_BYTES,
+        takesZero: true,
         take(bytes, align = PAGE_BYTES, room = bytes, stays = false){
             if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
             {
@@ -4093,7 +4100,7 @@ export function pageArena(memory, pages, mark = PLACED){
             }
             return start * PAGE_BYTES;
         },
-        extend(offset, from, to, asIs = false){
+        extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
             const length = (to - from) / PAGE_BYTES;
             if (!(Number.isInteger(page) && Number.isInteger(length) && length > 0))
@@ -4114,6 +4121,13 @@ export function pageArena(memory, pages, mark = PLACED){
                 {
                     memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
                     zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);
+                }
+                if (zeroAt !== NOT_ASKED)
+                {
+                    for (let k = 0; k < length; k++)
+                    {
+                        given.includes(page + k) || zeroAt.push((page + k) * PAGE_BYTES);
+                    }
                 }
                 pages.placed(page, length, mark);
             }

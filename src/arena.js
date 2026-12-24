@@ -42,8 +42,10 @@ export const RANGE_UNIT = 4096;
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
  * as a fresh memory's do. `extend(offset, from, to)`, where an arena that holds ranges
  * from their take has it, holds `[offset + from, offset + to)` more (zeroed, unless
- * `asIs`: for a user that writes them before it reads) right after a
- * range it took, where those bytes are free (false where another holds one): so a
+ * `asIs`: for a user that writes them before it reads; into `zeroAt` then where those lie that
+ * are zero all the same, nobody having had them) right after a
+ * range it took, where those bytes are free (false where another holds one); `takesZero`: a range
+ * `take` answers is all zero. So a
  * keeper's segment holds the pages its bodies reach, not the whole of it, and is
  * given back by what it holds. `ask(bytes)`, where an arena shares its memory's room with
  * others who can give it back (the spaces of frames), asks for a range `take` refused,
@@ -64,7 +66,8 @@ export const RANGE_UNIT = 4096;
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number, stays?: boolean) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
- *     extend?: (offset: number, from: number, to: number, asIs?: boolean) => boolean,
+ *     extend?: (offset: number, from: number, to: number, asIs?: boolean,
+ *         zeroAt?: number[]) => boolean, takesZero?: boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,
  *     gave?: (pages: number) => void, spare?: (pages: number) => void,
  *     step?: () => void, wants?: () => number, answered?: (want: number) => void,

@@ -64,7 +64,8 @@ import { placeOfId } from './identity.js';
 import { PAGE_FILE, createPageFile } from './page-file.js';
 import { INDEX_FILES, MAX_PACKS, newerIndex, packFile } from './saved-index.js';
 import {
-    CLAIMED, COLD, F_DOUBT, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK, F_OWNED,
+    CLAIMED, COLD, F_DOUBT, F_DROP, F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_ON_DISK,
+    F_OWNED, F_ZERO,
     F_THIS_RUN, GONE,
     HOT, CACHE_LAYOUT, H_COUNT, H_ENTRIES, H_ENTRY_PLACES, H_ENTRY_SLOTS, H_LAYOUT, H_LET_GO,
     H_KEEPER, H_NAMES, H_NAMES_AT, H_NAMES_EPOCH, H_TABLE,
@@ -1949,10 +1950,19 @@ async function keeperOf(options, taking){
         }
         const at = addSegment(base, segmentBytes, lists);
         segmentAt(at).reach = whole;
+        const zeroTo = zeroAsked && arena.takesZero === true ? whole : 0;
+        for (let page = 0; page < zeroTo; page += holdUnit)
+        {
+            zeroAt.push(base + page);
+        }
         list.push(at);
         return at;
     };
 
+    /** Whether the reserve under way asked for zero, and where the pages lie it took that are. */
+    let zeroAsked = false;
+    /** @type {number[]} */
+    const zeroAt = [];
     /**
      * Segment `at` holding `wanted` bytes from now on, where the budget has
      * room: false where it has none, or where a segment that reaches the
@@ -1988,7 +1998,8 @@ async function keeperOf(options, taking){
         let extended = !reaching;
         try
         {
-            extended ||= arena.extend?.(one.base, from, bytes, true) === true;
+            extended ||= arena.extend?.(one.base, from, bytes, true,
+                zeroAsked ? zeroAt : undefined) === true;
         }
         finally
         {
@@ -2021,6 +2032,29 @@ async function keeperOf(options, taking){
         one.reach = bytes;
         one.weighed = false;
         return true;
+    };
+    /**
+     * The `length` bytes of memory held at place `found` zero for its holder: a page the reserve
+     * now under way took that nobody ever had (`zeroAt`) is left untouched, as a page written costs
+     * its process one, and the rest is cleared.
+     *
+     * @param {number} found @param {number} length
+     */
+    const clearHeld = (found, length)=>{
+        const one = segmentAt(segmentOf(found));
+        // One of its own is taken for it, now.
+        if (one.buddy === null && arena.takesZero === true)
+        {
+            return;
+        }
+        const from = one.base + offsetOf(found);
+        const unit = holdUnit || length;
+        for (let page = Math.floor(from / unit) * unit; page < from + length; page += unit)
+        {
+            const at = Math.max(from, page);
+            const end = Math.min(from + length, page + unit);
+            zeroAt.includes(page) || memoryAt(at, end - at).fill(0);
+        }
     };
 
     /**
@@ -2235,6 +2269,8 @@ async function keeperOf(options, taking){
         }
         list.pop();
         letGoSegment(at);
+        // Another's from now on, maybe: taken again, its pages are not known to be zero.
+        zeroAt.length = 0;
         return -1;
     };
 
@@ -2740,7 +2776,8 @@ async function keeperOf(options, taking){
             }
             // Taken in place, as they are: a body is written over whatever lay there.
             counts.recalled++;
-            if (arena.extend?.(one.base, page, page + holdUnit, true) !== true)
+            if (arena.extend?.(one.base, page, page + holdUnit, true,
+                zeroAsked ? zeroAt : undefined) !== true)
             {
                 counts.recallMet++;
                 recallStopped = page;
@@ -7629,6 +7666,9 @@ async function keeperOf(options, taking){
             const held = state === HOT && Atomics.compareExchange(words, recordAt(id) + R_STATE,
                 stateWord(HOT), stateWord(MOVING)) === stateWord(HOT);
             const memory = (flags & F_HELD) !== 0;
+            const zeroed = memory && (flags & F_ZERO) !== 0;
+            zeroAsked = zeroed;
+            zeroAt.length = 0;
             // Room as it is; then the old body's own block, where no other
             // body need go; then the oldest bodies; then the old body's block
             // with those beside it gone. The name's own body is not cooled for
@@ -7651,12 +7691,14 @@ async function keeperOf(options, taking){
             {
                 found = reuse(id, length, true);
             }
+            zeroAsked = false;
             if (found < 0)
             {
                 return refusedRoom(id, held, place, diskWas, notOpenWas, heldWas);
             }
-            return placeReserved(id, word, held, ownClaim, found, length, flags, place, owner,
-                writer);
+            zeroed && clearHeld(found, length);
+            return placeReserved(id, word, held, ownClaim, found, length, flags & ~F_ZERO, place,
+                owner, writer);
         },
 
         /**
