@@ -3031,6 +3031,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         placed(page, length = 1, mark = PLACED){
             check();
+            if (!isFramed(mark))
+            {
+                console.error(`MEASURE placed ${page}+${length} mark ${mark} by ${id}: ${
+                    (new Error('x').stack ?? '').split('\n').slice(2, 9).map(line=>line.trim()
+                        .replace(/^at /, '').replace(/\(?(?:file|https?):.*\/([^/]+)\)?$/, '$1'))
+                        .join(' < ')}`);
+            }
             whole('pages', 'a page', page);
             whole('pages', 'a run of', length, 1);
             // A frame's page names a space of this account's (`framedBy`).
@@ -3739,6 +3746,54 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
 }
 
 /**
+ * MEASURE ONLY, not to be merged: how the window of `length` pages with the fewest that cannot
+ * go is made up, said on the console, and all the account's pages by the same names.
+ *
+ * @param {{ pages?: any }} _ @param {number} length @param {(page: number) => string} nameOf
+ */
+const sayWindow = (_, length, nameOf)=>{
+    const pages = /** @type {any} */ (globalThis).measuredPages;
+    const names = Array.from({ length: pages.count }, (_one, k)=>nameOf(pages.first + k));
+    const goes = names.map(name=>name === 'free' || name.endsWith('that can go'));
+    let hard = 0;
+    let best = 0;
+    let least = Infinity;
+    for (let k = 0; k < names.length; k++)
+    {
+        hard += goes[k] ? 0 : 1;
+        hard -= k >= length && !goes[k - length] ? 1 : 0;
+        if (k >= length - 1 && hard < least)
+        {
+            least = hard;
+            best = k - length + 1;
+        }
+    }
+    /** @param {string[]} list @param {number} from */
+    const summed = (list, from)=>{
+        /** @type {Record<string, { pages: number, at: string[] }>} */
+        const by = {};
+        list.forEach((name, k)=>{
+            const one = by[name] ??= { pages: 0, at: [] };
+            one.pages++;
+            (k === 0 || list[k - 1] !== name) && one.at.push(String(pages.first + from + k));
+        });
+        return Object.entries(by).sort((a, b)=>b[1].pages - a[1].pages).map(([name, one])=>
+            `${name}: ${one.pages} in ${one.at.length} (${one.at.slice(0, 6).join(',')})`)
+            .join('; ');
+    };
+    console.error(`MEASURE refused ${length} of ${names.length}. ALL ${summed(names, 0)}`);
+    console.error(`MEASURE best window at ${pages.first + best}, ${least} cannot go. ${
+        summed(names.slice(best, best + length), best)}`);
+    let run = 0;
+    let longest = 0;
+    goes.forEach(one=>{
+        run = one ? run + 1 : 0;
+        longest = Math.max(longest, run);
+    });
+    console.error(`MEASURE longest row that can go: ${longest}`);
+};
+
+/**
  * An arena (`arena.js`'s `Arena`) whose ranges are runs of pages of `pages`: what a
  * keeper opened on it (`openKeeper`'s `memory`) holds lies in the pages every other
  * taker of the memory takes from, under one account, the memory as long as what is
@@ -4003,6 +4058,29 @@ export function pageArena(memory, pages, mark = PLACED){
                 }
             }
             into.clear();
+            if (best < 0 && length >= 100 && frames)
+            {
+                /** @type {any} */ (globalThis).measuredPages = pages;
+                sayWindow({}, length, page=>{
+                    const index = page - pages.first;
+                    if (!pages.taken(page))
+                    {
+                        return 'free';
+                    }
+                    if (owner[index] >= 0)
+                    {
+                        return 'cache that can go';
+                    }
+                    if (owner[index] === frame)
+                    {
+                        return 'frame that can go';
+                    }
+                    const { by, id } = pages.holderOf(page);
+                    const why = by === 'frames' ? ({ 1: ' pinned', 2: ' nowhere to go',
+                        16: ' waited' })[kindOf(page)] ?? ` kind ${kindOf(page)}` : '';
+                    return `${by}${why} #${id}`;
+                });
+            }
             const end = best < 0 ? best : best + length;
             for (let index = best; index < end; index++)
             {
