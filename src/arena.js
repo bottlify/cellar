@@ -54,7 +54,10 @@ export const RANGE_UNIT = 4096;
  * it (the run's memory's demand and run asked: `pages.js`), how many; `gave(pages)` says
  * that many given for it; `spare(pages)` how many its user may give the next time, `step()`
  * that it wrote a part of what it gives, so those that wait know it works still;
- * `taken(offset)` whether anyone holds the page there; `wantedRun()` the run asked that nobody
+ * `taken(offset)` whether anyone holds the page there; `stretchOf(length, pages, most, into)`
+ * where `length` pages lie one after another, each free or in `pages` (where, and what it costs)
+ * and together of the least cost, `most` at most, with the longest stretch of no cost and of
+ * `most`; `wantedRun()` the run asked that nobody
  * makes yet, `runOver(length, ranges, into)` where one
  * lies among pages free and ranges its user can give back, `keeperRun(generation, says)` that
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
@@ -75,6 +78,8 @@ export const RANGE_UNIT = 4096;
  *     runOver?: (length: number, ranges: number[], into: Set<number>,
  *         frames?: boolean) => number,
  *     taken?: (offset: number) => boolean,
+ *     stretchOf?: (length: number, pages: number[], most: number,
+ *         into: { at: number, free: number, most: number }) => void,
  *     homesAhead?: () => ({ at: number, bytes: number } | null),
  *     clearable?: (length: number) => number,
  *     homesFrom?: number,
@@ -82,7 +87,8 @@ export const RANGE_UNIT = 4096;
  *     homesEnd?: () => number,
  *     placeWanted?: () => ({ at: number, bytes: number } | null),
  *     placeCleared?: (place: { at: number, bytes: number }) => void,
- *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done') => void,
+ *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done', free?: number,
+ *         most?: number) => void,
  *     chooseRun?: (generation: number, offset: number) => boolean,
  *     onWanted?: (answer: () => void, inWait?: () => void) => () => void,
  *     wantsAt?: () => import('./bell.js').DoorbellMemory }} Arena

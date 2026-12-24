@@ -739,19 +739,19 @@ export function createBuddy(bytes, store){
         },
         /**
          * Room for `length` bytes ending at `below` in a free block smaller than `span`, so in one
-         * that holds something already, and not the one at `except`: its offset, or -1.
+         * that holds something already, and none of those from `except` to `to`: its offset, or -1.
          *
-         * @param {number} length @param {number} span @param {number} below @param {number} except
+         * @param {number} length @param {number} span @param {number} below
+         * @param {number} except @param {number} to
          */
-        placeInHole(length, span, below, except){
+        placeInHole(length, span, below, except, to){
             const count = Math.ceil(length / GRAIN);
             const last = Math.floor(below / GRAIN) - count;
-            const unit = log2(span / GRAIN);
-            for (let at = orderOf(count); at < unit; at++)
+            for (let at = orderOf(count); at <= top && GRAIN << at < span; at++)
             {
                 for (let block = heads[at]; block >= 0; block = next[block])
                 {
-                    if (block <= last && block >>> unit !== except / span)
+                    if (block <= last && (block * GRAIN < except || block * GRAIN >= to))
                     {
                         self.placeAt(block * GRAIN, length);
                         return block * GRAIN;

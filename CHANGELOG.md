@@ -4,6 +4,8 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A run of pages is made inside the cache's segments.** Pages one after another - a process's tables, a large `place` - came of whole segments alone: 1 MiB was refused beside two stretches of 2 MiB free in one. A stretch free as it lies serves now, and where no whole segment can go, one whose bodies are moved elsewhere, 1 MiB of them at most. A refusal says the longest stretch free and the longest that could be made.
+- **What a dropped body leaves is had at once.** The keeper that weighed it had nothing to give said so till its next sweep, a second at most, whatever was dropped meanwhile.
 - **A run refused once asks the keeper again.** Once short, the keeper says it may give one page till it is asked, whatever is let go of since; a take of more than a page, a program's map of 16 among them, believed the one and was refused without asking, beside 30 MiB let go of. It asks anew before it is refused.
 - **What a host places is told from the cache, by name.** `run.arena` placed its pages with no mark, as a host does its own tables: with a keeper on it `holderOf` called 23 MB of tables the cache, and a frame whose own place a table held asked the keeper to move out of it, which it never could. The arena has a mark of its own. `pages.placed(page, length, pages.named('tables'))` places pages under a name of one to six letters, and `holderOf` answers it on any thread.
 - **Memory held can be asked for zero.** `hold(name, length, { zero: true })` answers bytes that are all zero and clears only pages somebody had before. A `fill(0)` of the view writes every page, and a page written is memory its process pays for: 4 MiB held for 8 KiB of a still picture cost 4.

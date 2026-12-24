@@ -69,7 +69,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50a00000;
+const PAGES_LAYOUT = -0x50b00000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -225,10 +225,17 @@ const H_MOVES = 41;
 const H_ANSWERED = 42;
 const H_ANSWERED_SLEEPS = 43;
 /**
+ * What the keeper found as it made no run: the ask's generation, the pages free one after another
+ * and the longest it could make, for the refusal to say.
+ */
+const H_FOUND = 44;
+const H_FOUND_FREE = 45;
+const H_FOUND_MOST = 46;
+/**
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 44;
+const H_SPACE_AT = 47;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -691,7 +698,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     what is on its way for: it did not come by their first look
  * @property {() => ReturnType<Pages['run']>} wantedRun  {@internal} the run asked where nobody
  *     chose its pages and the keeper has not said it can make none
- * @property {(generation: number, says: 'making' | 'none' | 'done') => void} keeperRun
+ * @property {(generation: number, says: 'making' | 'none' | 'done', free?: number,
+ *     most?: number) => void} keeperRun
  *     {@internal} the keeper's answer to it
  * @property {(place?: number, here?: boolean) => number} coming  {@internal} the pages on their
  *     way back in every space, or in the one at `place`; `here`, but those a section of this
@@ -2259,6 +2267,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const anyRun = (length, unit, kind = 'stays')=>(homes.count > 0
         ? besideHomes(length, unit, kind) : lowestRun(0, count, length, unit));
     /**
+     * What the keeper found for the run of `generation`, in words; '' where it said nothing.
+     *
+     * @param {number} generation
+     */
+    const foundSaid = generation=>{
+        if (generation === 0 || Atomics.load(head, H_FOUND) !== generation)
+        {
+            return '';
+        }
+        return `; the cache has ${Atomics.load(head, H_FOUND_FREE)} pages free in a row, and could`
+            + ` make ${Atomics.load(head, H_FOUND_MOST)}`;
+    };
+    /**
      * The giver that is no space asked what it may give now, and its answer waited for: whether it
      * came. False where there is none, or this thread may not wait for one of another.
      */
@@ -2333,6 +2354,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 + ` of ${wanted}`, 'short');
         }
         let generation = 0;
+        /** The last run asked, whose answer a refusal says. */
+        let asks = 0;
         let place = -1;
         /**
          * Whether this taker is refused, as its look at `refusals` found nothing that could give.
@@ -2405,6 +2428,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     if (row && (generation === 0 || !self.runAsks(generation)))
                     {
                         generation = self.askRun(wanted);
+                        asks = generation || asks;
                     }
                     // A thread with a page file puts out the frames itself, of whichever
                     // space holds them: none is waited for that may be asleep.
@@ -2472,8 +2496,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 if (none !== 0)
                 {
-                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}${lieSaid()}`,
-                        (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
+                    throw new RoomRefused(`${refused(a, b)}; ${runSaid(wanted, none)}${lieSaid()}`
+                        + foundSaid(asks),
+                    (none & RUN_PINNED) !== 0 ? 'pinned' : 'apart');
                 }
                 if (stays !== 0 || pinned)
                 {
@@ -2490,7 +2515,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (!atIt && self.heldByOthers(-1) === 0 && self.spare() === 0
                     && Atomics.load(head, H_ROOM) === seen)
                 {
-                    throw noneHeld(refused(a, b));
+                    throw noneHeld(refused(a, b) + foundSaid(asks));
                 }
                 // Given to another meanwhile: wanted again, after the look, as a want
                 // raised before a take that finds its page has a giver give twice.
@@ -3916,7 +3941,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return run !== null && run.page < 0
                 && (Atomics.load(head, H_RUN_WHY) & RUN_NOT_KEPT) === 0 ? run : null;
         },
-        keeperRun(generation, says){
+        keeperRun(generation, says, free = 0, most = 0){
             if (says === 'making')
             {
                 sayRun(H_RUN_WHY, WHY_BITS, generation, either, RUN_KEEPING);
@@ -3925,6 +3950,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             sayRun(H_RUN_WHY, WHY_BITS, generation, without, RUN_KEEPING);
             if (says === 'none')
             {
+                Atomics.store(head, H_FOUND_FREE, free);
+                Atomics.store(head, H_FOUND_MOST, most);
+                Atomics.store(head, H_FOUND, generation);
                 sayRun(H_RUN_WHY, WHY_BITS, generation, either, RUN_NOT_KEPT);
             }
             self.ringRoom();
@@ -4241,7 +4269,7 @@ export function pageArena(memory, pages, mark = PLACED){
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
         placeCleared: ({ at, bytes })=>pages.placeCleared({ page: at / PAGE_BYTES,
             length: bytes / PAGE_BYTES }),
-        keeperRun: (generation, says)=>pages.keeperRun(generation, says),
+        keeperRun: (generation, says, free, most)=>pages.keeperRun(generation, says, free, most),
         chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES) >= 0,
         /**
          * Where `length` pages lie one after another, each free or in one of `ranges` (a byte
@@ -4292,6 +4320,53 @@ export function pageArena(memory, pages, mark = PLACED){
             return best * (best < 0 ? 1 : PAGE_BYTES);
         },
         taken: offset=>pages.taken(offset / PAGE_BYTES),
+        stretchOf(length, own, most, into){
+            const cost = new Float64Array(pages.count);
+            for (let index = 0; index < pages.count; index++)
+            {
+                cost[index] = pages.taken(pages.first + index) ? Infinity : 0;
+            }
+            for (let i = 0; i < own.length; i += 2)
+            {
+                cost[own[i] / PAGE_BYTES - pages.first] = own[i + 1];
+            }
+            into.at = -1;
+            into.free = 0;
+            into.most = 0;
+            let least = Infinity;
+            let free = 0;
+            // The stretch from `from` to the page looked at, as long as `most` lets it be.
+            let from = 0;
+            let sum = 0;
+            // The last `length` pages', and where those without a page in the way begin.
+            let its = 0;
+            let since = 0;
+            for (let index = 0; index < pages.count; index++)
+            {
+                free = cost[index] === 0 ? free + 1 : 0;
+                into.free = Math.max(into.free, free);
+                if (cost[index] === Infinity)
+                {
+                    from = index + 1;
+                    sum = 0;
+                    since = from;
+                    its = 0;
+                    continue;
+                }
+                sum += cost[index];
+                its += cost[index] - (index - since >= length ? cost[index - length] : 0);
+                while (sum > most)
+                {
+                    sum -= cost[from++];
+                }
+                into.most = Math.max(into.most, index + 1 - from);
+                if (index + 1 - since >= length && its <= most && its < least)
+                {
+                    least = its;
+                    into.at = (pages.first + index + 1 - length) * PAGE_BYTES;
+                }
+            }
+        },
         gave(given){
             pages.met(given);
             pages.ringRoom();
