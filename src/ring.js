@@ -1518,6 +1518,12 @@ export function openRing(memory, opening){
         unwatch();
         unwatch = ()=>{};
     };
+    /** Whether the ring is closed or its other side gone; the watch, which no wait needs then, ended. */
+    const endedWatch = ()=>{
+        const over = sides.closed() || sides.otherGone();
+        over && watchedWriter !== 0 && stopWatching();
+        return over;
+    };
     const writerFreed = ()=>{
         watchedWriter = 0;
         for (const wait of waits)
@@ -1614,6 +1620,7 @@ export function openRing(memory, opening){
                 wait.ended = false;
                 return bell.waitAsync(seen, timeoutMs, wait);
             }
+            endedWatch();
             return waitUnwatched(seen, timeoutMs);
         },
         /** What the writer's waits for room learnt of their spin, for diagnostics. */
@@ -1990,8 +1997,17 @@ export function openRing(memory, opening){
             gatherPlace = view;
         },
 
-        close: sides.close,
-        closed: sides.closed,
+        close(){
+            // A watch left would keep this ring, and the run's memory with it, as long as the
+            // writer lives.
+            watchedWriter !== 0 && stopWatching();
+            sides.close();
+        },
+        closed(){
+            const closed = sides.closed();
+            closed && watchedWriter !== 0 && stopWatching();
+            return closed;
+        },
         otherGone: sides.otherGone,
         /** Bytes held, records and their framing: for diagnostics. */
         held: sides.held,

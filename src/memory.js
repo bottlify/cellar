@@ -133,6 +133,9 @@ const KIND_SPANS = 1;
  *     accounts by name, their words in the head (`createAccountMemory`)
  * @property {number} [small]  the bytes of the segment small ranges are placed in (1 MiB):
  *     a power of two; a range of a quarter of it or less is placed there
+ * @property {boolean} [watchLeft]  each page given back filled with a pattern and looked at as it
+ *     is taken again, on every thread: a write by who had it is said on the console, with who
+ *     gave it and what was written (`left-pages.js`). For a hunt
  * @property {number} [diskRoom]  what the disk has room for, where the host knows it; in a
  *     browser it is asked of `navigator.storage`
  */
@@ -298,7 +301,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     }
     const directory = { identities: { at: identitiesAt, count: threads },
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
-            room: roomPages, homes },
+            room: roomPages, homes, ...options.watchLeft ? { watchLeft: true } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
@@ -307,7 +310,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages - headPages,
-        identity, spaces, room: roomPages, homes });
+        identity, spaces, room: roomPages, homes, watchLeft: options.watchLeft === true });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -383,7 +386,8 @@ export function openMemory(memory, { id } = {}){
     {
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
-            room: directory.pages.room, homes: directory.pages.homes });
+            room: directory.pages.room, homes: directory.pages.homes,
+            watchLeft: directory.pages.watchLeft === true });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
