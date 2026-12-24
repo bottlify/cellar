@@ -42,10 +42,12 @@ Four sizes, each saying one thing:
   between untouched. The cache's bodies that lie where a program comes to are
   moved to free places, and cooled where there are none.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
-  commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, the disk's room)` (in a
+  commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, half the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says
   `diskRoom`; under node, with neither, `3 * hot` for a limit the host gives). `limit` and `diskRoom` are finite numbers, or a `RangeError` names them. A limit not given is that most where the disk's room is known: a page file of
-  twice the RAM where the disk has the room. Where it is not known (under node, no `diskRoom`),
+  twice the RAM where the disk has twice that. Half is chosen: the files a program writes and its
+  frames share the disk, and a file cannot leave it for a frame, so each has a part; a program on a
+  small disk is told a smaller limit from the start. Where it is not known (under node, no `diskRoom`),
   no page file is, and a limit not given is `hot`: the RAM the frames can have, never a promise of
   pages no disk was named to hold. A limit out of the rule is switched to the
   nearest it allows and said once with `console.error`: the run starts, and `run.limit` is what
