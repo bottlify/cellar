@@ -317,7 +317,10 @@ run once no thread can be reading it, and mapped there. So a run is made in a RA
 page file at all, and with one a copy of 64 KiB takes the place of a write and a read. Pages given back that
 still wait for a reader count as free. A frame pinned stays, and one touched on its way stays where it was
 and is moved after. In a space with a window a frame moved lies astray until its home is free again
-([Frames](frames.md)). `figures().movedAside` counts them.
+([Frames](frames.md)): code reaches it by the table and not by the one constant, the slower way, for as
+long as the run stands there, and it goes home by itself once the run is given back. The run a space makes
+is the lowest that can be made, not the one with the fewest frames to move: its choice goes up past a page
+found stuck and looks at none below again. `figures().movedAside` counts the frames moved.
 
 An ask is let go of by that take, by its asker (`dropRun`, as
 `withRoom` does after its wait), by its asker's `gone`, or, past `ROOM_MS` (a second) from its ask

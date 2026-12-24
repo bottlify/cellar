@@ -1991,10 +1991,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         // The page moved to is the frame's whole before its word names it, and the one it left
         // given up after: a thread that ends between any two leaves the frame on one of them, its
-        // bytes there, and the other to `repair` or to the account.
-        bytesOfPage(to).set(bytesOfPage(was));
+        // bytes there, and the other to `repair` or to the account. Its own before the copy: a
+        // page taken and nobody's yet counts for the run's, and has a commit at the limit refused.
         own(to, frame);
         pages.placed(to, 1, framed);
+        bytesOfPage(to).set(bytesOfPage(was));
         setPage(frame, to);
         advanceGeneration(frame);
         mapTo(frame, to, frameBits(table, frame) & FRAME_CLOSED);

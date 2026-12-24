@@ -74,18 +74,19 @@ const movedUnder = async seed=>{
         }
         blocks = [];
         run.give(at);
-        for (let frame = frames; run.pages.free() > 0; frame++)
+        // Until none is free: `free()` alone may count a page twice as it changes hands.
+        for (let frame = frames; run.pages.free() > 0 && space.map(frame * F, F) === 'ok'; frame++)
         {
-            assert.equal(space.map(frame * F, F), 'ok');
             blocks.push(frame);
         }
+        assert.ok(blocks.length > wanted, `${blocks.length} mapped`);
         const inRun = (/** @type {number} */ frame)=>{
             const place = placeOf(table, frame * F);
             return place >= at && place < at + wanted * F && (place - at) / F % 8 === round % 8;
         };
-        const stay = blocks.filter(inRun);
-        blocks.forEach(frame=>inRun(frame) || space.unmap(frame * F, F));
-        blocks = stay;
+        const stay = new Set(blocks.filter(inRun));
+        blocks.forEach(frame=>stay.has(frame) || space.unmap(frame * F, F));
+        blocks = [...stay];
         blocks.forEach(frame=>assert.equal(space.pin(frame * F, F), 'ok'));
         space.settle();
         await new Promise(resolve=>setTimeout(resolve, 1));
