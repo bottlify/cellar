@@ -243,14 +243,15 @@ for (const layout of ['one writer', 'many writers'])
         const { load } = Atomics;
         // The memory as it was at the writer's load of the count of waits, its record begun.
         let begun = all.slice();
-        Atomics.load = /** @type {any} */ ((/** @type {Int32Array} */ words,
-            /** @type {number} */ index)=>{
+        /** @param {Int32Array} words @param {number} index */
+        const noting = (words, index)=>{
             if (words.buffer === memory.buffer && index === SLEEPS)
             {
                 begun = all.slice();
             }
             return load(words, index);
-        });
+        };
+        Atomics.load = /** @type {any} */ (noting);
         try
         {
             writer.draft(8);
