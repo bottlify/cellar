@@ -186,7 +186,7 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
         assert.throws(()=>openMemory(run.memory), e=>e instanceof WrongLayout
-            && /layout 0, 32-bit, and this Cellar reads layout 5/.test(e.message));
+            && /layout 0, 32-bit, and this Cellar reads layout 6/.test(e.message));
         head[1] = 1;
         other.close();
         run.close();

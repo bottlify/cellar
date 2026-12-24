@@ -54,6 +54,7 @@ import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
 import { openQuiet } from './quiet.js';
+import { lateWriteOf, signPage } from './left-pages.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
@@ -762,16 +763,17 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *
  * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number,
  *     identity: import('./identity.js').Identity, spaces?: number, room?: number,
- *     homes?: { at: number, count: number } }} where
+ *     homes?: { at: number, count: number }, watchLeft?: boolean }} where
  *     `identity`: this thread's, whose fence every change checks; `spaces`: the spaces of
  *     frames (a process each) it keeps a word for, 64 by default, `room`: the pages of
  *     address room after its pages (0 by default), `homes`: which of
- *     them are the homes of one space's frames (`Pages.homes`), none by default.
+ *     them are the homes of one space's frames (`Pages.homes`), none by default, `watchLeft`:
+ *     pages given back are watched for a late write (`left-pages.js`).
  *     All chosen when it is made - every opening of it says the same
  * @returns {Pages}
  */
 export function openPages({ memory, at, first = 0, count, identity, spaces = SPACES, room = 0,
-    homes = NO_HOMES })
+    homes = NO_HOMES, watchLeft = false })
 {
     if (typeof identity?.check !== 'function')
     {
@@ -1070,10 +1072,22 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             counted && raiseLeft();
         }
     };
+    /** The words of page `index` (`watchLeft`). @param {number} index */
+    const wordsOf = index=>{
+        const byte = (first + index) * PAGE_BYTES;
+        memoryBytes = viewReaching(memoryBytes, memory, byte + PAGE_BYTES);
+        return new Int32Array(memoryBytes.buffer, byte, PAGE_BYTES / 4);
+    };
     /** Marks `index` given once (charged, in the room): whether it was before. @param {number} index */
     const givenOnce = index=>{
         const bit = 1 << (index & 31);
-        return (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
+        const was = (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
+        if (was && watchLeft)
+        {
+            const late = lateWriteOf(wordsOf(index), first + index, Date.now());
+            late !== null && console.error(`${late}; found by opening ${id}`);
+        }
+        return was;
     };
     /** Whether `index` was given once (charged, in the room). @param {number} index */
     const wasGiven = index=>(Atomics.load(once, index >>> 5) & 1 << (index & 31)) !== 0;
@@ -3062,6 +3076,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             check();
             const index = whole('pages', 'a page', page) - first;
             owing && noteLeft();
+            if (watchLeft && index >= 0 && index < count && Atomics.load(takers, index) !== 0)
+            {
+                signPage(wordsOf(index), id, Atomics.load(takers, index), Date.now());
+            }
             const was = index >= 0 && index < total ? Atomics.exchange(takers, index, 0) : 0;
             if (was === 0)
             {
@@ -3648,8 +3666,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         hand: ()=>Atomics.add(head, H_CLOCK, 1) >>> 0,
         spare(){
             const pagesSaid = Atomics.load(head, H_SPARE);
-            return pagesSaid > 0 && identity.identities.live(Atomics.load(head, H_GIVER))
-                ? pagesSaid : 0;
+            const who = Atomics.load(head, H_GIVER);
+            return pagesSaid > 0 && who !== 0 && identity.identities.live(who) ? pagesSaid : 0;
         },
         setSpare: pagesNow=>{
             whole('pages', 'a count of pages spare', pagesNow, 0, 2 ** 31 - 1);
@@ -3740,9 +3758,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             for (let place = 0; place < HERE; place++)
             {
                 const entry = hereAt(place);
-                waiting += Atomics.load(head, entry + 1) !== 0
-                    && identity.identities.live(Atomics.load(head, entry))
-                    ? Atomics.load(head, entry + 3) : 0;
+                // Read once: it may leave its entry between two looks, and nobody is no thread.
+                const who = Atomics.load(head, entry);
+                waiting += who !== 0 && Atomics.load(head, entry + 1) !== 0
+                    && identity.identities.live(who) ? Atomics.load(head, entry + 3) : 0;
             }
             return waiting;
         },

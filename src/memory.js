@@ -20,6 +20,7 @@
  *     word 9  pages of runs a host gave by hand, found as the run was given back
  *     word 10 the keeper's opener's id: its keeper and pages are that thread's
  *     word 11 the open keeper's mark: its pages carry it, no other keeper's do
+ *     word 12 the first page of small ranges with a grain free, 0 for none
  *     word 13 the keepers opened so far, each one's mark made from it
  *     byte 64 the directory: where each part of the head lies, as JSON text
  *
@@ -59,7 +60,7 @@ import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
 
 const MAGIC = RUN_MAGIC;
-const LAYOUT = 5;
+const LAYOUT = 6;
 /**
  * Where the homes of a space's frames begin (`window`): room below them for what never moves, as
  * the tables a translator keeps for a process, 85 MiB of one host's. The same place for every run
@@ -90,6 +91,11 @@ const H_FOREIGN_PAGES = 9;
 const H_KEEPER_OPENER = 10;
 /** The mark of the open keeper's pages: one an opening, so no keeper's end meets another's pages. */
 const H_KEEPER_MARK = 11;
+/**
+ * The first small page with a grain free (`KIND_SMALL`): its record's index and one more, 0 for
+ * none. Under the places' lock, as the list after it.
+ */
+const H_SMALL_PAGES = 12;
 /** The keepers opened so far: each opening's mark is made from it. */
 const H_KEEPER_SERIAL = 13;
 /** Words 14 and 15 are the run's mark (`same-memory.js`). */
@@ -110,6 +116,17 @@ const ADDRESSES_MOST = PLACE_REACH;
  */
 const RUN_WORDS = 3;
 const KIND_SPANS = 1;
+/**
+ * A page of small ranges, taken once the head's segment has no block for one: spans any thread's
+ * place and give reach under the places' lock. Full, its kind is this, else this, one, and the
+ * word of the next in the list of those with a grain free (`H_SMALL_PAGES`).
+ */
+const KIND_SMALL = 2;
+/** The bytes such a page holds beside its spans' head: 124 grains, at most half of the page in one. */
+const SMALL_ROOM = PAGE_BYTES - 4 * GRAIN;
+const SMALL_MOST = PAGE_BYTES / 2;
+/** Such pages a place looks at before it takes another: the last given in come first. */
+const SMALL_LOOKS = 16;
 
 /**
  * What `createMemory` is asked for.
@@ -133,6 +150,9 @@ const KIND_SPANS = 1;
  *     accounts by name, their words in the head (`createAccountMemory`)
  * @property {number} [small]  the bytes of the segment small ranges are placed in (1 MiB):
  *     a power of two; a range of a quarter of it or less is placed there
+ * @property {boolean} [watchLeft]  each page given back filled with a pattern and looked at as it
+ *     is taken again, on every thread: a write by who had it is said on the console, with who
+ *     gave it and what was written (`left-pages.js`). For a hunt
  * @property {number} [diskRoom]  what the disk has room for, where the host knows it; in a
  *     browser it is asked of `navigator.storage`
  */
@@ -298,7 +318,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     }
     const directory = { identities: { at: identitiesAt, count: threads },
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
-            room: roomPages, homes },
+            room: roomPages, homes, ...options.watchLeft ? { watchLeft: true } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
@@ -307,7 +327,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages - headPages,
-        identity, spaces, room: roomPages, homes });
+        identity, spaces, room: roomPages, homes, watchLeft: options.watchLeft === true });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -383,7 +403,8 @@ export function openMemory(memory, { id } = {}){
     {
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
-            room: directory.pages.room, homes: directory.pages.homes });
+            room: directory.pages.room, homes: directory.pages.homes,
+            watchLeft: directory.pages.watchLeft === true });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
@@ -505,6 +526,52 @@ function handleOf(memory, directory, identities, identity, pages){
     const spansOf = n=>{
         bufferReaching(memory, (pageOf(n) + runs[n]) * PAGE_BYTES);
         return spansOver({ memory, head: pageOf(n) * PAGE_BYTES, identity });
+    };
+    /** The small pages opened here, by record: a page small again is its old one's spans. @type {Map<number, ReturnType<typeof spansOf>>} */
+    const smallPages = new Map();
+    /** The spans of the small page of record `n`. @param {number} n */
+    const smallOf = n=>{
+        let spans = smallPages.get(n);
+        if (spans === undefined)
+        {
+            spans = spansOf(n);
+            smallPages.set(n, spans);
+        }
+        return spans;
+    };
+    /**
+     * The record of the small page byte `at` lies in, -1 where it lies in none. Any thread's
+     * range placed there keeps the page small, so its giver reads it with no lock.
+     *
+     * @param {number} at
+     */
+    const smallAt = at=>{
+        const n = (Math.floor(at / PAGE_BYTES) - firstPage) * RUN_WORDS;
+        return n >= 0 && n < runs.length && runs[n + 1] !== 0 && runs[n + 2] >= KIND_SMALL ? n : -1;
+    };
+    /** The small page of record `n` put first in the list. Under the lock. @param {number} n */
+    const listSmall = n=>{
+        Atomics.store(runs, n + 2, KIND_SMALL + 1 + head[H_SMALL_PAGES]);
+        Atomics.store(head, H_SMALL_PAGES, n + 1);
+    };
+    /** The small page of record `n`, listed, out of the list. Under the lock. @param {number} n */
+    const unlistSmall = n=>{
+        const next = runs[n + 2] - KIND_SMALL - 1;
+        let before = 0;
+        for (let one = head[H_SMALL_PAGES]; one !== n + 1;
+            one = runs[one - 1 + 2] - KIND_SMALL - 1)
+        {
+            before = one;
+        }
+        if (before === 0)
+        {
+            Atomics.store(head, H_SMALL_PAGES, next);
+        }
+        else
+        {
+            Atomics.store(runs, before - 1 + 2, KIND_SMALL + 1 + next);
+        }
+        Atomics.store(runs, n + 2, KIND_SMALL);
     };
     /** The first page of the address room (`reserve`): a run from it is a reservation. */
     const roomFirst = directory.pages.first + directory.pages.count;
@@ -721,6 +788,106 @@ function handleOf(memory, directory, identities, identity, pages){
     };
 
     /**
+     * The small page of record `n`, empty and in no list, given back. This thread's first: one
+     * that ends in the middle leaves a run of its own, which its gone gives. Under the lock.
+     *
+     * @param {number} n @param {number} by
+     */
+    const giveSmallPage = (n, by)=>{
+        Atomics.store(runs, n + 1, identity.id);
+        giveRun(n, by);
+    };
+    /**
+     * `bytes`, whole grains, in a small page that has a block for them, -1 where none of those
+     * looked at does. Under the lock.
+     *
+     * @param {number} bytes
+     */
+    const placeSmallLocked = bytes=>{
+        for (let one = head[H_SMALL_PAGES], looks = 0; one !== 0 && looks < SMALL_LOOKS; looks++)
+        {
+            const n = one - 1;
+            const spans = smallOf(n);
+            const at = spans.placeIfRoom(bytes);
+            if (at >= 0)
+            {
+                spans.full() && unlistSmall(n);
+                return at;
+            }
+            one = runs[n + 2] - KIND_SMALL - 1;
+        }
+        return -1;
+    };
+    /**
+     * A small range the head's segment has no block for: in a small page, else in a page made
+     * one. -1 where `wait` is false and there is no page now.
+     *
+     * @param {number} bytes @param {boolean} wait
+     */
+    const placeSmall = (bytes, wait)=>{
+        lock();
+        try
+        {
+            const at = placeSmallLocked(bytes);
+            if (at >= 0)
+            {
+                return at;
+            }
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+        // A plain run of this thread's till it is listed: its gone gives it.
+        const page = placeRun(bytes, false, wait);
+        if (page < 0)
+        {
+            return -1;
+        }
+        writeSpansHead(bufferReaching(memory, page + PAGE_BYTES), page, SMALL_ROOM);
+        lock();
+        try
+        {
+            listSmall(recordAt(page));
+            return placeSmallLocked(bytes);
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+    };
+    /**
+     * The range at `at` of the small page of record `n` given back; whether one was placed there.
+     * The page goes with its last range, kept only where no other has a grain free: a range
+     * placed and given in turn would take a page and give it back each time.
+     *
+     * @param {number} at @param {number} n
+     */
+    const giveSmall = (at, n)=>{
+        lock();
+        try
+        {
+            const spans = smallOf(n);
+            if (!spans.giveIfPlaced(at))
+            {
+                return false;
+            }
+            runs[n + 2] === KIND_SMALL && listSmall(n);
+            const alone = head[H_SMALL_PAGES] === n + 1 && runs[n + 2] === KIND_SMALL + 1;
+            if (spans.empty() && !alone)
+            {
+                unlistSmall(n);
+                giveSmallPage(n, identity.id);
+            }
+            return true;
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+    };
+
+    /**
      * Every range thread `id` placed, given back; the places' lock, where the thread
      * held it, broken: its lists may be cut mid-change only by a thread that died
      * inside the microseconds of a place or a give.
@@ -751,11 +918,30 @@ function handleOf(memory, directory, identities, identity, pages){
         lock();
         try
         {
+            // The small pages' list made again from the pages: a thread may have ended in the
+            // middle of a change of it.
+            head[H_SMALL_PAGES] = 0;
             for (let n = 0; n < runs.length; n += RUN_WORDS)
             {
                 const holder = runs[n + 1];
                 if (holder === 0)
                 {
+                    continue;
+                }
+                // Whoever took a small page, it is every thread's while a range is in it.
+                if (runs[n + 2] >= KIND_SMALL)
+                {
+                    const spans = smallOf(n);
+                    spans.gone(id);
+                    runs[n + 2] = KIND_SMALL;
+                    if (spans.empty())
+                    {
+                        giveSmallPage(n, id);
+                    }
+                    else if (!spans.full())
+                    {
+                        listSmall(n);
+                    }
                     continue;
                 }
                 // Spans: its own given back or returned to their lenders, then the run
@@ -813,6 +999,15 @@ function handleOf(memory, directory, identities, identity, pages){
             return;
         }
         identity.check();
+        const n = smallAt(at);
+        if (n >= 0)
+        {
+            if (!giveSmall(at, n))
+            {
+                throw new RangeError(`memory: no range placed at ${at}`);
+            }
+            return;
+        }
         lock();
         let given;
         try
@@ -845,6 +1040,10 @@ function handleOf(memory, directory, identities, identity, pages){
             const n = (-mark - 2) * RUN_WORDS;
             if (mark < 0 && n < runs.length && runs[n + 1] !== 0)
             {
+                if (runs[n + 2] >= KIND_SMALL)
+                {
+                    return `page ${page} is a page of small ranges`;
+                }
                 return `page ${page} is a run of identity ${runs[n + 1]}'s`;
             }
             if (mark < 0)
@@ -1219,10 +1418,15 @@ function handleOf(memory, directory, identities, identity, pages){
             if (!reaching && bytes <= small.bytes / 4)
             {
                 // A primitive's range starts on a grain: a place of a grain is never packed.
-                const at = smalls.placeIfRoom(alignUp(bytes, GRAIN));
+                const length = alignUp(bytes, GRAIN);
+                const at = smalls.placeIfRoom(length);
                 if (at >= 0)
                 {
                     return at;
+                }
+                if (length <= SMALL_MOST)
+                {
+                    return placeSmall(length, wait);
                 }
             }
             return placeRun(bytes, reaching, wait);
@@ -1299,6 +1503,19 @@ function handleOf(memory, directory, identities, identity, pages){
                 return smalls.grow(at, bytes);
             }
             identity.check();
+            const inSmall = smallAt(at);
+            if (inSmall >= 0)
+            {
+                lock();
+                try
+                {
+                    return smallOf(inSmall).grow(at, bytes);
+                }
+                finally
+                {
+                    unlockOwned(head, H_LOCK, identity);
+                }
+            }
             const n = recordAt(at);
             if (n < 0)
             {
@@ -1961,12 +2178,14 @@ function handleOf(memory, directory, identities, identity, pages){
             let runsHeld = 0;
             let reservedPages = 0;
             let spansHeld = 0;
+            let smallPagesHeld = 0;
             for (let n = 0; n < runs.length; n += RUN_WORDS)
             {
                 if (runs[n + 1] !== 0)
                 {
                     runsHeld++;
                     spansHeld += runs[n + 2] === KIND_SPANS ? 1 : 0;
+                    smallPagesHeld += runs[n + 2] >= KIND_SMALL ? 1 : 0;
                     if (pageOf(n) < roomFirst)
                     {
                         runPages += runs[n];
@@ -1998,7 +2217,8 @@ function handleOf(memory, directory, identities, identity, pages){
                     measured: typeof committed === 'number' },
                 identities: identities.figures(),
                 places: { small: { bytes: small.bytes, used: smalls.figures().usedBytes,
-                    largest: smalls.figures().largestBytes }, runs: runsHeld, spans: spansHeld,
+                    largest: smalls.figures().largestBytes,
+                    pages: smallPagesHeld }, runs: runsHeld, spans: spansHeld,
                 runBytes: runPages * PAGE_BYTES,
                 reserve: self.reserve, reservedBytes: reservedPages * PAGE_BYTES,
                 foreignPages: Atomics.load(head, H_FOREIGN_PAGES) },

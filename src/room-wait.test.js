@@ -21,7 +21,7 @@ import { framesBytes, openFrames } from './frames.js';
 import { closeTable, fileSource } from './frames-space.fixture.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { createMemory } from './memory.js';
-import { RoomRefused, openPages } from './pages.js';
+import { RoomRefused, bindingJournal, openPages } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
 const KIB = 1024;
@@ -990,4 +990,20 @@ test('a run the frames cannot make and the asking thread\'s own keeper can: the 
     {
         run.close();
     }
+});
+
+test('a thread that leaves its wait, or gives no more, as another asks who waits and gives is'
+    + ' nobody: no error', async()=>{
+    const run = await createMemory({ memory: { hot: 4 << 20 }, threads: 4, spaces: 8 });
+    const head = new Int32Array(run.memory.buffer, run.pages.at, bindingJournal(8) + 32);
+    // As the two words of an entry are read apart: a ticket yet, its thread gone from it.
+    const entry = bindingJournal(8) + 2;
+    head.set([0, 7, 1, 3], entry);
+    assert.equal(run.pages.late(), 0);
+    head.fill(0, entry, entry + 4);
+    // The pages said, and who said them already let go of (`H_SPARE`, `H_GIVER`).
+    head[22] = 5;
+    assert.equal(run.pages.spare(), 0);
+    head[22] = 0;
+    run.close();
 });

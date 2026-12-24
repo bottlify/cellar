@@ -89,7 +89,9 @@ const stoppedAfter = (buffers, changes, work)=>{
  * What each case does before (`before`, unwatched: what is placed already) and what the
  * thread that dies does (`work`), given the run, the dying opening and the range placed.
  *
- * @type {Record<string, { before?: (run: Run, owner: Opening) => number,
+ * `full`: the small ranges' segment is filled first, by the host.
+ *
+ * @type {Record<string, { before?: (run: Run, owner: Opening) => number, full?: boolean,
  *     work: (dying: Opening, at: number) => void }>}
  */
 const CASES = {
@@ -109,9 +111,48 @@ const CASES = {
     giveOthersRun: { before: run=>run.place(600_000), work: (dying, at)=>{
         dying.give(at);
     } },
+    // Past the full segment: a page made one of small ranges, one there is, its last grain.
+    placeFirstInPage: { full: true, work: dying=>{
+        dying.place(256);
+    } },
+    placeInPage: { full: true, before: (run, owner)=>owner.place(256), work: dying=>{
+        dying.place(256);
+    } },
+    fillPage: { full: true, before: (run, owner)=>placed(owner, 123), work: dying=>{
+        dying.place(256);
+    } },
+    // The page kept, as no other has room; given back, as another has; listed again, as it was
+    // full.
+    giveLastInPage: { full: true, before: (run, owner)=>owner.place(256), work: (dying, at)=>{
+        dying.give(at);
+    } },
+    givePage: { full: true, before: (run, owner)=>{
+        const at = placed(owner, 124);
+        const other = placed(owner, 124);
+        owner.give(other);
+        for (let i = 1; i < 124; i++)
+        {
+            owner.give(at - i * 512);
+        }
+        return at;
+    }, work: (dying, at)=>{
+        dying.give(at);
+    } },
+    giveOfFullPage: { full: true, before: (run, owner)=>placed(owner, 124), work: (dying, at)=>{
+        dying.give(at);
+    } },
 };
+/** `count` small ranges of `owner`'s: the last. @param {Opening} owner @param {number} count */
+function placed(owner, count){
+    let at = -1;
+    for (let i = 0; i < count; i++)
+    {
+        at = owner.place(256);
+    }
+    return at;
+}
 
-for (const [name, { before, work }] of Object.entries(CASES))
+for (const [name, { before, full, work }] of Object.entries(CASES))
 {
     test(`a thread stopped after every change it makes in ${name}: its gone leaves every page`
         + ' and block whole', async()=>{
@@ -120,7 +161,8 @@ for (const [name, { before, work }] of Object.entries(CASES))
         let stop = 0;
         for (;; stop++)
         {
-            const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4 });
+            const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4, small: 65536 });
+            full && placed(/** @type {any} */ (run), 128);
             const opened = run.memory.buffer;
             const free = run.figures().pages.free;
             const small = run.figures().places.small.used;
@@ -152,7 +194,9 @@ for (const [name, { before, work }] of Object.entries(CASES))
                 // And the memory goes on: a run and a block placed and given again.
                 run.give(run.place(600_000));
                 run.give(run.place(256));
-                assert.equal(run.figures().pages.free, free, `${name}@${stop}: again`);
+                // Past the full segment one page is kept for the next small range.
+                assert.equal(run.figures().pages.free, full ? free - 1 : free,
+                    `${name}@${stop}: again`);
             }
             catch (e){
                 broken.push(`${stop}: ${String(/** @type {Error} */ (e).message).split('\n')[0]}`);

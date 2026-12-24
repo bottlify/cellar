@@ -1103,3 +1103,35 @@ test('a reader waiting on its bell notices a writer lost through another opening
     reader.release();
     reader.close();
 });
+
+for (const how of ['while it waits', 'seen by the next wait', 'by the reader itself',
+    'seen as closed'])
+{
+    test(`a ring closed ${how} leaves no watch of its writer, nor what it would keep`, async()=>{
+        const ids = new SharedArrayBuffer(identitiesBytes({ count: 8 }));
+        const table = openIdentities({ memory: ids, at: 0, count: 8 });
+        // The head's count of waits asleep (identity.js, `H_WAIT`).
+        const asleep = ()=>Atomics.load(new Int32Array(ids), 3);
+        const memory = createRingMemory({ capacity: 256 });
+        const reader = openRing(memory, { side: 'reader', identity: table.join() });
+        const writer = openRing(memory, { side: 'writer', identity: table.join() });
+        const before = asleep();
+        const waiting = reader.waitBellAsync(reader.bell.seen());
+        assert.equal(asleep(), before + 1);
+        if (how === 'while it waits')
+        {
+            writer.close();
+            assert.equal(await waiting, 'closed');
+        }
+        else
+        {
+            writer.write(Uint8Array.of(1));
+            await waiting;
+            how === 'by the reader itself' ? reader.close() : writer.close();
+            how === 'seen by the next wait'
+                && assert.equal(await reader.waitBellAsync(reader.bell.seen()), 'closed');
+            how === 'seen as closed' && assert.equal(reader.closed(), true);
+        }
+        assert.equal(asleep(), before);
+    });
+}
