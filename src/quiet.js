@@ -310,7 +310,7 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
             {
                 return;
             }
-            identity.identities.left(()=>(Atomics.load(words, word) & 1) !== 0);
+            identity.identities.left(()=>(Atomics.load(words, word) & 1) !== 0, id);
             Atomics.store(words, word, 0);
         },
     };

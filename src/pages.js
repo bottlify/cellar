@@ -3484,8 +3484,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             // that waits, one nobody waits for, or, from outside every section, one that no
             // pages are chosen for while this taker holds some up; to any, one past its bound.
             const last = self.run();
-            const by = waitsForRun(Atomics.load(head, H_RUN_BY));
-            const way = last !== null && turn !== 0 && (by < 0
+            const asker = Atomics.load(head, H_RUN_BY);
+            const by = waitsForRun(asker);
+            // This thread's own of before, by its keeper or a wait around this one: it stands here,
+            // so nobody waits for that one now, whatever its entry says.
+            const own = asker === id;
+            const way = last !== null && turn !== 0 && (by < 0 || own
                 || (inside && last.page < 0 && Atomics.load(head, by + H_INSIDE) === 0));
             const late = last !== null && !way && overdue();
             const passed = last !== null && (way || late) && holdRun(last.generation);

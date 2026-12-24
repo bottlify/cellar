@@ -79,6 +79,7 @@ const TABLE_LAYOUT = 0x54424c03;
 const MOST = 2 ** 53;
 /** A counting cell's high word at 2^53: its low word 0 then. */
 const HIGH_MOST = MOST / 2 ** 32;
+const HIGH_LEAST = -HIGH_MOST;
 /** A counting cell's high word while its writer is between its words: no count within 2^53 has it. */
 const BUSY = 0x40000000;
 /** How long a reader looks at a counting cell whose words never agree before it says so. */
@@ -343,6 +344,15 @@ export function openTable(memory){
     /** The writer's: `amount` more in a cell of any sign. @param {number} cell @param {number} amount */
     const addWide = (cell, amount)=>{
         const by = Math.round(amount);
+        // Within the low word, mostly: a value of the two is an object made before V8 has
+        // inlined all of this, and a count is added to at every turn.
+        const high = words[2 * cell + 1] | 0;
+        const low = words[2 * cell] + by;
+        if (low >= 0 && low <= 0xffffffff && high > HIGH_LEAST && high < HIGH_MOST)
+        {
+            local ? words[2 * cell] = low : Atomics.store(words, 2 * cell, low);
+            return;
+        }
         if (!Number.isInteger(by) || Math.abs(by) > MOST)
         {
             throw new RangeError(`table: ${amount} is not a number a cell holds`);

@@ -131,7 +131,7 @@ export function openEntries(index, { at, places, slots }){
                 }
             }
             return false;
-        });
+        }, id);
         for (let slot = 0; slot < slots; slot++)
         {
             const entry = Atomics.load(words, base + slot);
