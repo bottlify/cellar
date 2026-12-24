@@ -64,6 +64,8 @@ import { PAGE_BYTES, RoomRefused } from './pages.js';
  * @property {(name: string) => boolean} [coolNow]  `Keeper.coolNow`, for `coolNow`
  * @property {(prefix: string) => { bodies: number, bytes: number, waiting: number }} [release]
  *     `Keeper.release`, for `dropPrefix`
+ * @property {(name: string) => void} [need]  `Keeper.need`
+ * @property {(name: string) => void} [needNoMore]  `Keeper.needNoMore`
  * @property {boolean} ownThread  true where the keeper is this thread's (`Keeper.calls`), its
  *     packs opening on a turn of this thread's loop, which a blocking wait never gives (an
  *     urgent reserve's `'not-ready'` refused at once); false for another thread's (a remote

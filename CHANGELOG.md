@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A body needed stays somewhere.** `keeper.need(name)`, until `needNoMore(name)`, has a body that could be made again leave memory only with its copy on the disk, and that copy stay there: a mapped image's block went to nowhere where the disk refused it, and the program's next read of its page failed, as the thread that would fetch it could not wait.
 - **Two threads that end one space give each page back once.** The end gives back the pages its frames' states lie in: a thread that read whose a page was, then took it again after the other had given it, took it from whoever had it by then - a keeper's room lists, a host's tables - and gave that away, to be zeroed under them. Each is looked at, taken and given under the frames' lock now.
 - **What the cache's memory is held for.** `keeper.inMemoryFor(agesMs)` says of each space how much of the room its bodies take is held or being written, kept by a reader, or was last read how long ago, and what could leave with nothing written.
 - **What came back from the disk, by age.** `figures().broughtBack`, and `keeper.broughtBackUnder(prefix)` for a prefix `countUnder` counts, say how often bodies were brought back to memory, how many for the first time, and how long before each was last read: whether what is kept in memory is too little, and whether what is written to the disk is ever read.
