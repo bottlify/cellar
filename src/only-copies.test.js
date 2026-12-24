@@ -265,7 +265,8 @@ test('an only copy is counted in memory alone till it is written: by a save, or 
 
 for (const [what, options, flags] of /** @type {[string, any, any][]} */ ([
     ['no disk', { disk: null }, { onlyCopy: true }],
-    ['a disk they are kept off', { disk: memoryDisk() }, { onlyCopy: true, disk: 'never' }],
+    ['a disk they are kept off', { disk: memoryDisk(), diskBytes: 64 * MIB },
+        { onlyCopy: true, disk: 'never' }],
     ['a disk whose bound the host gave', { disk: memoryDisk(), diskBytes: 2 * MIB },
         { onlyCopy: true }]]))
 {
