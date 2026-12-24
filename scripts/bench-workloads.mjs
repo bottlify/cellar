@@ -373,9 +373,9 @@ const lendingOf = (stash, data, slots = 1024)=>{
  * account, the identities, quiet, the table and the state in its first page, the null
  * frame in the second.
  *
- * @param {number} frames @param {number} ram
+ * @param {number} frames @param {number} ram @param {any} [pageFile]
  */
-const spaceOf = (frames, ram)=>{
+const spaceOf = (frames, ram, pageFile = null)=>{
     const F = lib.FRAME_BYTES;
     const account = ram + Math.ceil(frames / 4096);
     const idsAt = Math.ceil(pagesAccountBytes(account) / 64) * 64;
@@ -392,7 +392,21 @@ const spaceOf = (frames, ram)=>{
         lib.mapFrame(table, F, frame, -1);
     }
     return lib.openFrames({ memory, table, at: stateAt, nullFrame: F, pages, quiet,
-        pageFile: null });
+        pageFile });
+};
+
+/**
+ * A small range of a run placed and given, `held` bytes of 4 KiB ranges placed before it.
+ *
+ * @param {number} bytes @param {number} held
+ */
+const smallPlaced = async(bytes, held)=>{
+    const run = await lib.createMemory({ memory: { hot: 64 << 20 }, threads: 4 });
+    const before = Array.from({ length: held >>> 12 }, ()=>run.place(4 << 10));
+    const ns = timed(100_000, ()=>run.give(run.place(bytes)));
+    before.forEach(at=>run.give(at));
+    run.close();
+    return ns;
 };
 
 /**
@@ -697,6 +711,15 @@ const workloads = {
         keeper.close();
         return ns;
     },
+    // As the same, each the only copy of what it holds: a program's written file, a texture.
+    'cache put over 256 B, only copies': async()=>{
+        const { keeper, reader } = await cacheOf(64 << 20, 1 << 20);
+        const body = new Uint8Array(256);
+        const flags = lib.reserveFlags({ onlyCopy: true, disk: 'run' });
+        const ns = timed(50000, i=>reader.put(`over/${i & 1023}`, body, flags));
+        keeper.close();
+        return ns;
+    },
     'cache put over 64 KiB': async()=>{
         const { keeper, reader } = await cacheOf(256 << 20, 1 << 20);
         const body = new Uint8Array(65536);
@@ -943,6 +966,12 @@ const workloads = {
         run.close();
         return ns;
     },
+    'memory place and give 32 KiB': async()=>smallPlaced(32 << 10, 0),
+    // With the segment small ranges are placed in first full: past it.
+    'memory place and give 256 B, the first segment full': async()=>smallPlaced(256, 4 << 20),
+    'memory place and give 4 KiB, the first segment full': async()=>smallPlaced(4 << 10, 4 << 20),
+    'memory place and give 32 KiB, the first segment full': async()=>smallPlaced(32 << 10,
+        4 << 20),
     'memory place and give 1 MiB': async()=>{
         const run = await lib.createMemory({ memory: { hot: 64 << 20 }, threads: 4 });
         // Runs held beside it, so a give finds its record among others.
@@ -1020,6 +1049,43 @@ const workloads = {
             answers += space.map(0, 16 * F) === 'ok' ? 1 : 0;
         });
         return answers === 0 ? NaN : ns;
+    },
+    // A frame in its page faulted, as one a thread met just after another brought it back.
+    'frames fault, in its page': ()=>{
+        const F = lib.FRAME_BYTES;
+        const space = spaceOf(64, 64);
+        space.map(0, 16 * F);
+        return timed(500_000, i=>space.fault(i & 15));
+    },
+    // A frame put out and faulted back, its 64 KiB copied out and in by a page file in memory.
+    'frames put out and fault back': ()=>{
+        const F = lib.FRAME_BYTES;
+        const kept = new Map();
+        const free = Array.from({ length: 8 }, ()=>new Uint8Array(F));
+        const space = spaceOf(64, 64, {
+            evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
+                const page = kept.get(name) ?? free.pop() ?? new Uint8Array(F);
+                page.set(view);
+                kept.set(name, page);
+                return true;
+            },
+            restore: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
+                view.set(kept.get(name));
+                return true;
+            },
+            drop: (/** @type {string} */ name)=>{
+                const page = kept.get(name);
+                page !== undefined && free.push(page);
+                return kept.delete(name);
+            },
+        });
+        space.map(0, 16 * F);
+        let back = 0;
+        const ns = timed(4000, i=>{
+            const frame = i & 15;
+            back += space.evictNow(frame * F, F) === 1 && space.fault(frame) === 'ok' ? 1 : 0;
+        });
+        return back === 0 ? NaN : ns;
     },
     'frames own nothing to do': ()=>{
         const F = lib.FRAME_BYTES;
