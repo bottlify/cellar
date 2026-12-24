@@ -922,6 +922,8 @@ async function keeperOf(options, taking){
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
         reclaimedBytes: 0, evicted: 0, lostAtClose: 0, takenBack: 0, oldestListed: 0,
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
+        // Pages of a segment given back and wanted again, and of them those another had by then.
+        recalled: 0, recallMet: 0,
         gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
@@ -1953,9 +1955,13 @@ async function keeperOf(options, taking){
      * (`giveFree`). An own segment is its
      * body's pages from the start.
      *
-     * @param {number} at @param {number} wanted
+     * The body it grows for lies from `start`, at a power of two: the pages between its reach
+     * and there hold nothing, so they stay the memory's, given back before they were taken
+     * (`away`), till a body wants them (`recall`).
+     *
+     * @param {number} at @param {number} wanted @param {number} [start]
      */
-    const grow = (at, wanted)=>{
+    const grow = (at, wanted, start = 0)=>{
         const one = segmentAt(at);
         // A segment that reaches the arena's pages grows by whole ones of them.
         const bytes = reaching ? Math.min(heldOf(wanted), one.size) : wanted;
@@ -1964,7 +1970,9 @@ async function keeperOf(options, taking){
         {
             return true;
         }
-        if (!take(bytes - one.reach))
+        const from = reaching ? Math.max(one.reach, Math.floor(start / holdUnit) * holdUnit)
+            : one.reach;
+        if (!take(bytes - from))
         {
             return false;
         }
@@ -1973,21 +1981,21 @@ async function keeperOf(options, taking){
         let extended = !reaching;
         try
         {
-            extended ||= arena.extend?.(one.base, one.reach, bytes, true) === true;
+            extended ||= arena.extend?.(one.base, from, bytes, true) === true;
         }
         finally
         {
             if (!extended)
             {
-                heldBytes -= bytes - one.reach;
-                account.give(bytes - one.reach, kind);
+                heldBytes -= bytes - from;
+                account.give(bytes - from, kind);
                 counts.segmentFailures++;
-                memoryRefused(bytes - one.reach);
+                memoryRefused(bytes - from);
             }
         }
         if (!extended)
         {
-            one.stoppedAt = one.reach;
+            one.stoppedAt = from;
             while (one.stoppedAt < bytes && arena.taken?.(one.base + one.stoppedAt) !== true)
             {
                 one.stoppedAt += holdUnit;
@@ -1996,7 +2004,12 @@ async function keeperOf(options, taking){
         }
         if (reaching)
         {
-            sayTaken(bytes - one.reach);
+            sayTaken(bytes - from);
+        }
+        for (let page = one.reach; page < from; page += holdUnit)
+        {
+            buddyOf(at).withdrawAt(page, holdUnit);
+            one.away++;
         }
         one.reach = bytes;
         one.weighed = false;
@@ -2107,11 +2120,22 @@ async function keeperOf(options, taking){
     const mayGrow = (at, length)=>{
         const one = segmentAt(at);
         const block = blockOf(length);
-        const end = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block) + length;
+        let start = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block);
         // The page first: one load, where the account is several.
-        return (one.stoppedAt < one.reach || end <= one.stoppedAt
-                || arena.taken?.(one.base + one.stoppedAt) !== true)
-            && (!reaching || account.fits(heldOf(end) - one.reach, kind));
+        if (one.stoppedAt >= one.reach && arena.taken?.(one.base + one.stoppedAt) === true)
+        {
+            // The block its reach lies in, or the one after where a body lies there.
+            start += start < one.cover && block <= one.cover && !buddyOf(at).bare(start, block)
+                ? block : 0;
+            if ((start + length > one.stoppedAt
+                && Math.floor(start / holdUnit) * holdUnit <= one.stoppedAt)
+                || start + length > segmentBytes)
+            {
+                return false;
+            }
+        }
+        const from = Math.max(one.reach, Math.floor(start / holdUnit) * holdUnit);
+        return !reaching || account.fits(heldOf(start + length) - from, kind);
     };
 
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
@@ -2168,7 +2192,7 @@ async function keeperOf(options, taking){
             {
                 continue;
             }
-            if (!grow(at, Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length)))))
+            if (!grow(at, Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length))), offset))
             {
                 buddyOf(at).give(offset, length);
                 continue;
@@ -2703,8 +2727,10 @@ async function keeperOf(options, taking){
                 return false;
             }
             // Taken in place, as they are: a body is written over whatever lay there.
+            counts.recalled++;
             if (arena.extend?.(one.base, page, page + holdUnit, true) !== true)
             {
+                counts.recallMet++;
                 recallStopped = page;
                 heldBytes -= holdUnit;
                 account.give(holdUnit, kind);
