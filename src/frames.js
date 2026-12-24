@@ -1989,16 +1989,19 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return false;
         }
+        // The page moved to is the frame's whole before its word names it, and the one it left
+        // given up after: a thread that ends between any two leaves the frame on one of them, its
+        // bytes there, and the other to `repair` or to the account.
         bytesOfPage(to).set(bytesOfPage(was));
-        setPage(frame, to);
         own(to, frame);
-        own(was, -1);
         pages.placed(to, 1, framed);
+        setPage(frame, to);
         advanceGeneration(frame);
         mapTo(frame, to, frameBits(table, frame) & FRAME_CLOSED);
         kindTo(frame, RESIDENT);
         waitsNoMore(was);
         retakeFrame(was);
+        own(was, -1);
         pages.give(was);
         return true;
     };

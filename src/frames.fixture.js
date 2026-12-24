@@ -25,7 +25,7 @@ export { FIRST_PAGE, NULL_FRAME, SLOTS, STOPPED, closeTable, fileByte, fileSourc
  * memory with a disk, `wrap` changing the page file a test needs to.
  *
  * @param {number} frames @param {number} ram
- * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile,
+ * @param {{ wrap?: (file: import('./frames.js').PageFile) => import('./frames.js').PageFile | null,
  *     debug?: boolean, limit?: number }} [options]
  */
 export const spaceOf = async(frames, ram, options = {})=>{
@@ -33,7 +33,7 @@ export const spaceOf = async(frames, ram, options = {})=>{
     await keeper.ready();
     const memory = memoryFor(frames, ram);
     const file = keeperFile(keeper);
-    const opened = openSpace(memory, frames, ram, options.wrap?.(file) ?? file,
+    const opened = openSpace(memory, frames, ram, options.wrap === undefined ? file : options.wrap(file),
         { debug: options.debug, limit: options.limit });
     closeTable(opened.table);
     return { keeper, memory, ...opened,

@@ -146,6 +146,35 @@ const sourced = (s, dead, filled = [])=>{
 /** @typedef {ReturnType<typeof openSpace>} Opening */
 
 /**
+ * Pages free on both sides of frame 1's and one past frame 2's, and a run of two asked. What
+ * follows the end of the one that moves it: the frames settled, the run let go of before
+ * (`dropped`) or after.
+ *
+ * @param {Space} s @param {boolean} dropped
+ */
+const cutRun = (s, dropped)=>{
+    assert.equal(s.space.unmap(0, F), true);
+    s.space.settle();
+    s.pages.askRun(2);
+    return ()=>{
+        dropped && s.pages.dropRun();
+        for (let turn = 0; turn < 4; turn++)
+        {
+            s.space.settle();
+        }
+        dropped || s.pages.dropRun();
+        assert.equal(/** @type {any} */ (s.space.figures()).evicting, 0, 'none left unmapped');
+    };
+};
+/** Settles until the run asked is made. @param {Space} s @param {Opening} dead */
+const movesFrame = (s, dead)=>{
+    for (let turn = 0; turn < 4; turn++)
+    {
+        dead.space.settle();
+    }
+};
+
+/**
  * The operations, each with what is made before it (outside the stop) and what it
  * does: `s` the living opening, `dead` the one stopped.
  *
@@ -153,7 +182,7 @@ const sourced = (s, dead, filled = [])=>{
  *
  * @type {Record<string, { before?: (s: Space, dead: Opening) => (() => void) | void,
  *     work: (s: Space, dead: Opening) => void, pinned?: [number, number],
- *     source?: boolean, frames?: number }>}
+ *     source?: boolean, frames?: number, filed?: boolean }>}
  */
 const WORKS = {
     map: { work: (s, dead)=>{
@@ -259,6 +288,14 @@ const WORKS = {
     }, work: (s, dead)=>{
         dead.space.map(3 * F, 2 * F);
     } },
+    // Frame 1 lies between two pages free apart, and a run of two is asked: it is unmapped and
+    // moved to the page past the run. What the dead one left half way is finished with the run
+    // still asked (`moveAside`), and with the run let go of (`moveDropped`), the page file there
+    // or not (`moveUnfiled`, `moveUnfiledDropped`).
+    moveAside: { before: s=>cutRun(s, false), work: movesFrame },
+    moveDropped: { before: s=>cutRun(s, true), work: movesFrame },
+    moveUnfiled: { filed: false, before: s=>cutRun(s, false), work: movesFrame },
+    moveUnfiledDropped: { filed: false, before: s=>cutRun(s, true), work: movesFrame },
     // The first frame of a chunk mapped: its state page made.
     stateMade: { frames: TWO_CHUNKS, work: (s, dead)=>{
         dead.space.map(FAR * F, F);
@@ -282,7 +319,8 @@ const WORKS = {
     } },
 };
 
-for (const [name, { before, work, pinned = [F, F], source: sourcing, frames = FRAMES }]
+for (const [name, { before, work, pinned = [F, F], source: sourcing, frames = FRAMES,
+    filed = true }]
     of Object.entries(WORKS))
 {
     test(`an opening stopped after every change it makes in ${name}: gone leaves the space`
@@ -292,13 +330,15 @@ for (const [name, { before, work, pinned = [F, F], source: sourcing, frames = FR
         let stop = 0;
         for (;; stop++)
         {
-            const s = await spaceOf(frames, 6);
+            const s = await spaceOf(frames, 6, filed ? {} : { wrap: ()=>null });
             assert.equal(s.space.map(0, 3 * F), 'ok');
             s.write(F + 5, 9);
-            const dead = openSpace(s.memory, frames, 6, keeperFile(s.keeper));
+            const dead = openSpace(s.memory, frames, 6, filed ? keeperFile(s.keeper) : null);
             const after = before?.(s, dead);
             if (!stoppedAfter(buffersOf(s, dead), stop, ()=>work(s, dead)))
             {
+                name.startsWith('move') && assert.equal(/** @type {any} */ (
+                    s.space.figures()).movedAside, 1, `${name}: frame 1 moved`);
                 break;
             }
             try
