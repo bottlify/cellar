@@ -1086,8 +1086,16 @@ async function keeperOf(options, taking){
     let aloneRoom = new Int32Array(0);
     let aloneBytes = 0;
     let stuckBytes = 0;
-    /** Whether record `id` is counted among them. @param {number} id */
-    const isAlone = id=>id < aloneRoom.length && aloneRoom[id] !== 0;
+    /** Record `id` counted among them no more, if it was. @param {number} id */
+    const leaveAlone = id=>{
+        const was = id < aloneRoom.length ? aloneRoom[id] : 0;
+        if (was !== 0)
+        {
+            aloneRoom[id] = 0;
+            aloneBytes -= was > 0 ? was : 0;
+            stuckBytes += was < 0 ? was : 0;
+        }
+    };
     /**
      * Record `id` counted among them as it is now: placed, left, written, or its copy lost.
      *
@@ -1107,32 +1115,19 @@ async function keeperOf(options, taking){
             longer.set(aloneRoom);
             aloneRoom = longer;
         }
-        const was = aloneRoom[id];
-        if (!alone && was === 0)
+        if (alone)
         {
+            const bytes = segmentAt(segment).buddy === null ? segmentAt(segment).size
+                : grainsOf(length);
+            const never = (flags & F_NO_DISK) !== 0;
+            const is = never ? -bytes : bytes;
+            leaveAlone(id);
+            aloneRoom[id] = is;
+            aloneBytes += never ? 0 : bytes;
+            stuckBytes += never ? bytes : 0;
             return;
         }
-        // No sign turned of a 0: that is a number made on the heap.
-        const bytes = !alone ? 0 : segmentAt(segment).buddy === null ? segmentAt(segment).size
-            : grainsOf(length);
-        const never = (flags & F_NO_DISK) !== 0;
-        aloneRoom[id] = never ? 0 - bytes : bytes;
-        if (was > 0)
-        {
-            aloneBytes -= was;
-        }
-        else
-        {
-            stuckBytes += was;
-        }
-        if (never)
-        {
-            stuckBytes += bytes;
-        }
-        else
-        {
-            aloneBytes += bytes;
-        }
+        leaveAlone(id);
     };
     /** @param {number} id @param {number} state */
     const store = (id, state)=>{
@@ -3829,9 +3824,20 @@ async function keeperOf(options, taking){
         const one = segmentAt(segment);
         leftRooms?.granted(one.base + offset, one.base + offset + grainsOf(length));
         // As it lies: a segment of its own is its pages whatever its length.
-        bodies.placed(id, length, one.buddy === null ? one.size : grainsOf(length), same);
+        const takes = one.buddy === null ? one.size : grainsOf(length);
+        bodies.placed(id, length, takes, same);
         set(id, R_SEGMENT, segment);
-        ((get(id, R_FLAGS) & F_ONLY_COPY) !== 0 || isAlone(id)) && countAlone(id, length);
+        const flags = get(id, R_FLAGS);
+        if ((flags & F_ONLY_COPY) === 0)
+        {
+            // One written anew over an only copy was not given back.
+            leaveAlone(id);
+        }
+        else if ((flags & (F_NO_DISK | F_ON_DISK | F_HELD)) !== 0 || id >= aloneRoom.length
+            || aloneRoom[id] !== takes)
+        {
+            countAlone(id, length);
+        }
         set(id, R_OFFSET, placeWord(one.base + offset));
         // A segment knows whose its bodies are: its blocks' owners, or its one.
         if (one.buddy === null)
@@ -3872,14 +3878,22 @@ async function keeperOf(options, taking){
         }
     };
 
-    /** @param {number} id */
-    const giveBack = id=>{
+    /**
+     * Record `id`'s room given back. `placing`: its next body is placed right after, which counts
+     * it from what it was, so nothing is counted twice at a put over a name's body.
+     *
+     * @param {number} id @param {boolean} [placing]
+     */
+    const giveBack = (id, placing = false)=>{
         giveUpOutgoing(id);
         hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
-        bodies.leave(id);
         giveRoom(get(id, R_SEGMENT), offsetIn(id), get(id, R_LENGTH));
         set(id, R_SEGMENT, -1);
-        isAlone(id) && countAlone(id);
+        if (!placing)
+        {
+            bodies.leave(id);
+            leaveAlone(id);
+        }
     };
 
     /** The records claimed, some whose claim ended since: another thread ends one as well. */
@@ -6369,7 +6383,7 @@ async function keeperOf(options, taking){
         {
             if (get(id, R_SEGMENT) >= 0)
             {
-                giveBack(id);
+                giveBack(id, true);
             }
         }
         else if (stateOf(word) === HOT || stateOf(word) === WRITING

@@ -276,10 +276,18 @@ for (const [what, options, flags] of /** @type {[string, any, any][]} */ ([
         const reader = run.reader({ ...keeper.calls });
         for (let i = 0; i < 12; i++)
         {
+            // Over one the disk may have, and in as much room.
+            assert.ok(reader.put(`only/${i}`, full(i, MIB), F_ONLY_COPY));
             assert.ok(reader.put(`only/${i}`, full(i, MIB), reserveFlags(flags)));
         }
         keeper.sweep();
+        assert.equal(keeper.figures().aloneBytes, 12 * MIB);
         assert.ok(run.pages.spare() * F <= 3 * MIB, `${run.pages.spare() * F / MIB} MiB of 12`);
+        for (let i = 0; i < 12; i++)
+        {
+            keeper.drop(`only/${i}`);
+        }
+        assert.equal(keeper.figures().aloneBytes, 0);
         run.close();
     });
 }
