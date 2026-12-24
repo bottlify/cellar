@@ -4390,7 +4390,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                         }
                         if (mapped)
                         {
-                            return sameGeneration(first, (generation + 1) | 0) ? 'ok' : 'later';
+                            return 'ok';
                         }
                         if (mapped === false)
                         {
@@ -4620,15 +4620,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     finish(undo);
                 }
                 return combine(answer, lent);
-            }
-            for (let k = 0; k < length; k++)
-            {
-                if (!sameGeneration(first + k, expected[k]))
-                {
-                    generations[k] = NOT_READ;
-                    remapped = true;
-                    answer = combine(answer, 'later');
-                }
             }
         }
         const wanted = generations.filter(one=>one !== NOT_READ).length;
