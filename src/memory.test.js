@@ -566,9 +566,9 @@ const neverJoins = ()=>{
     return {
         listening,
         posted: 0,
-        /** @param {any} message */
-        postMessage(message){
-            structuredClone(message);
+        /** @param {any} message @param {any[]} transfer */
+        postMessage(message, transfer){
+            structuredClone(message, { transfer });
             this.posted++;
         },
         terminate: ()=>undefined,

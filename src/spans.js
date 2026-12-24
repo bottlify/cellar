@@ -172,7 +172,7 @@ export function createSpansMemory({ bytes, memory, at }){
 export function openSpans({ memory, at }, { identity }){
     spansHeadOf(memory, at);
     const spans = spansOver({ memory, head: at, identity });
-    const unrepair = identity.identities.onGone(identity.id, spans.gone);
+    const unrepair = identity.identities.onGone(identity.id, spans.gone, false, 'spans');
     return Object.assign(spans, {
         /** Its repair taken off its identity's table: an opening that ends before its thread. */
         close: unrepair,
