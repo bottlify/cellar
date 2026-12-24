@@ -170,7 +170,11 @@ test('a take timed out as the holder releases answers what its last exchange did
                 {
                     Atomics.store(signal, 1, 1);
                     Atomics.notify(signal, 1);
-                    Atomics.wait(signal, 0, 1);
+                    // The holder's notify of its first word may come only now: looked at again.
+                    while (Atomics.load(signal, 0) === 1)
+                    {
+                        Atomics.wait(signal, 0, 1);
+                    }
                 }
                 return reads < 2 ? now() : now() + 1e6;
             } });
