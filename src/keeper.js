@@ -8586,6 +8586,9 @@ async function keeperOf(options, taking){
                 ...counts,
                 // Why the bodies counted in `gone` went, a count a reason.
                 goneWhy: { ...goneWhy },
+                // The pages it last said it may give, and whether that was as it had given less
+                // than was wanted.
+                spareSaid, spareRefused: spareRefusedAt >= 0,
                 roomRefusal: roomRefusal === null ? null : { ...roomRefusal },
                 needed: neededNow(),
                 // Only copies in memory with none on the disk, as they lie: they cannot leave

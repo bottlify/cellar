@@ -141,6 +141,7 @@ test('the keeper weighed that it has none to give, then a body is dropped: a pag
     b.fillRest();
     b.keeper.sweep();
     assert.equal(b.run.pages.spare(), 0);
+    assert.equal(b.keeper.figures().spareSaid, 0);
     for (let k = 0; k < 8; k++)
     {
         b.reader.drop(`body/${n - 1 - k}`);
