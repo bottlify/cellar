@@ -12,6 +12,7 @@ import { fileByte, fileSource, keeperFile, layoutOf, openSpace,
 import { serveWhileWaiting } from './bell.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 
+import { D_AT, F_STATE, KIND, KIND_WRITING } from './frame-words.js';
 import { eachStop, endingAfter, throughBound } from './frames-stop.fixture.js';
 
 for (const where of ['take', 'fill'])
@@ -430,6 +431,39 @@ for (const failure of ['false', 'throw', 'disk'])
         s.keeper.close();
     });
 }
+
+/** A frame's kind while its contents are on the disk alone, the one after `KIND_WRITING`. */
+const ON_DISK = KIND_WRITING + 1;
+test('a blocked publication says nothing of a failed read whose frame another let go of meanwhile',
+    async()=>{
+        /** @type {{ words: Int32Array, at: number, was: number }} */
+        let state = { words: new Int32Array(1), at: 0, was: 0 };
+        const s = await spaceOf(8, 6, { wrap: file=>({ ...file, restore: ()=>{
+            // The one that replaces the frame has the lock, and stands after it put the frame
+            // back where it is kept and before its generation moved.
+            Atomics.store(lock, 1, holder);
+            const { words, at } = state;
+            state.was = Atomics.load(words, at);
+            Atomics.store(words, at, (state.was & ~KIND) | ON_DISK);
+            return false;
+        } }) });
+        const { stateAt } = layoutOf(8, 6);
+        const lock = new Int32Array(s.memory.buffer, stateAt, 2);
+        const holder = s.identities.join().id;
+        assert.equal(s.space.map(0, F), 'ok');
+        assert.equal(s.space.evictNow(0, F), 1);
+        s.space.settle();
+        const head = new Int32Array(s.memory.buffer, stateAt, D_AT + 1);
+        state = { words: new Int32Array(s.memory.buffer), was: 0,
+            at: head[D_AT] * F / 4 + F_STATE };
+        const answer = asOnAPage(()=>s.space.fault(0));
+        Atomics.store(state.words, state.at, state.was);
+        Atomics.store(lock, 1, 0);
+        assert.deepEqual([answer, s.space.figures().restoreFailed], ['later', 0]);
+        s.space.settle();
+        assert.equal(s.space.figures().restoring, 0);
+        s.keeper.close();
+    });
 
 for (const held of [false, true])
 {

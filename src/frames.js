@@ -4695,7 +4695,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             if (result === null)
             {
                 // Given up for the lock, and what the read came to is said all the same.
-                return combine((how & HOW_READ) === 0 && sameGeneration(frame, generation)
+                return combine((how & HOW_READ) === 0 && restoreState(frame, generation)
                     && notRead(filling, how) === READ_FAILED ? 'failed' : answer, 'later');
             }
             if (result === 'later')
