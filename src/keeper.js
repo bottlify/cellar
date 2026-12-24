@@ -2859,6 +2859,16 @@ async function keeperOf(options, taking){
         return bytes;
     };
 
+    /** What the shared segments hold past the blocks of bodies: the most `packPages` may make. */
+    const holesLeft = ()=>{
+        let bytes = 0;
+        for (let i = 0; i < liveSegments.length; i++)
+        {
+            bytes += heldIn(liveSegments[i]) - buddyOf(liveSegments[i]).used();
+        }
+        return bytes;
+    };
+
     /**
      * Whether the budget would hold `need` bytes more with every body below
      * `limit` that can leave gone, `spare` kept.
@@ -3231,9 +3241,9 @@ async function keeperOf(options, taking){
     /**
      * Room in the account for `bytes` more of what it holds beside the
      * segments: empty segments let go, then the pages no body lies in, then the
-     * bodies no one reads cooled, the least recently read first (`coolFor`), each
-     * with those that share its pages. It makes all the room the take
-     * needs, past a sweep's bound: a take refused with the room there to be
+     * bodies moved together (`packPages`), then those no one reads cooled, the least
+     * recently read first (`coolFor`), each with those that share its pages. It makes all
+     * the room the take needs, past a sweep's bound: a take refused with the room there to be
      * had is an allocation failed that its program does not ask for again.
      * True where the account has the room now.
      *
@@ -3256,6 +3266,18 @@ async function keeperOf(options, taking){
             return true;
         }
         counts.roomAsked++;
+        // Bodies moved together before any goes, step after step: a take refused is final. None for
+        // one that would not fit were every hole filled and every body that can leave gone.
+        while (account.fits(bytes, undefined, freeable(-1, true) + holesLeft())
+            && packPages(accountFits, bytes))
+        {
+            // The step was all of it.
+        }
+        if (account.fits(bytes))
+        {
+            counts.roomMade++;
+            return true;
+        }
         prepareRoom();
         // What the account could not hold were every body that can leave
         // gone moves none: what is held over the limit (the keeper's own
@@ -3523,21 +3545,19 @@ async function keeperOf(options, taking){
 
     /** The free bytes of each page of a segment, `packPages`'s. @type {Int32Array | null} */
     let holes = null;
-    /** Whether `packPages` stopped at its step's end, with more to move. */
-    let packMore = false;
     /**
      * Pages made free of the holes between bodies, which are given back as any (`giveFree`): the
      * bodies of the emptiest pages moved into the holes of others, until `done(arg, 0)`. A step of
      * `PACK_STEP` at most, as readers and the run wait on this thread: whoever still wants asks
      * for the next. A body read or written stays, and so its page; one larger than a page, too.
+     * Whether it stopped at the step's end.
      *
      * @param {Enough} done @param {number} arg
      */
     const packPages = (done, arg)=>{
-        packMore = false;
         if (!reaching)
         {
-            return;
+            return false;
         }
         holes ??= new Int32Array(segmentBytes / holdUnit);
         let step = PACK_STEP;
@@ -3558,12 +3578,11 @@ async function keeperOf(options, taking){
                     }
                     if (done(arg, 0))
                     {
-                        return;
+                        return false;
                     }
                     if (step <= 0)
                     {
-                        packMore = true;
-                        return;
+                        return true;
                     }
                     step -= emptyPage(at, page, holdUnit * (4 - share) / 4);
                 }
@@ -3571,9 +3590,10 @@ async function keeperOf(options, taking){
             // Holes of less than a page in all: no moving makes one.
             if (all < holdUnit)
             {
-                return;
+                return false;
             }
         }
+        return false;
     };
     /** The places taken for the bodies of a page, `emptyPage`'s. @type {number[]} */
     const rooms = [];
@@ -3968,7 +3988,8 @@ async function keeperOf(options, taking){
             letGoEmpty(0);
             giveFree(gaveBack, wanted * unit);
             // Nothing changed since they were moved for nothing: not looked at again.
-            segmentStorage() === spareRefusedAt || packPages(gaveBack, wanted * unit);
+            const packMore = segmentStorage() !== spareRefusedAt
+                && packPages(gaveBack, wanted * unit);
             packMore || coolFor(gaveBack, wanted * unit);
             const given = Math.floor((heldAt - segmentStorage()) / unit);
             if (given > 0)

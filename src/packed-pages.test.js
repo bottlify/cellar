@@ -12,6 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
+import { createAccountMemory, openAccount } from './account.js';
 import { blockOf } from './buddy.js';
 import { closeTable } from './frames-space.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
@@ -230,4 +231,44 @@ test('bodies are moved in small steps: one answer moves a megabyte and a page at
     assert.ok(b.fill(64) > 12 * MIB);
     assert.ok(most > 0 && most <= MIB + F, `${most} bytes in one answer`);
     b.run.close();
+});
+
+test('the account at its limit, beside a cache of pages half full: a take has the room bodies'
+    + ' moved together leave, all it asks at once, and no body goes for it', async()=>{
+    const PART = 256 * 1024;
+    const account = createAccountMemory({ limit: 32 * MIB,
+        kinds: { cache: Infinity, guest: Infinity, control: Infinity } });
+    const run = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
+    const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null, account });
+    const reader = run.reader({ ...keeper.calls });
+    const guest = openAccount(account, { room: bytes=>keeper.makeRoom(bytes) });
+    const count = 1024;
+    for (let n = 0; n < count; n++)
+    {
+        // Half may be made again: none of them is let go of either.
+        const flags = n % 4 === 0 ? 0 : STAYS;
+        assert.equal(reader.put(`body/${n}`, new Uint8Array(16_000).fill(n), flags), true);
+    }
+    for (let n = 1; n < count; n += 2)
+    {
+        reader.drop(`body/${n}`);
+    }
+    const { limit, used } = guest.figures();
+    assert.equal(guest.take(/** @type {number} */ (limit) - used, 'guest'), true);
+    // Not where every hole would be too little: nothing is moved in vain.
+    assert.equal(guest.take(17 * MIB, 'guest'), false);
+    assert.equal(keeper.figures().moved, 0);
+    // Ten parts at once, more than a step moves; then one at a time.
+    assert.equal(guest.take(10 * PART, 'guest'), true);
+    for (let had = 10 * PART; had < 7 * MIB; had += PART)
+    {
+        assert.equal(guest.take(PART, 'guest'), true, `${had / MIB} MiB had of 8`);
+    }
+    assert.equal(keeper.figures().roomRefused, 1);
+    for (let n = 0; n < count; n += 2)
+    {
+        assert.equal(reader.with(`body/${n}`, bytes=>bytes.every(byte=>byte === (n & 0xff))), true,
+            `body ${n}`);
+    }
+    run.close();
 });
