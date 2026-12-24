@@ -667,9 +667,11 @@ class Sides {
         {
             // Looked at once counted: committed, or begun by a writer that may
             // have loaded the count before this wait was in it.
+            // Begun is asked first: one committed between the two is found by the second, where
+            // the other way about neither sees it and nothing rings.
             let begun = false;
             // cold loop: the wait for a record not there, which sleeps
-            const ready = ()=>this.arrived(sequence) || (begun = this.inFlight(sequence));
+            const ready = ()=>(begun = this.inFlight(sequence)) || this.arrived(sequence);
             if (!waitUntil(this.control, RUNG, SLEEPS, ready, deadline,
                 'journal: a wait for a record', '`waitForAsync`'))
             {
@@ -704,9 +706,10 @@ class Sides {
         const deadline = deadlineOf(timeoutMs);
         for (;;)
         {
+            // In the order `#sleepFor` says.
             let begun = false;
             // cold loop: the wait for a record not there, which sleeps
-            const ready = ()=>this.arrived(sequence) || (begun = this.inFlight(sequence));
+            const ready = ()=>(begun = this.inFlight(sequence)) || this.arrived(sequence);
             if (!await waitUntilAsync(this.control, RUNG, SLEEPS, ready, deadline))
             {
                 return false;

@@ -231,6 +231,65 @@ for (const [layout, before] of /** @type {const} */ ([['one', 0], ['one', 1], ['
     });
 }
 
+for (const layout of ['one writer', 'many writers'])
+{
+    test(`${layout}: a record committed between a wait's two looks, its writer having counted no`
+        + ' wait, is found at once', async()=>{
+        const memory = layout === 'one writer' ? createJournalMemory({ records: 16, bytes: 1024 })
+            : createJournalMemory({ writers: 2, records: 16, slotBytes: 8 });
+        const writer = layout === 'one writer' ? openJournal(memory)
+            : openJournal(memory, { identity: tableOf(4, 5).join() });
+        const all = new Int32Array(memory.buffer);
+        const { load } = Atomics;
+        // The memory as it was at the writer's load of the count of waits, its record begun.
+        let begun = all.slice();
+        /** @param {Int32Array} words @param {number} index */
+        const noting = (words, index)=>{
+            if (words.buffer === memory.buffer && index === SLEEPS)
+            {
+                begun = all.slice();
+            }
+            return load(words, index);
+        };
+        Atomics.load = /** @type {any} */ (noting);
+        try
+        {
+            writer.draft(8);
+            writer.commit();
+        }
+        finally
+        {
+            Atomics.load = load;
+        }
+        const committed = all.slice();
+        for (const how of ['waitFor', 'waitForAsync'])
+        {
+            all.set(begun);
+            const looker = openJournal(memory);
+            let looks = 0;
+            for (const look of ['arrived', 'inFlight'])
+            {
+                const was = /** @type {any} */ (looker)[look];
+                /** @type {any} */ (looker)[look] = (/** @type {number} */ sequence)=>{
+                    const said = was.call(looker, sequence);
+                    // The first look is before the wait is counted, the second its first after.
+                    if (++looks === 2)
+                    {
+                        const counted = all[SLEEPS];
+                        all.set(committed);
+                        all[SLEEPS] = counted;
+                    }
+                    return said;
+                };
+            }
+            const started = performance.now();
+            assert.equal(await /** @type {any} */ (looker)[how](0, 1000), true, how);
+            const ms = performance.now() - started;
+            assert.ok(looks > 2 && ms < 500, `${how}: ${ms.toFixed(0)} ms`);
+        }
+    });
+}
+
 test('a journal of 1.4.3\'s layout is refused: its writer rings no doorbell', ()=>{
     for (const memory of [createJournalMemory({ records: 4 }),
         createJournalMemory({ writers: 1, records: 4, slotBytes: 8 })])
