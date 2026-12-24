@@ -184,7 +184,7 @@ test('of two stretches the one with less to move is taken', async()=>{
     const b = await bottle();
     const n = bodies(b);
     b.fillRest();
-    const from = Math.floor(n / 8) * 4;
+    const from = Math.floor(n / 16) * 4;
     for (let k = 0; k < n; k++)
     {
         // Every other body, and three of four of a megabyte and a half in the middle.
@@ -222,25 +222,32 @@ test('a stretch free as it lies serves before any body leaves for it', async()=>
     b.run.close();
 });
 
-test('bodies in the way with no place to go: the run is refused, soon, and every body is whole',
-    async()=>{
-        const b = await bottle(24 * MIB);
-        const n = bodies(b);
-        b.fillRest();
-        // The only free room is in the stretch, a page of bodies at every fourth.
-        const from = Math.floor(n / 8) * 4;
-        const dropped = (/** @type {number} */ k)=>k >= from && k < from + 64
-            && (k - from) % 16 >= 4;
-        for (let k = 0; k < n; k++)
-        {
-            dropped(k) && b.reader.drop(`body/${k}`);
-        }
-        const began = performance.now();
-        assert.throws(()=>b.run.place(MIB), { name: 'RoomRefused' });
-        assert.ok(performance.now() - began < 500);
-        for (let k = 0; k < n; k++)
-        {
-            dropped(k) || whole(b, k);
-        }
-        b.run.close();
-    });
+test('bodies in the way with no place to go, though as much is free in all: the run is refused,'
+    + ' soon, nothing moved in vain and every body whole', async()=>{
+    const b = await bottle();
+    // By the page: 32,000, and 16,000 twice. Of the second 16,000 dropped, a page has 16 KiB free;
+    // of a megabyte of them both, half of it. No hole outside that megabyte holds 32,000.
+    const lengthOf = (/** @type {number} */ n)=>(n % 3 === 0 ? 32_000 : 16_000);
+    let n = 0;
+    while (b.reader.put(`body/${n}`, new Uint8Array(lengthOf(n)).fill(n), STAYS))
+    {
+        n++;
+    }
+    b.fillRest();
+    const from = Math.floor(n / 12) * 3;
+    const dropped = (/** @type {number} */ k)=>k % 3 === 2
+        || (k % 3 === 1 && k >= from && k < from + 48);
+    for (let k = 0; k < n; k++)
+    {
+        dropped(k) && b.reader.drop(`body/${k}`);
+    }
+    const began = performance.now();
+    assert.throws(()=>b.run.place(MIB), { name: 'RoomRefused' });
+    assert.ok(performance.now() - began < 500);
+    assert.equal(b.keeper.figures().moved, 0);
+    for (let k = 0; k < n; k++)
+    {
+        dropped(k) || whole(b, k);
+    }
+    b.run.close();
+});
