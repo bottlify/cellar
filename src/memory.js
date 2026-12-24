@@ -1620,8 +1620,13 @@ function handleOf(memory, directory, identities, identity, pages){
                     const over = performance.now() - heldSince > GONE_BOUND_MS;
                     try
                     {
-                        identities.gone(id, { ended: exited,
-                            awaits: over ? null : holder=>attached.has(holder) });
+                        // One that left closed all it had open: nothing of it is to mend, and the
+                        // repair of a space walks every page of the RAM to know it.
+                        if (doors.get(worker)?.still !== null)
+                        {
+                            identities.gone(id, { ended: exited,
+                                awaits: over ? null : holder=>attached.has(holder) });
+                        }
                     }
                     catch (e){
                         if (over || !(e instanceof LockHeld) || !attached.has(e.holder))
