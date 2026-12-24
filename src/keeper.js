@@ -8200,6 +8200,7 @@ async function keeperOf(options, taking){
                 // Only copies in memory with none on the disk, as they lie: they cannot leave
                 // but by a write there.
                 aloneBytes: aloneBytes + stuckBytes,
+                ...leftRooms === null ? {} : { watched: leftRooms.counts() },
                 // Bodies brought back from the disk, by how long before each was last read.
                 broughtBack: bodies.backOf(null),
                 // What this run wrote to the disk, and of it what left it with no read there.

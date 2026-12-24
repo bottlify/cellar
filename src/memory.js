@@ -56,6 +56,7 @@ import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
 import { doorbellBytes, openDoorbell, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
+import { WATCH_BYTES } from './left-pages.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
 
@@ -298,6 +299,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const runPages = hotPages + roomPages;
     const runsAt = part(runPages * RUN_WORDS * 4);
     const bellsAt = part(threads * doorbellBytes());
+    const watchAt = options.watchLeft ? part(WATCH_BYTES) : 0;
     const headPages = Math.ceil(at / PAGE_BYTES);
     if (headPages + small / PAGE_BYTES >= hotPages)
     {
@@ -318,7 +320,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     }
     const directory = { identities: { at: identitiesAt, count: threads },
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
-            room: roomPages, homes, ...options.watchLeft ? { watchLeft: true } : {} },
+            room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
@@ -327,7 +329,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages - headPages,
-        identity, spaces, room: roomPages, homes, watchLeft: options.watchLeft === true });
+        identity, spaces, room: roomPages, homes, watchLeft: watchAt });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -404,7 +406,7 @@ export function openMemory(memory, { id } = {}){
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
             room: directory.pages.room, homes: directory.pages.homes,
-            watchLeft: directory.pages.watchLeft === true });
+            watchLeft: directory.pages.watchLeft ?? 0 });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
@@ -2204,6 +2206,7 @@ function handleOf(memory, directory, identities, identity, pages){
          */
         figures(){
             const pagesNow = pages.figures();
+            const watchedPages = pages.watched();
             const committed = /** @type {any} */ (pagesNow).committed;
             let runPages = 0;
             let runsHeld = 0;
@@ -2241,7 +2244,8 @@ function handleOf(memory, directory, identities, identity, pages){
                 hot: self.hot, limit: self.limit, address: self.address,
                 entryBytes: self.entryBytes,
                 head: directory.pages.first * PAGE_BYTES,
-                pages: { count: pages.count, free: pages.free(), ...pagesNow },
+                pages: { count: pages.count, free: pages.free(), ...pagesNow,
+                    ...watchedPages === null ? {} : { watched: watchedPages } },
                 // Committed is the pages' account's to count (frames charge it).
                 commit: { limit: self.limit,
                     committed: typeof committed === 'number' ? committed * PAGE_BYTES : null,

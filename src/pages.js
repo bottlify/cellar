@@ -54,7 +54,7 @@ import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
 import { openQuiet } from './quiet.js';
-import { lateWriteOf, signPage } from './left-pages.js';
+import { WATCH_BYTES, isSigned, lateWriteOf, signPage } from './left-pages.js';
 
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
@@ -607,6 +607,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     pages opens by that place (`openFrames({ pages, space })`) to put the frame out
  * @property {() => number} hand  {@internal} the run's clock hand moved on a page: the look it
  *     gives, a page's index once taken modulo the account's count
+ * @property {() => { given: number, looked: number, found: number } | null} watched  what the watch
+ *     of pages given back did on every thread of the run, null with none (`watchLeft`)
  * @property {() => number} spare  the pages a giver that is no space (the keeper) said it
  *     may give for the demand (`setSpare`)
  * @property {(pages: number) => void} setSpare  {@internal} that giver's word said anew
@@ -763,7 +765,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *
  * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number,
  *     identity: import('./identity.js').Identity, spaces?: number, room?: number,
- *     homes?: { at: number, count: number }, watchLeft?: boolean }} where
+ *     homes?: { at: number, count: number }, watchLeft?: number }} where
  *     `identity`: this thread's, whose fence every change checks; `spaces`: the spaces of
  *     frames (a process each) it keeps a word for, 64 by default, `room`: the pages of
  *     address room after its pages (0 by default), `homes`: which of
@@ -773,7 +775,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @returns {Pages}
  */
 export function openPages({ memory, at, first = 0, count, identity, spaces = SPACES, room = 0,
-    homes = NO_HOMES, watchLeft = false })
+    homes = NO_HOMES, watchLeft = 0 })
 {
     if (typeof identity?.check !== 'function')
     {
@@ -1072,6 +1074,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             counted && raiseLeft();
         }
     };
+    /** The run's counts of pages signed, looked at and found written (`watchLeft`, their place). */
+    const watch = watchLeft > 0 ? new Int32Array(memory.buffer, watchLeft, WATCH_BYTES / 4) : null;
     /** The words of page `index` (`watchLeft`). @param {number} index */
     const wordsOf = index=>{
         const byte = (first + index) * PAGE_BYTES;
@@ -1082,10 +1086,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const givenOnce = index=>{
         const bit = 1 << (index & 31);
         const was = (Atomics.or(once, index >>> 5, bit) & bit) !== 0;
-        if (was && watchLeft)
+        if (was && watch !== null)
         {
+            isSigned(wordsOf(index)) && Atomics.add(watch, 1, 1);
             const late = lateWriteOf(wordsOf(index), first + index, Date.now());
-            late !== null && console.error(`${late}; found by opening ${id}`);
+            if (late !== null)
+            {
+                Atomics.add(watch, 2, 1);
+                console.error(`${late}; found by opening ${id}`);
+            }
         }
         return was;
     };
@@ -3076,8 +3085,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             check();
             const index = whole('pages', 'a page', page) - first;
             owing && noteLeft();
-            if (watchLeft && index >= 0 && index < count && Atomics.load(takers, index) !== 0)
+            if (watch !== null && index >= 0 && index < count
+                && Atomics.load(takers, index) !== 0)
             {
+                Atomics.add(watch, 0, 1);
                 signPage(wordsOf(index), id, Atomics.load(takers, index), Date.now());
             }
             const was = index >= 0 && index < total ? Atomics.exchange(takers, index, 0) : 0;
@@ -3664,6 +3675,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return isFramed(word) ? word - FRAMED : -1;
         },
         hand: ()=>Atomics.add(head, H_CLOCK, 1) >>> 0,
+        /**
+         * What the watch of pages given back did on every thread of the run (`watchLeft`): how
+         * many were signed, looked at as they were taken again and found written; null with none.
+         */
+        watched: ()=>(watch === null ? null : { given: Atomics.load(watch, 0),
+            looked: Atomics.load(watch, 1), found: Atomics.load(watch, 2) }),
         spare(){
             const pagesSaid = Atomics.load(head, H_SPARE);
             const who = Atomics.load(head, H_GIVER);
