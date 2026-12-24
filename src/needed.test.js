@@ -12,8 +12,10 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
+import { accountBytes, createAccountMemory, openAccount } from './account.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createMemory } from './memory.js';
+import { NoRoom } from './reader.js';
 import { reserveFlags } from './shared.js';
 
 const KIB = 1024;
@@ -352,4 +354,54 @@ test('needed bodies strewn among others, the disk full: every page none of them 
         }
         run.close();
     }
+});
+
+test('a needed body comes back from the disk, and a new one is made, though another\'s takes fill'
+    + ' the account for good; one not needed is refused, and one at a time is over', async()=>{
+    const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4, small: 256 * KIB });
+    const shape = { limit: 4 << 20, kinds: { cache: 4 << 20, guest: Infinity,
+        control: Infinity } };
+    const memory = createAccountMemory({ ...shape, memory: run.memory,
+        at: run.place(accountBytes()) });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), account: memory,
+        diskBytes: 64 << 20, diskCharged: undefined });
+    await keeper.ready();
+    const reader = run.reader({ ...keeper.calls });
+    for (let k = 0; k < 6; k++)
+    {
+        k < 4 && keeper.need(`image/${k}`);
+        assert.equal(reader.put(`image/${k}`, bodyOf(64 * KIB, k)), true);
+        assert.equal(reader.coolNow(`image/${k}`), true);
+        assert.equal(reader.look(`image/${k}`), 'cold');
+    }
+    keeper.need('image/new');
+    // All the cache has in memory is read, and a program commits to the brim: neither gives any.
+    keeper.makeRoom(4 << 20);
+    const guest = openAccount(memory);
+    for (const bytes of [65536, 4096])
+    {
+        while (guest.take(bytes, 'guest'))
+        {
+            // Nothing: all there is.
+        }
+    }
+    // A body's page, and the one its segment's lists take.
+    const most = guest.figures().used + 128 * KIB;
+    for (let turn = 0; turn < 3; turn++)
+    {
+        for (let k = 0; k < 4; k++)
+        {
+            assert.equal(reader.with(`image/${k}`, body=>body[0], { wait: true }), k);
+            assert.ok(guest.figures().used <= most, `${guest.figures().used} of ${most}`);
+        }
+    }
+    // While a needed one is read, its room is no other's.
+    reader.with('image/0', ()=>{
+        assert.throws(()=>reader.with('image/5', body=>body[0], { wait: true }), NoRoom);
+        assert.equal(reader.put('other', bodyOf(64 * KIB, 9)), false);
+        assert.equal(reader.put('image/new', bodyOf(64 * KIB, 7)), true);
+        assert.equal(reader.with('image/new', body=>body[0]), 7);
+    }, { wait: true });
+    assert.ok(keeper.figures().pastBudget > 0);
+    run.close();
 });

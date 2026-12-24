@@ -916,7 +916,8 @@ async function keeperOf(options, taking){
     const counts = {
         reserved: 0, refusedRoom: 0, refusedLarge: 0, gaveWayBytes: 0,
         replaced: 0, raised: 0, raiseFailed: 0, cooled: 0, written: 0, writtenBytes: 0, gone: 0,
-        loaded: 0, saved: 0, namesPacked: 0, segmentsMade: 0, segmentsLetGo: 0, letGoBytes: 0,
+        pastBudget: 0, loaded: 0, saved: 0,
+        namesPacked: 0, segmentsMade: 0, segmentsLetGo: 0, letGoBytes: 0,
         deadDiskBytes: 0,
         diskFailures: 0, lostOnDisk: 0, abandoned: 0, skippedEntries: 0,
         segmentFailures: 0, wholeSaves: 0, savedBytes: 0, compactedBytes: 0, packsRemoved: 0,
@@ -1779,13 +1780,24 @@ async function keeperOf(options, taking){
     const offsetIn = id=>bodyAt(id) - (segments[get(id, R_SEGMENT)]?.base ?? 0);
 
     /**
+     * Whether a needed body is given room past the budget (`roomPast`): the memory has the pages,
+     * and only what the account counts stands in the way.
+     */
+    let pastBudget = false;
+    /** Whether the budget has `bytes` more for the segments. @param {number} bytes */
+    const mayTake = bytes=>pastBudget || account.fits(bytes, kind);
+    /**
      * Memory of `bytes` more is held from now on, or none where the account
      * has no room: as a budget spent, room is found by cooling, counted.
      *
      * @param {number} bytes
      */
     const take = bytes=>{
-        if (!account.take(bytes, kind))
+        if (pastBudget)
+        {
+            account.overdraw(bytes, kind);
+        }
+        else if (!account.take(bytes, kind))
         {
             return false;
         }
@@ -2099,7 +2111,7 @@ async function keeperOf(options, taking){
     const placeCovered = (at, length)=>{
         const one = segmentAt(at);
         let offset = buddyOf(at).place(length);
-        while (offset < 0 && one.cover < segmentBytes && account.fits(pageOf(length), kind)
+        while (offset < 0 && one.cover < segmentBytes && mayTake(pageOf(length))
             && (buddyOf(at).end() === 0
                 || grow(at, Math.min(one.reach + holdUnit, segmentBytes)))
             && widen(at))
@@ -2135,7 +2147,7 @@ async function keeperOf(options, taking){
             }
         }
         const from = Math.max(one.reach, Math.floor(start / holdUnit) * holdUnit);
-        return !reaching || account.fits(heldOf(start + length) - from, kind);
+        return !reaching || mayTake(heldOf(start + length) - from);
     };
 
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
@@ -2168,7 +2180,7 @@ async function keeperOf(options, taking){
             }
         }
         // A segment grows by a page at least: past the budget, none can.
-        if (!account.fits(UNIT, kind))
+        if (!mayTake(UNIT))
         {
             return -1;
         }
@@ -2201,7 +2213,7 @@ async function keeperOf(options, taking){
         }
         // One segment more, only where the budget holds what the body takes in
         // it: taken for a body refused, it would hold none.
-        if (!account.fits(freshNeed(length), kind))
+        if (!mayTake(freshNeed(length)))
         {
             return -1;
         }
@@ -2241,7 +2253,7 @@ async function keeperOf(options, taking){
     const placeOwn = (length, stays = false)=>{
         const bytes = pageOf(length);
         const need = ownNeed(length);
-        if (!account.fits(need, kind))
+        if (!mayTake(need))
         {
             letGoEmpty(0);
         }
@@ -2909,6 +2921,37 @@ async function keeperOf(options, taking){
         const made = roomMade(length, spare, flags);
         noteHold('room', began);
         return made;
+    };
+    /**
+     * Room past the budget for the body of record `id`, needed, where `room` made none: -1 for one
+     * not needed. What else holds the account may never give it back, as a program that committed
+     * all it might, and this body may be what it waits for. One at a time goes over: the next
+     * finds this one free to leave, unless it is read.
+     *
+     * @param {number} id @param {number} length @param {number} flags
+     */
+    const roomPast = (id, length, flags)=>{
+        if (!(id < neededIds.length && neededIds[id] === 1))
+        {
+            return -1;
+        }
+        pastBudget = true;
+        try
+        {
+            const found = placeNow(length, flags);
+            if (found >= 0)
+            {
+                counts.pastBudget++;
+                // This tick found nothing that may leave: this one may, once it is read.
+                fruitless.clear();
+                fruitlessAt = -1;
+            }
+            return found;
+        }
+        finally
+        {
+            pastBudget = false;
+        }
     };
     /**
      * `room`'s, where there is none as it is.
@@ -5197,7 +5240,8 @@ async function keeperOf(options, taking){
         const heldWas = rangesRefused;
         hotCount !== null && holdBound(boundUnder(id), length, id);
         store(id, MOVING);
-        const found = room(length);
+        const made = room(length);
+        const found = made < 0 ? roomPast(id, length, 0) : made;
         const segment = segmentOf(found);
         const offset = offsetOf(found);
         if ((get(id, R_FLAGS) & F_ON_DISK) === 0)
@@ -7463,6 +7507,10 @@ async function keeperOf(options, taking){
             if (found < 0 && writtenOver)
             {
                 found = reuse(id, length, true);
+            }
+            if (found < 0)
+            {
+                found = roomPast(id, length, flags);
             }
             if (found < 0)
             {
