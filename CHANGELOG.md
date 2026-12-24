@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A thread that left its wait as the keeper counted who waits.** The keeper read that an entry waits, then whose it was: left between the two it was nobody's, and nobody asked whether it lives was an error (`identity: an id 0`) thrown out of the keeper's answer. Read once now; so is who says what the keeper may give.
 - **A ring closed between two waits leaves nothing.** A reader waiting on its event loop watches its writer's thread, and only a close that met it waiting ended the watch: closed at another moment, by either side, the watch stood for as long as the writer lived, and kept the ring and the ended run's whole memory. It ends with the reader's `close`, with its next wait and as it sees the ring closed.
 - **Who writes into room given back.** `openKeeper({ watchLeft })` tells of each write into a body's room after it was let go of, by the name whose the room was: such a write lands in another's body or in the keeper's own lists, and fails far from who made it.
 - **The cache has the disk's room, not the page file's share of the commit limit.** A run's packs kept to `limit - hot` less what its frames had committed, however much the disk had free: a program that committed all it might left them nothing. Where the disk's room is said as the page file opens, the packs may hold what is past all the frames were promised, a fifth of the room left to what else the origin keeps. `openKeeper({ diskPromised })`.

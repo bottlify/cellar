@@ -3666,8 +3666,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         hand: ()=>Atomics.add(head, H_CLOCK, 1) >>> 0,
         spare(){
             const pagesSaid = Atomics.load(head, H_SPARE);
-            return pagesSaid > 0 && identity.identities.live(Atomics.load(head, H_GIVER))
-                ? pagesSaid : 0;
+            const who = Atomics.load(head, H_GIVER);
+            return pagesSaid > 0 && who !== 0 && identity.identities.live(who) ? pagesSaid : 0;
         },
         setSpare: pagesNow=>{
             whole('pages', 'a count of pages spare', pagesNow, 0, 2 ** 31 - 1);
@@ -3758,9 +3758,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             for (let place = 0; place < HERE; place++)
             {
                 const entry = hereAt(place);
-                waiting += Atomics.load(head, entry + 1) !== 0
-                    && identity.identities.live(Atomics.load(head, entry))
-                    ? Atomics.load(head, entry + 3) : 0;
+                // Read once: it may leave its entry between two looks, and nobody is no thread.
+                const who = Atomics.load(head, entry);
+                waiting += who !== 0 && Atomics.load(head, entry + 1) !== 0
+                    && identity.identities.live(who) ? Atomics.load(head, entry + 3) : 0;
             }
             return waiting;
         },
