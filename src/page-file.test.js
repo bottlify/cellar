@@ -378,6 +378,30 @@ test('a disk full before the bound says gives the frames what bodies that can be
         keeper.close();
     });
 
+test('a frame takes what the one pack open holds, though the next is still opening', async()=>{
+    const inner = memoryDisk();
+    let held = false;
+    const disk = { ...inner, open: (/** @type {string} */ name)=>(held && name.startsWith('pack')
+        ? new Promise(()=>{}) : inner.open(name)) };
+    const { keeper, reader, step } = await cacheOf({ disk, packBytes: 4 * F, budget: 32 * F,
+        segmentBytes: F, goneAfterMs: 1e6, diskBytes: 4 * F });
+    const file = await keeper.openPageFile();
+    assert.ok(file);
+    held = true;
+    for (let i = 0; i < 4; i++)
+    {
+        reader.put(`body/${i}`, page(i));
+    }
+    step(200);
+    assert.equal(packBytesOn(inner), 4 * F);
+    for (let i = 0; i < 4; i++)
+    {
+        assert.equal(file.evict(`f/${i}`, page(i)), true, `frame ${i}`);
+        assert.ok(packBytesOn(inner) + file.bytes() <= 4 * F, 'within the bound');
+    }
+    keeper.close();
+});
+
 test('the packs that gave way leave a store the next run opens: their bodies made again, the rest'
     + ' read, and the page file of a run that did not close gone', async()=>{
     const disk = memoryDisk();

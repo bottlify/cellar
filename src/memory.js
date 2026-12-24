@@ -117,7 +117,7 @@ const KIND_SPANS = 1;
  * @typedef {Object} MemoryOptions
  * @property {{ hot: number, limit?: number, reserve?: number, window?: number }} memory  hot: the
  *     RAM, the shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
- *     the page file's room on the disk, `hot` to `hot + min(2 * hot, the disk's room)`, that
+ *     the page file's room on the disk, `hot` to `hot + min(2 * hot, half the disk's room)`, that
  *     most by default; one out of it is switched to the nearest allowed, said on the console;
  *     reserve: the address room past the RAM that places charged as they are reached lie
  *     in (`place`'s `reaching`), 0 by default, rounded up to whole 64 KiB pages - the
@@ -207,21 +207,25 @@ export async function createMemory(options){
         throw new RangeError(`memory: a disk's room of ${String(options.diskRoom)} bytes:`
             + ' a number of 0 or more');
     }
-    // The rule is hot <= limit <= hot + min(2 * hot, the disk's room), and a limit not
-    // given is its most where the disk's room is known: a page file of twice the RAM
+    // The rule is hot <= limit <= hot + min(2 * hot, half the disk's room). Half is chosen:
+    // the files a program writes share the disk with its frames and cannot leave it for them,
+    // so each has a part, and a small one is said from the start, not found out later. A limit
+    // not given is its most where the disk's room is known: a page file of twice the RAM
     // where the disk has the room. Where it is not known (node, no `diskRoom`), no page
     // file is: the limit not given is the RAM, never a promise of pages a disk nobody
     // named would hold. One out of the rule is the nearest it allows, said once on the
     // console: the run starts, and the host sees what it got.
     const room = Math.floor(await diskRoomOf(options.diskRoom) / PAGE_BYTES) * PAGE_BYTES;
-    const most = hot + Math.min(2 * hot, Math.max(room, 0));
+    const half = Math.floor(Math.max(room, 0) / 2 / PAGE_BYTES) * PAGE_BYTES;
+    const most = hot + Math.min(2 * hot, half);
     const asked = said !== undefined ? Math.ceil(said / PAGE_BYTES) * PAGE_BYTES
         : Number.isFinite(room) ? most : hot;
     const limit = Math.min(Math.max(asked, hot), most);
     if (limit !== asked)
     {
         console.error(`memory: a limit of ${gib(asked)} for ${gib(hot)} hot is out of the rule`
-            + ` hot <= limit <= hot + min(2 * hot, the disk's room of ${gib(room)}): switched to`
+            + ` hot <= limit <= hot + min(2 * hot, half the disk's room of ${gib(room)}):`
+            + ' switched to'
             + ` ${gib(limit)}, the ${asked < hot ? 'least' : 'most'} allowed`);
     }
     const threads = options.threads ?? 64;

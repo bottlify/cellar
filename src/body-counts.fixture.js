@@ -10,7 +10,8 @@
  */
 
 import assert from 'node:assert/strict';
-import { CLAIMED, COLD, HOT, H_COUNT, RETIRED, RETIRED_WRITING, R_LENGTH, R_SEGMENT, R_STATE,
+import { CLAIMED, COLD, F_HELD, F_ONLY_COPY, F_ON_DISK, HOT, H_COUNT, RETIRED, RETIRED_WRITING,
+    R_FLAGS, R_LENGTH, R_SEGMENT, R_STATE,
     WRITING, stateOf, viewIndex } from './shared.js';
 
 /** @param {any} keeper */
@@ -41,6 +42,25 @@ export const walked = keeper=>{
     return all;
 };
 
+/** Only copies in memory alone: their bytes, and the most they are rounded up by. @param {any} keeper */
+const aloneWalked = keeper=>{
+    const index = viewIndex(keeper.shared);
+    const alone = { bytes: 0, over: 0 };
+    for (let id = 0; id < Atomics.load(index.header, H_COUNT); id++)
+    {
+        const view = index.cover(id);
+        const at = index.at(id);
+        if (view[at + R_SEGMENT] >= 0
+            && (view[at + R_FLAGS] & (F_ONLY_COPY | F_ON_DISK | F_HELD)) === F_ONLY_COPY)
+        {
+            const length = view[at + R_LENGTH];
+            alone.bytes += length;
+            alone.over += length > 4096 ? 65536 : 512;
+        }
+    }
+    return alone;
+};
+
 /**
  * Every count of `keeper` against a walk: of all, and of each of `prefixes`, counted
  * (`countUnder`), against the walk `under` makes of the same names by `alike`, a longer or a
@@ -54,6 +74,9 @@ export const agrees = (keeper, prefixes, said)=>{
     const { hot, hotBytes, cold, coldBytes, claiming, oldestClaimMs } = keeper.figures();
     assert.deepEqual({ hot, hotBytes, cold, coldBytes, claiming }, all, said);
     assert.equal(oldestClaimMs === null, claiming === 0, said);
+    const alone = aloneWalked(keeper);
+    const over = keeper.figures().aloneBytes - alone.bytes;
+    assert.ok(over >= 0 && over <= alone.over, `${said}: ${over} over, ${alone.over} at most`);
     for (const [prefix, alike] of Object.entries(prefixes))
     {
         assert.deepEqual(keeper.under(prefix), keeper.under(alike), `${said}: ${prefix}`);

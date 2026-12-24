@@ -27,7 +27,7 @@ import { WrongLayout } from './bytes.js';
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
 
-test('a limit out of hot <= limit <= hot + min(2 * hot, the disk\'s room) is switched to the'
+test('a limit out of hot <= limit <= hot + min(2 * hot, half the disk\'s room) is switched to the'
     + ' nearest allowed and said on the console', async()=>{
     const said = /** @type {string[]} */ ([]);
     const error = console.error;
@@ -39,14 +39,20 @@ test('a limit out of hot <= limit <= hot + min(2 * hot, the disk\'s room) is swi
         const cases = [
             [{ memory: { hot: 8 * MIB, limit: 4 * MIB } }, 8 * MIB, /the least allowed/],
             [{ memory: { hot: 8 * MIB, limit: 25 * MIB } }, 24 * MIB, /the most allowed/],
-            [{ memory: { hot: 8 * MIB, limit: 20 * MIB }, diskRoom: 4 * MIB }, 12 * MIB,
-                /disk's room of 0\.00 GiB\): switched to 0\.01 GiB, the most allowed/],
+            [{ memory: { hot: 8 * MIB, limit: 20 * MIB }, diskRoom: 4 * MIB }, 10 * MIB,
+                /half the disk's room of 0\.00 GiB\): switched to 0\.01 GiB, the most allowed/],
             [{ memory: { hot: 8 * MIB, limit: 20 * MIB }, diskRoom: 64 * MIB }, 20 * MIB, null],
             // No disk's room known, no page file: the limit not given is the RAM, not a
             // promise of pages nothing holds.
             [{ memory: { hot: 8 * MIB } }, 8 * MIB, null],
             [{ memory: { hot: 8 * MIB }, diskRoom: 64 * MIB }, 24 * MIB, null],
-            [{ memory: { hot: 8 * MIB }, diskRoom: 4 * MIB }, 12 * MIB, null],
+            // The other half of the disk is the files' a program writes and the cache's.
+            [{ memory: { hot: 8 * MIB }, diskRoom: 32 * MIB }, 24 * MIB, null],
+            [{ memory: { hot: 8 * MIB }, diskRoom: 20 * MIB }, 18 * MIB, null],
+            [{ memory: { hot: 8 * MIB }, diskRoom: 4 * MIB }, 10 * MIB, null],
+            // Whole pages, and never less than the RAM, however little the disk has.
+            [{ memory: { hot: 8 * MIB }, diskRoom: 3 * 65536 }, 8 * MIB + 65536, null],
+            [{ memory: { hot: 8 * MIB }, diskRoom: 65536 }, 8 * MIB, null],
             [{ memory: { hot: 8 * MIB }, diskRoom: 0 }, 8 * MIB, null],
         ];
         for (const [options, limit, message] of /** @type {any[]} */ (cases))
