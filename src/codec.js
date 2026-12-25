@@ -829,9 +829,12 @@ const lengthOf = (tag, unit)=>{
     left(tag, length * unit);
     return length;
 };
-/** @param {number} length @returns {any[]} */
-const newList = length=>new Array(length);
-/** The list that lies next, `listOf` its length filled. @param {(length: number) => any[]} listOf */
+/**
+ * The list that lies next, `listOf` its length filled: the outermost alone, as each list inside
+ * another read by a function of its own took a tenth longer.
+ *
+ * @param {(length: number) => any[]} listOf
+ */
 const takeList = listOf=>{
     at++;
     // Each element a tag byte at least.
@@ -960,8 +963,14 @@ const take = ()=>{
             return place.take(lend, length, kindNamed(kind, length), unitOf(kind));
         }
         case ARRAY: {
-            at--;
-            return takeList(newList);
+            // Each element a tag byte at least.
+            const length = lengthOf(tag, 1);
+            const list = new Array(length);
+            for (let i = 0; i < length; i++)
+            {
+                list[i] = take();
+            }
+            return list;
         }
         case OBJECT: {
             // Each entry a key and a value, a tag byte each at least.
