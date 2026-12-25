@@ -34,6 +34,11 @@ const runWith = async(worker, name)=>{
     const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 4 });
     const placed = run.figures().places;
     const { link, id } = await run.attach(worker, { extra: { name } });
+    // The link lies in pages of its own, under its name; none that Cellar placed has none.
+    const names = Array.from({ length: run.pages.count },
+        (_, k)=>run.pages.holderOf(run.pages.first + k)).filter(({ by })=>by === 'placed')
+        .map(held=>held.name ?? 'none');
+    assert.ok(names.includes('link') && !names.includes('none'), `${[...new Set(names)]}`);
     const serving = link.serve().catch(()=>{});
     const ask = (/** @type {string} */ what, /** @type {any[]} */ ...args)=>
         link.call('worker', what, args);

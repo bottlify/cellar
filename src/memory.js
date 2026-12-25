@@ -371,7 +371,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
         throw new RangeError(`memory: hot RAM of ${gib(hot)} asked, and this engine grew the`
             + ` memory to ${gib(memory.buffer.byteLength)} only: no pages for its small ranges`);
     }
-    pages.placed(run.page, small / PAGE_BYTES);
+    pages.placed(run.page, small / PAGE_BYTES, namedMark('small'));
     // The commit limit the frames charge against, in pages: no frame lies in the head's.
     pages.setLimit(limit / PAGE_BYTES - headPages);
     directory.small.page = run.page;
@@ -1076,7 +1076,7 @@ function handleOf(memory, directory, identities, identity, pages){
             unlockOwned(head, H_LOCK, identity);
         }
         // A plain run of this thread's till it is listed: its gone gives it.
-        const page = placeRun(bytes, false, wait);
+        const page = placeRun(bytes, false, wait, namedMark('small'));
         if (page < 0)
         {
             return -1;
@@ -2291,7 +2291,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 attached.add(theirs.id);
                 bell = bellOf(theirs.place);
                 seen = bell.seen();
-                at = self.place(linkBytes(shape));
+                at = self.place(linkBytes(shape), { name: 'link' });
                 const ends = createLinkMemory({ ...shape, memory, at });
                 link = self.link(ends.a, handlers, calls);
                 workers.set(worker, end);

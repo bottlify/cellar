@@ -1947,3 +1947,20 @@ test('growIfRoom in a page of small ranges, and a refusal that names whose the p
         assert.throws(()=>run.grow(at, 2 * MIB), /page \d+ is placed as sound/);
         run.close();
     });
+
+test('every page Cellar places of its own is named: the segment of small ranges, the pages of them'
+    + ' after it, the keeper\'s ranges', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2, small: 65536 });
+    const keeper = await run.openKeeper({ disk: null });
+    run.reader({ ...keeper.calls }).put('body', bodyOf(300_000, 1));
+    const small = Array.from({ length: 400 }, ()=>run.place(600));
+    const { first, count } = run.pages;
+    const names = ()=>Array.from({ length: count }, (_, k)=>run.pages.holderOf(first + k))
+        .filter(({ by })=>by === 'placed').map(({ name })=>name ?? 'none');
+    assert.ok(!names().includes('none'));
+    assert.ok(names().filter(name=>name === 'small').length >= 3);
+    // Named, they are ranges as before: given back whole.
+    small.forEach(at=>run.give(at));
+    assert.ok(names().filter(name=>name === 'small').length <= 2);
+    run.close();
+});
