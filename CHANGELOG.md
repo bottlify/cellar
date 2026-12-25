@@ -113,6 +113,10 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - `space.map(from, length, { row: true })` takes pages in a row before pages given back in pieces,
   which come first where the RAM has no window, and `space.inRow(from, length)` says whether a range
   lies so: a thread's stack is read across its frames' edges.
+- An `ask`, a `tell`, a `pump` of named methods or of words alone and a doorbell's `wait` with a
+  time make nothing on the heap: 304, 64 and some 200 bytes a call before. A `call` makes its promise
+  alone. A wait that looks before it sleeps is given its time from the sleep, so it may end a spin's
+  length later; one that serves (`serveWhileWaiting`) reads the clock once in some slices.
 - What never moves goes below the homes for as long as the cache has bodies there: a page the keeper
   cannot move, its index, was chosen again at each take, and from then on all went into homes.
 - A run of pages made in a full RAM lies where it keeps the fewest of a program's frames from their

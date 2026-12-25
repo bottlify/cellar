@@ -461,8 +461,10 @@ const madeHook = ()=>{
         : all.length === 1 && all[0].words === null ? all[0].serve : ()=>{
             /** @type {unknown[] | null} */
             let failed = null;
-            for (const one of all)
+            // Indexed: the walk of a list's own iterator is an object a step.
+            for (let k = 0; k < all.length; k++)
             {
+                const one = all[k];
                 if (!one.live)
                 {
                     continue;
@@ -599,7 +601,8 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
     {
         checkTimes(deadline, 0);
         const left = deadline === Infinity ? Infinity : deadline - clock.now();
-        return left > 0 ? sleepOnce(words, seen, left, bell) : 'timed-out';
+        return left > 0 ? sleepOnce(words, seen, left === Infinity ? undefined : left, bell)
+            : 'timed-out';
     }
     const spin = typeof spinMs === 'object' ? spinMs : null;
     checkTimes(deadline, spin === null ? /** @type {number} */ (spinMs) : 0);
@@ -669,6 +672,9 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
     return 'moved';
 }
 
+/** Whether a wait begun now runs no server of this thread's. */
+const nothingServed = ()=>serving.hook === null || serving.running;
+
 /** Run one turn without sleeping, including on threads that cannot block. */
 export function serveTurn(){
     const hook = serving.running ? null : serving.hook;
@@ -689,6 +695,68 @@ export function serveTurn(){
 }
 
 /**
+ * A wait of `timeoutMs` on a word that is its own bell, with nothing of the thread's to serve: no
+ * clock is read, as each reading is a number made on the heap, five of them a wait where a
+ * side of a game waits a thousand times a second. The sleep is given the time as it came, so
+ * a wait that looked first ends that much later: a spin's length at most, and never more than
+ * its own time. A sleep that ends with the word where it was, which no ring does, is waited on
+ * from the clock.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
+ * @param {number} timeoutMs @param {Spin} spin
+ * @returns {WaitEnd}
+ */
+function waitTimed(words, index, seen, sleeps, timeoutMs, spin){
+    seen |= 0;
+    const most = nextLooks(spin);
+    if (timeoutMs <= 0)
+    {
+        return Atomics.load(words, index) === seen ? 'timed-out' : 'moved';
+    }
+    const reach = timeoutMs >= MAX_SPIN_MS ? most : Math.min(most, looksFor(timeoutMs));
+    let looks = 0;
+    while (looks < reach && Atomics.load(words, index) === seen)
+    {
+        looks++;
+    }
+    if (Atomics.load(words, index) !== seen)
+    {
+        if (most > 0)
+        {
+            spin.looks = learnt(spin, looks, false);
+        }
+        return 'moved';
+    }
+    // One the time cut short says nothing of the side's waits (`waitFor`).
+    if (most > 0 && looks >= most - (most >>> 3))
+    {
+        spin.looks = learnt(spin, looks, true);
+    }
+    const refused = refusalOf(words);
+    if (refused !== null)
+    {
+        throw refused;
+    }
+    let ended;
+    Atomics.add(words, sleeps, 1);
+    try
+    {
+        ended = Atomics.wait(words, index, seen, timeoutMs);
+    }
+    finally
+    {
+        Atomics.sub(words, sleeps, 1);
+    }
+    if (Atomics.load(words, index) !== seen)
+    {
+        // It counted itself asleep: a move now is a wake.
+        return 'woke';
+    }
+    return ended === 'timed-out' ? 'timed-out'
+        : sleepFor(words, index, seen, sleeps, deadlineOf(timeoutMs), -1, index, null);
+}
+
+/**
  * The sleeping half of `waitFor`, with no look first.
  *
  * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
@@ -698,6 +766,16 @@ export function serveTurn(){
  */
 function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
     let slept = false;
+    // Each reading of the clock is a number made on the heap, and a wait that serves in slices of
+    // a millisecond took two a slice. Read before the first, then once in some slices, `unread` how
+    // many go without: never more than half of what is left holds.
+    let unread = 0;
+    // Whether the sleep before was of all the time left, or there was none: its end is looked at
+    // before anything is served again.
+    let whole = true;
+    // Read again only as the servers change: a field of a fraction or Infinity is a number made
+    // at each reading.
+    let { servers, sliceMs } = serving;
     // Counted nowhere it does not look first: its wait compares the word itself.
     for (;;)
     {
@@ -713,10 +791,16 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
             }
             return 'closed';
         }
-        let left = deadline === Infinity ? Infinity : deadline - clock.now();
-        if (left <= 0)
+        /** @type {number | undefined} undefined for no end; a slice as it is, no number made */
+        let sleep;
+        if (deadline !== Infinity && whole)
         {
-            return 'timed-out';
+            const left = deadline - clock.now();
+            if (left <= 0)
+            {
+                return 'timed-out';
+            }
+            sleep = left;
         }
         // Asked before it serves or counts itself asleep: a wait it cannot make
         // leaves no sleeper and runs nothing.
@@ -738,6 +822,11 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
         const served = serveTurn();
         if (served)
         {
+            if (servers !== serving.servers)
+            {
+                ({ servers, sliceMs } = serving);
+                unread = 0;
+            }
             // What it served may be what this wait waits for.
             if (Atomics.load(words, index) !== seen)
             {
@@ -746,23 +835,36 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
         }
         // The time the server and the hook took is off the sleep: a serve of 85 ms
         // in a wait of 60 sleeps no more. An endless wait reads no clock.
-        if ((serve !== null || served) && deadline !== Infinity)
+        if (served && sliceMs !== Infinity)
         {
-            left = deadline - clock.now();
+            sleep = sliceMs;
+        }
+        if (unread > 0 && served)
+        {
+            unread--;
+            whole = false;
+        }
+        else if (deadline !== Infinity && (serve !== null || served || !whole))
+        {
+            const left = deadline - clock.now();
             if (left <= 0)
             {
                 return 'timed-out';
             }
-        }
-        if (served)
-        {
-            left = Math.min(left, serving.sliceMs);
+            if (!served || left < sliceMs)
+            {
+                sleep = left;
+            }
+            whole = sleep === left;
+            // 4, 2, 1 or none of what is left.
+            unread = !served ? 0 : left > 8 * sliceMs ? 4 : left > 4 * sliceMs ? 2
+                : left > 2 * sliceMs ? 1 : 0;
         }
         if (sleeps < 0)
         {
             // Counted nowhere: one sleep of a slice at most, and its caller looks
             // again, serving the hook again in its next wait.
-            return sleepOnce(words, seen, left, bell);
+            return sleepOnce(words, seen, sleep, bell);
         }
         Atomics.add(words, sleeps, 1);
         slept = true;
@@ -774,7 +876,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
-                Atomics.wait(words, bell, rung, left === Infinity ? undefined : left);
+                Atomics.wait(words, bell, rung, sleep);
             }
         }
         finally
@@ -811,13 +913,14 @@ const refusalOf = words=>(!isShared(words.buffer)
  * makes (`scripts/bench-bell.mjs --modes lock`); so it asks why it cannot wait
  * (`refusalOf`) only where the engine refused the sleep.
  *
- * @param {Int32Array} words @param {number} seen @param {number} left @param {number} bell
+ * @param {Int32Array} words @param {number} seen @param {number | undefined} left
+ * @param {number} bell
  * @returns {WaitEnd}
  */
 function sleepOnce(words, seen, left, bell){
     try
     {
-        return Atomics.wait(words, bell, seen, left === Infinity ? undefined : left)
+        return Atomics.wait(words, bell, seen, left)
             === 'not-equal' ? 'moved' : 'woke';
     }
     catch (e){
@@ -1314,8 +1417,16 @@ export function openDoorbell(memory){
          * @param {number} seen @param {number} [timeoutMs] @param {number} [spinMs]
          * @returns {WaitEnd}
          */
-        wait: (seen, timeoutMs, spinMs)=>waitFor(words, at, seen, sleeps,
-            deadlineOf(timeoutMs), spinMs === undefined ? spin : spinUpTo(spin, spinMs)),
+        wait: (seen, timeoutMs, spinMs)=>{
+            const looking = spinMs === undefined ? spin : spinUpTo(spin, spinMs);
+            // One of no time serves nothing: it looks and answers.
+            if (timeoutMs === undefined || timeoutMs === Infinity
+                || !(timeoutMs <= 0 || nothingServed()))
+            {
+                return waitFor(words, at, seen, sleeps, deadlineOf(timeoutMs), looking);
+            }
+            return waitTimed(words, at, seen, sleeps, checkTimeout(timeoutMs), looking);
+        },
         /**
          * The same on the event loop; with `quit`, one its owner can end at once.
          *
