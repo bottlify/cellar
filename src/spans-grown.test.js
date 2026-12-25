@@ -12,6 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createMemory, openMemory } from './memory.js';
 
 const KIB = 1024;
@@ -293,5 +294,22 @@ test('steps of a plain range: they go with it whoever took them, one alone by it
     assert.equal(run.pages.free(), free - 32);
     run.give(at);
     assert.equal(run.pages.free(), free);
+    run.close();
+});
+
+test('a place, a give, a look at a span of the second step and back make no garbage', async()=>{
+    const { run, spans } = await grown();
+    for (let k = 0; k < 20; k++)
+    {
+        spans.place(64 * KIB);
+    }
+    assert.ok(spans.figures().steps >= 2);
+    const made = await bytesPerCall(()=>{
+        const at = spans.placeIfRoom(16 * KIB);
+        spans.holds(at);
+        spans.ownerOf(at);
+        spans.give(at);
+    }, { calls: 40_000 });
+    assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
     run.close();
 });

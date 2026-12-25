@@ -1439,6 +1439,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     words[STEP_WITH + k] = 0;
                 }
                 emptySince[first] = 0;
+                // Whatever lies there next is no room of this stash's.
+                for (const at of rooms.keys())
+                {
+                    at >= lies && at < lies + (end - first) * step && rooms.delete(at);
+                }
                 steps.give(lies);
             }
         }

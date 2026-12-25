@@ -6,27 +6,74 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { FRAME_BYTES as F, deltaOf } from './frame-table.js';
+import { FRAME_BYTES as F, deltaOf, frameAt } from './frame-table.js';
 import { lentRun } from './frames-lent.fixture.js';
 
-test('a process keeps one delta across other takes and backward faults', async()=>{
-    const r = await lentRun({ frames: 512, ram: 512, spaces: 2 });
-    const [{ space, table, read, write }, peer] = r.spaces;
-    assert.equal(space.map(0, 64 * F), 'ok');
-    const delta = deltaOf(table[0]);
-    r.putFile('image', 16 * F);
-    assert.equal(peer.space.map(0, 8 * F), 'ok');
-    assert.equal(space.map(64 * F, 32 * F), 'ok');
-    assert.equal(deltaOf(table[64]), delta);
-    write(24 * F, 42);
-    space.evictNow(20 * F, 8 * F);
+test('without a window frames far apart in their addresses lie side by side: the memory is as long'
+    + ' as what is taken and a step', async()=>{
+    const r = await lentRun({ frames: 1024, ram: 1024 });
+    const [{ space, table, read, write }] = r.spaces;
+    for (let stretch = 0; stretch < 3; stretch++)
+    {
+        assert.equal(space.map((stretch * 256 + 40 * stretch) * F, 3 * F), 'ok');
+        const used = r.pages.first + r.pages.count - r.pages.free();
+        assert.ok(r.memory.buffer.byteLength <= (used + 32) * F,
+            `${r.memory.buffer.byteLength / F} pages for ${used}`);
+    }
+    // Nor for a frame's old neighbours' sake: the place beside them lies past the end.
+    assert.equal(space.map(200 * F, F), 'ok');
+    assert.ok(r.memory.buffer.byteLength <= (r.pages.first + r.pages.count - r.pages.free() + 32)
+        * F);
+    // One that grows on is one run, and a frame put out comes back where it lay.
+    for (let at = 780; at < 980; at += 8)
+    {
+        assert.equal(space.map(at * F, 8 * F), 'ok');
+        assert.equal(deltaOf(table[at + 7]), deltaOf(table[780]));
+    }
+    // Another's page in its way: it goes on in a row again, with room, and not a page at a time.
+    assert.ok(r.pages.takeAt(frameAt(table, 979) / F + 1, 1));
+    assert.equal(space.map(980 * F, F), 'ok');
+    r.pages.take();
+    r.pages.take();
+    for (let at = 981; at < 1012; at++)
+    {
+        assert.equal(space.map(at * F, F), 'ok');
+        assert.equal(deltaOf(table[at]), deltaOf(table[980]));
+    }
+    const delta = deltaOf(table[804]);
+    write(804 * F, 42);
+    space.evictNow(800 * F, 8 * F);
     space.settle();
-    assert.equal(read(24 * F), 42);
-    assert.equal(deltaOf(table[24]), delta);
-    space.unmap(16 * F, 12 * F);
-    space.settle();
-    assert.equal(space.map(22 * F, 6 * F), 'ok');
-    assert.equal(deltaOf(table[22]), delta);
+    assert.equal(read(804 * F), 42);
+    assert.equal(deltaOf(table[804]), delta);
+});
+
+test('ranges that grow by turns, a frame at a time, stay in rows: few neighbours part', async()=>{
+    for (const [ranges, each] of [[2, 64], [4, 64], [8, 64]])
+    {
+        const r = await lentRun({ frames: 1024, ram: 1024 });
+        const [{ space, table }] = r.spaces;
+        const wide = 1024 / ranges;
+        const lengths = Array.from({ length: ranges }, ()=>0);
+        let seed = 5;
+        for (let left = ranges * each; left > 0;)
+        {
+            seed = Math.imul(seed, 48271) >>> 1;
+            const k = seed % ranges;
+            if (lengths[k] < each)
+            {
+                assert.equal(space.map((k * wide + lengths[k]++) * F, F), 'ok');
+                left--;
+            }
+        }
+        let apart = 0;
+        for (let frame = 1; frame < 1024; frame++)
+        {
+            apart += frame % wide > 0 && frame % wide < each
+                && deltaOf(table[frame]) !== deltaOf(table[frame - 1]) ? 1 : 0;
+        }
+        assert.ok(apart <= 0.1 * ranges * each, `${apart} of ${ranges * each}`);
+    }
 });
 
 test('layout changes invalidate readers on every opening', async()=>{
@@ -61,16 +108,6 @@ test('layout changes invalidate readers on every opening', async()=>{
     assert.equal(space.figures().lent, 1);
     space.locked(()=>assert.equal(peer.layoutEpoch() & 1, 1));
     changed();
-});
-
-test('a second distant range also grows past a cache allocation', async()=>{
-    const r = await lentRun({ frames: 1024, ram: 1024 });
-    const [{ space, table }] = r.spaces;
-    assert.equal(space.map(0, 8 * F), 'ok');
-    assert.equal(space.map(700 * F, 8 * F), 'ok');
-    r.putFile('image', 16 * F);
-    assert.equal(space.map(708 * F, 8 * F), 'ok');
-    assert.equal(deltaOf(table[700]), deltaOf(table[708]));
 });
 
 test('detach and a shared destination change the word a guest loads', async()=>{

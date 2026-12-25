@@ -20,12 +20,20 @@ for (const where of ['take', 'fill'])
     for (const meanwhile of ['nothing', 'discard', 'unmap', 'gone'])
     {
         test(`a blocked reader at ${where} with ${meanwhile} meanwhile`, async()=>{
-            const s = await spaceOf(8, 6);
+            // More than the memory grows by at once, so a take past its length grows it.
+            const ram = where === 'take' ? 40 : 6;
+            const s = await spaceOf(8, ram);
             const { source } = fileSource();
             assert.equal(s.space.source(0, F, source), 'ok');
+            const spare = s.memory.buffer.byteLength / F
+                - (s.pages.first + s.pages.count - s.pages.free());
+            for (let k = where === 'take' ? spare : 0; k > 0; k--)
+            {
+                s.pages.placed(/** @type {{ page: number }} */ (s.pages.take()).page);
+            }
             const free = s.pages.free();
             const account = new Int32Array(s.memory.buffer, 0, 1);
-            const lock = new Int32Array(s.memory.buffer, layoutOf(8, 6).stateAt, 2);
+            const lock = new Int32Array(s.memory.buffer, layoutOf(8, ram).stateAt, 2);
             const holder = s.identities.join().id;
             const block = ()=>{
                 if (meanwhile === 'discard')
@@ -42,7 +50,7 @@ for (const where of ['take', 'fill'])
                 }
                 Atomics.store(lock, 1, holder);
             };
-            const reader = openSpace(s.memory, 8, 6, null, where === 'take'
+            const reader = openSpace(s.memory, 8, ram, null, where === 'take'
                 ? { before: { at: 'pages.take', run: block } } : {});
             reader.space.source(0, F, where === 'take' ? source : { ...source,
                 fill: (frame, bytes)=>{

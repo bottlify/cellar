@@ -15,6 +15,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from './test.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
@@ -26,6 +27,7 @@ import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 import { WrongLayout, isBufferOf } from './bytes.js';
+import { NoRoom } from './reader.js';
 
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
@@ -1817,3 +1819,110 @@ test('a place and spans under a name: holderOf says it of each of their pages, o
     }
     run.close();
 });
+
+test('growIfRoom: a range grown where it lies, or -1 with nothing changed and nothing made: a run'
+    + ' of pages, a small range and a span', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+    const at = run.place(MIB);
+    assert.equal(run.growIfRoom(at, 17 * 65536), at);
+    const after = run.pages.takeAt(at / 65536 + 17, 1);
+    assert.ok(after !== null);
+    run.pages.placed(after.page);
+    assert.equal(run.growIfRoom(at, 18 * 65536), -1);
+    assert.throws(()=>run.grow(at, 18 * 65536), /the range at .* is 1114112 bytes, and page/);
+    const small = run.place(100);
+    assert.equal(run.growIfRoom(small, 120), small);
+    assert.equal(run.growIfRoom(small, 60_000), -1);
+    assert.throws(()=>run.grow(small, 60_000), NoRoom);
+    const spans = run.spans(MIB);
+    const span = spans.place(3000);
+    assert.equal(spans.growIfRoom(span, 200_000), -1);
+    assert.throws(()=>spans.grow(span, 200_000), NoRoom);
+    const made = await bytesPerCall(()=>{
+        run.growIfRoom(at, 18 * 65536);
+        spans.growIfRoom(span, 200_000);
+    });
+    assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
+    assert.throws(()=>run.growIfRoom(at + 512, 10), RangeError);
+    run.close();
+});
+
+test('whole: the memory is made as long as it may be, and nothing grows it, with a window and'
+    + ' without; its pages are written no more than in one that grows', async()=>{
+    const { grow } = WebAssembly.Memory.prototype;
+    let grown = 0;
+    WebAssembly.Memory.prototype.grow = function(/** @type {number} */ by){
+        grown += Number(by) > 0 ? 1 : 0;
+        return grow.call(this, by);
+    };
+    try
+    {
+        for (const window of [0, 2 ** 31])
+        {
+            /** @type {number[]} */
+            const touched = [];
+            for (const whole of [true, false])
+            {
+                grown = 0;
+                const run = await createMemory({ threads: 4,
+                    memory: { hot: 64 * MIB, reserve: 16 * MIB, window, whole } });
+                const other = openMemory(run.memory);
+                const keeper = await run.openKeeper({ segmentBytes: 4 * MIB, disk: null });
+                const reader = run.reader({ ...keeper.calls });
+                for (let n = 0; n < 60; n++)
+                {
+                    assert.ok(reader.put(`${n}`, bodyOf(200_000, n)));
+                    n % 6 === 0 && assert.ok(reader.hold(`held/${n}`, 100_000));
+                    other.place(3 * 65536);
+                }
+                const reserved = run.place(8 * MIB, { reaching: true });
+                run.reach(reserved, 0, 8 * MIB);
+                run.spans(MIB, { most: 4 * MIB }).place(1000);
+                touched.push(run.pages.figures().touched);
+                for (let page = run.pages.take(); page !== null; page = run.pages.take());
+                whole ? assert.deepEqual([grown, run.memory.buffer.byteLength], [0, 80 * MIB])
+                    : assert.ok(grown > 0);
+                other.close();
+                run.close();
+            }
+            assert.ok(touched[0] <= touched[1] * 1.02, `${touched} pages`);
+        }
+    }
+    finally
+    {
+        WebAssembly.Memory.prototype.grow = grow;
+    }
+});
+
+test('whole, and an engine without the room: a memory that grows, and the console says so',
+    async()=>{
+        const { Memory } = WebAssembly;
+        const { warn } = console;
+        /** @type {string[]} */
+        const said = [];
+        console.warn = (/** @type {string} */ line)=>void said.push(line);
+        WebAssembly.Memory = /** @type {any} */ (class extends Memory {
+            /** @param {any} shape */
+            constructor(shape){
+                if (shape.initial > 100)
+                {
+                    throw new RangeError('could not allocate memory');
+                }
+                super(shape);
+            }
+        });
+        try
+        {
+            const run = await createMemory({ memory: { hot: 32 * MIB, whole: true }, threads: 2 });
+            assert.ok(run.memory.buffer.byteLength < 4 * MIB);
+            assert.ok(run.place(8 * MIB) > 0);
+            assert.equal(said.length, 1);
+            assert.match(said[0], /not made whole, it grows as it is used: .*could not allocate/);
+            run.close();
+        }
+        finally
+        {
+            WebAssembly.Memory = Memory;
+            console.warn = warn;
+        }
+    });

@@ -197,23 +197,28 @@ run at that frame's last page. Unmapping leaves the page number in the
 frame record. It reserves no memory. The usual page claim and clearing
 rules still apply.
 
-A space remembers a preferred page delta per 256 virtual frames. In accounts
-of at least 512 pages it next tries this place for the whole request,
-then the page after its resident neighbour. A new extent can start past the
-last extent, initially a third of the account from the bottom (at most 512
-pages, divided by the space slot plus one). This leaves low pages for the
-keeper and staggers spaces. Smaller accounts keep the low pages packed so
-the walk to the last pin stays short.
+A space remembers a preferred page delta per 256 virtual frames. It next tries
+this place for the whole request, then the page after its resident neighbour.
 
-In accounts of at least 512 pages a single page that missed these choices
-can still follow its group of 32 virtual frames. Try its saved alternate
-base plus its offset in the group. If that fails, take just that offset
-in a free word of the account bitmap and remember the base. Prefer a word
-outside the old extent so this fault does not displace another. This leaves
-room for faults in any order even if a peer occupied the old extent.
-The other 31 pages remain free. The search can read one word per 32 pages
-of the account. Both paths fall back to any free run,
-then single pages. Mapping, re-backing and reading back use the same search.
+In an account without homes the first is tried only inside the length the
+memory has: an engine that writes every page a memory grows by has its whole
+length in use. Where neither is free a range far from any other takes the
+lowest free pages, so frames far apart in their addresses lie side by side.
+A row that met another's page goes on where 64 pages are free, or 32, inside
+the length first: a host reads frames in a row as one view, and copies those
+that lie apart. Single faults in any order beside another space may each lie
+apart.
+
+In an account with homes, a new extent of a space that has none starts
+beside them. A single page that missed these choices can still follow its
+group of 32 virtual frames. Try its saved alternate base plus its offset in
+the group. If that fails, take just that offset in a free word of the account
+bitmap and remember the base. Prefer a word outside the old extent so this
+fault does not displace another. This leaves room for faults in any order
+even if a peer occupied the old extent. The other 31 pages remain free. The
+search can read one word per 32 pages of the account. Both paths fall back to
+any free run, then single pages. Mapping, re-backing and reading back use the
+same search.
 
 Hints reserve no pages. The account can give a hole to any taker and the
 space never evicts to get a particular delta. Growth can reach a higher

@@ -508,6 +508,8 @@ async function keeperOf(options, taking){
      * of the spaces of frames.
      */
     let rangesRefused = 0;
+    /** The ranges taken for the keeper's own words, ever. */
+    let rangesTaken = 0;
     /** Negative where they lie apart, in ranges of their own (`newShared`): no run of pages. */
     let refusedBytes = 0;
     /**
@@ -551,6 +553,7 @@ async function keeperOf(options, taking){
         zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
         rangesEnd = Math.max(rangesEnd, at + bytes);
+        rangesTaken++;
         afterTake();
         return at;
     };
@@ -4082,6 +4085,7 @@ async function keeperOf(options, taking){
      * refused it: ahead while what the index has serves, and at once where it serves no more.
      *
      * @param {string} name
+     * @returns {number}
      */
     const recordMade = name=>{
         if (reaching && indexWants > 0 && now() - indexMadeAt >= INDEX_MAKE_MS)
@@ -4093,8 +4097,11 @@ async function keeperOf(options, taking){
         {
             return id;
         }
+        const had = rangesTaken;
         makeIndexPlace();
-        return recordOf(name);
+        const made = recordOf(name);
+        // It grows by more ranges than one: made room for again as long as each time took one.
+        return made < 0 && rangesTaken > had ? recordMade(name) : made;
     };
     /** What `runInside` last found: where, and the longest run free and with bodies moved. */
     const stretch = { at: -1, free: 0, most: 0 };

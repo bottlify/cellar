@@ -198,6 +198,8 @@ const H_TRANSFER = H_CACHE_HIGH + 1;
 const H_TRANSFER_PAGE = H_TRANSFER + 1;
 const H_UNCHARGED = H_TRANSFER_PAGE + 1;
 const EXTENT = 256;
+/** The pages a row of frames has room for where it goes on elsewhere: 4 MiB. */
+const ROW = 64;
 const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>counterAt[name];
@@ -274,7 +276,7 @@ const BUSY_WAIT_MS = 30_000;
 export const framesBytes = options=>{
     const { count, pageCount } = bytesOptions('framesBytes', '{ count, pageCount }', options);
     return (D_AT + chunksOf(count) + pageCount * PAGE_WORDS + waitingWords(pageCount)
-        + DETACHED_WORDS + 2 + Math.ceil(count / EXTENT)
+        + DETACHED_WORDS + 1 + Math.ceil(count / EXTENT)
         + (pageCount >= 2 * EXTENT ? Math.ceil(count / 32) : 0) + WINDOW_WORDS) * 4;
 };
 
@@ -866,8 +868,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const DETACHED_IN_USE = EPOCH_AT + 1;
     const DETACHED_AT = EPOCH_AT + 2;
     const LAYOUT = EPOCH_AT + DETACHED_WORDS;
-    const NEXT_EXTENT = LAYOUT + 1;
-    const HOMES = NEXT_EXTENT + 1;
+    const HOMES = LAYOUT + 1;
     const ALTERNATES = HOMES + Math.ceil(count / EXTENT);
     const WINDOW_AT = words.length - WINDOW_WORDS;
     /** The page guest frame `frame` lies on where it has a home. @param {number} frame */
@@ -2280,26 +2281,33 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 run = pages.takeAt(last, length);
             }
         }
-        if (!run && home && preferred >= pages.first)
+        // Without a window a stretch's place is worth no longer memory; the page after a
+        // neighbour is, as a row grows by it, and comes first: the row may have moved.
+        const rows = pages.homes === 0;
+        const beside = before >= 0 && before + 1 !== preferred;
+        if (!run && rows && beside)
+        {
+            run = pages.takeAt(before + 1, length);
+        }
+        if (!run && home && preferred >= pages.first
+            && (!rows || before >= 0 && !beside
+                || (preferred + length) * PAGE_BYTES <= lengthOf(memory)))
         {
             run = pages.takeAt(preferred, length);
         }
-        if (!run && before >= 0 && before + 1 !== preferred)
+        if (!run && !rows && beside)
         {
             run = pages.takeAt(before + 1, length);
         }
         // Leave the bottom for the keeper. Bound the initial growth on large accounts.
-        if (!run && !home && pages.count >= 2 * EXTENT)
+        if (!run && !home && pages.homes > 0 && pages.count >= 2 * EXTENT)
         {
-            const gap = Math.min(2 * EXTENT, Math.floor(pages.count / 3));
-            const start = pages.first + Math.floor(gap / (place + 1));
-            // Beside the homes where another space has them.
-            const beside = pages.roomToGrow(EXTENT);
-            const next = beside === undefined ? Atomics.load(words, NEXT_EXTENT) || start : beside;
+            // Beside the homes, where another space has them.
+            const next = pages.roomToGrow(EXTENT);
             run = next === null ? null : pages.takeAt(next, length);
         }
         // A peer can occupy the old extent while scattered faults bring it back.
-        if (!run && length === 1 && pages.count >= 2 * EXTENT)
+        if (!run && length === 1 && pages.homes > 0 && pages.count >= 2 * EXTENT)
         {
             const slot = ALTERNATES + Math.floor(first / 32);
             const saved = Atomics.load(words, slot);
@@ -2320,6 +2328,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 count1('alternatePages');
             }
         }
+        // A row that met another's page goes on where one has room: read whole it is a view, not
+        // a copy, where its frames lie in a row.
+        if (!run && before >= 0 && rows && pages.count >= 2 * EXTENT)
+        {
+            const next = pages.rowRoom(Math.max(ROW, length));
+            run = next === null ? null : pages.takeAt(next, length);
+        }
         run ??= length > 1 ? pages.takeRun(length, 1, 'moves') : null;
         if (run && pages.count >= 2 * EXTENT)
         {
@@ -2327,12 +2342,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             for (let k = 0; k < span; k++)
             {
                 // Bias the delta so zero always means no hint.
-                if (Atomics.compareExchange(words, index + k, 0, run.page - first + FRAMES_MOST + 1)
-                    === 0)
-                {
-                    const next = run.page + (k + 1) * EXTENT - first % EXTENT;
-                    Atomics.store(words, NEXT_EXTENT, next < pages.first + pages.count ? next : 0);
-                }
+                Atomics.compareExchange(words, index + k, 0, run.page - first + FRAMES_MOST + 1);
             }
         }
         if (run !== null)
