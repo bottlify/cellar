@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES as F, frameAt, isUnmapped, mapFrame } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
-import { createMemory } from './memory.js';
+import { createMemory, openMemory } from './memory.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
 const MIB = 1 << 20;
@@ -275,5 +275,48 @@ test('a frame looked at as it is filled is found again once it is there', async(
     more();
     assert.ok(n > had);
     assert.equal(b.space.kindOf(FILE + 1), 'unknown');
+    run.close();
+});
+
+test('no page to be had and none to come: each ask is refused alike, on another opening too, a wait'
+    + ' is as long as it was asked for, and the frames that stay are not trimmed', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4, diskRoom: 0 });
+    const nullFrame = run.place(F);
+    const table = new Uint32Array(run.memory.buffer, run.place(COUNT * 4), COUNT);
+    for (let frame = 0; frame < COUNT; frame++)
+    {
+        mapFrame(table, nullFrame, frame, -1);
+    }
+    const quietAt = run.place(quietBytes({ slots: 8 }));
+    const at = run.place(framesBytes({ count: COUNT, pageCount: run.pages.count }));
+    const opened = (/** @type {any} */ mine)=>openFrames({ memory: run.memory, table, nullFrame,
+        pages: mine.pages, at, pageFile: null, quiet: openQuiet({ memory: run.memory, at: quietAt,
+            slots: 8, identity: mine.identity }) });
+    const first = opened(run);
+    const other = openMemory(run.memory);
+    const second = opened(other);
+    assert.equal(first.map(0, F), 'ok');
+    const source = { fill: ()=>true, writable: ()=>false };
+    assert.equal(first.source(FILE * F, F, source), 'ok');
+    assert.equal(second.source(FILE * F, F, source), 'ok');
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        run.pages.placed(page.page);
+    }
+    const { trimmed } = first.figures();
+    for (const space of [first, second])
+    {
+        for (let ask = 0; ask < 30; ask++)
+        {
+            assert.equal(space.fault(FILE), 'failed');
+            space.settle();
+        }
+        const began = performance.now();
+        space.waitRoom(60);
+        const waited = performance.now() - began;
+        assert.ok(waited >= 55 && waited < 200, `${waited} ms`);
+    }
+    assert.equal(first.figures().trimmed, trimmed);
+    other.close();
     run.close();
 });
