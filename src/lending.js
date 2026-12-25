@@ -1823,7 +1823,10 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 }
                 else
                 {
-                    lastPiece.bytes.copyWithin(into + done, where, where + run);
+                    // One view over both ends: what lies past a view a `copyWithin` leaves
+                    // out, and says nothing.
+                    bytesNow(Math.max(into + length, where + run)).copyWithin(into + done, where,
+                        where + run);
                 }
                 done += run;
             }
