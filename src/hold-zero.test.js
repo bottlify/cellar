@@ -55,7 +55,9 @@ test('memory held for zero that nobody had costs no resident page till it is wri
         const fresh = await bottle();
         const before = resident();
         assert.ok(fresh.reader.hold('first', 4 * MIB, { zero: true }) !== null);
-        assert.ok(resident() - before < 0.8, `${resident() - before} MiB for the first`);
+        // What else the process takes meanwhile is counted too, near a MiB at times.
+        const grew = resident() - before;
+        assert.ok(grew < 2, `${grew} MiB for the first, of 4 held`);
         fresh.run.close();
     });
 

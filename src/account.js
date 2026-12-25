@@ -28,7 +28,7 @@
  */
 
 import { sharedBuffer } from './shared.js';
-import { WrongLayout, alignUp, placeIn, reaches } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, placeIn, reaches } from './bytes.js';
 
 /** The bytes of a unit. */
 export const ACCOUNT_UNIT = 4096;
@@ -222,11 +222,12 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
     {
         throw new RangeError(`account: a place of ${base}, not one an account's words fit at`);
     }
-    if (new Int32Array(memory.buffer, base, WORDS)[LAYOUT] !== ACCOUNT_LAYOUT)
+    const buffer = bufferReaching(memory, base + WORDS * 4);
+    if (new Int32Array(buffer, base, WORDS)[LAYOUT] !== ACCOUNT_LAYOUT)
     {
         throw new WrongLayout('account', { at: base });
     }
-    const words = new Int32Array(memory.buffer, base, WORDS);
+    const words = new Int32Array(buffer, base, WORDS);
     const count = words[KINDS];
     if (memory.kinds.length !== count)
     {

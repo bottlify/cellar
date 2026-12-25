@@ -50,7 +50,9 @@
 import { deadlineOf, mayBlock, publish, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
     SPACE_KINDS, runFor, runKinds } from './frame-words.js';
-import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
+import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
+    reaches, viewReaching, zero }
+    from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
 import { openQuiet } from './quiet.js';
@@ -989,7 +991,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     {
         throw new RangeError('pages: the account lies in the pages it hands out');
     }
-    const head = new Int32Array(memory.buffer, at, HEAD_WORDS);
+    const buffer = bufferReaching(memory, accountEnd);
+    const head = new Int32Array(buffer, at, HEAD_WORDS);
     // The account says how many pages it is of: one opened by another thread with
     // another count would read the bits of other pages.
     const tag = Atomics.compareExchange(head, H_SPACES, 0, PAGES_LAYOUT + spaces);
@@ -1023,18 +1026,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         throw new RangeError(`pages: the account at ${at} has ${saidRoom - 1} pages of room,`
             + ` not ${room}`);
     }
-    const used = new Int32Array(memory.buffer, at + HEAD_WORDS * 4, words);
-    const once = new Int32Array(memory.buffer, at + (HEAD_WORDS + words) * 4, words);
+    const used = new Int32Array(buffer, at + HEAD_WORDS * 4, words);
+    const once = new Int32Array(buffer, at + (HEAD_WORDS + words) * 4, words);
     /**
      * Each page's word: 0 free, its taker's id while not placed, PLACED (-1) or an
      * owner's mark (-2 or less: whose placed page it is) once placed.
      */
-    const takers = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words) * 4, total);
+    const takers = new Int32Array(buffer, at + (HEAD_WORDS + 2 * words) * 4, total);
     /**
      * Each room page's word: `CHARGED` while it is (`H_CHARGED`), and `TOUCHED` from its first
      * charge on, for good: the memory never lets go of a page written.
      */
-    const charges = new Int32Array(memory.buffer, at + (HEAD_WORDS + 2 * words + total) * 4,
+    const charges = new Int32Array(buffer, at + (HEAD_WORDS + 2 * words + total) * 4,
         room);
     const id = identity.id;
     /** Whether pages free by their words may be owed to charges. */
@@ -1172,7 +1175,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
     };
     /** The run's counts of pages signed, looked at and found written (`watchLeft`, their place). */
-    const watch = watchLeft > 0 ? new Int32Array(memory.buffer, watchLeft, WATCH_BYTES / 4) : null;
+    const watch = watchLeft > 0 ? new Int32Array(bufferReaching(memory,
+        watchLeft + WATCH_BYTES), watchLeft, WATCH_BYTES / 4) : null;
     /** The words of page `index` (`watchLeft`). @param {number} index */
     const wordsOf = index=>{
         const byte = (first + index) * PAGE_BYTES;
@@ -1198,7 +1202,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** Whether `index` was given once (charged, in the room). @param {number} index */
     const wasGiven = index=>(Atomics.load(once, index >>> 5) & 1 << (index & 31)) !== 0;
     /** The memory's bytes as far as a reservation last zeroed (`viewReaching`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     // The run kept for its asker, read once by a take (`readKept`): indices
     // `[keptFrom, keptTo)`, none where they are equal. No object a take.
     let keptFrom = 0;
@@ -2982,7 +2986,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 const there = self.waitedIn(place) ? null : self.spaceAt(place);
                 lack -= there === null ? 0 : Math.max(0, Atomics.load(
-                    new Int32Array(memory.buffer, there.at, SPACE_GIVING + 1), SPACE_GIVING));
+                    new Int32Array(bufferTo(memory, there.at + SPACE_GIVING * 4 + 4),
+                        there.at, SPACE_GIVING + 1), SPACE_GIVING));
             }
             return lack <= 0;
         },
@@ -3995,7 +4000,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const there = here && self.waitedIn(n) ? null : self.spaceAt(n);
                 if (there !== null)
                 {
-                    const its = new Int32Array(memory.buffer, there.at, SPACE_KINDS + KIND_WRITING
+                    const its = new Int32Array(bufferTo(memory, there.at
+                        + (SPACE_KINDS + KIND_WRITING + 1) * 4), there.at,
+                    SPACE_KINDS + KIND_WRITING
                         + 1);
                     pagesComing += Math.max(0, Atomics.load(its, SPACE_GIVING))
                         + Atomics.load(its, SPACE_KINDS + KIND_EVICTING)
@@ -4165,7 +4172,7 @@ export function pageArena(memory, pages, mark = PLACED){
         whole('pages', 'an arena\'s mark\'s size', -mark, 2, MARK_MOST);
     }
     /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** The generation of the run this arena asked (`ask`), 0 for none. */
     let asked = 0;
     /** `runOver`'s work: the words of the spaces' frames are read in it. @type {NonNullable<import('./arena.js').Arena['runOver']>} */

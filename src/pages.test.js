@@ -13,7 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { WrongLayout } from './bytes.js';
+import { WrongLayout, isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
 import { FRAMED, PAGE_BYTES, SWAPPED, bindingJournal, framedBy, openPages, pageArena,
@@ -189,7 +189,7 @@ test('an opening stopped at any step of a charge, said gone: the room page charg
         for (const name of names)
         {
             /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-                if (args[0].buffer === memory.buffer && ++step === at)
+                if (isBufferOf(memory, args[0].buffer) && ++step === at)
                 {
                     throw stop;
                 }
@@ -643,7 +643,7 @@ test('pages given at every step of a gone leave no page hidden', ()=>{
         {
             /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
                 const answer = real[name](...args);
-                if (!inside && args[0].buffer === memory.buffer)
+                if (!inside && isBufferOf(memory, args[0].buffer))
                 {
                     inside = true;
                     // The living opening's turn: the page whose word gone just read
@@ -759,7 +759,7 @@ test('a space ending and a commit to it, whatever the order and wherever the end
             const words = new Int32Array(memory.buffer);
             /** @param {Function} op */
             const stopping = op=>(/** @type {any} */ view, /** @type {any[]} */ ...rest)=>{
-                if (view.buffer === memory.buffer && left-- === 0)
+                if (isBufferOf(memory, view.buffer) && left-- === 0)
                 {
                     throw stopped;
                 }
@@ -1220,7 +1220,7 @@ for (const race of ['an end of its space', 'a commit of another space'])
             for (const name of names)
             {
                 /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-                    if (!raced && args[0].buffer === memory.buffer && ++calls === step)
+                    if (!raced && isBufferOf(memory, args[0].buffer) && ++calls === step)
                     {
                         raced = true;
                         Object.assign(Atomics, real);

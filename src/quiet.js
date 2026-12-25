@@ -26,7 +26,7 @@
  */
 
 import { sharedOnly } from './bell.js';
-import { bytesOptions } from './bytes.js';
+import { bufferTo, bytesOptions } from './bytes.js';
 import { placeOfId } from './identity.js';
 
 /** The era's word, the slots' count, then a word a thread: `era << 1 | inside`, 0 free. */
@@ -73,8 +73,7 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
     {
         throw new TypeError('quiet: opened with no identity (identity.js\'s join)');
     }
-    const buffer = sharedOnly(memory instanceof WebAssembly.Memory ? memory.buffer : memory,
-        'quiet');
+    const buffer = sharedOnly(bufferTo(memory, at + quietBytes({ slots })), 'quiet');
     if (!(Number.isInteger(slots) && slots > 0 && Number.isInteger(at) && at >= 0 && at % 4 === 0
         && at + quietBytes({ slots }) <= buffer.byteLength))
     {

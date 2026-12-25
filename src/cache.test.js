@@ -9,6 +9,7 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
+import { isBufferOf } from './bytes.js';
 import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
@@ -29,7 +30,7 @@ const KIB = 1024;
 /** The state word of record `id` in `keeper`'s records. @param {any} keeper @param {number} id */
 const stateIndex = (keeper, id)=>{
     const index = viewIndex(keeper.shared);
-    return { words: index.words, at: index.at(id) + R_STATE };
+    return { words: index.cover(id), at: index.at(id) + R_STATE };
 };
 /** The table's generation: moved each time it is made larger. @param {any} keeper */
 const tablesOf = keeper=>viewIndex(keeper.shared).header[H_TABLE_GENERATION];
@@ -260,7 +261,7 @@ test('a record given to another name between a reader\'s lookup and its entering
     Atomics.compareExchange = /** @type {any} */ ((/** @type {any} */ array, /** @type {number} */ index,
         /** @type {number} */ expected, /** @type {number} */ value)=>
     {
-        if (armed && array.buffer === keeper.shared.memory.buffer && index === at
+        if (armed && isBufferOf(keeper.shared.memory, array.buffer) && index === at
             && expected === stateWord(HOT))
         {
             armed = false;

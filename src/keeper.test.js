@@ -4,6 +4,7 @@
  * See LICENSE for details
  */
 
+import { isBufferOf } from './bytes.js';
 import { replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { buddyBytes, createBuddy, GRAIN, grainsOf, UNIT } from './buddy.js';
@@ -1415,7 +1416,7 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
         // Read when the rewrite looks at it, out before room is sought: a
         // reader in another thread leaving between the two.
         const index = viewIndex(keeper.shared);
-        const words = index.words;
+        const words = index.cover(0);
         const state = index.at(0) + R_STATE;
         Atomics.add(words, state, 1);
         const compareExchange = Atomics.compareExchange;
@@ -1424,7 +1425,7 @@ test('a name\'s own body is not cooled to make room for its rewrite, though its 
             /** @type {number} */ expected, /** @type {number} */ value)=>
         {
             const was = compareExchange(array, at, expected, value);
-            if (leave && array.buffer === words.buffer && at === state)
+            if (leave && isBufferOf(keeper.shared.memory, array.buffer) && at === state)
             {
                 // The rewrite found it read; the reader leaves now.
                 leave = false;
@@ -3117,7 +3118,8 @@ test('an owner released while its writer commits and a reader enters leaves the 
     let moved = false;
     /** @type {any} */ (Atomics).load = (/** @type {any} */ array, /** @type {number} */ at)=>{
         const value = load(array, at);
-        if (!moved && array.buffer === index.cover(id).buffer && at === index.at(id) + R_STATE)
+        if (!moved && isBufferOf(keeper.shared.memory, array.buffer)
+            && at === index.at(id) + R_STATE)
         {
             moved = true;
             /** @type {any} */ (Atomics).load = load;

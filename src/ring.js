@@ -40,7 +40,9 @@
 
 import { createSpin, deadlineOf, openDoorbell, sharedOnly, waitFor, waitForAsync, whole,
     wake } from './bell.js';
-import { WrongLayout, alignUp, bufferReaching, bytesOf, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bufferTo,
+    bytesOf, isBufferOf, placeIn }
+    from './bytes.js';
 import { openEnd } from './identity.js';
 
 /**
@@ -247,15 +249,18 @@ export const ringBytes = ({ capacity })=>HEAD_BYTES + ringSize(capacity);
  * @returns {RingMemory}
  */
 export function ringMemoryAt(memory, at){
-    const buffer = /** @type {SharedArrayBuffer} */ (memory instanceof WebAssembly.Memory
-        ? memory.buffer : memory);
+    let buffer = /** @type {SharedArrayBuffer} */ (bufferTo(memory, at + HEAD_BYTES));
     if (!Number.isInteger(at) || at < 0 || at % 64 !== 0 || at + HEAD_BYTES > buffer.byteLength)
     {
         throw new RangeError(`ring: a place of ${at}`);
     }
+    const layout = Atomics.load(new Int32Array(buffer, at, CONTROL_WORDS), LAYOUT);
+    const size = Atomics.load(new Int32Array(buffer, at, CONTROL_WORDS), CAPACITY);
+    if (size > 0)
+    {
+        buffer = /** @type {SharedArrayBuffer} */ (bufferTo(memory, at + HEAD_BYTES + size));
+    }
     const control = new Int32Array(buffer, at, CONTROL_WORDS);
-    const layout = Atomics.load(control, LAYOUT);
-    const size = Atomics.load(control, CAPACITY);
     if (layout !== RING_LAYOUT && layout !== RING_LAYOUT_8 && layout !== BYTES_LAYOUT
         && layout !== WRITERS_LAYOUT && layout !== WRITERS_LAYOUT_8
         || at + HEAD_BYTES + size > buffer.byteLength)
@@ -275,12 +280,13 @@ export function ringMemoryAt(memory, at){
             return null;
         }
         const index = (said >>> 0) - 1;
-        if ((index + 2) * 4 > buffer.byteLength)
+        const its = /** @type {SharedArrayBuffer} */ (bufferTo(memory, (index + 2) * 4));
+        if ((index + 2) * 4 > its.byteLength)
         {
             throw new WrongLayout('ring', { at, detail: `its ${which} at word ${index} lies past`
                 + ' the memory' });
         }
-        return { buffer, index };
+        return { buffer: its, index };
     };
     const bell = bellAt(BELL_AT, 'doorbell');
     if (bell === null)
@@ -296,9 +302,11 @@ export function ringMemoryAt(memory, at){
  * one where it lies in `buffer`, the ring's.
  *
  * @param {import('./bell.js').DoorbellMemory | null} bell @param {ArrayBufferLike} buffer
+ * @param {unknown} memory  the memory the ring's buffer is one of
  */
-const bellPlace = (bell, buffer)=>(bell === null ? 0 : bell.buffer === buffer
-    ? (bell.index + 1) | 0 : ELSEWHERE);
+const bellPlace = (bell, buffer, memory)=>(bell === null ? 0
+    : bell.buffer === buffer || (memory !== undefined && isBufferOf(memory, bell.buffer))
+        ? (bell.index + 1) | 0 : ELSEWHERE);
 
 /**
  * The memory of a new ring, to be opened on both sides: at byte `at` of
@@ -344,8 +352,8 @@ export function createRingMemory({ capacity, mode = 'records', bell, roomBell = 
             : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     const rung = bell ?? { buffer: place.buffer, index: place.at / 4 + OWN_BELL };
-    control[BELL_AT] = bellPlace(rung, place.buffer);
-    control[ROOM_BELL_AT] = bellPlace(roomBell, place.buffer);
+    control[BELL_AT] = bellPlace(rung, place.buffer, memory);
+    control[ROOM_BELL_AT] = bellPlace(roomBell, place.buffer, memory);
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
         bell: rung, roomBell };
 }

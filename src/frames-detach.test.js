@@ -13,6 +13,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { isBufferOf } from './bytes.js';
 import { Worker } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES } from './frame-table.js';
@@ -116,12 +117,12 @@ test('a detach is all or none: a frame to move to mapped, or ranges that overlap
 });
 
 /**
- * Runs `work` with every change by Atomics to `buffer` counted and, from the `stop`-th
+ * Runs `work` with every change by Atomics to `memory` counted and, from the `stop`-th
  * on, refused, as a thread terminated makes none: whether it stopped.
  *
- * @param {ArrayBufferLike} buffer @param {number} stop @param {() => void} work
+ * @param {WebAssembly.Memory} memory @param {number} stop @param {() => void} work
  */
-const stoppedAt = (buffer, stop, work)=>{
+const stoppedAt = (memory, stop, work)=>{
     const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
         'compareExchange']);
     const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
@@ -130,7 +131,7 @@ const stoppedAt = (buffer, stop, work)=>{
     for (const name of names)
     {
         /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-            if (args[0].buffer === buffer && ++changes >= stop)
+            if (isBufferOf(memory, args[0].buffer) && ++changes >= stop)
             {
                 throw STOP;
             }
@@ -179,7 +180,7 @@ for (const [step, hops] of /** @type {const} */ ([['detach', 1], ['release', 1],
                 assert.equal(s.space.detach(from, 2 * F, to), 'ok');
             }
             const [last, lastTo] = moves[hops - 1];
-            const stopped = stoppedAt(s.memory.buffer, stop, ()=>(step === 'detach'
+            const stopped = stoppedAt(s.memory, stop, ()=>(step === 'detach'
                 ? dead.detach(last, 2 * F, lastTo)
                 : step === 'release' ? dead.release(0, 2 * F, epoch) : dead.releaseAll()));
             const said = `${step} over ${hops} hops, stopped at change ${stop}`;

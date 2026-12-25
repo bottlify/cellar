@@ -92,20 +92,96 @@ export function reaches(memory, end){
 }
 
 /**
- * `memory`'s buffer as far as `end` at least: the one it holds where that reaches,
- * else the buffer asked again of the memory (a stale one refreshed, `reaches`) -
- * so a host that needs only the buffer makes no view. A place past the memory as
- * it truly is is a `RangeError`, never a short buffer.
+ * The buffers each shared memory is reached through on this thread, shortest first with their
+ * lengths, and every one handed out. A shared memory answers another object each time it grows,
+ * and an engine counts each at its whole length while a view lives on it: 34 of one memory of
+ * 512 MiB read as 10 GiB held, and JavaScriptCore put its collections off by as much.
+ *
+ * @typedef {{ buffers: SharedArrayBuffer[], lengths: number[], known: WeakSet<object> }} Reached
+ */
+/** @type {WeakMap<object, Reached>} */
+const reached = new WeakMap();
+
+/**
+ * `memory`'s buffer as far as `end`, or as far as the memory goes where that is less: the
+ * shortest of those already in use that reaches `end`, so views made as a memory grows share a
+ * few buffers rather than have one each. One is kept for each doubling of the length, no more
+ * than two lengths of it together; every one of them stays whole and is the same memory, waits
+ * and wakes too. Not for a memory of one thread, whose growth detaches its buffer.
+ *
+ * @param {{ buffer: ArrayBufferLike } | ArrayBufferLike} memory  a buffer is its own
+ * @param {number} end
+ * @returns {any}
+ */
+export function bufferTo(memory, end){
+    const known = reached.get(memory);
+    if (known !== undefined)
+    {
+        const { lengths } = known;
+        for (let i = 0; i < lengths.length; i++)
+        {
+            if (lengths[i] >= end)
+            {
+                return known.buffers[i];
+            }
+        }
+    }
+    if (!(typeof WebAssembly === 'object' && memory instanceof WebAssembly.Memory))
+    {
+        return /** @type {any} */ (memory).buffer ?? memory;
+    }
+    const long = reaches(memory, end);
+    const buffer = memory.buffer;
+    if (!isShared(/** @type {unknown} */ (buffer)))
+    {
+        return buffer;
+    }
+    const { buffers, lengths, known: handed } = known ?? { buffers: [], lengths: [],
+        known: new WeakSet() };
+    known ?? reached.set(memory, { buffers, lengths, known: handed });
+    const length = /** @type {ArrayBufferLike} */ (buffer).byteLength;
+    if (long || lengths.length === 0)
+    {
+        // Longer than each kept, or it would have been found: the longest of its doubling now.
+        const doubling = 31 - Math.clz32(length / 65536);
+        while (lengths.length > 0
+            && 31 - Math.clz32(/** @type {number} */ (lengths.at(-1)) / 65536) === doubling)
+        {
+            lengths.pop();
+            buffers.pop();
+        }
+        lengths.push(length);
+        buffers.push(buffer);
+    }
+    handed.add(buffer);
+    return buffer;
+}
+
+/**
+ * Whether `buffer` is one of `memory`'s on this thread: the one it holds now, or one handed out
+ * of it (`bufferTo`), which stays its as it grows.
+ *
+ * @param {unknown} memory  a memory, or a buffer @param {unknown} buffer
+ */
+export const isBufferOf = (memory, buffer)=>buffer === memory
+    || (buffer !== undefined && buffer === /** @type {any} */ (memory)?.buffer)
+    || reached.get(/** @type {any} */ (memory))?.known.has(/** @type {any} */ (buffer)) === true;
+
+/**
+ * `memory`'s buffer as far as `end` at least (`bufferTo`), so a host that needs only the buffer
+ * makes no view. What makes a view that lives takes its buffer here, never of the memory. A
+ * place past the memory as it truly is is a `RangeError`, never a short buffer.
  *
  * @param {{ buffer: ArrayBufferLike }} memory @param {number} end
  */
 export function bufferReaching(memory, end){
-    if (!reaches(memory, end))
+    /** @type {ArrayBufferLike} */
+    const buffer = bufferTo(memory, end);
+    if (!(buffer.byteLength >= end))
     {
-        throw new RangeError(`memory: ${end} bytes asked of a memory of`
-            + ` ${memory.buffer.byteLength}`);
+        throw new RangeError(`memory: ${end} bytes asked of a memory of ${buffer.byteLength}`);
     }
-    return memory.buffer;
+    return buffer;
 }
 
 /**
@@ -129,16 +205,10 @@ export function viewReaching(view, memory, end){
     {
         return view;
     }
-    if (!reaches(memory, end))
-    {
-        throw new RangeError(`memory: ${end} bytes asked of a memory of`
-            + ` ${memory.buffer.byteLength}`);
-    }
     const Type = /** @type {new (buffer: ArrayBufferLike, at: number, length: number) => V} */ (
         view.constructor);
-    // The buffer read once, as another thread may grow the memory between two reads;
-    // whole elements only, as a shared buffer may end mid-word.
-    const buffer = memory.buffer;
+    // Whole elements only, as a shared buffer may end mid-word.
+    const buffer = bufferReaching(memory, end);
     const made = new Type(buffer, 0, Math.floor(buffer.byteLength / view.BYTES_PER_ELEMENT));
     if (made.byteLength < end)
     {
@@ -197,19 +267,17 @@ export function placeIn(what, { memory, at = 0 }, bytes, zeroed = bytes){
         }
         return { buffer: newBuffer(bytes), at: 0 };
     }
-    const shared = isShared(memory);
     whole(what, 'a place', at, 0, Number.MAX_SAFE_INTEGER);
     if (at % 64 !== 0)
     {
         throw new RangeError(`${what}: a place of ${at}, not a multiple of 64`);
     }
-    if (!shared && !reaches(/** @type {{ buffer: ArrayBufferLike }} */ (memory), at + bytes)
-        || shared && memory.byteLength < at + bytes)
+    const found = bufferTo(memory, at + bytes);
+    if (found.byteLength < at + bytes)
     {
         throw new RangeError(`${what}: ${bytes} bytes at ${at} lie past the memory`);
     }
-    const buffer = sharedOnly(shared ? memory
-        : /** @type {{ buffer: ArrayBufferLike }} */ (memory).buffer, what);
+    const buffer = sharedOnly(found, what);
     zero(buffer, at, zeroed);
     return { buffer, at };
 }

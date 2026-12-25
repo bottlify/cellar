@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES as F } from './frame-table.js';
 import { STOPPED, closeTable, keeperFile, layoutOf, memoryFor, openSpace,
@@ -149,7 +150,7 @@ test('a thread ended while it repairs the space, the leaves of lent pages half c
     const repairer = openSpace(s.memory, FRAMES, RAM, keeperFile(s.keeper), { cache: s.reader });
     let seen = 0;
     assert.ok(endingAfter((name, [words, index])=>name === 'load'
-        && words.buffer === s.memory.buffer && watched.has(words.byteOffset / 4 + index)
+        && isBufferOf(s.memory, words.buffer) && watched.has(words.byteOffset / 4 + index)
         && ++seen === 2, ()=>repairer.space.gone(dead.identity.id)));
     s.live.identities.gone(repairer.identity.id);
     s.live.identities.gone(dead.identity.id);

@@ -51,8 +51,8 @@
 import { listen, observe, stopListening } from './wake.js';
 import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere, serverLook } from './bell.js';
-import { WrongLayout, alignUp, bufferReaching, bytesOf, drawNumber, numberOf, placeIn, reaches }
-    from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bytesOf, drawNumber, isBufferOf, numberOf, placeIn,
+    reaches } from './bytes.js';
 import { createLendingMemory, lendingBytes, lendingMemoryAt, openBorrower, openLender }
     from './lending.js';
 import { decodeValue, encodeInto, encodeValue, setOwn, unlend } from './codec.js';
@@ -928,7 +928,8 @@ const endsAt = (memory, at, shape, forA, forB)=>{
     // it, and so does room the other side frees in the ring this side writes.
     const toA = { ...ringMemoryAt(memory, at), bell: forA, roomBell: forB };
     const toB = { ...ringMemoryAt(memory, at + parts.ring), bell: forB, roomBell: forA };
-    const buffer = toA.control.buffer;
+    const buffer = /** @type {SharedArrayBuffer} */ (bufferReaching(/** @type {any} */ (memory),
+        at + parts.block + parts.wordBytes));
     const shared = new Int32Array(buffer, at + parts.block, parts.wordBytes / 4);
     const { stash } = shape;
     /** @param {number} k */
@@ -1123,8 +1124,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         throw new RangeError(`link: lendFrom of ${lendFrom}: a whole number from 1, or Infinity`);
     }
     // A range is named by its offset in the link's memory, which the other side reads it in.
-    if (arena !== undefined && arena.memory !== end.memory && arena.memory?.buffer
-        !== (isShared(end.memory) ? end.memory : end.memory.buffer))
+    if (arena !== undefined && arena.memory !== end.memory
+        && !isBufferOf(end.memory, arena.memory?.buffer))
     {
         throw new RangeError('link: an arena over another memory than the link\'s own'
             + ' (end.memory): a range it takes would name bytes the other side does not read'
@@ -1308,8 +1309,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         copied: 0,
         /** @param {ArrayBufferView} view */
         ranged: view=>{
-            if (view.buffer !== memory.buffer && view.buffer !== bufferReaching(memory,
-                view.byteOffset + view.byteLength) && !sameRun(view.buffer, memory.buffer))
+            if (!isBufferOf(memory, view.buffer) && !sameRun(view.buffer, memory.buffer))
             {
                 throw new Error('link: a view of shared memory the link cannot name: only one of'
                     + ' the memory both sides share crosses, as its range, never as a copy');
@@ -2901,7 +2901,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             throw new Error(`link: a record placed of ${count} bytes at ${from}, named in`
                 + ` ${length}, that lies in no range of the link's memory`);
         }
-        const buffer = memory.buffer;
+        const buffer = bufferReaching(memory, from + count);
         const body = new Uint8Array(buffer, 0, from + count);
         try
         {

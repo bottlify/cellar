@@ -66,7 +66,7 @@
 
 import { ACCOUNT_UNIT } from './account.js';
 import { SPIN_MS, mayBlock, serveWhileWaiting } from './bell.js';
-import { reaches } from './bytes.js';
+import { bufferReaching, reaches } from './bytes.js';
 import { ChannelClosed, openServer } from './channel.js';
 import { frameName } from './frame-table.js';
 import { LinkClosed } from './link.js';
@@ -246,10 +246,10 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
      */
     let pagesNow = pages instanceof Uint8Array ? pages : null;
     const pagesView = (/** @type {number} */ end)=>{
-        if (pages instanceof WebAssembly.Memory && (pagesNow?.buffer !== pages.buffer
-            || end > pagesNow.length) && reaches(pages, end))
+        if (pages instanceof WebAssembly.Memory && !(pagesNow !== null && pagesNow.length >= end)
+            && reaches(pages, end))
         {
-            pagesNow = new Uint8Array(pages.buffer);
+            pagesNow = new Uint8Array(bufferReaching(pages, end));
         }
         return pagesNow;
     };

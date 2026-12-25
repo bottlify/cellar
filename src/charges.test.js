@@ -12,6 +12,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { identitiesBytes, openIdentities } from './identity.js';
 import { openPages } from './pages.js';
@@ -24,16 +25,16 @@ const NAMES = /** @type {const} */ (['load', 'store', 'or', 'and', 'compareExcha
 const real = Object.fromEntries(NAMES.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
 
 /**
- * `work` with `each` called before every step it takes in the account at `buffer`.
+ * `work` with `each` called before every step it takes in the account in `memory`.
  *
- * @param {ArrayBufferLike} buffer @param {() => void} each @param {() => void} work
+ * @param {WebAssembly.Memory} memory @param {() => void} each @param {() => void} work
  */
-const stepped = (buffer, each, work)=>{
+const stepped = (memory, each, work)=>{
     let inside = false;
     for (const name of NAMES)
     {
         /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-            if (!inside && args[0].buffer === buffer)
+            if (!inside && isBufferOf(memory, args[0].buffer))
             {
                 inside = true;
                 try
@@ -149,7 +150,7 @@ for (const first of Object.keys(does))
                 const all = account(left, low);
                 let step = 0;
                 let ran = false;
-                stepped(all.memory.buffer, ()=>{
+                stepped(all.memory, ()=>{
                     // Held by the first, the lock keeps the other out: it runs after.
                     if (++step >= at && !ran && (real.load(all.words, 0) === 0
                         || (lockless.has(second) && (all.words[LEFT] & 15) > 8)))
@@ -186,7 +187,7 @@ test('charges: the first charge, another thread\'s take, give or charge at every
                 all.words[LEFT] += 8 + stale - (all.words[LEFT] & 15);
                 let step = 0;
                 let ran = false;
-                stepped(all.memory.buffer, ()=>{
+                stepped(all.memory, ()=>{
                     if (++step >= at && !ran && (real.load(all.words, 0) === 0
                         || (second === 'take' && (all.words[LEFT] & 15) > 8)
                         || second === 'give'))
@@ -217,7 +218,7 @@ test('charges: a thread that ends at any step of a take, a give, a charge or an 
             try
             {
                 // Nothing after its last step is done, what unwinds included.
-                stepped(all.memory.buffer, ()=>{
+                stepped(all.memory, ()=>{
                     if (++step >= at)
                     {
                         done = false;
@@ -247,7 +248,7 @@ test('charges: a give that slept through as many counts as the word tells apart 
     {
         const { one, held, words, memory, settled } = account(1);
         const was = words[LEFT];
-        stepped(memory.buffer, ()=>{
+        stepped(memory, ()=>{
             // Once its page is free and what is left not raised yet: so many counts by others,
             // the word's round where it was.
             if (!one.taken(held[0]) && words[ROUNDS] < counts)

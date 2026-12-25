@@ -98,7 +98,9 @@
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
-import { WrongLayout, alignUp, bufferReaching, placeIn, viewReaching } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bufferTo,
+    isBufferOf, placeIn, viewReaching }
+    from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
@@ -783,14 +785,15 @@ function openSides(lending, source, identity, side){
     let closed = false;
     const { at, slots } = lending;
     const memory = holderOf(lending.memory);
-    const words = new Int32Array(memory.buffer, at, controlBytes(slots) / 4);
+    const buffer = bufferReaching(memory, at + controlBytes(slots) + buddyBytes(lending.stash));
+    const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
     if (words[LAYOUT] !== LENDING_LAYOUT || words[SLOTS] !== slots
         || words[STASH_BYTES] !== lending.stash)
     {
         throw new WrongLayout('lending');
     }
     const stash = lending.stash;
-    const buddy = createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
+    const buddy = createBuddy(stash, { buffer, at: at + controlBytes(slots),
         fresh: false });
     const step = words[STEP_BYTES];
     const stepBits = 31 - Math.clz32(step);
@@ -798,7 +801,7 @@ function openSides(lending, source, identity, side){
     const atOf = offset=>(words[STEP_AT + (offset >>> stepBits)] >>> 0) * STEP_UNIT
         + (offset & step - 1);
     /** The memory as words, as far as a list of pieces last needed it. */
-    let listed = new Int32Array(memory.buffer, 0, Math.floor(memory.buffer.byteLength / 4));
+    let listed = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
     /** The list of pieces at `room` of the stash: its words' first in `listWords()`. @param {number} room */
     const listAt = room=>{
         const lies = atOf(room);
@@ -889,14 +892,14 @@ function openSides(lending, source, identity, side){
         // Not by `length`, which V8 13.6's Maglev has below zero from 2 GiB on.
         if (inWindow.byteLength < end)
         {
-            const buffer = bufferReaching(memory, windowAt + end);
-            inWindow = new Uint8Array(buffer, windowAt,
-                Math.min(windowBytes, buffer.byteLength - windowAt));
+            const its = bufferReaching(memory, windowAt + end);
+            inWindow = new Uint8Array(its, windowAt,
+                Math.min(windowBytes, its.byteLength - windowAt));
         }
         return inWindow;
     };
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
-    let bytes = new Uint8Array(memory.buffer);
+    let bytes = new Uint8Array(bufferTo(memory, 0));
     /**
      * The memory's bytes as far as `end` at least: the view kept, made again
      * only where it falls short (`viewReaching`), never over the buffer this
@@ -1135,7 +1138,7 @@ function openSides(lending, source, identity, side){
     let last = null;
     const sides = {
         /** The stash's lists made anew, every room free (`remakeStash`). */
-        freshStash: ()=>freshLists(createBuddy(stash, { buffer: memory.buffer,
+        freshStash: ()=>freshLists(createBuddy(stash, { buffer,
             at: at + controlBytes(slots), fresh: true }), stash, step,
         k=>words[STEP_AT + k] !== 0),
         took: guard.took, enter, leave: guard.leave, words, stash, step, atOf, buddy, space,
@@ -2052,9 +2055,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return undefined;
         }
         const room = rooms.get(view.byteOffset);
-        // The memory's buffer, or one of it from before it grew.
+        // One of the memory's buffers, whichever the view was made over.
         return room !== undefined && (view.buffer === room.buffer
-            || view.buffer === bytesNow(view.byteOffset + view.byteLength).buffer) ? room
+            || isBufferOf(holderOf(lending.memory), view.buffer)) ? room
             : undefined;
     };
     /** A room lent once more: refused, its bytes its borrower's or given back. */

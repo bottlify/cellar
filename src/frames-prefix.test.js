@@ -21,6 +21,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES } from './frame-table.js';
 import { STOPPED, fileByte, fileSource, keeperFile, openSpace, spaceOf,
@@ -43,13 +44,13 @@ const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor'
 const real = Object.fromEntries([...CHANGES, 'notify', 'wait', 'load'].map(name=>[name,
     /** @type {any} */ (Atomics)[name]]));
 /**
- * Whose memory counts - each buffer a view of it was made over, as it grows - whether
+ * Whose memory counts, whichever of its buffers a view was made over, whether
  * the stop is set, and how many changes are left before it.
  */
-const probe = { buffers: /** @type {Set<ArrayBufferLike>} */ (new Set()), left: -1,
+const probe = { memories: /** @type {unknown[]} */ ([]), left: -1,
     dead: false };
 /** @param {ArrayBufferView} view */
-const watched = view=>probe.buffers.has(view.buffer);
+const watched = view=>probe.memories.some(memory=>isBufferOf(memory, view.buffer));
 test.before(()=>{
     for (const name of CHANGES)
     {
@@ -74,7 +75,7 @@ test.before(()=>{
     /** @type {any} */ (Atomics).notify = (/** @type {any} */ view, /** @type {any[]} */ ...rest)=>
         (watched(view) && probe.dead ? 0 : real.notify(view, ...rest));
     /** @type {any} */ (Atomics).wait = (/** @type {any} */ view, /** @type {any[]} */ ...rest)=>{
-        if (probe.buffers.size > 0 && probe.dead)
+        if (probe.memories.length > 0 && probe.dead)
         {
             throw STOPPED;
         }
@@ -92,10 +93,10 @@ test.after(()=>{
  * Runs `work` with the space's memory watched, stopped after `changes` changes:
  * whether it was stopped.
  *
- * @param {ArrayBufferLike[]} buffers @param {number} changes @param {() => void} work
+ * @param {unknown[]} memories @param {number} changes @param {() => void} work
  */
-const stoppedAfter = (buffers, changes, work)=>{
-    Object.assign(probe, { buffers: new Set(buffers), left: changes, dead: false });
+const stoppedAfter = (memories, changes, work)=>{
+    Object.assign(probe, { memories, left: changes, dead: false });
     try
     {
         work();
@@ -108,19 +109,14 @@ const stoppedAfter = (buffers, changes, work)=>{
     }
     finally
     {
-        probe.buffers = new Set();
+        probe.memories = [];
     }
     return probe.dead;
 };
 
-/**
- * The buffers views of the space's memory may be over: each opening's views lie
- * over the buffer the memory had when it was opened, and the memory hands out a
- * buffer of its own now and then.
- *
- * @param {Space} s @param {Opening[]} openings
- */
-const buffersOf = (s, ...openings)=>[s.table.buffer, s.memory.buffer,
+/** The space's memory, and the buffers its openings' tables were given over. */
+/** @param {any} s @param {...any} openings */
+const memoriesOf = (s, ...openings)=>[s.memory, s.table.buffer,
     ...openings.map(one=>one.table.buffer)];
 
 /** The opening the `gone` case's dying one says gone. */
@@ -335,7 +331,7 @@ for (const [name, { before, work, pinned = [F, F], source: sourcing, frames = FR
             s.write(F + 5, 9);
             const dead = openSpace(s.memory, frames, 6, filed ? keeperFile(s.keeper) : null);
             const after = before?.(s, dead);
-            if (!stoppedAfter(buffersOf(s, dead), stop, ()=>work(s, dead)))
+            if (!stoppedAfter(memoriesOf(s, dead), stop, ()=>work(s, dead)))
             {
                 name.startsWith('move') && assert.equal(/** @type {any} */ (
                     s.space.figures()).movedAside, 1, `${name}: frame 1 moved`);

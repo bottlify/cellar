@@ -34,7 +34,7 @@ import {
     checkName,
     checkReserve, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
-import { bytesOf, viewReaching } from './bytes.js';
+import { bufferTo, bytesOf, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { checkTimeout, deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
@@ -256,7 +256,7 @@ export function createReader({ shared, keeper, identity, pages }){
     const entries = readerEntries(index, identity);
     const memory = shared.memory;
     /** The memory's bytes, as long as it was when last made (`bytesAt`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /**
      * `length` bytes of the memory at `offset`, the view of the memory made
      * again where they lie past it: the keeper placed them after it grew (or
@@ -866,7 +866,7 @@ export function createReader({ shared, keeper, identity, pages }){
     /** The length of `name`'s body as its record says, 0 where it has none. @param {string} name */
     const lengthOf = name=>{
         const found = lookUp(name);
-        return found === undefined ? 0 : index.words[index.at(found.id) + R_LENGTH];
+        return found === undefined ? 0 : index.cover(found.id)[index.at(found.id) + R_LENGTH];
     };
 
     /**
@@ -1054,7 +1054,7 @@ export function createReader({ shared, keeper, identity, pages }){
         // held, is none.
         const id = places[GRANTED + P_ID];
         const write = places[GRANTED + P_SEGMENT] >= 0
-            && (index.words[index.at(id) + R_FLAGS] & F_HELD) === 0 ? 1 : 0;
+            && (index.cover(id)[index.at(id) + R_FLAGS] & F_HELD) === 0 ? 1 : 0;
         writes[slot / PLACE_WORDS] = write;
         held(write);
         places[slot + P_ID] = id;
@@ -2015,8 +2015,9 @@ export function createReader({ shared, keeper, identity, pages }){
                     if (index.holds(found.id, found.nameAt, name.length, found.epoch))
                     {
                         const base = index.at(found.id);
-                        const at = wordPlace(index.words[base + R_OFFSET]);
-                        const length = index.words[base + R_LENGTH];
+                        const words = index.cover(found.id);
+                        const at = wordPlace(words[base + R_OFFSET]);
+                        const length = words[base + R_LENGTH];
                         try
                         {
                             reach(at + length);

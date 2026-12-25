@@ -27,7 +27,7 @@ import { openQuiet } from './quiet.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { identity, tableOf } from './identity.fixture.js';
 import { CannotWait, serveWhileWaiting } from './bell.js';
-import { WrongLayout } from './bytes.js';
+import { WrongLayout, isBufferOf } from './bytes.js';
 import { Fenced, GONE_BOUND_MS, LockHeld, openIdentities } from './identity.js';
 
 const F = FRAME_BYTES;
@@ -2970,7 +2970,7 @@ test('settle skips the account guard while only full-ceiling restores wait', asy
     const swap = Atomics.compareExchange;
     let attempts = 0;
     replacing(Atomics, 'compareExchange', (/** @type {any[]} */ ...args)=>{
-        if (args[0].buffer === memory.buffer && args[0].byteOffset / 4 + args[1] === guard)
+        if (isBufferOf(memory, args[0].buffer) && args[0].byteOffset / 4 + args[1] === guard)
         {
             attempts++;
         }

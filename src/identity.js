@@ -50,7 +50,7 @@
  * joined that one place since.
  */
 
-import { WrongLayout, bytesOptions } from './bytes.js';
+import { WrongLayout, bufferTo, bytesOptions } from './bytes.js';
 import { CannotWait, awake, awakeBy, mayBlock, pause, sharedOnly, waitForAsync, whole }
     from './bell.js';
 
@@ -413,9 +413,8 @@ function contended(words, index, identity, repair, name){
  *     threads are stopped for good shortens it)
  */
 export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_MS }){
-    const buffer = sharedOnly(memory instanceof WebAssembly.Memory ? memory.buffer : memory,
-        'identity');
     const bytes = identitiesBytes({ count });
+    const buffer = sharedOnly(bufferTo(memory, at + bytes), 'identity');
     whole('identity', 'a place', at, 0, buffer.byteLength - bytes);
     if (at % 4 !== 0)
     {

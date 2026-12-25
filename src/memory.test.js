@@ -26,7 +26,7 @@ import { createReader } from './reader.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
-import { WrongLayout } from './bytes.js';
+import { WrongLayout, isBufferOf } from './bytes.js';
 import { NoRoom } from './reader.js';
 
 const MIB = 1 << 20;
@@ -375,7 +375,7 @@ test('a reach stopped at any step on a thread then said gone: each page charged 
         for (const name of names)
         {
             /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-                if (args[0].buffer === run.memory.buffer && ++step === last)
+                if (isBufferOf(run.memory, args[0].buffer) && ++step === last)
                 {
                     throw stop;
                 }

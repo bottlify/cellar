@@ -41,7 +41,7 @@
  *     then    the spans, from a multiple of 512 past the range's start
  */
 
-import { WrongLayout, alignUp, placeIn, viewReaching, zero } from './bytes.js';
+import { WrongLayout, alignUp, bufferTo, placeIn, viewReaching, zero } from './bytes.js';
 import { GRAIN, blockOf, buddyBytes, createBuddy } from './buddy.js';
 import { lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { NoRoom } from './reader.js';
@@ -186,7 +186,7 @@ export function openSpans({ memory, at }, { identity }){
  * @param {WebAssembly.Memory | SharedArrayBuffer} memory @param {number} at
  */
 const spansHeadOf = (memory, at)=>{
-    const buffer = memory instanceof WebAssembly.Memory ? memory.buffer : memory;
+    const buffer = bufferTo(memory, at + HEAD_BYTES);
     if (!(Number.isInteger(at) && at >= 0 && at % 64 === 0 && at + HEAD_BYTES <= buffer.byteLength))
     {
         throw new RangeError(`spans: a place of ${at}`);
@@ -216,13 +216,14 @@ export function spansOver({ memory, head, base: said, identity }){
         throw new TypeError('spans: opened with no identity (identity.js\'s join)');
     }
     const host = memory instanceof WebAssembly.Memory ? memory : { buffer: memory };
-    const buffer = host.buffer;
-    const words = new Int32Array(buffer, head, HEAD_BYTES / 4);
-    if (Atomics.load(words, LAYOUT) !== SPANS_LAYOUT)
+    const its = new Int32Array(bufferTo(memory, head + HEAD_BYTES), head, HEAD_BYTES / 4);
+    if (Atomics.load(its, LAYOUT) !== SPANS_LAYOUT)
     {
         throw new WrongLayout('spans', { at: head });
     }
-    const room = words[BYTES];
+    const room = its[BYTES];
+    const buffer = bufferTo(memory, (said ?? head + spansHeadBytes(room)) + room);
+    const words = new Int32Array(buffer, head, HEAD_BYTES / 4);
     const segment = words[SEGMENT];
     const base = said ?? head + spansHeadBytes(room);
     const buddy = createBuddy(segment, { buffer, at: head + HEAD_BYTES, fresh: false });

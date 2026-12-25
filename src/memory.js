@@ -43,7 +43,9 @@
  * holds a page of the account for each of its pages only once `reach` says it reached.
  */
 
-import { WrongLayout, alignUp, bufferReaching, viewReaching, zero } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bufferTo,
+    isBufferOf, viewReaching, zero }
+    from './bytes.js';
 import { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, lockForRepair, lockOwned,
     openIdentities, unlockOwned } from './identity.js';
 import { NAMED, PAGE_BYTES, SETTLE_MS, namedMark, openPages, pageArena, pagesAccountBytes }
@@ -357,7 +359,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
             room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
     // The small ranges' segment: pages of the account, taken by this thread
     // before any other may take one.
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
@@ -406,14 +408,14 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
  * @returns {MemoryHandle}
  */
 export function openMemory(memory, { id } = {}){
-    const buffer = /** @type {any} */ (memory instanceof WebAssembly.Memory ? memory.buffer
-        : null);
+    const buffer = /** @type {any} */ (memory instanceof WebAssembly.Memory
+        ? bufferTo(memory, PARTS_AT) : null);
     if (buffer === null || !(typeof SharedArrayBuffer === 'function'
         && isShared(buffer)) || buffer.byteLength < PARTS_AT)
     {
         throw new TypeError('memory: not a shared WebAssembly.Memory Cellar made');
     }
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(buffer, 0, PARTS_AT / 4);
     const magic = Atomics.load(head, H_MAGIC);
     if (magic !== MAGIC)
     {
@@ -428,7 +430,7 @@ export function openMemory(memory, { id } = {}){
     }
     // Its kind as its maker wrote it, so it grows here as it does there.
     adoptMemory(memory, head[H_ADDRESS] === 64 ? 'i64' : 'i32');
-    const directory = JSON.parse(readText(new Uint8Array(memory.buffer), DIRECTORY_AT,
+    const directory = JSON.parse(readText(new Uint8Array(buffer), DIRECTORY_AT,
         head[H_DIRECTORY]));
     const identities = openIdentities({ memory, at: directory.identities.at,
         count: directory.identities.count });
@@ -532,13 +534,15 @@ function resumable(steps, done){
  * @param {import('./pages.js').Pages} pages
  */
 function handleOf(memory, directory, identities, identity, pages){
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
     const small = directory.small;
     const smallBase = small.page * PAGE_BYTES;
     /** The small ranges: spans of the head's segment, their head in the memory's head. */
     const smalls = spansOver({ memory, head: small.at, base: smallBase, identity });
     /** The runs' records by the page each starts, from the account's first page (`RUN_WORDS`). */
-    const runs = new Int32Array(memory.buffer, directory.runs.at, directory.runs.count * RUN_WORDS);
+    const runs = new Int32Array(bufferReaching(memory,
+        directory.runs.at + directory.runs.count * RUN_WORDS * 4), directory.runs.at,
+    directory.runs.count * RUN_WORDS);
     const firstPage = directory.pages.first;
     /**
      * The record of the run that starts at byte `at`: its first word's index, -1
@@ -644,7 +648,9 @@ function handleOf(memory, directory, identities, identity, pages){
     // Of its own mark: a keeper a host opens on it is told from what else is placed (`movable`).
     const arena = pageArena(memory, pages, namedMark('arena'));
     /** A thread's bell its joining rings (`attach`, `joined`). @param {number} place */
-    const bellOf = place=>openDoorbell({ buffer: /** @type {any} */ (memory.buffer),
+    const bellOf = place=>openDoorbell({
+        buffer: /** @type {any} */ (bufferReaching(memory,
+            directory.bells.at + place * doorbellBytes())),
         index: (directory.bells.at + (place - 1) * doorbellBytes()) / 4 });
     /**
      * What this thread opened through the object and is still open, closed at its
@@ -657,7 +663,7 @@ function handleOf(memory, directory, identities, identity, pages){
     const opened = new Set();
     let closed = false;
     /** The memory's bytes as far as a place last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** @type {Uint8Array | undefined} */
     let readerBytes;
     /**
@@ -1952,8 +1958,8 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 throw new RangeError(`memory: no account named ${name}`);
             }
-            return openAccount({ buffer: memory.buffer, at: where.at, kinds: where.kinds },
-                options);
+            const buffer = /** @type {any} */ (bufferReaching(memory, where.at + accountBytes()));
+            return openAccount({ buffer, at: where.at, kinds: where.kinds }, options);
         },
 
         /**
@@ -2114,7 +2120,7 @@ function handleOf(memory, directory, identities, identity, pages){
             // Attached workers and their parents open links here. Only a
             // range in this link's own memory can cross as an offset.
             const local = end.memory === memory
-                || end.memory === /** @type {ArrayBufferLike} */ (memory.buffer);
+                || isBufferOf(memory, end.memory);
             const link = openLink(end, handlers, { arena: local ? arena : undefined,
                 ...options, identity });
             // Let go of - closed, at once or as its own pump leaves, or ended by the

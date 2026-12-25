@@ -6,7 +6,9 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { alignDown, alignUp, bytesOf, reaches, viewReaching, zero } from './bytes.js';
+import { alignDown, alignUp, bufferReaching, bytesOf, isBufferOf, reaches, viewReaching, zero }
+    from './bytes.js';
+import { newMemory } from './memory64.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { PAGE_BYTES, openPages, pageArena } from './pages.js';
 import { identity } from './identity.fixture.js';
@@ -253,4 +255,42 @@ test('a view made again reads the memory\'s buffer once: one grown between two r
     const view = viewReaching(new Int32Array(0), memory, 100);
     assert.equal(view.buffer, grown);
     assert.equal(view.length, 32);
+});
+
+test('views made as a memory grows share a few of its buffers, and every one of them is the same'
+    + ' memory', async()=>{
+    const PAGE = 65536;
+    const { memory } = newMemory({ bytes: 16 * PAGE, most: 2 ** 29 });
+    let seed = 7;
+    const drawn = ()=>(seed = seed * 48271 % 2147483647) / 2147483647;
+    /** @type {Int32Array[]} */
+    const views = [];
+    for (let grown = 1; grown <= 143; grown++)
+    {
+        memory.grow(56);
+        if (grown % 3 === 0 || grown > 137)
+        {
+            const at = Math.floor(drawn() * (memory.buffer.byteLength / PAGE - 1)) * PAGE;
+            views.push(new Int32Array(bufferReaching(memory, at + PAGE), at, PAGE / 4));
+        }
+    }
+    assert.ok(views.length >= 50, `${views.length} views`);
+    const buffers = new Set(views.map(view=>view.buffer));
+    assert.ok(buffers.size <= Math.log2(memory.buffer.byteLength / PAGE),
+        `${buffers.size} buffers`);
+    assert.ok([...buffers].every(buffer=>isBufferOf(memory, buffer)));
+    // A place none of those kept reaches is had all the same, and no other memory's is taken.
+    const end = memory.buffer.byteLength;
+    assert.ok(bufferReaching(memory, end).byteLength >= end);
+    assert.throws(()=>bufferReaching(memory, end + 1), RangeError);
+    assert.equal(isBufferOf(newMemory({ bytes: PAGE, most: PAGE }).memory, views[0].buffer), false);
+    // One word through the shortest and the longest: written, waited for and woken.
+    const { byteOffset } = views[0];
+    const long = new Int32Array(bufferReaching(memory, end));
+    views[0][5] = 77;
+    assert.equal(Atomics.load(long, byteOffset / 4 + 5), 77);
+    const waited = /** @type {any} */ (Atomics).waitAsync(views[0], 5, 77);
+    assert.equal(waited.async, true);
+    assert.equal(Atomics.notify(long, byteOffset / 4 + 5), 1);
+    assert.equal(await waited.value, 'ok');
 });
