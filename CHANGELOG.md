@@ -71,7 +71,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 - A wait for one page ends 5 s after its ask where givers took steps and none brought it: each step
   began its time anew, its own put-outs among them, so a page that always went to another was waited
-  for without end. One slow step is waited for as before, up to 30 s.
+  for without end. One slow step is waited for as before, up to 30 s. A taker whose every
+  look another's refusal overtook had no bound either, and has the same now.
 - Without a window, frames mapped again after others were given back lie on the pages given back
   first: a page never touched is taken only where those run out.
 - In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the

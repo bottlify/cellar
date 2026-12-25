@@ -2616,8 +2616,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 leaveHere(place, id);
                 place = -1;
             }
+            // But not for ever: others' refusals may come at each of its looks.
             if (Atomics.compareExchange(head, H_REFUSALS, refusals, (refusals + 1) | 0)
-                === refusals)
+                === refusals || performance.now() - asked >= RUN_MS)
             {
                 return true;
             }
