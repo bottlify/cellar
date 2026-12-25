@@ -2817,9 +2817,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * A run for a take that says no place, in an account with homes. What never moves goes below
      * them, the keeper's bodies leaving for it; what can move only while enough is left there.
-     * Past them, what can move goes no farther than the memory may reach for it (`reachMost`), as an
-     * engine may hold all the length it has: the keeper moves it on ahead of the program, at its own
-     * turns. What cannot goes to the far end of the RAM, where the program comes last.
+     * Past them, what can move goes no farther than the memory may reach for it (`reachMost`), as
+     * an engine may hold all the length it has: the keeper moves it on ahead of the program, at its
+     * own turns. What cannot goes to the far end of the RAM, where the program comes last.
      *
      * @param {number} length @param {number} unit @param {TakeKind} kind
      */
