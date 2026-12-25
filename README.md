@@ -100,7 +100,7 @@ here.parent.serve();
 
 ![Memory of a worker summing shared samples: postMessage against a channel](docs/memory.svg)
 
-Each contract against the same behaviour written in plain JS with what the platform gives - `postMessage` over a `MessagePort`, `structuredClone`, an array, a `Map`, a `Set` - the same bytes delivered and the same order kept (`npm run bench:vs-js`). Whatever crosses to another thread costs 6 to 34 times less through Cellar. See [Benchmarks](docs/benchmarks.md) for every run, the quartiles, the bytes and collections an operation costs, the method and its limits.
+Each contract against the same behaviour written in plain JS with what the platform gives - `postMessage` over a `MessagePort`, `structuredClone`, an array, a `Map`, a `Set` - the same bytes delivered and the same order kept (`npm run bench:vs-js`). Whatever crosses to another thread costs 6 to 30 times less through Cellar. See [Benchmarks](docs/benchmarks.md) for every run, the quartiles, the bytes and collections an operation costs, the method and its limits.
 
 ## Requirements and important contracts
 

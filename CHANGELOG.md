@@ -36,7 +36,8 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 - **Memory is no longer than its use.** A small process had 109 MiB of length for 25 in use, and has 27. The cache gives back what a load left empty, small places share pages, and a stash costs nothing until it is used.
 - **Room costs the cache less.** The keeper gives as it is asked, not at its next sweep; empty pages go first, then bodies are moved together, and only then does the least recently read body leave.
 - **Fewer old buffers held.** Views of a memory that grew in 73 steps held 73 buffers of it, now one a doubling.
-- **Less garbage.** A wait on the event loop makes 392 bytes where it made 1,217. A put of 300 KB into a full cache takes about 0.7 of its time.
+- **Small places are quick in a full run.** Past the first segment they take 0.14 to 0.6 of the time, a page reached for the first time half. Slower by 4 to 10 in a hundred are a fault and a map of frames that lie there already, and by 1.2 times a 300 KB put into a full cache that no frames cut up and a small place in a run with few: [every row](docs/benchmarks.md#against-200).
+- **Less garbage.** A wait on the event loop makes 392 bytes where it made 1,217.
 
 ### Fixed
 
