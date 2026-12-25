@@ -49,7 +49,8 @@
  */
 
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
-import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
+import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf, watchSegments }
+    from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
 import { bufferReaching, bufferTo, drawNumber, viewReaching, zero } from './bytes.js';
 import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
@@ -8790,6 +8791,14 @@ async function keeperOf(options, taking){
     }
     // Its own memory counted from the start, not from its first sweep.
     settleControl();
+    // What no walk of a segment's pages may meet: a reach past what its room lists cover. One no
+    // longer than a page holds that page from its take, and is not walked by pages.
+    reaching && watchSegments.opened?.(keeper, ()=>{
+        const past = [...liveSegments, ...heldSegments].map(segmentAt)
+            .find(one=>one.buddy !== null && one.reach > one.cover);
+        return past === undefined ? null
+            : `a segment reaches ${past.reach} bytes, its room lists ${past.cover}`;
+    });
     return keeper;
 }
 

@@ -26,6 +26,13 @@
 /** A page: a segment's size is whole pages. */
 export const UNIT = 4096;
 /**
+ * The tests' own look at every keeper's segments (`test.fixture.js`), told of each keeper as it
+ * opens: nobody's in a run, and asked nothing after.
+ *
+ * @type {{ opened: ((keeper: object, pastLists: () => string | null) => void) | null }}
+ */
+export const watchSegments = { opened: null };
+/**
  * The smallest block, where a body's length is rounded to. The lists cost 9
  * bytes a grain of every segment (`createBuddy`): a smaller grain saves less
  * rounding than its lists take on the sizes a run asks for.
