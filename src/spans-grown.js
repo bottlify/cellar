@@ -18,6 +18,8 @@ import { NoRoom } from './reader.js';
 
 /** How long a step is empty before it is given back: one taken and given at each frame costs more. */
 const EMPTY_MS = 3000;
+/** How often a place or a give looks for steps empty: the look reads every step. */
+const LOOK_MS = 500;
 
 /**
  * What the memory does for its spans' steps, each named by its run's record.
@@ -78,9 +80,15 @@ export function growSpans(steps){
         each(of=>void (bytes += of.bytes));
         return bytes;
     };
+    let looked = clock() - LOOK_MS | 0;
     /** The steps empty a while given back, but the first. Under the lock. */
     const dropEmpty = ()=>{
         const now = clock();
+        if ((now - looked | 0) < LOOK_MS)
+        {
+            return;
+        }
+        looked = now;
         each((of, n, before)=>{
             if (n === first)
             {
@@ -145,15 +153,24 @@ export function growSpans(steps){
          * @param {number} bytes
          */
         placeIfRoom(bytes){
-            let spare = 0;
+            let spare = step;
             const found = locked(()=>{
                 dropEmpty();
-                const at = each(of=>{
+                return each(of=>{
                     const had = of.spare() < bytes ? -1 : of.placeIfRoom(bytes);
-                    return had < 0 ? undefined : had;
+                    if (had < 0)
+                    {
+                        return undefined;
+                    }
+                    // What is left in all only as the one placed in is nearly full.
+                    spare = of.spare();
+                    if (spare < step / 4)
+                    {
+                        spare = 0;
+                        each(one=>void (spare += one.spare()));
+                    }
+                    return had;
                 }) ?? -1;
-                each(of=>void (spare += of.spare()));
-                return at;
             });
             if (found < 0)
             {

@@ -135,7 +135,10 @@ test('a step empty a while is given back, not at once and never the first; one u
             const again = Array.from({ length: 40 }, ()=>spans.place(64 * KIB));
             const last = /** @type {number} */ (again.pop());
             again.forEach(at=>spans.give(at));
+            // Seen empty at the next look, given back at one some seconds on.
             now += 10_000;
+            spans.give(spans.place(64 * KIB));
+            now += 4000;
             spans.give(spans.place(64 * KIB));
             assert.ok(pages() > one && pages() < most);
             assert.ok(zeros(run, last, 64 * KIB));
