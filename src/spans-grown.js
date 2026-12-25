@@ -269,6 +269,22 @@ export function growSpans(steps){
         ownerOf: at=>stepOf(at).ownerOf(at),
         /** `Spans.lenderOf`. @param {number} at */
         lenderOf: at=>stepOf(at).lenderOf(at),
+        /** `Spans.reaches`: any step does. @param {number} at */
+        reaches: at=>locked(()=>stepAt(at)) >= 0,
+        /** `Spans.spare`, of the steps there are. */
+        spare: ()=>locked(spareInAll),
+        /** `Spans.lengthOf`. @param {number} at */
+        lengthOf: at=>stepOf(at).lengthOf(at),
+        /** `Spans.empty`: no step has a span. */
+        empty: ()=>locked(()=>each(of=>of.empty() ? undefined : false)) ?? true,
+        /** `Spans.gone`, of every step. @param {number} id */
+        gone(id){
+            let changed = 0;
+            locked(()=>each(of=>{
+                changed += of.gone(id);
+            }));
+            return changed;
+        },
         /** `Spans.owners`, of every step. @returns {Set<number>} */
         owners(){
             /** @type {Set<number>} */
@@ -276,13 +292,19 @@ export function growSpans(steps){
             locked(()=>each(of=>void of.owners().forEach(owner=>found.add(owner))));
             return found;
         },
-        /** How many steps there are, their bytes and those in use. */
+        /** `Spans.figures` of all the steps together, the largest of any: how many there are. */
         figures: ()=>locked(()=>{
-            const all = { steps: 0, bytes: 0, usedBytes: 0 };
+            const all = { steps: 0, bytes: 0, usedBytes: 0, largestBytes: 0, largestSlotBytes: 0,
+                lent: 0, refused: 0, packed: 0, packedBytes: 0 };
             each(of=>{
-                all.steps++;
-                all.bytes += of.bytes;
-                all.usedBytes += of.bytes - of.spare();
+                const one = of.figures();
+                all.largestBytes = Math.max(all.largestBytes, one.largestBytes);
+                all.largestSlotBytes = Math.max(all.largestSlotBytes, one.largestSlotBytes);
+                for (const name of /** @type {const} */ (['steps', 'bytes', 'usedBytes', 'lent',
+                    'refused', 'packed', 'packedBytes']))
+                {
+                    all[name] += one[name];
+                }
             });
             return all;
         }),

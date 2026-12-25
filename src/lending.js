@@ -265,6 +265,13 @@ const ROOM_HELD = 4;
  */
 const LIST_PIECES = GRAIN / 8 - 1;
 const LIST_NEXT = 2 * LIST_PIECES;
+/**
+ * The most pieces a copy had in 2.0.0. It has as many as it needs now: kept so that code which
+ * names it still loads.
+ *
+ * @deprecated
+ */
+export const MOST_PIECES = 64;
 /** What `begin` answers for a lend read from pieces of the stash (`borrow`, `copyInto`). */
 export const IN_PIECES = -3;
 /** Bit words the lender looks at for lends done, at each lend. */

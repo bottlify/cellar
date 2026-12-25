@@ -5,5 +5,5 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { IN_PIECES, IN_PLACE, LendTimedOut, createLendingMemory,
+export { IN_PIECES, IN_PLACE, LendTimedOut, MOST_PIECES, createLendingMemory,
     lendingBytes, openBorrower, openLender } from '../lending.js';

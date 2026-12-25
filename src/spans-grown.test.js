@@ -289,3 +289,30 @@ test('a place, a give, a look at a span of the second step and back make no garb
     assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
     run.close();
 });
+
+test('spans that grow answer all that spans of one run do, of every step together', async()=>{
+    const { run, spans } = await grown({ most: 4 * MIB });
+    /** @type {import('./spans.js').Spans} */
+    const plain = run.spans(MIB);
+    assert.deepEqual(Object.keys(plain).filter(name=>!(name in spans)), []);
+    assert.deepEqual(Object.keys(plain.figures()).sort(), Object.keys(spans.figures()).sort());
+    assert.equal(spans.empty(), true);
+    const large = [0, 1, 2].map(()=>spans.place(600 * KIB));
+    const small = spans.place(20);
+    assert.equal(spans.empty(), false);
+    assert.deepEqual(large.map(at=>spans.lengthOf(at)), large.map(()=>600 * KIB));
+    assert.equal(spans.lengthOf(small), 24);
+    const { steps, bytes, usedBytes, largestBytes, packed, packedBytes } = spans.figures();
+    assert.deepEqual([steps, bytes, packed, packedBytes], [3, 3 * MIB, 1, 24]);
+    assert.ok(usedBytes >= 1800 * KIB && largestBytes < MIB && largestBytes >= 256 * KIB);
+    // Another thread's, in two of the steps, given back as it is said gone.
+    const other = run.identities.join();
+    large.slice(0, 2).forEach(at=>spans.lend(at, other.id));
+    assert.equal(spans.figures().lent, 2);
+    run.identities.gone(other.id);
+    spans.gone(other.id);
+    assert.equal(spans.figures().lent, 0);
+    [...large, small].forEach(at=>spans.holds(at) && spans.give(at));
+    assert.equal(spans.empty(), true);
+    run.close();
+});

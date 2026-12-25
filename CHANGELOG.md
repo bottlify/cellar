@@ -63,7 +63,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A room held for long holds the shortest buffer that reaches it.** `hold`, `reserve` and a body read again answered a part of the reader's longest view: 60 rooms low in a memory kept 52 buffers of it, 4 now. The views a reader remembers with the names it read are let go of as the memory grows past them: 73 buffers held after 73 steps, one a doubling now.
 - **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now. So do the stamps of regions first marked while it grows. `viewsTo(memory, end)` of `@bottlify/cellar/advanced` is the same for a host's own tables.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
-- **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
+- **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is kept, deprecated, and bounds nothing; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
 - A claim that finds the stash full and no read bringing room for 250 ms takes the rooms held for lends made ahead (`figures().roomsGivenUp`).
 - **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
