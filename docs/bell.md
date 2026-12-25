@@ -64,4 +64,5 @@ in such a worker, one timer turns the loop every 8 to 16 ms, however many waits 
 about a second after the last. A blocking wait (`wait`) and a page's own thread lose none, and
 other engines pay nothing. `WebAssembly.compile` and `instantiate` are
 answered the same way and lost the same way: `turning(promise)` (`@bottlify/cellar/advanced`)
-guards one. A worker's own `Atomics.waitAsync` has no such guard.
+guards one. A worker's own `Atomics.waitAsync` has no such guard. `npm run
+test:webkit` shows the wakes lost and the guard at work, in WebKitGTK.
