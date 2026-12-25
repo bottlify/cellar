@@ -62,7 +62,8 @@ for (const [what, fails] of /** @type {[string, boolean][]} */ ([['answer', fals
         server.close();
         await ended.catch(()=>{});
         assert.deepEqual(said, fails ? [4, ...Array(3).fill('Error: said no')] : [4, 4, 4, 4]);
-        assert.equal(taken[0], 1);
+        // An answer of words may come first of all.
+        assert.ok(taken.length === 0 || taken[0] === 1);
     });
 }
 

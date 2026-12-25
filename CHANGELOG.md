@@ -85,6 +85,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   handler of such a call sends waits for no room either, and its failure crosses in the slot then.
 - A value that finds no room in a link's stash for 50 ms crosses copied through the ring, where it
   fits: the room may be kept by the call that waits for the answer behind it.
+- A side that serves its link on the event loop never blocks for room to send: a record waits its turn
+  there, in order. The loop stood as long as the other thread did not look at its link, 202 ms in one
+  that computed, and for ever where that thread had ended.
 - A keeper asked for pages again while it answers gives its thread's event loop a turn between: with
   threads that waited and asked at each look it answered for ever, and a program that had asked it to
   write a frame, which held the pages wanted, was never answered.

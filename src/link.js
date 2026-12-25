@@ -1941,8 +1941,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /** The last to look for room to lend in waited its time for none. */
     let roomless = false;
+    /** A timer that looks again is on its way (`lookAgain`). */
+    let looksAgain = false;
     /** A record that waits for room is looked at again: `serve`'s wait, or whoever pumps. */
     const lookAgain = ()=>{
+        looksAgain = false;
         state.let || bell.ring();
     };
     /**
@@ -1965,13 +1968,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             if (entry.lends === null && entry.tried === 0)
             {
                 entry.tried = performance.now();
-                // Nobody rings this side for time that passed: it looks again itself then.
-                block || setTimeout(lookAgain, LEND_WAIT_MS);
             }
             // Room that did not come may be kept by a thread that waits for this record.
             roomless &&= entry.lends === null;
+            const overdue = performance.now() - entry.tried >= LEND_WAIT_MS;
             const copied = entry.lends === null
-                && (roomless || performance.now() - entry.tried >= LEND_WAIT_MS)
+                && (roomless || overdue)
                 && (entry.body ?? entry.record).length + entry.held <= longest;
             if (copied || (entry.lends === null && lender.figures().outstanding === 0))
             {
@@ -2011,6 +2013,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 if (!block)
                 {
+                    // Nobody rings this side for time that passed: it looks again itself then.
+                    if (!looksAgain && !overdue)
+                    {
+                        looksAgain = true;
+                        setTimeout(lookAgain, LEND_WAIT_MS);
+                    }
                     return false;
                 }
                 const served = servedHere(theirServer);
@@ -2225,12 +2233,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
     /**
      * Whether a record sent now, `settle` its sender's awaiting of its going, is sent
-     * blocking: only where nothing waits before it, its sender awaits nothing and the
-     * thread may block.
+     * blocking: only where nothing waits before it, its sender awaits nothing, the thread may
+     * block, and it does not serve this side on its event loop (`serve`): that loop is what all
+     * others wait for, the end of a side that will read no more among them, so a record with no
+     * room waits there and goes as room comes.
      *
      * @param {((error?: unknown) => void) | null} settle
      */
-    const sendBlocks = settle=>settle === null && unsent.length === 0 && !wording && mayBlock();
+    const sendBlocks = settle=>settle === null && unsent.length === 0 && !wording
+        && !state.looping && mayBlock();
     /** The room a record is tried in, in place: as long as the longest sent since, rounded up. */
     let guess = FIRST_GUESS;
     /**

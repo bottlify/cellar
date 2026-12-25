@@ -47,10 +47,8 @@ for (const late of [false, true])
 {
     for (const bytes of [100, 20_000, 200_000])
     {
-        // Red, and known: the send waits for room with no end. Few bytes are the control.
-        const todo = bytes > 100 && 'a send that waits for room no reader will ever give';
         test(`40 answers of ${bytes / 1000} KB${late ? ', given late,' : ''} to a thread that ends`
-            + ' unread: the thread that answers comes back to its loop', { todo }, async()=>{
+            + ' unread: the thread that answers comes back to its loop', async()=>{
             const parent = new Worker(PARENT, { eval: true, workerData: { late, bytes,
                 child: CHILD, at: new URL('./', import.meta.url).href } });
             /** @type {string[]} */
