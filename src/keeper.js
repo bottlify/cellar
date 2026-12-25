@@ -852,6 +852,15 @@ async function keeperOf(options, taking){
         return now();
     };
     /**
+     * When the room a body is made began to cost more than one body gone, -1 before that: a full
+     * cache makes some at each put, and the clock read twice was a tenth of a small one's.
+     */
+    let roomBegan = 0;
+    /** A walk over the bodies or a call of the disk begins, maybe for a body's room. */
+    const roomCosts = (began = roomBegan < 0 ? now() : 0)=>{
+        roomBegan = roomBegan < 0 ? began : roomBegan;
+    };
+    /**
      * Work of `what` that began at `began` is over.
      *
      * @param {keyof typeof holdPeak} what @param {number} began
@@ -874,6 +883,7 @@ async function keeperOf(options, taking){
         let unflushedBytes = 0;
         /** @param {DiskCall['call']} call @param {number} began @param {number} bytes */
         const note = (call, began, bytes)=>{
+            roomCosts(began);
             const took = now() - began;
             if (took > longest.ms)
             {
@@ -2091,18 +2101,25 @@ async function keeperOf(options, taking){
         for (let i = 0; i < list.length; i++)
         {
             const s = list[i];
-            const one = segmentAt(s);
             if (buddyOf(s).empty()
-                && (idleMs === 0 || age(tick(), one.emptySince) >= idleMs))
+                && (idleMs === 0 || age(tick(), segmentAt(s).emptySince) >= idleMs))
             {
                 letGoSegment(s);
                 continue;
             }
-            list[kept++] = s;
+            // A full cache comes here at each put, with none empty: nothing is written then.
+            if (kept < i)
+            {
+                list[kept] = s;
+            }
+            kept++;
         }
-        const went = kept < list.length;
+        if (kept === list.length)
+        {
+            return false;
+        }
         list.length = kept;
-        return went;
+        return true;
     };
 
     /*
@@ -2166,9 +2183,9 @@ async function keeperOf(options, taking){
 
     /**
      * Whether shared segment `at` can grow to hold `length` bytes no block within its reach has
-     * room for: the lowest block past those takes pages the budget has, and none of them is the
-     * one that stopped it last, another's still. Asked before its lists are tried, as a full
-     * cache asks every segment at each put.
+     * room for: the lowest block past those lies in the segment, takes pages the budget has, and
+     * none of them is the one that stopped it last, another's still. Asked before its lists are
+     * tried, as a full cache asks every segment at each put.
      *
      * @param {number} at @param {number} length
      */
@@ -2176,23 +2193,41 @@ async function keeperOf(options, taking){
         const one = segmentAt(at);
         const block = blockOf(length);
         let start = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block);
-        // The page first: one load, where the account is several.
-        if (one.stoppedAt >= one.reach && arena.taken?.(one.base + one.stoppedAt) === true)
+        // The block its reach lies in, or the one after where a body lies there.
+        start += start < one.cover && block <= one.cover && !buddyOf(at).bare(start, block)
+            ? block : 0;
+        if (start + length > segmentBytes || (one.stoppedAt >= one.reach
+            && start + length > one.stoppedAt
+            && Math.floor(start / holdUnit) * holdUnit <= one.stoppedAt
+            && arena.taken?.(one.base + one.stoppedAt) === true))
         {
-            // The block its reach lies in, or the one after where a body lies there.
-            start += start < one.cover && block <= one.cover && !buddyOf(at).bare(start, block)
-                ? block : 0;
-            if ((start + length > one.stoppedAt
-                && Math.floor(start / holdUnit) * holdUnit <= one.stoppedAt)
-                || start + length > segmentBytes)
-            {
-                return false;
-            }
+            return false;
         }
         const from = Math.max(one.reach, Math.floor(start / holdUnit) * holdUnit);
-        return !reaching || mayTake(heldOf(start + length) - from);
+        if (!reaching || mayTake(heldOf(start + length) - from))
+        {
+            return true;
+        }
+        lacksBudget = true;
+        return false;
     };
 
+    /**
+     * The bytes the memory last had no range of for a new segment, and the tick of that: such a
+     * refusal is a walk over all its pages, and a cache at its budget had one at each body put.
+     * Believed within its tick while bodies may leave (`room`), never for a refusal of `room`.
+     */
+    let noneOver = Infinity;
+    let noneAt = -1;
+    /**
+     * Whether, since `room` began, a segment could have grown, or been made, with more of the
+     * budget: where none could, pages no body lies in are given back for nothing, and taken
+     * again for the next body.
+     */
+    let lacksBudget = false;
+    /** Whether `placeIn` may believe it now, and whether it did. */
+    let believes = false;
+    let believed = false;
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
     let avoidFrom = 0;
     let avoidEnd = 0;
@@ -2225,12 +2260,16 @@ async function keeperOf(options, taking){
         // A segment grows by a page at least: past the budget, none can.
         if (!mayTake(UNIT))
         {
+            lacksBudget = true;
             return -1;
         }
-        // Pages given back while they were free, before a segment grows for the body.
+        // Pages given back while they were free, before a segment grows for the body. The clock is
+        // read once, and only where there are any.
+        let nowTick = -1;
         for (let i = 0; i < list.length; i++)
         {
-            if (!avoided(list[i]) && recallFor(list[i], length))
+            if (segmentAt(list[i]).away > 0 && !avoided(list[i])
+                && recallFor(list[i], length, nowTick < 0 ? nowTick = tick() : nowTick))
             {
                 const offset = buddyOf(list[i]).place(length, segmentAt(list[i]).reach);
                 if (offset >= 0)
@@ -2256,8 +2295,15 @@ async function keeperOf(options, taking){
         }
         // One segment more, only where the budget holds what the body takes in
         // it: taken for a body refused, it would hold none.
-        if (!mayTake(freshNeed(length)))
+        const need = freshNeed(length);
+        if (believes && need >= noneOver && noneAt === tick())
         {
+            believed = true;
+            return -1;
+        }
+        if (!mayTake(need))
+        {
+            lacksBudget = true;
             return -1;
         }
         // Kept off a program's homes, with no pages beside them: a segment that lies there already
@@ -2267,22 +2313,24 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
-        const at = newShared(list, freshNeed(length));
-        if (at < 0)
+        const made = newShared(list, need);
+        if (made < 0)
         {
+            noneOver = need;
+            noneAt = tick();
             return -1;
         }
-        const offset = placeCovered(at, length);
-        if (offset >= 0 && grow(at, pageOf(offset + grainsOf(length))))
+        const offset = placeCovered(made, length);
+        if (offset >= 0 && grow(made, pageOf(offset + grainsOf(length))))
         {
-            return at * segmentBytes + offset;
+            return made * segmentBytes + offset;
         }
         if (offset >= 0)
         {
-            buddyOf(at).give(offset, length);
+            buddyOf(made).give(offset, length);
         }
         list.pop();
-        letGoSegment(at);
+        letGoSegment(made);
         // Another's from now on, maybe: taken again, its pages are not known to be zero.
         zeroAt.length = 0;
         return -1;
@@ -2412,6 +2460,7 @@ async function keeperOf(options, taking){
     };
 
     const listOldest = ()=>{
+        roomCosts();
         prepareRoom();
         const count = header[H_COUNT];
         const at = tick();
@@ -2812,11 +2861,11 @@ async function keeperOf(options, taking){
      * again: whether one was. A segment whose pages others hold is looked at once a tick, not
      * at every body placed, or once the page that stopped it is free: one load.
      *
-     * @param {number} at @param {number} length
+     * @param {number} at @param {number} length @param {number} nowTick
      */
-    const recallFor = (at, length)=>{
+    const recallFor = (at, length, nowTick)=>{
         const one = segmentAt(at);
-        if (one.away === 0 || (one.recallAt === tick()
+        if (one.away === 0 || (one.recallAt === nowTick
             && (one.recallOn < 0 || arena.taken?.(one.base + one.recallOn) !== false)))
         {
             return false;
@@ -2836,7 +2885,7 @@ async function keeperOf(options, taking){
             }
             one.recallOn = one.recallOn < 0 ? recallStopped : one.recallOn;
         }
-        one.recallAt = tick();
+        one.recallAt = nowTick;
         return false;
     };
     /** What `room` knows of the budget the bodies that can leave give back. */
@@ -2873,6 +2922,7 @@ async function keeperOf(options, taking){
      * @param {boolean} [forTake]  lists count toward the total, not the segment ceiling
      */
     const freeable = (spare, forTake = false)=>{
+        roomCosts();
         let bytes = 0;
         // The segments of their own held, through their owners: not every record.
         for (const at of ownHeld)
@@ -2968,15 +3018,31 @@ async function keeperOf(options, taking){
      * @param {number} [flags]  the body's: held memory (`F_HELD`)
      */
     const room = (length, spare = -1, flags = 0)=>{
-        const there = placeNow(length, flags);
-        if (there >= 0)
+        believes = true;
+        believed = false;
+        lacksBudget = ownsSegment(length) || (flags & F_HELD) !== 0;
+        try
         {
-            return there;
+            const there = placeNow(length, flags);
+            if (there >= 0)
+            {
+                return there;
+            }
+            longest.ms = -1;
+            roomBegan = -1;
+            const made = roomMade(length, spare, flags);
+            roomBegan >= 0 && noteHold('room', roomBegan);
+            if (made >= 0 || !believed)
+            {
+                return made;
+            }
         }
-        const began = beginHold();
-        const made = roomMade(length, spare, flags);
-        noteHold('room', began);
-        return made;
+        finally
+        {
+            believes = false;
+            roomBegan = 0;
+        }
+        return placeNow(length, flags);
     };
     /**
      * Room past the budget for the body of record `id`, needed, where `room` made none: -1 for one
@@ -3023,8 +3089,9 @@ async function keeperOf(options, taking){
         // The budget a body takes where it grows a segment: its pages, or a
         // fresh segment's page its grains reach.
         const need = ownSegment ? ownNeed(length) : freshNeed(length);
-        // Pages no body lies in are the budget's before any body leaves for it.
-        if (reaching && !account.fits(need, kind) && giveFree(budgetFits, need) > 0
+        // Pages no body lies in are the budget's before any body leaves for it, where it helps.
+        if (reaching && lacksBudget && !account.fits(need, kind)
+            && giveFree(budgetFits, need) > 0
             && account.fits(need, kind))
         {
             found = placeNow(length, flags);
@@ -3126,6 +3193,14 @@ async function keeperOf(options, taking){
                 {
                     (held ??= new Set()).add(key);
                     continue;
+                }
+                // The block just made, with no look at every segment for one: but beside a
+                // program's homes, which `placeNow` keeps off.
+                const made = end <= reach && !((arena.homesEnd?.() ?? 0) > 0)
+                    ? buddyOf(segment).place(length, reach) : -1;
+                if (made >= 0)
+                {
+                    return segment * segmentBytes + made;
                 }
             }
             else
@@ -3971,6 +4046,7 @@ async function keeperOf(options, taking){
      * @param {number} need @param {number} spare
      */
     const makePlace = (need, spare)=>{
+        roomCosts();
         const bytes = need + listsOf(firstCover);
         if (reaching && need > holdUnit)
         {
@@ -6831,9 +6907,10 @@ async function keeperOf(options, taking){
         store(id, MOVING);
         placeBody(id, segmentOf(found), offsetOf(found), length, false);
         set(id, R_LENGTH, length);
-        // Now, not the last sweep's tick: a reservation's age, which
-        // `abandonAfterMs` takes it back by, counts from when it was made.
-        set(id, R_TICK, tick());
+        // Now, not the last sweep's tick, where `abandonAfterMs` takes a reservation back by its
+        // age: it counts from when it was made. The commit stamps it anew, and the clock is a
+        // twelfth of a small put.
+        set(id, R_TICK, abandonAfterMs === Infinity ? header[H_TICK] : tick());
         if (owner !== 0)
         {
             set(id, R_OWNER, owner);

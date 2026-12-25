@@ -56,6 +56,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
 - **A reader forgets names it has not met lately.** It remembers two generations of 1,024 names in place of 65,536: half a megabyte a thread at the most, where it could be 8.
 - **A thread loads the part of Cellar it uses.** A build that splits its code keeps in each thread the modules that thread names, and the keeper is loaded when one is opened.
+- **A put into a full cache costs less.** In a run's memory cut up by a program's pages a put of 300 KB takes about 0.7 of what it took in 2.0.0; small puts take the same.
 
 ### Fixed
 
