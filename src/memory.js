@@ -775,6 +775,8 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /** The run this thread asked last for a step, 0 for none (`Pages.askRun`). */
     let stepAsked = 0;
+    /** The ask a place waited for. */
+    let stepWaited = 0;
     /** The record of the plain range at `at`, which may have steps. @param {number} at */
     const steppedAt = at=>{
         const n = recordAt(at);
@@ -796,11 +798,13 @@ function handleOf(memory, directory, identities, identity, pages){
         {
             // Asked of who may give it, and not waited for: a later take finds it made and
             // kept for this thread. One that needs it now waits a moment, as a sound plays on.
-            // Once an ask: a place while it stands unanswered does not wait again.
+            // Once an ask, one made ahead too: while it stands no place waits again.
             const standing = stepAsked !== 0 && pages.runAsks(stepAsked);
-            const until = performance.now() + (wait && !standing ? STEP_WAIT_MS : 0);
             let seen = pages.roomSeen();
             stepAsked = standing ? stepAsked : pages.askRun(Math.ceil(length / PAGE_BYTES));
+            const waits = wait && stepWaited !== stepAsked;
+            stepWaited = waits ? stepAsked : stepWaited;
+            const until = performance.now() + (waits ? STEP_WAIT_MS : 0);
             for (let left = until - performance.now(); at < 0 && left > 0;
                 left = until - performance.now())
             {

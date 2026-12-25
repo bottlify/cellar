@@ -32,15 +32,23 @@ const opened = async(options = {})=>{
     const at = run.place(lendingBytes(shape));
     const lending = createLendingMemory({ memory: run.memory, at, ...shape });
     let between = 0;
-    // A page of another's after each, so no two steps lie side by side.
-    const steps = { take: (/** @type {number} */ bytes)=>{
-        const one = run.step(at, bytes);
-        const page = one < 0 ? null : run.pages.take();
+    /** Another's pages, after the lending and after each step: no copy may reach them. @type {number[]} */
+    const guards = [];
+    const guard = ()=>{
+        const page = run.pages.take();
         if (page !== null)
         {
             run.pages.placed(page.page);
+            new Uint8Array(run.memory.buffer, page.page * 65536, 65536).fill(0x5a);
+            guards.push(page.page);
             between++;
         }
+    };
+    guard();
+    // A page of another's after each, so no two steps lie side by side.
+    const steps = { take: (/** @type {number} */ bytes)=>{
+        const one = run.step(at, bytes);
+        one < 0 || guard();
         return one;
     },
     give: (/** @type {number} */ one)=>run.giveStep(at, one) };
@@ -49,6 +57,11 @@ const opened = async(options = {})=>{
     const borrower = openBorrower(lending, {}, { identity: other.identity });
     return { run, other, at, lending, steps, lender, borrower, from,
         bytes: ()=>new Uint8Array(run.memory.buffer, from, 4 * MIB),
+        /** No page of another's written. */
+        guarded(){
+            guards.forEach(page=>assert.ok(new Uint8Array(run.memory.buffer, page * 65536, 65536)
+                .every(byte=>byte === 0x5a), `page ${page}, another's`));
+        },
         /** The pages the lending holds, its steps with it. */
         pages: ()=>free - run.pages.free() - between,
         /** Bytes `n` lent, copied into the stash as they are written over: the lend. */
@@ -84,6 +97,7 @@ test('a stash holds one step at first and more as copies fill it; each is read w
     assert.ok(l.pages() > one + 40, `${l.pages()} pages`);
     assert.ok(l.pages() < 100);
     lends.forEach(([lend, n])=>l.read(lend, n, 60 * KIB + n));
+    l.guarded();
     l.lender.close();
     l.borrower.close();
     const { run, at } = l;
@@ -264,6 +278,7 @@ test('a copy in pieces crosses no two steps, though their room is one after anot
         lends.forEach(([lend, n])=>l.read(lend, n, 60 * KIB));
         // Every step there and free, none for a run of three: pieces of a step each.
         l.read(l.stashed(7, 700 * KIB, { pieces: true }), 7, 700 * KIB);
+        l.guarded();
         l.run.close();
     });
 

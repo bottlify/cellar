@@ -796,7 +796,7 @@ function openSides(lending, source, identity, side){
     const stepBits = 31 - Math.clz32(step);
     /** Where offset `offset` of the stash lies in the memory. @param {number} offset */
     const atOf = offset=>(words[STEP_AT + (offset >>> stepBits)] >>> 0) * STEP_UNIT
-        + offset % step;
+        + (offset & step - 1);
     /** The memory as words, as far as a list of pieces last needed it. */
     let listed = new Int32Array(memory.buffer, 0, Math.floor(memory.buffer.byteLength / 4));
     /** The list of pieces at `room` of the stash: its words' first in `listWords()`. @param {number} room */
@@ -1481,9 +1481,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         if (room > 0)
         {
             // Read from its list, which goes back last.
-            for (let k = 0, list = count > 0 ? listAt(room - 1) : 0; k < count; k++)
+            const list = count > 0 ? listAt(room - 1) : 0;
+            const lists = listWords();
+            for (let k = 0; k < count; k++)
             {
-                buddy.give(listWords()[list + 2 * k], grainsOf(listWords()[list + 2 * k + 1]));
+                buddy.give(lists[list + 2 * k], grainsOf(lists[list + 2 * k + 1]));
             }
             eachStep(room - 1, words[s + ROOM_BYTES], giveIn);
         }
@@ -1601,7 +1603,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      * @param {number} slot @param {number} length @param {boolean} pieced
      */
     const roomOrIdle = (slot, length, pieced)=>{
-        dropEmpty();
+        steps !== null && dropEmpty();
         const room = roomFor(slot, length, false);
         if (room >= 0)
         {
@@ -1609,11 +1611,15 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return room;
         }
         giveIdleRooms();
-        const idle = roomFor(slot, length, false);
-        // Another step before pieces: a lend in one room is read in place.
-        if (idle >= 0 || steps === null || length > step || addSteps(1) < 0)
+        if (steps !== null && length <= step)
         {
-            return idle >= 0 || !pieced ? idle : roomFor(slot, length, true);
+            // Another step before pieces: a lend in one room is read in place.
+            const idle = roomFor(slot, length, false);
+            if (idle >= 0)
+            {
+                return idle;
+            }
+            addSteps(1);
         }
         return roomFor(slot, length, pieced);
     };
@@ -1634,6 +1640,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return -1;
         }
         const lies = listAt(list);
+        const lists = listWords();
         let count = 0;
         for (let done = 0; done < length; count++)
         {
@@ -1644,14 +1651,14 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 for (let k = 0; k < count; k++)
                 {
-                    buddy.give(listWords()[lies + 2 * k],
-                        grainsOf(listWords()[lies + 2 * k + 1]));
+                    buddy.give(lists[lies + 2 * k],
+                        grainsOf(lists[lies + 2 * k + 1]));
                 }
                 buddy.give(list, GRAIN);
                 return -1;
             }
-            listWords()[lies + 2 * count] = offset;
-            listWords()[lies + 2 * count + 1] = piece;
+            lists[lies + 2 * count] = offset;
+            lists[lies + 2 * count + 1] = piece;
             done += piece;
         }
         Atomics.store(words, s + ROOM_BYTES, GRAIN);
