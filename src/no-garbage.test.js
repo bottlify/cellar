@@ -13,6 +13,7 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS } from './frame-words.js';
 import { createAccountMemory, openAccount, openCharge } from './account.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createMemory } from './memory.js';
@@ -226,3 +227,24 @@ test('a table\'s add and set, a seqlock\'s read, a charge, and stamps marked and
     });
     run.close();
 });
+
+test('what is on its way to a taker that waits is counted with nothing made, over every space open',
+    async()=>{
+        const run = await runOf();
+        const heads = [0, 1].map(()=>{
+            const at = run.place(4096);
+            run.pages.joined(run.pages.joinSpace(at));
+            return at;
+        });
+        const words = new Int32Array(run.memory.buffer);
+        heads.forEach((at, n)=>{
+            words[at / 4 + SPACE_GIVING] = 3 + n;
+            words[at / 4 + SPACE_KINDS + KIND_EVICTING] = 10;
+            words[at / 4 + SPACE_KINDS + KIND_WRITING] = 100;
+        });
+        const { pages } = run;
+        assert.equal(pages.coming(), 2 * 110 + 3 + 4);
+        assert.deepEqual([0, 1, 2, 3].map(place=>pages.coming(place)).filter(Boolean), [113, 114]);
+        await makeNothing({ 'coming': ()=>pages.coming(), 'movesAside': ()=>pages.movesAside() });
+        run.close();
+    });
