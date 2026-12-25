@@ -200,6 +200,8 @@ const H_UNCHARGED = H_TRANSFER_PAGE + 1;
 const EXTENT = 256;
 /** The pages a row of frames has room for where it goes on elsewhere: 4 MiB. */
 const ROW = 64;
+/** How often a page is tried for anew after room was made, before its asker is told to wait. */
+const ROOM_TURNS = 3;
 const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>counterAt[name];
@@ -2194,15 +2196,16 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 else
                 {
-                    homeBusy = pages.taken(page);
+                    homeBusy = pages.withheld(page);
                     // A frame of this space astray there goes to the disk where no page is free:
                     // one must go for this one, and it is the one in the way.
                     if (got.length === 0 && pages.free() <= 0 && locked(evictStray, page))
                     {
                         break;
                     }
-                    // Held by a frame astray, by its taker, or by one that ended: only this space's
-                    // own page on its way back is waited for past `HOME_MS`.
+                    // Held by a frame astray, by its taker, by one that ended, or free in a run
+                    // kept for another's ask: only this space's own page on its way back is
+                    // waited for past `HOME_MS`.
                     homeLost = homeBusy && got.length === 0 && !comesBack(page)
                         && !takenNow(page);
                     break;
@@ -4664,13 +4667,31 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         : answer === 'later' || step === 'later' ? 'later' : 'ok';
 
     /** @param {number} first
-     * @param {{ expected: number[], budget: { waited: number }, countedRefusal: boolean }} run
+     * @param {{ expected: number[], budget: { waited: number }, countedRefusal: boolean,
+     *     said?: FrameAnswer }} run
      * @param {{ candidate: ReturnType<typeof prepareOne>, error: unknown,
      *     threw: unknown, got: { page: number, given: boolean }[] | null, how: number }} [resume]
      *     a frame claimed already: what a lookup found for it, or what taking its page `threw`,
      *     or the page taken for it (`got`, empty where none was at hand) and `how` it was read
      * @returns {FrameAnswer} */
     const restoreRun = (first, run, resume)=>{
+        let answer = restoreOnce(first, run, resume);
+        // Room was made: taken anew. Where others have it each time, who asked waits for it in
+        // its turn (`withRoom`), and does not run round here.
+        for (let turn = 0; answer === 'again'; turn++)
+        {
+            answer = turn < ROOM_TURNS ? restoreOnce(first, run) : 'later';
+        }
+        return combine(run.said ?? 'ok', answer);
+    };
+    /**
+     * `restoreRun` once: `'again'` where no page was had and room is made now, what it came to
+     * beside that in `run.said`.
+     *
+     * @param {number} first @param {Parameters<typeof restoreRun>[1]} run
+     * @param {Parameters<typeof restoreRun>[2]} [resume] @returns {FrameAnswer | 'again'}
+     */
+    const restoreOnce = (first, run, resume)=>{
         const { expected, budget } = run;
         const length = expected.length;
         // Only this attempt's unfinished reads belong to its rollback.
@@ -4884,7 +4905,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             homeBusy && pages.apart();
             const room = homeBusy ? 'later' : makeRoom(wanted);
-            return combine(answer, room === 'ok' ? restoreRun(first, run) : room);
+            run.said = combine(run.said ?? 'ok', answer);
+            return room === 'ok' ? 'again' : room;
         }
         // Until publication the account names this reader as taker. A stale
         // fill has no frame page record to clear, even after an immediate reuse.
@@ -6284,6 +6306,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return 'failed';
         }
         const placed = backing ? -1 : faultPage;
+        let turns = 0;
         for (let frame = first; frame < end;)
         {
             if (!toPlace(frame, backing))
@@ -6336,6 +6359,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 if (room !== 'ok')
                 {
                     return room;
+                }
+                // Room made and had by others each time: waited for in turn, not run round for.
+                turns = got.length > 0 ? 0 : turns + 1;
+                if (turns > ROOM_TURNS)
+                {
+                    count1('later');
+                    return 'later';
                 }
             }
             frame += got.length;

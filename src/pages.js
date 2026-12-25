@@ -816,6 +816,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} ringRoom  pages were given for the demand: its sleepers woken
  * @property {(page: number) => number} takerOf  {@internal} the opening that took `page` and has
  *     not placed it; 0 for a page placed or free
+ * @property {(page: number) => boolean} withheld  {@internal} whether page `page` is no taker's to
+ *     have by itself now: taken, or free in the run kept for whoever asked it
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free to this thread, the room's not counted,
  *     nor those owed to takers that wait before it (`withRoom`)
@@ -4141,6 +4143,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         taken: page=>page >= first && page < first + total
             && Atomics.load(takers, page - first) !== 0,
+        withheld(page){
+            readKept();
+            return self.taken(page) || intoKept(page - first, 1);
+        },
         framed: page=>page >= first && page < first + count
             && isFramed(Atomics.load(takers, page - first)),
         returnShared(page, forget){

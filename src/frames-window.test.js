@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_CHECK, deltaOf, frameAt, frameBits, isUnmapped, mapFrame }
     from './frame-table.js';
 import { serveWhileWaiting } from './bell.js';
@@ -1240,4 +1240,88 @@ test('a wait for one page of a frame\'s own, which no page that comes free is, e
     }, ()=>'no page'), /no page; 1 page asked/);
     const took = performance.now() - began;
     assert.ok(took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+});
+
+test('a home that is free and kept for another\'s run is a busy one: a fault, a pin of many, a map'
+    + ' and a fill are answered in a moment, and every frame is whole after', async()=>{
+    for (const table of [false, true])
+    {
+        for (const what of /** @type {const} */ (['fault', 'pin', 'map', 'fill']))
+        {
+            const s = await windowed({ flagged: true });
+            const { run, space, home, writes } = s;
+            assert.equal(space.map(0, 64 * F), 'ok');
+            if (table)
+            {
+                // Its readers go by the table already: a frame may lie away from its home at once.
+                const one = space.share(40 * F, 2 * F);
+                space.share(44 * F, 2 * F,
+                    /** @type {NonNullable<typeof one>} */ (one));
+            }
+            for (let frame = 0; frame < 32; frame++)
+            {
+                writes(frame * F + 7, frame + 1);
+            }
+            what === 'map' && space.unmap(0, 32 * F);
+            what === 'fill' && space.unmap(0, 32 * F) && space.source(0, 32 * F, {
+                writable: ()=>true, fill: (_, bytes)=>{
+                    bytes.fill(9);
+                    return true;
+                } });
+            (what === 'fault' || what === 'pin') && run.pages.withRoom(1, ()=>{
+                // The window is given up for the frames to go.
+                space.evictNow(0, 32 * F);
+                space.settle();
+                return space.figures().onDisk > 0 ? { page: 0 } : null;
+            }, ()=>'none out');
+            space.settle();
+            const ask = run.pages.askRun(16);
+            assert.ok(ask !== 0);
+            run.pages.chooseRun(ask, home / F);
+            const act = ()=>(what === 'fault' ? space.fault(0)
+                : what === 'pin' ? space.pin(0, 4 * F) : what === 'map' ? space.map(0, 4 * F) : space.fault(1));
+            const began = performance.now();
+            const answer = act();
+            assert.ok(performance.now() - began < 1000, `${what}, ${table}: ${answer}`);
+            assert.ok(answer === 'ok' || answer === 'later', `${what}, ${table}: ${answer}`);
+            answer === 'ok' && what === 'pin' && space.release(0, 4 * F);
+            run.pages.dropRun();
+            for (let turn = 0; turn < 50 && act() !== 'ok'; turn++)
+            {
+                space.settle();
+                await new Promise(resolve=>setTimeout(resolve, 1));
+            }
+            assert.equal(space.audit().wrong, 0, `${what}, ${table}`);
+            assert.equal(space.figures().restoring, 0, `${what}, ${table}`);
+            what !== 'map' && assert.equal(new Uint8Array(run.memory.buffer)[frameAt(s.table,
+                what === 'fill' ? 1 : 0) + 7],
+            what === 'fill' ? 9 : 1, `${what}, ${table}`);
+            run.close();
+        }
+    }
+});
+
+test('room that is said to be there and never had ends a fault and a map in `later`, not round and'
+    + ' round; and what throws on the way leaves the frame where it was', async()=>{
+    const { run, space } = await windowed({ flagged: true, asks: false });
+    assert.equal(space.map(0, 8 * F), 'ok');
+    assert.equal(space.evictNow(0, F), 1);
+    space.settle();
+    /** @param {() => unknown} act */
+    const hadByOthers = act=>/** @type {const} */ (['takeGiven', 'takeAt', 'takeRun', 'takeInWord',
+        'take']).reduce((/** @type {() => unknown} */ within, name)=>()=>replacing(run.pages, name,
+        ()=>null, within), act)();
+    assert.ok(run.pages.free() > 100);
+    assert.equal(hadByOthers(()=>space.fault(0)), 'later');
+    assert.equal(hadByOthers(()=>space.map(16 * F, 2 * F)), 'later');
+    assert.equal(space.figures().restoring, 0);
+    // Room made throws, with no page had: as a hook of the wait may.
+    assert.throws(()=>hadByOthers(()=>replacing(run.pages, 'free', ()=>{
+        throw new Error('thrown');
+    }, ()=>space.fault(0))), /thrown/);
+    assert.equal(space.figures().restoring, 0);
+    assert.equal(space.fault(0), 'ok');
+    assert.equal(space.map(16 * F, 2 * F), 'ok');
+    assert.equal(space.audit().wrong, 0);
+    run.close();
 });
