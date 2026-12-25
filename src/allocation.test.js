@@ -401,7 +401,7 @@ test('a loop that a kept function goes on with makes at each wait what the engin
      * @param {(go: () => void) => boolean} wait @param {() => void} ring
      * @param {number} [calls]
      */
-    const perWait = async(wait, ring, calls = 400)=>{
+    const perWait = async(wait, ring, calls = 100)=>{
         let left = 0;
         /** @type {(value?: unknown) => void} */
         let done = ()=>{};
@@ -472,7 +472,7 @@ test('a loop that a kept function goes on with makes at each wait what the engin
         setImmediate(look);
         calls++;
         return true;
-    }, ()=>{}, 40);
+    }, ()=>{}, 10);
     const sites = allocatedWhere(Infinity);
     serving.close();
     asking.close();

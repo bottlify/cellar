@@ -950,3 +950,17 @@ test('a timed wait on the event loop sleeps once or twice, its last part of a mi
         });
         assert.ok(sleeps <= 40, `${sleeps} sleeps of 20 waits`);
     });
+
+test('a sleep that fails ends its wait with the error: the promise\'s, a loop\'s told to `broke`',
+    async()=>{
+        const bell = openDoorbell(createDoorbell());
+        await replacing(Atomics, 'waitAsync', ()=>({ async: true,
+            value: Promise.reject(new Error('the sleep broke')) }), async()=>{
+            await assert.rejects(bell.waitAsync(bell.seen()), /the sleep broke/);
+            const told = new Promise((resolve, reject)=>{
+                const quit = { asleep: false, ended: false, over: reject, broke: resolve };
+                assert.equal(bell.waitOver(bell.seen(), undefined, quit), null);
+            });
+            assert.match(String(await told), /the sleep broke/);
+        });
+    });

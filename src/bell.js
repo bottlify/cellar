@@ -903,7 +903,8 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
  * @typedef {{ words: Int32Array, index: number, seen: number, sleeps: number, deadline: number,
  *     closed: number, bell: number, quit: WaitQuit | null,
  *     resolve: ((end: WaitEnd) => void) | null, reject: ((error: unknown) => void) | null,
- *     woken: () => WaitEnd | Promise<WaitEnd> | undefined }} Sleeper
+ *     woken: () => WaitEnd | Promise<WaitEnd> | undefined,
+ *     lost: (error: unknown) => WaitEnd | undefined }} Sleeper
  */
 
 /** The records of waits that sleep no more. @type {Sleeper[]} */
@@ -913,7 +914,8 @@ const NO_WORDS = new Int32Array(0);
 const newSleeper = ()=>{
     /** @type {Sleeper} */
     const sleeper = { words: NO_WORDS, index: 0, seen: 0, sleeps: 0, deadline: Infinity, closed: -1,
-        bell: 0, quit: null, resolve: null, reject: null, woken: ()=>sleepOver(sleeper) };
+        bell: 0, quit: null, resolve: null, reject: null, woken: ()=>sleepOver(sleeper),
+        lost: error=>sleepLost(sleeper, error) };
     return sleeper;
 };
 /** A wait of `quit` asleep now: one `idle` holds its thread no more. @param {WaitQuit | null} quit */
@@ -959,7 +961,7 @@ const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell
     sleeper.bell = bell;
     sleeper.quit = quit;
     asleepBy(quit);
-    return /** @type {Promise<WaitEnd>} */ (sleeping.then(sleeper.woken));
+    return /** @type {Promise<WaitEnd>} */ (sleeping.then(sleeper.woken, sleeper.lost));
 };
 /**
  * The wait of `sleeper` over, ended as `end` says or by what its look threw (`error`): its
@@ -998,6 +1000,24 @@ const endSleep = (sleeper, end, error)=>{
         reject(e);
         return undefined;
     }
+};
+/**
+ * A sleep of `sleeper` that failed, as one a host put in place of the platform's may: off the
+ * count, and its wait ended by the error.
+ *
+ * @param {Sleeper} sleeper @param {unknown} error @returns {WaitEnd | undefined}
+ */
+const sleepLost = (sleeper, error)=>{
+    const { quit } = sleeper;
+    if (quit === null || !quit.ended)
+    {
+        awakeBy(quit, sleeper.words, sleeper.sleeps);
+    }
+    if (quit !== null)
+    {
+        quit.asleep = false;
+    }
+    return endSleep(sleeper, null, error);
 };
 /**
  * A sleep of `sleeper` over: how its wait ended, or, where its word stands still, asleep
@@ -1041,7 +1061,7 @@ const sleepOver = sleeper=>{
         return endSleep(sleeper, end === 'moved' ? 'woke' : end);
     }
     asleepBy(quit);
-    end.then(sleeper.woken);
+    end.then(sleeper.woken, sleeper.lost);
     // cold loop: once a wait at most, and only one whose word stood still at a wake
     return sleeper.resolve !== null ? undefined : new Promise((resolve, reject)=>{
         sleeper.resolve = resolve;
