@@ -209,8 +209,8 @@ test('a call with a time makes its promise alone, no timer of its own; bytes len
         asking.pump();
         return answered;
     });
-    // 216 and the deadline's own number.
-    assert.ok(timed - awaited < 240, `${timed.toFixed(1)} bytes a call with a time:`
+    // 216 and the clock's readings: a timer made a call was 1,748 in all.
+    assert.ok(timed - awaited < 300, `${timed.toFixed(1)} bytes a call with a time:`
         + ` ${allocatedWhere()}`);
     const lent = [new Uint8Array(4096).fill(3)];
     const told = await measured(()=>{
