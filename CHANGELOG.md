@@ -22,6 +22,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **The memory of a process that was killed.** `run.spaceOf(at)` names a space of frames, and `await run.endSpace(space, { threads, pageFile })` ends it from outside once its threads have ended.
 - **A place that does not wait.** `run.place(bytes, { wait: false })` answers -1 where there is no room now.
 - **Room made by a thread with no frames.** `await run.givesRoom(pageFile)` lets a thread that has no space of its own put out others' cold frames when it needs a page.
+- **Spans that grow.** `run.spans(bytes, { most })` takes a step of `bytes`, and others as they fill, up to `most`; each is given back once it was empty some seconds. Any thread places in any of them.
 - **Who holds a page.** `run.pages.holderOf(page)` says whether it is free, a space's, the cache's, or placed by the host; `run.pages.named(name)` gives the host's pages a name for that report.
 - **Places by name.** `run.place(bytes, { name })` and `run.spans(bytes, { name })` name the pages they take, which `pages.holderOf` answers on any thread.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
@@ -40,6 +41,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 - `link.pump({ words: true })` runs only the other side's calls of words, for a thread that must answer them while it waits. `link.figures().handed` counts the other side's calls by method.
 - A lender and a borrower opened over `{ window: space.window }` count their addresses from it. A lending's `figures().waitedFor` tells waits for a read from waits for room.
+- A lending's stash may grow by steps: `createLendingMemory({ stash, step })` holds one step, and `openLender(..., { steps })` takes the others as copies need them and gives back those empty some seconds. `run.step(at, bytes)` and `run.giveStep(at, step)` are such ranges, which go with the range at `at`.
 - A watch of write stamps fills the caller's array: `watcher.take(from, bytes, into)`.
 - `identities.gone(id, { ended, awaits })` says that a thread is known to be over, so nobody waits for it, and which other ends this thread is still to be told of. `identities.watchFreed(id, freed)` calls back once an identity's place is free.
 
