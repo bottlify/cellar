@@ -125,6 +125,8 @@ const KIND_SPANS = 1;
  * record, one more, 0 for none; a step's sixth, when it was found empty.
  */
 const KIND_STEP = -1;
+/** How long a place in spans that grow waits for a step, in ms: a sound's thread is one. */
+const STEP_WAIT_MS = 1;
 /**
  * A page of small ranges, taken once the head's segment has no block for one: spans any thread's
  * place and give reach under the places' lock. Full, its kind is this, else this, one, and the
@@ -772,6 +774,8 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         return false;
     };
+    /** The run this thread asked last for a step, 0 for none (`Pages.askRun`). */
+    let stepAsked = 0;
     /** The spans that grow of record `n`, this thread's opening. @param {number} n */
     const grownOf = n=>growSpans({ first: n, most: runs[n + 5],
         locked: work=>{
@@ -789,16 +793,23 @@ function handleOf(memory, directory, identities, identity, pages){
         next: one=>runs[one + 4] - 1,
         spans: stepSpans,
         take: (bytes, wait)=>{
-            let at = -1;
-            try
+            const length = spansBytes({ bytes });
+            let at = placeRun(length, false, false, runs[n + 3]);
+            if (at < 0)
             {
-                at = placeRun(spansBytes({ bytes }), false, wait, runs[n + 3]);
-            }
-            catch (e){
-                // No room for a step is the spans full, not a failure of the memory's.
-                if (/** @type {any} */ (e)?.name !== 'RoomRefused')
+                // Asked of who may give it, and not waited for: a later take finds it made and
+                // kept for this thread. One that needs it now waits a moment, as a sound plays on.
+                // Once an ask: a place while it stands unanswered does not wait again.
+                const standing = stepAsked !== 0 && pages.runAsks(stepAsked);
+                const until = performance.now() + (wait && !standing ? STEP_WAIT_MS : 0);
+                let seen = pages.roomSeen();
+                stepAsked = standing ? stepAsked : pages.askRun(Math.ceil(length / PAGE_BYTES));
+                for (let left = until - performance.now(); at < 0 && left > 0;
+                    left = until - performance.now())
                 {
-                    throw e;
+                    const heard = pages.waitRoom(seen, left);
+                    seen = pages.roomSeen();
+                    at = heard ? placeRun(length, false, false, runs[n + 3]) : -1;
                 }
             }
             if (at < 0)

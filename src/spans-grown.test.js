@@ -234,3 +234,40 @@ test('spans grown bear their name in every step', async()=>{
     assert.ok(places.every(at=>run.pages.holderOf(Math.floor(at / F)).name === 'sound'));
     run.close();
 });
+
+test('a full run, a thread that may not wait: a place that needs a step is refused at once, and the'
+    + ' step is made for it meanwhile and kept', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+    const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    const spans = run.spans(MIB, { most: 16 * MIB });
+    let n = 0;
+    while (run.pages.free() > 2 && reader.put(`body/${n}`, new Uint8Array(16_000)))
+    {
+        n++;
+    }
+    const wait = Atomics.wait;
+    Atomics.wait = ()=>{
+        throw new TypeError('Atomics.wait cannot be called in this context');
+    };
+    try
+    {
+        let placed = 0;
+        while (spans.placeIfRoom(64 * KIB) >= 0)
+        {
+            placed++;
+        }
+        assert.equal(placed, 16, 'the first step');
+        // The keeper's turn of the event loop: it answers the ask left standing.
+        await new Promise(resolve=>setTimeout(resolve, 20));
+        for (let more = 0; more < 12; more++)
+        {
+            assert.ok(spans.placeIfRoom(64 * KIB) > 0, `${more} in the step made`);
+        }
+    }
+    finally
+    {
+        Atomics.wait = wait;
+    }
+    run.close();
+});
