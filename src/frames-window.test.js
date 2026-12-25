@@ -1215,7 +1215,8 @@ test('a place that does not wait has no body leave for it: it lies past the prog
 
 test('a wait for one page of a frame\'s own, which no page that comes free is, ends though frames'
     + ' come back and go out all the while', async()=>{
-    const { run, space } = await windowed({ hot: 32 * MIB, window: 16 * MIB, count: 1024, flagged: true });
+    const { run, space } = await windowed({ hot: 32 * MIB, window: 16 * MIB, count: 1024,
+        flagged: true });
     let frames = 0;
     while (run.pages.free() > 0 && frames < 1024)
     {
@@ -1228,10 +1229,12 @@ test('a wait for one page of a frame\'s own, which no page that comes free is, e
         // What it gets is not the page it wants.
         const got = run.pages.take();
         got !== null && run.pages.give(got.page);
-        const back = ++asks % 3 === 0;
-        for (let frame = 0; back && frame < frames && run.pages.free() > 0; frame++)
+        if (++asks % 3 === 0)
         {
-            space.fault(frame);
+            for (let frame = 0; frame < frames && run.pages.free() > 0; frame++)
+            {
+                space.fault(frame);
+            }
         }
         return null;
     }, ()=>'no page'), /no page; 1 page asked/);
