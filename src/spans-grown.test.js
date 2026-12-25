@@ -118,18 +118,28 @@ test('a step empty a while is given back, not at once and never the first; one u
             now += 60_000;
             spans.give(spans.place(64 * KIB));
             assert.equal(pages(), one);
+            /** A look `ms` later, with nothing placed or given. @param {number} ms */
+            const look = ms=>{
+                now += ms;
+                spans.giveIfPlaced(-1);
+            };
+            // Empty as well, the first stays, look after look.
+            look(1000);
+            look(4000);
+            look(4000);
+            assert.deepEqual([pages(), spans.figures().steps], [one, 1]);
             // Empty, used and empty again: its time begins anew.
-            const some = Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
-            some.forEach(at=>spans.give(at));
-            now += 2500;
-            const used = Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
+            const twenty = ()=>Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
+            twenty().forEach(at=>spans.give(at));
+            look(1000);
+            const used = twenty();
             const withStep = pages();
+            look(1000);
             used.forEach(at=>spans.give(at));
-            now += 2500;
-            spans.give(spans.place(64 * KIB));
-            assert.equal(pages(), withStep, 'used between');
-            now += 4000;
-            spans.give(spans.place(64 * KIB));
+            look(1000);
+            look(1500);
+            assert.equal(pages(), withStep, 'empty since 1.5 s, not 3.5');
+            look(2000);
             assert.equal(pages(), one);
             // One in use past the time stays, however long the others were empty.
             const again = Array.from({ length: 40 }, ()=>spans.place(64 * KIB));
