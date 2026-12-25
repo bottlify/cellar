@@ -4373,10 +4373,11 @@ async function keeperOf(options, taking){
         takeLetGo();
         // Places first: a frame waits for one, and pages given go to whoever takes them.
         // Those asked by now, each but once: what is asked meanwhile is the next want's.
-        for (let k = 0, place = arena.placeWanted?.() ?? null; k < PLACES_AT_ONCE && place !== null;
-            k++, place = arena.placeWanted?.() ?? null)
+        for (let k = 0, place = arena.placeWanted?.() ?? 0; k < PLACES_AT_ONCE && place !== 0;
+            k++, place = arena.placeWanted?.() ?? 0)
         {
-            clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
+            clearPlace(arena.placeAt?.(place) ?? 0, arena.placeBytes?.(place) ?? 0, true,
+                arena.homesEnd?.());
             arena.placeCleared?.(place);
         }
         const ahead = arena.homesAhead?.() ?? null;

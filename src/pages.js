@@ -605,9 +605,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
  *     0 in an account without
- * @property {() => ({ page: number, length: number } | null)} placeWanted  {@internal} the pages
- *     `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
- * @property {(place: { page: number, length: number }) => void} placeCleared  {@internal}
+ * @property {() => number} placeWanted  {@internal} the pages `clearHomes` waits for, one ask of
+ *     those there are, as a word (`placePage`, `placeLength`): 0 for none
+ * @property {(word: number) => number} placePage  {@internal} the first page of that ask
+ * @property {(word: number) => number} placeLength  {@internal} how many it is for
+ * @property {(word: number) => void} placeCleared  {@internal} the keeper did what it can of it
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
  * @property {(page: number, length: number, into?: TakenRun) =>
@@ -2656,7 +2658,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return null;
             }
+            // The keeper of this very thread may answer in there, and take pages for what it moves:
+            // the record is this take's own again after it.
+            const into = lentRun;
             self.clearHomes(first + best, length, CLEAR_MS);
+            lentRun = into;
             const got = claimRun(best, length);
             if (got)
             {
@@ -3529,14 +3535,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const word = Atomics.load(head, slot);
                 if (word !== 0)
                 {
-                    return { page: first + (word & PLACE_PAGE) - 1, length: word >>> PLACE_SHIFT };
+                    return word;
                 }
             }
-            return null;
+            return 0;
         },
         homesEnd: ()=>(homes.count > 0 ? first + edgeNow() : 0),
-        placeCleared({ page, length }){
-            const slot = placeOfWord(placeAsked(page - first, length));
+        placePage: word=>first + (word & PLACE_PAGE) - 1,
+        placeLength: word=>word >>> PLACE_SHIFT,
+        placeCleared(word){
+            const slot = placeOfWord(word);
             if (slot >= 0 && Atomics.exchange(head, slot, 0) !== 0)
             {
                 self.ringRoom();
@@ -5121,16 +5129,13 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             return ahead === null ? null : { at: ahead.page * PAGE_BYTES,
                 bytes: ahead.length * PAGE_BYTES };
         },
-        placeWanted(){
-            const place = pages.placeWanted();
-            return place === null ? null : { at: place.page * PAGE_BYTES,
-                bytes: place.length * PAGE_BYTES };
-        },
+        placeWanted: ()=>pages.placeWanted(),
+        placeAt: word=>pages.placePage(word) * PAGE_BYTES,
+        placeBytes: word=>pages.placeLength(word) * PAGE_BYTES,
         homesFrom: pages.homesAt * PAGE_BYTES,
         beside: bytes=>pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES))),
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
-        placeCleared: ({ at, bytes })=>pages.placeCleared({ page: at / PAGE_BYTES,
-            length: bytes / PAGE_BYTES }),
+        placeCleared: word=>pages.placeCleared(word),
         keeperRun: (generation, says, free, most)=>pages.keeperRun(generation, says, free, most),
         chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES,
             true) >= 0,

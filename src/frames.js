@@ -1954,23 +1954,28 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
      * copied once no thread can be reading it. A page of the cache's there is asked for.
      */
     const goHome = ()=>{
-        for (const frame of homeward)
+        // Walked where there are some: an empty set's walk makes an object too, at each settle of
+        // a program with a frame astray for good.
+        if (homeward.size > 0)
         {
-            if (flagless(frame) !== EVICTING)
+            for (const frame of homeward)
             {
-                homeward.delete(frame);
-            }
-            else if (quiet.passed(get(frame, F_TICKET)))
-            {
-                homeward.delete(frame);
-                const home = pages.takeHome(homeOf(frame));
-                if (home !== null && !locked(moveTo, frame, home.page))
+                if (flagless(frame) !== EVICTING)
                 {
-                    pages.give(home.page);
+                    homeward.delete(frame);
                 }
-                else if (home !== null)
+                else if (quiet.passed(get(frame, F_TICKET)))
                 {
-                    count1('wentHome');
+                    homeward.delete(frame);
+                    const home = pages.takeHome(homeOf(frame));
+                    if (home !== null && !locked(moveTo, frame, home.page))
+                    {
+                        pages.give(home.page);
+                    }
+                    else if (home !== null)
+                    {
+                        count1('wentHome');
+                    }
                 }
             }
         }
@@ -2010,9 +2015,10 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
             {
                 pages.clearHomes(home, 1, 0);
             }
-            else
+            else if (pages.placedAs(home) === 0)
             {
-                // Another astray there: two in each other's homes would stay so.
+                // Another astray there: two in each other's homes would stay so. A page the host
+                // placed is left alone: it goes when its owner gives it, whoever asks.
                 locked(evictStray, home);
             }
         }
@@ -4155,6 +4161,9 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
      * @type {number[] | null}
      */
     let droppedNow = null;
+    /** `discard`'s list of the same, kept from one to the next; null while one has it.
+     * @type {number[] | null} */
+    let spareDropped = [];
     /** `unmap`'s step for frames `[first, end)`: whether none is pinned. Under the lock; made once.
      * @param {number} first @param {number} end */
     const unmapFrames = (first, end)=>{
@@ -7942,8 +7951,9 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
             {
                 return write ? 0 : locked(clearInPlace, rangeFirst, rangeFirst + rangeCount);
             }
-            /** @type {number[]} */
-            const dropped = [];
+            // The one list of all, but where a server within `settle` discards as well.
+            const dropped = spareDropped ?? [];
+            spareDropped = null;
             let started = 0;
             for (let frame = rangeFirst, end = rangeFirst + rangeCount; frame < end; frame++)
             {
@@ -7956,7 +7966,12 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
                 started += evictOne(frame, write, dropped) ? 1 : 0;
             }
             settle();
-            dropAll(dropped);
+            if (dropped.length > 0)
+            {
+                dropAll(dropped);
+                dropped.length = 0;
+            }
+            spareDropped = dropped;
             return started;
         },
 
