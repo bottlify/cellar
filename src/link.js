@@ -1274,7 +1274,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      */
     const counts = { sent: 0, woke: 0, slept: 0, afterSendFailures: 0, unsentBytesPeak: 0,
         waitingPeak: 0, refused: 0, lent: 0, lentBytes: 0, tellFailures: 0, inPlace: 0,
-        staleTells: 0, placed: 0, placedBytes: 0, sendFailures: 0, promiseCalls: 0 };
+        staleTells: 0, placed: 0, placedBytes: 0, sendFailures: 0, promiseCalls: 0,
+        roomWaits: 0, roomWaitedMs: 0, roomWaitedMsPeak: 0 };
+    /** When the send now blocking first found no room, 0 while none does. */
+    let roomFrom = 0;
     /** The last failure of a handler of a call told (`tell`), null for none. @type {unknown} */
     let lastTellFailure = null;
     /** `afterSend`, after a send made: what it throws is its own failure, not the call's. */
@@ -2021,6 +2024,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     }
                     return false;
                 }
+                roomFrom ||= performance.now();
                 const served = servedHere(theirServer);
                 if (pump() > 0 || served > 0)
                 {
@@ -2124,6 +2128,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                             }
                             break;
                         }
+                        roomFrom ||= performance.now();
                         const begun = unsentAt > 0;
                         try
                         {
@@ -2175,6 +2180,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         finally
         {
             flushing = false;
+            if (roomFrom !== 0)
+            {
+                const waited = performance.now() - roomFrom;
+                roomFrom = 0;
+                counts.roomWaits++;
+                counts.roomWaitedMs += waited;
+                counts.roomWaitedMsPeak = Math.max(counts.roomWaitedMsPeak, waited);
+            }
             // All sent: a release need not ring this side any more.
             if (wantingRoom && unsent.length === 0)
             {
@@ -5262,7 +5275,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * fixed schema it made in place; the calls told it did not run, made for its side's
          * opening before (`staleTells`); the failures of its handlers
          * of calls told (`tell`); the records it placed in its arena and their bytes; its
-         * records given up after they waited, their senders told (`sendFailures`); and
+         * records given up after they waited, their senders told (`sendFailures`); the sends
+         * that held this thread for room in the ring or the stash, how long in all and the
+         * longest, calls answered meanwhile among it (`roomWaits`, `roomWaitedMs`,
+         * `roomWaitedMsPeak`), each counted as it ends; and
          * what it asked with values, the most waited on first; and what the other side called
          * here by method, with the bytes of those calls as they crossed (bytes lent through
          * the stash not among them), the most bytes first.
@@ -5272,6 +5288,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          *     lentBytes: number, copiedBytes: number, kept: number, lateIds: number,
          *     tellFailures: number, inPlace: number, staleTells: number, placed: number,
          *     placedBytes: number, sendFailures: number,
+         *     roomWaits: number, roomWaitedMs: number, roomWaitedMsPeak: number,
          *     calls: number, promiseCalls: number,
          *     waitedMs: number,
          *     asked: { name: string, count: number, waitedMs: number }[],
