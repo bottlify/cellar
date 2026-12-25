@@ -68,7 +68,7 @@ import { ACCOUNT_UNIT } from './account.js';
 import { SERVE_MS, SPIN_MS, mayBlock, nextTurn, serveWhileWaiting } from './bell.js';
 import { bufferReaching, reaches } from './bytes.js';
 import { ChannelClosed, ChannelNotAnswered, ChannelNotSent, openServer } from './channel.js';
-import { FRAME_BYTES, frameName } from './frame-table.js';
+import { FRAME_BYTES, createFrameViews, frameName } from './frame-table.js';
 import { LinkClosed, LinkNotAnswered, LinkNotSent } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
@@ -259,6 +259,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
         }
         return pagesNow;
     };
+    const frameViews = createFrameViews();
     /** The prefix asked last, and its units: each frame's request names its space's again. */
     let lastPrefix = '';
     /** @param {Uint8Array} bytes @param {number} length */
@@ -287,9 +288,9 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
         {
             return say(op === FRAME_DROP ? OK : NONE);
         }
-        /** @type {any} the keeper's own takes them by numbers; a host's, by name */
+        /** @type {any} the keeper's own takes them by numbers; a host's or a copy of it, by name */
         const file = pageFile;
-        const byNumbers = typeof file.evictFrame === 'function';
+        const byNumbers = file.byFrame !== undefined && file.evictFrame !== undefined;
         if (op === FRAME_DROP)
         {
             byNumbers ? file.dropFrame(prefix, frame, generation)
@@ -307,7 +308,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
             return sayText(MALFORMED,
                 `remote keeper: ${FRAME_BYTES} bytes at ${at} are not in the pages shared`);
         }
-        const view = shared.subarray(at, at + FRAME_BYTES);
+        const view = frameViews(shared, at);
         if (!byNumbers)
         {
             const name = frameName(prefix, frame, generation);

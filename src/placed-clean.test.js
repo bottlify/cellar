@@ -39,7 +39,8 @@ test('a place the keeper of this thread moves its bodies for is zeros, and the b
             {
                 const at = run.place(bytes, { wait: true });
                 const placed = new Uint8Array(run.memory.buffer, at, bytes);
-                assert.ok(placed.every(byte=>byte === 0), `round ${round}, ${bytes} bytes at ${at}`);
+                assert.ok(placed.every(byte=>byte === 0),
+                    `round ${round}, ${bytes} bytes at ${at}`);
                 placed.fill(0xee);
             }
             moved += (keeper.figures().moved ?? 0) - (was ?? 0);

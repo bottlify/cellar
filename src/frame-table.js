@@ -358,3 +358,31 @@ export function placeOf(table, address){
  * @param {string} prefix @param {number} frame @param {number} generation
  */
 export const frameName = (prefix, frame, generation)=>`${prefix}${frame}.${generation >>> 0}`;
+
+/** The views of pages kept, by page: those of 128 MiB of RAM, some 200 KB of the thread's own. */
+const VIEWS_KEPT = 2048;
+/**
+ * The view of the frame's page at byte `at` of `all`, made once a page while its place among those
+ * kept is its own: a disk is handed a view, and one a page moved was most of what a program short
+ * of memory made.
+ *
+ * @returns {(all: Uint8Array, at: number) => Uint8Array}
+ */
+export function createFrameViews(){
+    /** @type {(Uint8Array | null)[]} */
+    let views = [];
+    /** @type {ArrayBufferLike | null} */
+    let over = null;
+    return (all, at)=>{
+        // A memory grown has another buffer: none of the one before is kept.
+        if (all.buffer !== over)
+        {
+            views = new Array(VIEWS_KEPT).fill(null);
+            over = all.buffer;
+        }
+        const place = Math.floor(at / FRAME_BYTES) % VIEWS_KEPT;
+        const kept = views[place];
+        return kept !== null && kept.byteOffset === all.byteOffset + at ? kept
+            : (views[place] = all.subarray(at, at + FRAME_BYTES));
+    };
+}

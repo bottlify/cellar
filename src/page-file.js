@@ -13,7 +13,7 @@
  */
 
 import { byNumber } from './by-number.js';
-import { FRAME_BYTES, frameName } from './frame-table.js';
+import { FRAME_BYTES, createFrameViews, frameName } from './frame-table.js';
 
 /** The name of its file on the keeper's disk. */
 export const PAGE_FILE = 'pages';
@@ -28,6 +28,9 @@ export const PAGE_FILE = 'pages';
  * @property {() => boolean} giveWay  the disk refused a write: whether a file of the keeper's
  *     gave its bytes up
  * @property {() => void} failed  a call of the disk threw or did less than asked
+ * @property {(end: number) => Uint8Array} bytesTo  the memory whose pages go out, as far as `end`
+ *     at least, from its first byte
+ * @property {WebAssembly.Memory} memory  that memory
  */
 
 /** The frames of one space out: by frame, the slot its newest copy lies in. */
@@ -50,7 +53,7 @@ const toldApart = prefix=>{
  * @param {import('./keeper.js').DiskFile} file  empty
  * @param {PageFileWays} ways
  */
-export function createPageFile(file, { write, read, room, giveWay, failed }){
+export function createPageFile(file, { write, read, room, giveWay, failed, bytesTo, memory }){
     /** The slot of what is out under a name that is no frame's. @type {Map<string, number>} */
     const slotOf = new Map();
     /**
@@ -278,6 +281,12 @@ export function createPageFile(file, { write, read, room, giveWay, failed }){
         return false;
     };
 
+    const views = createFrameViews();
+    /** @param {number} offset @param {number} bytes */
+    const pageAt = (offset, bytes)=>(bytes === FRAME_BYTES && offset % FRAME_BYTES === 0
+        ? views(bytesTo(offset + bytes), offset)
+        : bytesTo(offset + bytes).subarray(offset, offset + bytes));
+
     const self = {
         /**
          * The page of a frame put out (`PageFile.evict`): true where the file holds it. False,
@@ -399,5 +408,32 @@ export function createPageFile(file, { write, read, room, giveWay, failed }){
 
         figures: ()=>({ bytes: length * FRAME_BYTES, frames: out, ...counts }),
     };
-    return self;
+    /**
+     * The three by numbers, for frames of the memory its keeper lies in
+     * (`import('./frames.js').PageFileByFrame`): neither a name nor a view made a page. Left out
+     * of a copy of the page file (`{ ...file, evict }`), which a host wraps a call of its own in:
+     * frames told by numbers would go past it.
+     */
+    const byFrame = {
+        memory,
+        /**
+         * @param {string} prefix @param {number} frame @param {number} generation
+         * @param {number} offset @param {number} bytes @returns {boolean}
+         */
+        evict: (prefix, frame, generation, offset, bytes)=>self.evictFrame(prefix, frame,
+            generation, pageAt(offset, bytes)),
+        /**
+         * @param {string} prefix @param {number} frame @param {number} generation
+         * @param {number} offset @param {number} bytes @returns {boolean}
+         */
+        restore: (prefix, frame, generation, offset, bytes)=>self.restoreFrame(prefix, frame,
+            generation, pageAt(offset, bytes)),
+        /**
+         * @param {string} prefix @param {number} frame @param {number} generation
+         * @returns {boolean}
+         */
+        drop: (prefix, frame, generation)=>self.dropFrame(prefix, frame, generation),
+    };
+    return /** @type {typeof self & { byFrame: typeof byFrame }} */ (Object.defineProperty(self,
+        'byFrame', { value: byFrame, enumerable: false }));
 }
