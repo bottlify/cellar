@@ -99,7 +99,7 @@
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
 import { WrongLayout, alignUp, bufferReaching, bufferTo,
-    isBufferOf, placeIn, viewReaching }
+    isBufferOf, joinWords, placeIn, viewReaching }
     from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
@@ -305,7 +305,7 @@ const endWithin = (address, length)=>{
     }
 };
 /** Slot `s`'s address, its two words. @param {Int32Array} words @param {number} s */
-const addressOf = (words, s)=>(words[s + ADDRESS] >>> 0) + words[s + ADDRESS_HIGH] * 2 ** 32;
+const addressOf = (words, s)=>joinWords(words[s + ADDRESS_HIGH], words[s + ADDRESS]);
 
 /** No bytes: where a borrower's copy target rests between copies. @type {Uint8Array} */
 const NO_BYTES = new Uint8Array(0);
@@ -450,8 +450,9 @@ export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24,
     // The stash is not: a room of it is written before anyone reads it, whatever lay there.
     const { buffer } = placeIn('lending', { memory, at }, bytes, bytes - step);
     const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
-    freshLists(createBuddy(stash, { buffer, at: at + controlBytes(slots), fresh: true }), stash,
-        step, ()=>false);
+    freshLists(createBuddy(stash, { memory: memory ?? buffer, at: at + controlBytes(slots),
+        fresh: true }), stash,
+    step, ()=>false);
     words[STEP_BYTES] = step;
     words[STEP_AT] = (at + bytes - step) / STEP_UNIT;
     words[STEP_WITH] = 1;
@@ -793,7 +794,7 @@ function openSides(lending, source, identity, side){
         throw new WrongLayout('lending');
     }
     const stash = lending.stash;
-    const buddy = createBuddy(stash, { buffer, at: at + controlBytes(slots),
+    const buddy = createBuddy(stash, { memory, at: at + controlBytes(slots),
         fresh: false });
     const step = words[STEP_BYTES];
     const stepBits = 31 - Math.clz32(step);
@@ -1138,7 +1139,7 @@ function openSides(lending, source, identity, side){
     let last = null;
     const sides = {
         /** The stash's lists made anew, every room free (`remakeStash`). */
-        freshStash: ()=>freshLists(createBuddy(stash, { buffer,
+        freshStash: ()=>freshLists(createBuddy(stash, { memory,
             at: at + controlBytes(slots), fresh: true }), stash, step,
         k=>words[STEP_AT + k] !== 0),
         took: guard.took, enter, leave: guard.leave, words, stash, step, atOf, buddy, space,

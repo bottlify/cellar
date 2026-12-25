@@ -6,8 +6,8 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { alignDown, alignUp, bufferReaching, bytesOf, isBufferOf, reaches, viewReaching, zero }
-    from './bytes.js';
+import { alignDown, alignUp, bufferReaching, bytesOf, isBufferOf, joinWords, reaches,
+    viewReaching, zero } from './bytes.js';
 import { newMemory } from './memory64.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { PAGE_BYTES, openPages, pageArena } from './pages.js';
@@ -293,4 +293,14 @@ test('views made as a memory grows share a few of its buffers, and every one of 
     assert.equal(waited.async, true);
     assert.equal(Atomics.notify(long, byteOffset / 4 + 5), 1);
     assert.equal(await waited.value, 'ok');
+});
+
+test('a number of two words is the low one where that says it, and their sum otherwise', ()=>{
+    for (const value of [0, 1, 2 ** 31 - 1, 2 ** 31, 2 ** 32 - 1, 2 ** 32, 2 ** 53 - 1, -1,
+        -(2 ** 31), -(2 ** 32), 1 - 2 ** 53])
+    {
+        const high = Math.floor(value / 2 ** 32);
+        assert.equal(joinWords(high, value >>> 0), value);
+        assert.equal(joinWords(high, value | 0), value);
+    }
 });

@@ -46,7 +46,7 @@
  * held and the claims ever made, where the next claim starts looking.
  */
 
-import { WrongLayout, alignUp, placeIn } from './bytes.js';
+import { WrongLayout, alignUp, joinWords, placeIn } from './bytes.js';
 import { setOwn } from './codec.js';
 
 const USED = 0;
@@ -247,7 +247,7 @@ export function openTable(memory){
         }
     };
     /** @param {number} cell */
-    const own = cell=>(words[2 * cell + 1] | 0) * 2 ** 32 + words[2 * cell];
+    const own = cell=>joinWords(words[2 * cell + 1] | 0, words[2 * cell]);
     /** @param {number} cell @param {number} value */
     const store = (cell, value)=>{
         if (local)
@@ -279,7 +279,7 @@ export function openTable(memory){
             const read = Atomics.load(words, low);
             if (high !== BUSY && Atomics.load(words, low + 1) === high)
             {
-                return high * 2 ** 32 + read;
+                return joinWords(high, read);
             }
             if (since > 0 && performance.now() - since > STUCK_MS)
             {

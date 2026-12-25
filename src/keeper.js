@@ -51,7 +51,7 @@
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
-import { bufferReaching, bufferTo, drawNumber, viewReaching, zero } from './bytes.js';
+import { bufferReaching, bufferTo, drawNumber, viewReaching, viewsTo, zero } from './bytes.js';
 import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
 import { BASE, DELTA, DOUBT, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
@@ -1783,15 +1783,15 @@ async function keeperOf(options, taking){
     /** @param {number} at @param {number} cover @param {boolean} fresh */
     const openLists = (at, cover, fresh)=>{
         memoryBytes = viewReaching(memoryBytes, arena.memory, at + buddyBytes(cover));
-        return createBuddy(cover, { buffer: memoryBytes.buffer, at, fresh });
+        return createBuddy(cover, { memory: arena.memory, at, fresh });
     };
     /** The room of shared segment `at`. @param {number} at */
     const buddyOf = at=>{
         const one = segmentAt(at);
         // Growing an unshared wasm memory detaches every view of its old buffer.
-        if (one.buddy?.metadataBytes() === 0)
+        if (one.buddy?.lost())
         {
-            one.buddy = openLists(one.lists, one.cover, false);
+            viewsTo(arena.memory, one.lists + buddyBytes(one.cover));
         }
         return /** @type {import('./buddy.js').Buddy} */ (one.buddy);
     };
@@ -2191,7 +2191,7 @@ async function keeperOf(options, taking){
         }
         const buddy = buddyOf(at);
         memoryBytes = viewReaching(memoryBytes, arena.memory, lists + buddyBytes(cover));
-        one.buddy = buddy.grown(cover, { buffer: memoryBytes.buffer, at: lists });
+        one.buddy = buddy.grown(cover, { memory: arena.memory, at: lists });
         giveRange(one.lists, buddyBytes(one.cover));
         controlTaken += listsOf(cover);
         one.lists = lists;

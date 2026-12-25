@@ -484,7 +484,7 @@ test('room lists: a span withdrawn is no room and joins nothing until restored; 
     assert.deepEqual(buddy.ownersWithin(0, MIB).length, 1);
     assert.equal(buddy.formable(2 * PAGE, PAGE, MIB), 2 * PAGE, 'free but for one withdrawn');
     assert.equal(buddy.formable(MIB, PAGE, MIB), -1, 'a body lies in it');
-    const wide = buddy.grown(2 * MIB, { buffer: new ArrayBuffer(200_000), at: 0 });
+    const wide = buddy.grown(2 * MIB, { memory: new ArrayBuffer(200_000), at: 0 });
     for (const one of [buddy, wide])
     {
         assert.ok(one.away(PAGE) && one.away(3 * PAGE) && !one.away(2 * PAGE));

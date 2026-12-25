@@ -217,8 +217,8 @@ test('lists kept in a store: a second opening of it sees and changes the same bl
     const buffer = new SharedArrayBuffer(64 + buddyBytes(bytes) + 64);
     const guard = new Uint8Array(buffer);
     guard.fill(0xee);
-    const one = createBuddy(bytes, { buffer, at: 64, fresh: true });
-    const two = createBuddy(bytes, { buffer, at: 64, fresh: false });
+    const one = createBuddy(bytes, { memory: buffer, at: 64, fresh: true });
+    const two = createBuddy(bytes, { memory: buffer, at: 64, fresh: false });
     const a = one.place(3 * GRAIN);
     one.own(a, 7);
     const b = two.place(8 * GRAIN);
@@ -241,7 +241,7 @@ test('lists kept in a store: a second opening of it sees and changes the same bl
 test('a body placed with its owner names it from the store that makes it a body: no instant has'
     + ' a body with none', ()=>{
     const buffer = new SharedArrayBuffer(buddyBytes(UNIT));
-    const buddy = createBuddy(UNIT, { buffer, at: 0, fresh: true });
+    const buddy = createBuddy(UNIT, { memory: buffer, at: 0, fresh: true });
     // A copy of the store taken at each change would show it; the body's own word is
     // written before its order, so the first copy that sees a body sees its owner.
     const offset = buddy.place(256, UNIT, 7);
@@ -249,8 +249,8 @@ test('a body placed with its owner names it from the store that makes it a body:
     const seen = [];
     buddy.bodies((at, owner)=>seen.push([at, owner]));
     assert.deepEqual(seen, [[offset, 7]]);
-    assert.deepEqual(createBuddy(UNIT, { buffer, at: 0, fresh: false }).ownersWithin(offset, 256),
-        [7], 'another opening of the store sees it');
+    const other = createBuddy(UNIT, { memory: buffer, at: 0, fresh: false });
+    assert.deepEqual(other.ownersWithin(offset, 256), [7], 'another opening of the store sees it');
 });
 
 test('lists made again from the bodies placed: placed where they lay, the free blocks are the'
@@ -346,7 +346,7 @@ test('lists grown to a larger segment keep every body and free block, the room p
         const size = 4 * small;
         const memory = new ArrayBuffer(buddyBytes(small) + buddyBytes(size) + 8);
         const at = Math.ceil(buddyBytes(small) / 8) * 8;
-        const buddy = createBuddy(small, { buffer: memory, at: 0, fresh: true });
+        const buddy = createBuddy(small, { memory, at: 0, fresh: true });
         /** The same bodies in a buddy of `size` from its making: the grown one must place as it does. */
         const plain = createBuddy(size);
         const bodies = [3, 700, 20000, 9000, 512].map((length, owner)=>{
@@ -356,7 +356,7 @@ test('lists grown to a larger segment keep every body and free block, the room p
         });
         buddy.give(bodies[1].offset, bodies[1].length);
         plain.give(bodies[1].offset, bodies[1].length);
-        const grown = buddy.grown(size, { buffer: memory, at });
+        const grown = buddy.grown(size, { memory, at });
         assert.equal(grown.bytes, size);
         assert.equal(grown.metadataBytes(), buddyBytes(size));
         assert.deepEqual([grown.used(), grown.wasted()], [plain.used(), plain.wasted()]);
@@ -372,16 +372,16 @@ test('lists grown to a larger segment keep every body and free block, the room p
             assert.equal(grown.place(length), plain.place(length), `${length} placed alike`);
         }
         // Every body gone, one free block of the whole segment: the grown room joined in.
-        const empty = createBuddy(small, { buffer: memory, at: 0, fresh: true });
-        const whole = empty.grown(size, { buffer: memory, at });
+        const empty = createBuddy(small, { memory, at: 0, fresh: true });
+        const whole = empty.grown(size, { memory, at });
         assert.equal(whole.largest(), size);
-        assert.throws(()=>whole.grown(size, { buffer: memory, at: 0 }), RangeError);
+        assert.throws(()=>whole.grown(size, { memory, at: 0 }), RangeError);
     });
 
 test('lists another wrote over are said where they are not whole, not walked for ever', ()=>{
     const size = 64 * 1024;
     const memory = new SharedArrayBuffer(buddyBytes(size));
-    const buddy = createBuddy(size, { buffer: memory, at: 0, fresh: true });
+    const buddy = createBuddy(size, { memory, at: 0, fresh: true });
     const offsets = [3000, 600, 9000].map((length, owner)=>buddy.place(length, size, owner));
     const whole = new Uint8Array(memory).slice();
     // As a page of them zeroed by its next taker leaves them: a body placed, of no length.
@@ -415,4 +415,29 @@ test('room in a hole: in a span that holds something, never the one named, endin
     assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, 0, SPAN), 2 * SPAN + 32768);
     assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, 0, SPAN), -1);
     assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, SPAN, 3 * SPAN), 32768);
+});
+
+test('marks lie in the memory a byte a grain as before, and an offset outside the segment is'
+    + ' refused, not read of what lies after its lists', ()=>{
+    const bytes = 8 * UNIT;
+    const at = 64;
+    const buffer = new SharedArrayBuffer(at + buddyBytes(bytes) + 64);
+    new Uint8Array(buffer).fill(0x20);
+    const buddy = createBuddy(bytes, { memory: buffer, at, fresh: true });
+    const marks = new Int8Array(buffer, at + buddyBytes(bytes) - bytes / GRAIN, bytes / GRAIN);
+    assert.equal(buddy.place(3 * GRAIN), 0);
+    assert.deepEqual([...marks.subarray(0, 9)], [0x20, -1, -1, 0x40, 0x42, -1, -1, -1, 0x43]);
+    for (const offset of [bytes, bytes + GRAIN, -GRAIN, GRAIN / 2])
+    {
+        assert.equal(buddy.holds(offset), false);
+        assert.equal(buddy.away(offset), false);
+        assert.throws(()=>buddy.give(offset, GRAIN), /no body/);
+        assert.throws(()=>buddy.grow(offset, GRAIN), /no body/);
+        assert.throws(()=>buddy.own(offset, 1), RangeError);
+        assert.throws(()=>buddy.ownerOf(offset), RangeError);
+    }
+    buddy.give(0, 3 * GRAIN);
+    assert.equal(buddy.largest(), bytes);
+    assert.ok(new Uint8Array(buffer, at + buddyBytes(bytes)).every(byte=>byte === 0x20));
+    assert.ok(new Uint8Array(buffer, 0, at).every(byte=>byte === 0x20));
 });

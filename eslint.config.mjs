@@ -126,7 +126,7 @@ export default [
     {
         files: ['src/**/*.js'],
         ignores: ['src/**/*.test.js', 'src/**/*.itest.js', 'src/**/*.fixture.js'],
-        rules: { 'style/no-loop-closure': 'error' },
+        rules: { 'style/no-loop-closure': 'error', 'style/no-kept-view': 'error' },
     },
     {
         // A test's time limit is its own: `test` comes from the fixture that
