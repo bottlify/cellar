@@ -11,12 +11,12 @@
  * timers of a worker do turn it: while a wait sleeps, one does.
  */
 
-/** The first turn after a wait begins, as a wake is lost right where a turn of the loop ends. */
-const SOON_MS = 1;
-/** The longest between two turns, and so the longest a lost wake is late. */
-const MOST_MS = 64;
-/** A timer no further off is left as it is by a wait that begins. */
-const NEAR_MS = 4;
+/** Between two turns, and so the longest a lost wake is late: within a frame. */
+const TURN_MS = 8;
+/** The same where no wait began since the last: a wake is lost as the loop turns, seldom then. */
+const IDLE_MS = 16;
+/** How many turns with nobody asleep are made before they stop: a busy thread's waits come soon. */
+const LEFT_TURNS = 60;
 
 /**
  * Whether this thread's waits lose wakes: a worker of WebKit's, which says so by name alone.
@@ -29,38 +29,32 @@ export const losesWakes = scope=>typeof scope.WorkerGlobalScope === 'function'
     && !/Chrom(?:e|ium)\//.test(scope.navigator.userAgent);
 
 /**
- * The turns of a thread's loop while `asleep()` says a wait of it sleeps: soon after one begins
- * (`began`), then twice as far apart each time. One timer for them all.
+ * The turns of a thread's loop while `asleep()` says a wait of it sleeps, and a while after. One
+ * timer for them all, armed by itself alone: a thread begins thousands of waits a second, and one
+ * that begins (`began`) only leaves word of it.
  *
  * @param {() => boolean} asleep
- * @param {{ setTimeout: (fire: () => void, ms: number) => any,
- *     clearTimeout: (timer: any) => void }} [host]
+ * @param {(fire: () => void, ms: number) => unknown} [later]
  */
-export function createTurns(asleep, host = globalThis){
-    /** @type {any} */
-    let timer = null;
-    let gap = SOON_MS;
+export function createTurns(asleep, later = setTimeout){
+    let turning = false;
+    let begun = false;
+    let left = 0;
     const turn = ()=>{
-        timer = null;
-        if (asleep())
-        {
-            gap = Math.min(MOST_MS, gap * 2);
-            timer = host.setTimeout(turn, gap);
-        }
+        left = begun || asleep() ? LEFT_TURNS : left - 1;
+        turning = left > 0;
+        turning && later(turn, begun ? TURN_MS : IDLE_MS);
+        begun = false;
     };
     return {
         /** A wait began. */
         began(){
-            if (timer !== null)
+            begun = true;
+            if (!turning)
             {
-                if (gap <= NEAR_MS)
-                {
-                    return;
-                }
-                host.clearTimeout(timer);
+                turning = true;
+                later(turn, TURN_MS);
             }
-            gap = SOON_MS;
-            timer = host.setTimeout(turn, gap);
         },
     };
 }

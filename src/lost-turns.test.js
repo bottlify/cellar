@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { createTurns, losesWakes } from './lost-turns.js';
 
-/** A host of timers on a clock moved by hand. */
+/** Timers on a clock moved by hand, one at a time. */
 const byHand = ()=>{
     let now = 0;
     /** @type {{ at: number, fire: () => void } | null} */
@@ -16,13 +16,9 @@ const byHand = ()=>{
     /** @type {number[]} */
     const fired = [];
     return { fired,
-        setTimeout: (/** @type {() => void} */ fire, /** @type {number} */ ms)=>{
+        later: (/** @type {() => void} */ fire, /** @type {number} */ ms)=>{
             assert.equal(armed, null, 'one timer at a time');
-            return armed = { at: now + ms, fire };
-        },
-        clearTimeout: (/** @type {any} */ timer)=>{
-            assert.equal(timer, armed);
-            armed = null;
+            armed = { at: now + ms, fire };
         },
         to(/** @type {number} */ ms){
             while (armed !== null && armed.at <= ms)
@@ -37,35 +33,41 @@ const byHand = ()=>{
         } };
 };
 
-test('while a wait sleeps the loop turns, soon after it began and then ever further apart, and no'
-    + ' more once none does', ()=>{
+test('while a wait sleeps the loop turns, never further apart than a frame, and stops a while'
+    + ' after none does', ()=>{
     const host = byHand();
     let asleep = true;
-    const turns = createTurns(()=>asleep, host);
+    const turns = createTurns(()=>asleep, host.later);
     turns.began();
-    host.to(300);
-    assert.deepEqual(host.fired, [1, 3, 7, 15, 31, 63, 127, 191, 255]);
-    // Another begins amid a long gap: it is not left to its end.
-    turns.began();
-    host.to(302);
-    assert.equal(host.fired.at(-1), 301);
+    host.to(100);
+    assert.deepEqual(host.fired, [8, 16, 32, 48, 64, 80, 96]);
     asleep = false;
     host.to(10_000);
-    assert.equal(host.fired.filter(at=>at > 302).length, 1, 'the one armed, and none after it');
+    const last = /** @type {number} */ (host.fired.at(-1));
+    assert.ok(last > 500 && last < 1500, `the last at ${last}`);
+    // And begins again with the next.
+    asleep = true;
+    turns.began();
+    host.to(10_020);
+    assert.equal(host.fired.at(-1), 10_016);
 });
 
-test('waits begun again and again leave a timer near as it is', ()=>{
+test('waits begun again and again arm no timer of their own', ()=>{
     const host = byHand();
     let armed = 0;
-    const turns = createTurns(()=>true, { ...host, setTimeout: (fire, ms)=>{
+    const turns = createTurns(()=>true, (fire, ms)=>{
         armed++;
-        return host.setTimeout(fire, ms);
-    } });
-    for (let n = 0; n < 1000; n++)
+        host.later(fire, ms);
+    });
+    for (let ms = 0; ms < 80; ms++)
     {
-        turns.began();
+        for (let n = 0; n < 100; n++)
+        {
+            turns.began();
+        }
+        host.to(ms);
     }
-    assert.equal(armed, 1);
+    assert.ok(armed <= 11, `${armed} timers for 8,000 waits`);
 });
 
 test('a worker of WebKit\'s alone loses wakes', ()=>{
