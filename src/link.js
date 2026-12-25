@@ -49,8 +49,8 @@
  */
 
 import { listen, observe, stopListening } from './wake.js';
-import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
-    serveHere, servedHere, serverLook } from './bell.js';
+import { SERVE_MS, SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes,
+    mayBlock, nextTurn, serveHere, servedHere, serverLook } from './bell.js';
 import { WrongLayout, alignUp, bufferReaching, bytesOf, drawNumber, isBufferOf, numberOf, placeIn,
     reaches } from './bytes.js';
 import { createLendingMemory, lendingBytes, lendingMemoryAt, openBorrower, openLender }
@@ -4434,6 +4434,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 
     /** `serve`'s turns, until the side is closed, then the other side's last word. */
     const serveLoop = async()=>{
+        /** When the event loop last had a turn for sure (`SERVE_MS`). */
+        let turned = performance.now();
         while (state.serving)
         {
             // Read before the pump looks: whatever comes after it is a change past this.
@@ -4443,6 +4445,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             if (!state.serving || inbound.closed())
             {
                 break;
+            }
+            if (handled > 0 && performance.now() - turned >= SERVE_MS)
+            {
+                await nextTurn();
+                turned = performance.now();
+                continue;
             }
             // A side that asked one thing asks the next straight after; the page's own
             // thread does not look for it. As long as this side's waits learnt to (or its

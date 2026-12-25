@@ -83,6 +83,11 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - A keeper asked for pages again while it answers gives its thread's event loop a turn between: with
   threads that waited and asked at each look it answered for ever, and a program that had asked it to
   write a frame, which held the pages wanted, was never answered.
+- A side of a link or a channel that asks on and on leaves the serving thread's event loop a turn each
+  8 ms: its other calls and timers waited up to 110.
+- A page the remote page file puts out waits 10 s for the keeper's thread, not for ever: refused then,
+  the page stays, and those asked after are refused at once till that thread answers anything. A read
+  back waits still. `client.pageCalls()` counts both, and those of a second and more.
 - `pages.settledBy(fn)`: what a thread lets go of for others at each look of any wait for pages in
   Cellar. A program's thread slept for a page that only its own next step would have freed.
   `figures().longWaits` counts the waits of a second and more, and names the thread that held the longest.

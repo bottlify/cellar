@@ -1379,6 +1379,11 @@ const immediate = resolve=>{
     setImmediate(setImmediate, resolve);
 };
 /**
+ * How long a thread serves one side that asks on and on before its event loop has a turn: the
+ * loop serves the others, and one of those may be what that side asks on for.
+ */
+export const SERVE_MS = 8;
+/**
  * A promise settled after a turn of this thread's event loop (`Doorbell.turn`), null where the
  * platform has no way to one but a timer.
  *

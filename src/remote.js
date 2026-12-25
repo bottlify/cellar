@@ -65,11 +65,11 @@
  */
 
 import { ACCOUNT_UNIT } from './account.js';
-import { SPIN_MS, mayBlock, serveWhileWaiting } from './bell.js';
+import { SERVE_MS, SPIN_MS, mayBlock, nextTurn, serveWhileWaiting } from './bell.js';
 import { bufferReaching, reaches } from './bytes.js';
-import { ChannelClosed, openServer } from './channel.js';
+import { ChannelClosed, ChannelNotAnswered, ChannelNotSent, openServer } from './channel.js';
 import { frameName } from './frame-table.js';
-import { LinkClosed } from './link.js';
+import { LinkClosed, LinkNotAnswered, LinkNotSent } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
 import { readText, readUnits, writeText, writeUnits } from './text.js';
@@ -428,10 +428,14 @@ export function serveKeeperChannel(memory, answer){
                 // thread may block; then waited for on the event loop.
                 if (await server.serveAsync(handle) > 0 && mayBlock())
                 {
-                    while (server.serve(handle, { timeoutMs: SPIN_MS }) > 0)
+                    const until = performance.now() + SERVE_MS;
+                    while (server.serve(handle, { timeoutMs: SPIN_MS }) > 0
+                        && performance.now() < until)
                     {
                         // Answering.
                     }
+                    // A side that asks on and on leaves the loop its turn.
+                    performance.now() >= until && await nextTurn();
                 }
             }
             catch (e){
@@ -468,7 +472,7 @@ export const keeperWords = answer=>(request, reply, length)=>{
  * @param {import('./link.js').Link} link @returns {Carrier}
  */
 export const linkCarrier = link=>({
-    ask: (request, { read })=>link.askBytes(request, read),
+    ask: (request, { read, timeoutMs })=>link.askBytes(request, read, timeoutMs),
     call: (request, { read })=>link.callBytes(request, read),
 });
 
@@ -476,10 +480,13 @@ export const linkCarrier = link=>({
  * What carries a remote keeper's requests and answers: a channel's client
  * (`openClient`) or a link (`linkCarrier`). `ask` blocks for the answer;
  * `call` does not. Both are done with the request before they return, and
- * keep the calls in the order they were made.
+ * keep the calls in the order they were made. `timeoutMs`, where it is given, is an `ask`'s in all:
+ * one it passes throws `LinkNotAnswered` or `LinkNotSent`, or a channel's; a host's that knows none
+ * waits for the answer.
  * The host implements it: a minor version adds to it only members that are optional.
  *
- * @typedef {{ ask: <T>(request: Uint8Array, options: { read: (answer: Uint8Array) => T }) => T,
+ * @typedef {{ ask: <T>(request: Uint8Array,
+ *     options: { read: (answer: Uint8Array) => T, timeoutMs?: number }) => T,
  *     call: <T>(request: Uint8Array,
  *     options: { read: (answer: Uint8Array) => T }) => Promise<T> }} Carrier
  */
@@ -552,6 +559,10 @@ const readLeft = answer=>{
     return words[0] === NONE ? null : { bodies: words[1] >>> 0,
         bytes: (words[2] >>> 0) + (words[3] >>> 0) * 0x1_0000_0000, waiting: words[4] >>> 0 };
 };
+
+/** How long a page put out waits for the keeper's thread, and what is counted as long. */
+const EVICT_MS = 10_000;
+const LONG_MS = 1000;
 
 /** Whether a failure is the carrier closed: the keeper's side gone, or this one. @param {unknown} e */
 const closedBy = e=>e instanceof ChannelClosed || e instanceof LinkClosed;
@@ -669,6 +680,74 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      * @type {Set<string>}
      */
     const raising = new Set();
+    /** An `evict` not answered in its time is out, and nothing answered since. */
+    let late = false;
+    const pageCalls = { late: 0, long: 0, longMs: 0, longest: { ms: 0, of: '' } };
+    /** @param {string} of @param {number} began */
+    const heard = (of, began)=>{
+        late = false;
+        const ms = performance.now() - began;
+        if (ms >= LONG_MS)
+        {
+            pageCalls.long++;
+            pageCalls.longMs += ms;
+            pageCalls.longest = ms > pageCalls.longest.ms ? { ms, of } : pageCalls.longest;
+        }
+    };
+    const outIn = { read: readYes, timeoutMs: EVICT_MS };
+    const yesIn = { read: readYes };
+    const saidIn = { read: answered };
+    /**
+     * `name`'s page put out by the keeper, in a time: where that thread does not answer the page
+     * stays, and so does each asked after, at once, till it answers anything. Safe, as what a
+     * late one writes is a copy under a name nobody reads - the page is the memory's still - and
+     * the drop behind it takes that away. A read back has no such time: a late one would write
+     * into a page that is another's by then.
+     *
+     * @param {number} op @param {string} name @param {number} offset @param {number} length
+     * @param {number} flags
+     */
+    const putOut = (op, name, offset, length, flags)=>{
+        if (late)
+        {
+            return false;
+        }
+        const began = performance.now();
+        try
+        {
+            const done = carrier.ask(pageOf(op, name, offset, length, flags), outIn);
+            heard('evict', began);
+            return done;
+        }
+        catch (e){
+            if (!(e instanceof LinkNotAnswered || e instanceof LinkNotSent
+                || e instanceof ChannelNotAnswered || e instanceof ChannelNotSent))
+            {
+                throw e;
+            }
+        }
+        late = true;
+        pageCalls.late++;
+        carrier.call(write(op === EVICT ? DROP : PAGE_DROP, name, 0, 0, 0), saidIn).then(()=>{
+            late = false;
+        }, e=>{
+            closedBy(e) || onFailure(e);
+        });
+        return false;
+    };
+    /** @param {number} op @param {string} name @param {number} offset @param {number} length */
+    const readBack = (op, name, offset, length)=>{
+        const began = performance.now();
+        const done = carrier.ask(pageOf(op, name, offset, length, 0), yesIn);
+        heard('restore', began);
+        return done;
+    };
+    /** @param {string} name */
+    const dropPage = name=>{
+        const began = performance.now();
+        carrier.ask(write(PAGE_DROP, name, 0, 0, 0), saidIn);
+        heard('drop', began);
+    };
     return {
         /** @type {import('./reader.js').KeeperCalls} */
         keeper: {
@@ -707,8 +786,7 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          * @param {string} name @param {number} offset @param {number} length
          * @param {number} [flags]
          */
-        evict: (name, offset, length, flags = 0)=>carrier.ask(pageOf(EVICT, name, offset, length,
-            flags), { read: readYes }),
+        evict: (name, offset, length, flags = 0)=>putOut(EVICT, name, offset, length, flags),
 
         /**
          * Reads `name`'s body into the `length` bytes at `offset` in the pages
@@ -716,8 +794,7 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          *
          * @param {string} name @param {number} offset @param {number} length
          */
-        restore: (name, offset, length)=>carrier.ask(pageOf(RESTORE, name, offset, length, 0),
-            { read: readYes }),
+        restore: (name, offset, length)=>readBack(RESTORE, name, offset, length),
 
         /**
          * The run's page file, reached from here (`openFrames({ pageFile })`): the one the
@@ -728,20 +805,23 @@ export function openKeeperClient(carrier, { onFailure = e=>{
          *     byFrame: import('./frames.js').PageFileByFrame }}
          */
         pageFile: {
-            evict: (name, view)=>carrier.ask(pageOf(PAGE_OUT, name, view.byteOffset, view.length,
-                0), { read: readYes }),
-            restore: (name, view)=>carrier.ask(pageOf(PAGE_IN, name, view.byteOffset, view.length,
-                0), { read: readYes }),
-            drop: name=>carrier.ask(write(PAGE_DROP, name, 0, 0, 0), { read: answered }),
+            evict: (name, view)=>putOut(PAGE_OUT, name, view.byteOffset, view.length, 0),
+            restore: (name, view)=>readBack(PAGE_IN, name, view.byteOffset, view.length),
+            drop: dropPage,
             byFrame: {
-                evict: (prefix, frame, generation, offset, length)=>carrier.ask(pageOf(PAGE_OUT,
-                    frameName(prefix, frame, generation), offset, length, 0), { read: readYes }),
-                restore: (prefix, frame, generation, offset, length)=>carrier.ask(pageOf(PAGE_IN,
-                    frameName(prefix, frame, generation), offset, length, 0), { read: readYes }),
-                drop: (prefix, frame, generation)=>carrier.ask(write(PAGE_DROP,
-                    frameName(prefix, frame, generation), 0, 0, 0), { read: answered }),
+                evict: (prefix, frame, generation, offset, length)=>putOut(PAGE_OUT,
+                    frameName(prefix, frame, generation), offset, length, 0),
+                restore: (prefix, frame, generation, offset, length)=>readBack(PAGE_IN,
+                    frameName(prefix, frame, generation), offset, length),
+                drop: (prefix, frame, generation)=>dropPage(frameName(prefix, frame, generation)),
             },
         },
+
+        /**
+         * The page calls the keeper's thread was slow to answer: the `late` ones put out no page
+         * (`evict`'s time ran out), the `long` took a second and more, the longest and what of.
+         */
+        pageCalls: ()=>({ ...pageCalls, longest: { ...pageCalls.longest } }),
 
         /**
          * `evict` not waited on, after every call sent before it.
