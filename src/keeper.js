@@ -2179,11 +2179,21 @@ async function keeperOf(options, taking){
     const placeCovered = (at, length)=>{
         const one = segmentAt(at);
         let offset = buddyOf(at).place(length);
-        while (offset < 0 && one.cover < segmentBytes && mayTake(pageOf(length))
-            && (buddyOf(at).end() === 0
-                || grow(at, Math.min(one.reach + holdUnit, segmentBytes)))
-            && widen(at))
+        while (offset < 0 && one.cover < segmentBytes && mayTake(pageOf(length)))
         {
+            const { reach } = one;
+            if (buddyOf(at).end() !== 0
+                && !grow(at, Math.min(reach + holdUnit, segmentBytes)))
+            {
+                break;
+            }
+            // Refused longer lists, it gives the page back: past its lists nothing says what
+            // lies there, and every walk of its pages goes to its reach.
+            if (!widen(at))
+            {
+                cutTo(at, reach);
+                break;
+            }
             offset = buddyOf(at).place(length);
         }
         return offset;
