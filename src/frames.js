@@ -1102,9 +1102,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const pw = (page, word)=>PAGES_AT + page * PAGE_WORDS + word;
     /**
      * The memory's words, as far as the state pages last read need them: a frame's
-     * words, and the head's as `wake` and `waitFor` meet them there.
+     * words, and from the start the head's, as `wake` and `waitFor` meet them there, and the
+     * account's own.
      */
-    let all = new Int32Array(bufferTo(memory, 0));
+    let all = new Int32Array(bufferReaching(memory, Math.max(at + wordsLength,
+        pages.at + pagesAccountBytes({ count: pages.count, spaces: pages.spaces }))));
     /** The head's word `word` in `all`. */
     const HEAD = at / 4;
     /**
