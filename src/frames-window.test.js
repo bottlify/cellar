@@ -1512,3 +1512,41 @@ test('what never moves goes below the homes for as long as the cache has bodies 
     assert.ok(homes < 20, `${homes} of 900 in homes`);
     run.close();
 });
+
+test('loans given back soon leave the room below the homes whole: a long range asked for late lies'
+    + ' there, beside places that stay', async()=>{
+    const { run } = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 4096 });
+    const { pages } = run;
+    // Loans of 2 to 4 MiB come and go, some always out, and small places that stay between.
+    const loans = [];
+    for (let n = 0; n < 300; n++)
+    {
+        const length = 32 + (n * 7) % 33;
+        const loan = pages.takeRun(length, 1, 'stays-here');
+        assert.ok(loan !== null);
+        loans.push({ page: loan.page, length });
+        n % 10 === 0 && run.place(F);
+        if (loans.length > 20)
+        {
+            const { page, length: long } = loans.splice((n * 5) % 20, 1)[0];
+            for (let at = page; at < page + long; at++)
+            {
+                pages.give(at);
+            }
+        }
+    }
+    assert.ok(loans.every(one=>one.page >= pages.homesAt), 'none below');
+    for (const mib of [16.25, 16, 8, 16.25, 8])
+    {
+        const at = run.place(mib * MIB);
+        assert.ok(at + mib * MIB <= pages.homesAt * F, `${mib} MiB at page ${at / F}`);
+    }
+    // With nothing free past the program there is none, though there is room below.
+    while (pages.takeRun(16, 1, 'stays-here') !== null)
+    {
+        // Till it is full.
+    }
+    assert.equal(pages.takeRun(16, 1, 'stays-here'), null);
+    assert.ok(run.place(16 * F) < pages.homesAt * F);
+    run.close();
+});

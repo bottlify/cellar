@@ -537,10 +537,14 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
 /**
  * Whether what is taken can move when a program comes to where it lies: `'moves'`, a frame or a
  * body of the cache; `'stays'`, what is held long, the cache's bodies leaving for it below a
- * program's homes, some milliseconds waited for; `'stays-here'`, with no such wait: the keeper's
- * own, whose bodies cannot leave while it takes, a place that does not wait, a short loan.
+ * program's homes, some milliseconds waited for; `'stays-low'`, the same with no such wait: the
+ * keeper's own, whose bodies cannot leave while it takes, a place that does not wait;
+ * `'stays-here'`, a short loan, which cannot move but is given back soon. In an account with homes
+ * a loan lies past what the program has come to, from the far end of the RAM, and there is none
+ * where no room is free there: below the homes loans cut up the room that a long range asked for
+ * later finds only there, and its taker does with less or without.
  *
- * @typedef {'moves' | 'stays' | 'stays-here'} TakeKind
+ * @typedef {'moves' | 'stays' | 'stays-low' | 'stays-here'} TakeKind
  */
 
 /**
@@ -2633,6 +2637,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         const edge = edgeNow();
         const moves = kind === 'moves';
+        if (kind === 'stays-here')
+        {
+            return highestTaken(edge, count, length, unit);
+        }
         const below = !moves || freeBelow() - length >= keptBelow()
             ? lowestRun(0, homesLo, length, unit) : null;
         if (below !== null)
@@ -4874,7 +4882,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         {
             return -1;
         }
-        run ??= pages.takeRun(length, unit, stays ? 'stays-here' : 'moves');
+        run ??= pages.takeRun(length, unit, stays ? 'stays-low' : 'moves');
         if (run === null)
         {
             return -1;

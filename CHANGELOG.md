@@ -110,6 +110,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   say in words who waits, the oldest first, whose the pages are, and each space's pins and put-outs.
 - A taker refused room that asks again within a second keeps its place among those that wait: it
   went behind all that came after its first ask.
+- A loan of pages (`takeRun`'s `'stays-here'`) lies past what the program has come to, or is refused:
+  below its homes loans cut up the room that a long range asked for later found nowhere else, and it lay in homes.
 - What never moves goes below the homes for as long as the cache has bodies there: a page the keeper
   cannot move, its index, was chosen again at each take, and from then on all went into homes.
 - A run of pages made in a full RAM lies where it keeps the fewest of a program's frames from their
