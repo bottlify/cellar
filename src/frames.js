@@ -51,7 +51,7 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
 export { frameName };
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
-    bindingJournal, framedBy, pagesAccountBytes } from './pages.js';
+    bindingJournal, framedBy, namedMark, pagesAccountBytes } from './pages.js';
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
@@ -207,6 +207,8 @@ const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 const C = name=>counterAt[name];
 
 const F_GEN = 1;
+/** The name a space's state pages are placed under (`Pages.holderOf`). */
+const STATES = namedMark('states');
 /**
  * No generation: a word holds any int32, -1 too once a frame passed 2^32 - 1 of
  * them, so a frame a read back leaves is named by a number no word holds.
@@ -3074,7 +3076,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} page
      */
     const giveState = page=>{
-        if (isState(page) && pages.retake(page))
+        // With no name where its placer ended first and another placed it for it.
+        if (isState(page) && (pages.retake(page, STATES) || pages.retake(page)))
         {
             Atomics.store(words, pw(page, P_OWNER), 0);
             pages.give(page);
@@ -6217,7 +6220,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             Atomics.store(words, pw(page, P_OWNER), -(chunk + 1));
             Atomics.store(words, DIR + chunk, page);
-            pages.placed(page);
+            pages.placed(page, 1, STATES);
         }
         else
         {

@@ -1474,3 +1474,13 @@ test('a run made in a full RAM lies on the homes of no frame the program has, wh
     unserve();
     run.close();
 });
+
+test('a page of a space\'s frame words says so by its name', async()=>{
+    const { run, space } = await windowed({});
+    assert.equal(space.map(0, F), 'ok');
+    const { pages } = run;
+    const names = Array.from({ length: pages.count }, (_, k)=>pages.holderOf(pages.first + k))
+        .filter(one=>one.by === 'placed').map(one=>one.name);
+    assert.equal(names.filter(name=>name === 'states').length, 1, names.join(' '));
+    run.close();
+});
