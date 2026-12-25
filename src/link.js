@@ -514,6 +514,39 @@ const run = (handler, args)=>{
         default: return handler(...args);
     }
 };
+/** The most arguments `runNumbers` hands on. */
+const NUMBERS_MOST = 4;
+/** The number of type `code` at `at`. @param {number} code @param {DataView} view @param {number} at */
+const numberAt = (code, view, at)=>(code === F64 ? view.getFloat64(at, true)
+    : code === I32 ? view.getInt32(at, true) : view.getUint32(at, true));
+/**
+ * `handler` called with the arguments of `part`, numbers all, read where they lie in `view`: no
+ * list is made, which is garbage, nor used again, which took a twentieth of an ask's time.
+ *
+ * @param {(...args: any[]) => any} handler @param {FixedPart} part @param {DataView} view
+ */
+const runNumbers = (handler, { codes }, view)=>{
+    const count = codes.length;
+    if (count === 0)
+    {
+        return handler();
+    }
+    const a = numberAt(codes[0], view, 0);
+    if (count === 1)
+    {
+        return handler(a);
+    }
+    let at = TYPE_BYTES[codes[0]];
+    const b = numberAt(codes[1], view, at);
+    if (count === 2)
+    {
+        return handler(a, b);
+    }
+    at += TYPE_BYTES[codes[1]];
+    const c = numberAt(codes[2], view, at);
+    return count === 3 ? handler(a, b, c)
+        : handler(a, b, c, numberAt(codes[3], view, at + TYPE_BYTES[codes[2]]));
+};
 /** The longest list of arguments kept for the calls after, and the most of one length. */
 const LIST_LONGEST = 16;
 const LISTS_KEPT = 64;
@@ -2761,7 +2794,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {number} id @param {Named | number} named  the target and
      *     method its name stood for when the call came, or the number of a name never sent
-     * @param {any[] | Unread} args
+     * @param {any[] | Unread | DataView} args  or the view of its slot, which they lie in, where
+     *     `runNumbers` hands them on
      * @returns {Promise<unknown> | undefined}
      */
     const dispatch = (id, named, args)=>{
@@ -2784,8 +2818,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error(`link: nothing answers ${target}.${method}`);
             }
-            result = run(handler, args);
-            argLists.letGo(args);
+            if (Array.isArray(args))
+            {
+                result = run(handler, args);
+                argLists.letGo(args);
+            }
+            else
+            {
+                result = runNumbers(handler, /** @type {FixedSchema} */ (named[2]).args, args);
+            }
         }
         catch (e){
             settleCall(id, named, false, e);
@@ -3500,7 +3541,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         holding = true;
         const named = names[number];
         const fixed = named?.[2];
-        /** @type {any[] | Unread} */
+        /** @type {any[] | Unread | DataView} */
         let args;
         try
         {
@@ -3511,8 +3552,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             const length = words[slot.at + REQUEST_BYTES];
             tallied(number, length);
-            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0, length, 0,
-                argLists.listOf));
+            const part = fixed.args;
+            args = part.texts === 0 && length === part.bytes && part.codes.length <= NUMBERS_MOST
+                ? slot.requestView
+                : /** @type {any[]} */ (readFixed(part, slot.requestView, 0, length, 0,
+                    argLists.listOf));
         }
         catch (e){
             args = new Unread(e);
