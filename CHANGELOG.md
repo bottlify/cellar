@@ -83,6 +83,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - A call of words in place is answered though a record sent before it waits for room: the room may be
   the asker's to give back, and it sleeps till it is answered. Two threads slept so for ever. What the
   handler of such a call sends waits for no room either, and its failure crosses in the slot then.
+- A value that finds no room in a link's stash for 50 ms crosses copied through the ring, where it
+  fits: the room may be kept by the call that waits for the answer behind it.
 - A keeper asked for pages again while it answers gives its thread's event loop a turn between: with
   threads that waited and asked at each look it answered for ever, and a program that had asked it to
   write a frame, which held the pages wanted, was never answered.

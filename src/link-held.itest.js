@@ -62,6 +62,49 @@ for (const [what, fails] of /** @type {[string, boolean][]} */ ([['answer', fals
         server.close();
         await ended.catch(()=>{});
         assert.deepEqual(said, fails ? [4, ...Array(3).fill('Error: said no')] : [4, 4, 4, 4]);
-        assert.deepEqual(taken, [1], 'the rest wait for the room still');
+        assert.equal(taken[0], 1);
+    });
+}
+
+for (const awaited of [true, false])
+{
+    test(`a value call whose handler sends the asker values it keeps is answered: ${awaited
+        ? 'the sends waited for' : 'sent and not waited for'}`, { timeout: 20_000 }, async()=>{
+        const { a, b } = createLinkMemory({ capacity: 1 << 15, words: 8, stash: 8192 });
+        /** @type {import('./link.js').Link} */
+        const server = openLink(a, { desk: { go: (/** @type {number} */ k)=>{
+            const sent = server.call('asker', 'take', [new Uint8Array(6000).fill(k)]);
+            awaited || server.tell('asker', 'take', [new Uint8Array(6000).fill(k + 100)]);
+            sent.catch(()=>{});
+            return k;
+        } } });
+        const ended = server.serve();
+        const worker = new Worker(`
+            const { parentPort, workerData } = require('node:worker_threads');
+            import(workerData.url).then(({ openLink })=>{
+                const taken = [];
+                const link = openLink(workerData.end, { asker: { take: bytes=>{
+                    taken.push(bytes[0]);
+                    return new Promise(()=>{});
+                } } });
+                const said = [];
+                const began = performance.now();
+                for (let k = 1; k < 5; k++)
+                {
+                    said.push(link.ask('desk', 'go', [k]));
+                }
+                parentPort.postMessage({ said, taken, ms: performance.now() - began });
+            });`, { eval: true, workerData: { end: b,
+            url: new URL('./link.js', import.meta.url).href } });
+        const { said, taken, ms } = await new Promise((resolve, reject)=>{
+            worker.once('message', resolve);
+            worker.once('error', reject);
+        });
+        await worker.terminate();
+        server.close();
+        await ended.catch(()=>{});
+        assert.deepEqual(said, [1, 2, 3, 4]);
+        assert.equal(taken.length, awaited ? 4 : 8, 'each came, in its order');
+        assert.ok(ms < 2000, `${ms} ms`);
     });
 }

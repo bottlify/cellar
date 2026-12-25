@@ -619,6 +619,12 @@ const notSent = (what, ms)=>new LinkNotSent(what, `no room to send it in ${ms} m
  * that opening's reset, which makes it send its names again. Its caller may make it again.
  */
 const NOT_RUN = 'the other side opened anew before the call was taken; it was not run';
+/**
+ * How long a record waits for room to lend its values in before they cross copied through the
+ * ring, where they fit: every wait of the other side reads the ring, but the room may be kept by
+ * the very call that waits for this side's answer.
+ */
+const LEND_WAIT_MS = 50;
 /** An answer's word of a call not run (`NOT_RUN`): no value, the caller says why. */
 const NOT_RUN_ANSWER = 3;
 /** A slot's failed word of a call in place not run: no failure is sent before it. */
@@ -1632,7 +1638,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @type {ReturnType<typeof createQueue<{ record: Uint8Array, until: number, leave: number,
      *     expire: WaitingCall | null, fresh: boolean, lends: number[] | null,
-     *     pending: any[] | null, held: number, settle: ((error?: unknown) => void) | null,
+     *     pending: any[] | null, held: number,
+     *     tried: number, settle: ((error?: unknown) => void) | null,
      *     range: Uint8Array | null, body: Uint8Array | null }>>}
      */
     const unsent = createQueue();
@@ -1932,6 +1939,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         return lends;
     };
+    /** The last to look for room to lend in waited its time for none. */
+    let roomless = false;
+    /** A record that waits for room is looked at again: `serve`'s wait, or whoever pumps. */
+    const lookAgain = ()=>{
+        state.let || bell.ring();
+    };
     /**
      * The bytes `entry` lends, all lent before any of its record goes; where the thread
      * may block, waited for as room in the ring is (`roomFor`): what this side reads
@@ -1949,8 +1962,21 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             const seen = bell.seen();
             entry.lends = lendAll(pending, pending.length, entry.body ?? entry.record);
-            if (entry.lends === null && lender.figures().outstanding === 0)
+            if (entry.lends === null && entry.tried === 0)
             {
+                entry.tried = performance.now();
+                // Nobody rings this side for time that passed: it looks again itself then.
+                block || setTimeout(lookAgain, LEND_WAIT_MS);
+            }
+            // Room that did not come may be kept by a thread that waits for this record.
+            roomless &&= entry.lends === null;
+            const copied = entry.lends === null
+                && (roomless || performance.now() - entry.tried >= LEND_WAIT_MS)
+                && (entry.body ?? entry.record).length + entry.held <= longest;
+            if (copied || (entry.lends === null && lender.figures().outstanding === 0))
+            {
+                // Those after it wait no more, till one finds room.
+                roomless ||= copied;
                 // Not all at once in a stash that holds nothing of this side's - more bytes
                 // than it has, or rooms that do not lie side by side: no wait brings the
                 // room, so they cross copied through the ring, as bytes past the stash do,
@@ -2174,7 +2200,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const body = range === null ? null : record;
         const named = body === null ? record : namePlaced(body);
         const ticket = unsent.push({ record: named, until, leave, expire,
-            fresh: unsent.length === 0, lends: null, pending, held: copies, settle, range, body });
+            fresh: unsent.length === 0, lends: null, pending, held: copies, settle, range, body,
+            tried: 0 });
         unsentBytes += named.length + copies;
         counts.unsentBytesPeak = Math.max(counts.unsentBytesPeak, unsentBytes);
         try
