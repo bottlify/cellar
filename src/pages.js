@@ -416,6 +416,8 @@ const STEP_MS = 30_000;
  * none brought its page: only one step may take as long as `STEP_MS`.
  */
 const RUN_MS = 5000;
+/** How long a taker refused keeps its place among those that wait, to ask again. */
+const KEPT_MS = 1000;
 /** How long a taker sleeps at most before it looks again, and where its own put-outs wait. */
 const LOOK_MS = 50;
 export const SETTLE_MS = 5;
@@ -1284,9 +1286,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * A place of the table taken for `wants` pages: the place, -1 where
      * every one is taken. The ticket is stored last, so no place is read half written.
      *
-     * @param {number} wants
+     * @param {number} wants @param {number} [was]  the ticket it comes with, 0 for a new one
      */
-    const comeHere = wants=>{
+    const comeHere = (wants, was = 0)=>{
         for (let place = 0; place < HERE; place++)
         {
             const entry = hereAt(place);
@@ -1301,7 +1303,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 Atomics.store(head, entry + H_HELD, 0);
                 Atomics.store(head, entry + H_LACK, 0);
                 sayInside(entry);
-                let ticket = 0;
+                let ticket = was;
                 while (ticket === 0)
                 {
                     ticket = (Atomics.add(head, H_TICKET, 1) + 1) | 0;
@@ -2556,6 +2558,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** The ticket of this thread's last wait refused, and when: it asks again with it. */
+    let refusedTicket = 0;
+    let refusedAt = -Infinity;
     /**
      * `withRoom` past a take that found nothing: a function of its own, so a take that finds
      * its page runs none of it.
@@ -2636,6 +2641,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         let since = asked;
         let steps = row ? 0 : Atomics.load(head, H_STEPS);
         let stepped = false;
+        let had = false;
+        let ticketed = 0;
         let pause = 1;
         waits++;
         try
@@ -2649,10 +2656,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // Every place taken: this taker waits too, in no order, and looks often.
                 if (place < 0)
                 {
-                    place = comeHere(wanted > 1 && !row ? 0 : wanted);
+                    // Refused a moment ago it goes before those that came after its ask then.
+                    place = comeHere(wanted > 1 && !row ? 0 : wanted, performance.now()
+                        - refusedAt < KEPT_MS ? refusedTicket : 0);
+                    refusedAt = -Infinity;
                     wantStill();
                 }
                 const ticket = place < 0 ? 0 : Atomics.load(head, hereAt(place) + 1);
+                ticketed ||= ticket;
                 /** @type {string | number} */
                 let coming = ROOM_ASKED;
                 let again = null;
@@ -2709,6 +2720,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 if (again !== null)
                 {
+                    had = true;
                     return again;
                 }
                 // What it rang itself up to here - a range taken and given back as the next
@@ -2821,6 +2833,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         finally
         {
             waits--;
+            if (!had)
+            {
+                refusedTicket = ticketed;
+                refusedAt = performance.now();
+            }
             // It waits no more, said first: who has the slot next finds its frames may leave.
             if (place >= 0)
             {

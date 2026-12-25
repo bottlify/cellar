@@ -1007,3 +1007,45 @@ test('a thread that leaves its wait, or gives no more, as another asks who waits
     head[22] = 0;
     run.close();
 });
+
+test('a taker refused that asks again goes before those that came after its first ask, and one that'
+    + ' asks again late does not', ()=>{
+    for (const [late, wants] of /** @type {[number, boolean][]} */ ([[0, true], [1100, false]]))
+    {
+        const { mine, other, pages } = account();
+        const no = ()=>'no page';
+        assert.ok(ended(()=>mine.withRoom(1, ()=>mine.take(), no)).refused);
+        held(late);
+        // The first take of each is before it waits.
+        let takes = 0;
+        let looks = 0;
+        /** @type {{ page: number } | null} */
+        let first = null;
+        const got = other.withRoom(1, ()=>{
+            if (++takes === 2)
+            {
+                // One page comes free as both want it.
+                other.give(/** @type {number} */ (pages.pop()));
+                try
+                {
+                    mine.withRoom(1, ()=>{
+                        if (++looks === 1)
+                        {
+                            return null;
+                        }
+                        first = mine.take();
+                        // The one look it has here: the other thread waits beneath it.
+                        throw new Error('looked');
+                    }, no);
+                }
+                catch (e){
+                    assert.match(String(e), /looked/);
+                }
+                first === null || other.give(pages.pop() ?? NaN);
+            }
+            return other.take();
+        }, no);
+        assert.ok(got !== null);
+        assert.equal(first !== null, wants, `${late} ms after the refusal`);
+    }
+});
