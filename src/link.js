@@ -1636,6 +1636,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     range: Uint8Array | null, body: Uint8Array | null }>>}
      */
     const unsent = createQueue();
+    /**
+     * Whether a record unsent waits for room to lend its values in, which the other side may keep,
+     * and not for the ring's alone, which any wait of that side's frees.
+     */
+    const lendsWait = ()=>unsent.length > 0 && unsent.some(hasPending);
+    const hasPending = (/** @type {{ pending: any[] | null }} */ entry)=>entry.pending !== null;
     let unsentAt = 0;
     /**
      * Bytes of the records in `unsent` and of the copies they keep for the stash (`held`):
@@ -3111,7 +3117,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const notRunHere = failure === NOT_RUN_FAILURE;
         const inWords = words[theirSlots[slotOf(callsTaken)].at + METHOD] === 0;
         // A record of it would go after those that have no room, which may be the asker's to give.
-        const here = failure !== undefined && !notRunHere && inWords && unsent.length > 0;
+        const here = failure !== undefined && !notRunHere && inWords && lendsWait();
         try
         {
             if (here)
@@ -3132,7 +3138,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             words[at + FAILED] = failure === undefined ? 0 : notRunHere ? NOT_RUN_IN_PLACE
                 : here ? FAILED_HERE : 1;
             words[at + ANSWER_BYTES] = failure === undefined || here ? length : 0;
-            ordered ||= !inWords || (failure !== undefined && !here && !notRunHere);
+            ordered ||= !inWords;
+            failing ||= failure !== undefined && !here && !notRunHere;
             callsTaken = (callsTaken + 1) | 0;
             // Within a pass over the calls waiting, the count goes out once, at its end.
             if (passing)
@@ -3155,8 +3162,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let passing = false;
     /** Whether answers in place are given and their count not published yet. */
     let answersOwed = false;
-    /** Whether one of those comes after the records sent before it (`publishAnswers`). */
+    /** Whether one of those is a method's, and whether the failure of one is a record sent. */
     let ordered = false;
+    let failing = false;
     /** Whether a call of words is being run: what it sends waits for no room (`sendBlocks`). */
     let wording = false;
     /**
@@ -3164,18 +3172,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * side sent before them is all in the ring: a failure goes as a record
      * before its answer, and a side that cannot block keeps what has no room
      * yet for its next pump (`unsent`); published sooner, the asker would see
-     * the answer and look for a failure not there. A method's answer keeps that order too. One
-     * of words waits for no record: what those wait for may be room the asker keeps, asleep
-     * till it is answered (a program that asked its keeper to put out a page).
+     * the answer and look for a failure not there. A method's answer keeps that order too, but
+     * where a record waits for room to lend in, as one of words does always: that room may be
+     * the asker's to give back, asleep till it is answered (a program that asked its keeper to
+     * put out a page).
      */
     const publishAnswers = ()=>{
-        if (unsent.length > 0 && ordered)
+        if (unsent.length > 0 && (failing || (ordered && !lendsWait())))
         {
             answersOwed = true;
             return;
         }
         answersOwed = false;
         ordered = false;
+        failing = false;
         Atomics.store(words, theirs + ANSWERED, callsTaken);
         sent(outbound.bell.ring());
     };
