@@ -15,6 +15,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from './test.fixture.js';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { RunBroken, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
@@ -26,6 +27,7 @@ import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
 import { WrongLayout } from './bytes.js';
+import { NoRoom } from './reader.js';
 
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
@@ -1815,5 +1817,32 @@ test('a place and spans under a name: holderOf says it of each of their pages, o
         assert.throws(()=>run.place(MIB, { name }), RangeError, name);
         assert.throws(()=>run.spans(MIB, { name }), RangeError, name);
     }
+    run.close();
+});
+
+test('growIfRoom: a range grown where it lies, or -1 with nothing changed and nothing made: a run'
+    + ' of pages, a small range and a span', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+    const at = run.place(MIB);
+    assert.equal(run.growIfRoom(at, 17 * 65536), at);
+    const after = run.pages.takeAt(at / 65536 + 17, 1);
+    assert.ok(after !== null);
+    run.pages.placed(after.page);
+    assert.equal(run.growIfRoom(at, 18 * 65536), -1);
+    assert.throws(()=>run.grow(at, 18 * 65536), /the range at .* is 1114112 bytes, and page/);
+    const small = run.place(100);
+    assert.equal(run.growIfRoom(small, 120), small);
+    assert.equal(run.growIfRoom(small, 60_000), -1);
+    assert.throws(()=>run.grow(small, 60_000), NoRoom);
+    const spans = run.spans(MIB);
+    const span = spans.place(3000);
+    assert.equal(spans.growIfRoom(span, 200_000), -1);
+    assert.throws(()=>spans.grow(span, 200_000), NoRoom);
+    const made = await bytesPerCall(()=>{
+        run.growIfRoom(at, 18 * 65536);
+        spans.growIfRoom(span, 200_000);
+    });
+    assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
+    assert.throws(()=>run.growIfRoom(at + 512, 10), RangeError);
     run.close();
 });

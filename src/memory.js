@@ -541,14 +541,16 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /** The steps opened here, by record: one taken there again is as long, or opened anew. @type {Map<number, ReturnType<typeof spansOf>>} */
     const stepsOpen = new Map();
+    /** The pages each had as it was opened: another step may lie by its record since. @type {Map<number, number>} */
+    const stepsPages = new Map();
     /** The spans of step `n`, or of a first run. @param {number} n */
     const stepSpans = n=>{
         let spans = stepsOpen.get(n);
-        if (spans === undefined || spansBytes({ bytes: spans.bytes }) > runs[n] * PAGE_BYTES
-            || spansBytes({ bytes: spans.bytes }) <= (runs[n] - 1) * PAGE_BYTES)
+        if (spans === undefined || stepsPages.get(n) !== runs[n])
         {
             spans = spansOf(n);
             stepsOpen.set(n, spans);
+            stepsPages.set(n, runs[n]);
         }
         return spans;
     };
@@ -823,18 +825,11 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /** The spans that grow of record `n`, this thread's opening. @param {number} n */
     const grownOf = n=>growSpans({ first: n, most: runs[n + 5],
-        locked: work=>{
+        lock: ()=>{
             open();
             lock();
-            try
-            {
-                return work();
-            }
-            finally
-            {
-                unlockOwned(head, H_LOCK, identity);
-            }
         },
+        unlock: ()=>unlockOwned(head, H_LOCK, identity),
         next: one=>runs[one + 4] - 1,
         spans: stepSpans,
         take: (bytes, wait)=>{
@@ -1263,8 +1258,8 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
                 return `page ${page} is a run of identity ${runs[n + 1]}'s`;
             }
-            const { name } = pages.holderOf(page);
-            if (name !== undefined)
+            const name = pages.nameOn(page);
+            if (name !== '')
             {
                 return `page ${page} is placed as ${name}`;
             }
@@ -1727,6 +1722,33 @@ function handleOf(memory, directory, identities, identity, pages){
          * @returns {number}
          */
         grow(at, bytes){
+            if (self.growIfRoom(at, bytes) >= 0)
+            {
+                return at;
+            }
+            if (at >= smallBase && at < smallBase + small.bytes)
+            {
+                return smalls.grow(at, bytes);
+            }
+            const inSmall = smallAt(at);
+            if (inSmall >= 0)
+            {
+                return smallOf(inSmall).grow(at, bytes);
+            }
+            const n = recordAt(at);
+            const length = runs[n];
+            throw new NoRoom('a place', bytes, 'after', { what: 'memory',
+                detail: `the range at ${at} is ${length * PAGE_BYTES} bytes, and ${heldBy(
+                    pageOf(n) + length, Math.ceil(bytes / PAGE_BYTES) - length)}` });
+        },
+        /**
+         * `grow`, a refusal its answer, -1, and nothing made for it: for a caller that places
+         * the range elsewhere then, as at every read that needs more.
+         *
+         * @param {number} at @param {number} bytes
+         * @returns {number}
+         */
+        growIfRoom(at, bytes){
             open();
             if (!(Number.isInteger(bytes) && bytes > 0))
             {
@@ -1734,7 +1756,7 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             if (at >= smallBase && at < smallBase + small.bytes)
             {
-                return smalls.grow(at, bytes);
+                return smalls.growIfRoom(at, bytes);
             }
             identity.check();
             const inSmall = smallAt(at);
@@ -1743,7 +1765,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 lock();
                 try
                 {
-                    return smallOf(inSmall).grow(at, bytes);
+                    return smallOf(inSmall).growIfRoom(at, bytes);
                 }
                 finally
                 {
@@ -1772,9 +1794,7 @@ function handleOf(memory, directory, identities, identity, pages){
             const run = pages.takeAt(from, wanted - length);
             if (run === null)
             {
-                throw new NoRoom('a place', bytes, 'after', { what: 'memory',
-                    detail: `the range at ${at} is ${length * PAGE_BYTES} bytes, and`
-                        + ` ${heldBy(from, wanted - length)}` });
+                return -1;
             }
             // The record first, then the pages placed: a thread that ends between leaves
             // the pages taken by it, which its gone gives back with the run.

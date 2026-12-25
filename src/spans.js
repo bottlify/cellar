@@ -637,6 +637,23 @@ export function spansOver({ memory, head, base: said, identity }){
          * @param {number} at @param {number} bytes
          */
         grow(at, bytes){
+            if (self.growIfRoom(at, bytes) < 0)
+            {
+                const value = packedAt(at);
+                throw new NoRoom('a span', bytes, 'after', { what: 'spans', detail: value !== null
+                    ? `the value at ${at} is packed in a slot of ${CLASSES[value.k]}`
+                        + ' bytes, and a packed value grows only inside its slot'
+                    : `the span at ${at} lies in a block of ${blockOf(buddy.lengthOf(spanOf(at)))}`
+                        + ' bytes, and a span grows only inside its block, over grains free' });
+            }
+            return at;
+        },
+        /**
+         * `grow`, a refusal its answer, -1, and nothing made for it: for a caller with another way.
+         *
+         * @param {number} at @param {number} bytes
+         */
+        growIfRoom(at, bytes){
             identity.check();
             // More than the spans hold is no room after it, as any growth its block does not hold.
             whole('spans', 'a span\'s bytes', bytes, 1);
@@ -650,13 +667,7 @@ export function spansOver({ memory, head, base: said, identity }){
                 const value = packedAt(at);
                 if (value !== null)
                 {
-                    if (bytes > CLASSES[value.k])
-                    {
-                        throw new NoRoom('a span', bytes, 'after', { what: 'spans',
-                            detail: `the value at ${at} is packed in a slot of ${CLASSES[value.k]}`
-                                + ' bytes, and a packed value grows only inside its slot' });
-                    }
-                    return at;
+                    return bytes > CLASSES[value.k] ? -1 : at;
                 }
                 const offset = spanOf(at);
                 was = buddy.lengthOf(offset);
@@ -668,9 +679,7 @@ export function spansOver({ memory, head, base: said, identity }){
             }
             if (!grown)
             {
-                throw new NoRoom('a span', bytes, 'after', { what: 'spans',
-                    detail: `the span at ${at} lies in a block of ${blockOf(was)} bytes, and a`
-                        + ' span grows only inside its block, over grains free' });
+                return -1;
             }
             const length = buddy.lengthOf(at - base);
             if (length > was)

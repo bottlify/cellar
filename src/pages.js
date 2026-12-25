@@ -570,6 +570,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     (an urgent reserve's `'held'`): the pages free; those every space's frames hold; those
  *     placed with no mark (the frames' among them); by mark, those placed with one (a
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
+ * @property {(page: number) => string} nameOn  the name `holderOf` says page `page` is placed
+ *     with, '' for none: no object made for it
  * @property {(page: number) => { by: 'free' | 'taken' | 'frames' | 'cache' | 'placed',
  *     id: number, name?: string }} holderOf  who holds one page now, for a report: nobody
  *     (`free`, as a page outside the account); an opening that took it and has not placed it yet
@@ -3286,6 +3288,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
             }
             return { free, frames: self.heldByOthers(-1), placed, marks, taken };
+        },
+        nameOn(page){
+            const index = whole('pages', 'a page', page) - first;
+            const word = index >= 0 && index < total ? Atomics.load(takers, index) : 0;
+            return word >= 0 || isFramed(word) || self.movable(page) ? ''
+                : nameIn(word) || nameIn(nameOf(word));
         },
         holderOf(page){
             const index = whole('pages', 'a page', page) - first;

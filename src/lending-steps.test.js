@@ -297,3 +297,34 @@ test('a lender gone as a copy longer than a step is read: the next keeps it, and
     l.borrower.done(lend);
     third.close();
 });
+
+test('a room lent in a step given back is forgotten with it: another\'s bytes that lie there later'
+    + ' are lent as any', async()=>{
+    let now = 1_000_000;
+    const real = Date.now;
+    Date.now = ()=>now;
+    try
+    {
+        const l = await opened();
+        const rooms = Array.from({ length: 12 }, ()=>
+            /** @type {Uint8Array} */ (l.lender.takeRoom(60 * KIB)));
+        const lends = rooms.map(room=>l.lender.lend(0, room.length, { bytes: room.fill(3) }));
+        lends.forEach(lend=>l.read(lend, 3, 60 * KIB));
+        for (let look = 0; look < 6; look++)
+        {
+            now += 1500;
+            l.read(l.stashed(1, 1000), 1, 1000);
+        }
+        const gone = rooms.filter(room=>l.run.pages.holderOf(room.byteOffset >>> 16).by === 'free');
+        assert.ok(gone.length > 0);
+        const { byteOffset } = gone[0];
+        assert.ok(l.run.pages.takeAt(byteOffset >>> 16, 1) !== null);
+        const own = new Uint8Array(l.run.memory.buffer, byteOffset, 1000).fill(9);
+        l.read(l.lender.lend(0, 1000, { bytes: own }), 9, 1000);
+        l.run.close();
+    }
+    finally
+    {
+        Date.now = real;
+    }
+});

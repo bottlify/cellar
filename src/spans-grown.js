@@ -27,7 +27,8 @@ const LOOK_MS = 500;
  * @typedef {Object} Steps
  * @property {number} first  the first run
  * @property {number} most  the bytes all may take
- * @property {<T>(work: () => T) => T} locked  `work` under the lock of places
+ * @property {() => void} lock  the lock of places taken
+ * @property {() => void} unlock
  * @property {(n: number) => number} next  the step after `n`, -1 for none
  * @property {(n: number) => import('./spans.js').Spans} spans  its spans, this thread's opening
  * @property {(bytes: number, wait: boolean) => number} take  a run of spans of `bytes`, this
@@ -44,7 +45,7 @@ const clock = ()=>Date.now() | 0 || 1;
 
 /** @param {Steps} steps */
 export function growSpans(steps){
-    const { first, most, locked, spans } = steps;
+    const { first, most, spans } = steps;
     const base = spans(first);
     const step = base.bytes;
 
@@ -72,23 +73,76 @@ export function growSpans(steps){
         }
         return undefined;
     };
+    /**
+     * `work` under the lock. Not for what a sound's thread calls: a function made for it at each
+     * call is garbage there.
+     *
+     * @template T
+     * @param {() => T} work
+     */
+    const locked = work=>{
+        steps.lock();
+        try
+        {
+            return work();
+        }
+        finally
+        {
+            steps.unlock();
+        }
+    };
+    /** The step `at` lies in, -1 for none. Under the lock. @param {number} at */
+    const stepAt = at=>{
+        let n = first;
+        while (n >= 0 && !spans(n).reaches(at))
+        {
+            n = steps.next(n);
+        }
+        return n;
+    };
     /** The spans of the step `at` lies in. @param {number} at */
-    const stepOf = at=>locked(()=>each(of=>(of.reaches(at) ? of : undefined))) ?? base;
+    const stepOf = at=>{
+        steps.lock();
+        try
+        {
+            const n = stepAt(at);
+            return n < 0 ? base : spans(n);
+        }
+        finally
+        {
+            steps.unlock();
+        }
+    };
     /** The bytes all the steps may give. Under the lock. */
     const held = ()=>{
         let bytes = 0;
-        each(of=>void (bytes += of.bytes));
+        for (let n = first; n >= 0; n = steps.next(n))
+        {
+            bytes += spans(n).bytes;
+        }
+        return bytes;
+    };
+    /** Those of them free. Under the lock. */
+    const spareInAll = ()=>{
+        let bytes = 0;
+        for (let n = first; n >= 0; n = steps.next(n))
+        {
+            bytes += spans(n).spare();
+        }
         return bytes;
     };
     let looked = clock() - LOOK_MS | 0;
     /** The steps empty a while given back, but the first. Under the lock. */
     const dropEmpty = ()=>{
         const now = clock();
-        if ((now - looked | 0) < LOOK_MS)
+        if ((now - looked | 0) >= LOOK_MS)
         {
-            return;
+            looked = now;
+            dropEmptyAt(now);
         }
-        looked = now;
+    };
+    /** Apart, as its function is made for this look alone. @param {number} now */
+    const dropEmptyAt = now=>{
         each((of, n, before)=>{
             if (n === first)
             {
@@ -154,24 +208,24 @@ export function growSpans(steps){
          */
         placeIfRoom(bytes){
             let spare = step;
-            const found = locked(()=>{
+            let found = -1;
+            steps.lock();
+            try
+            {
                 dropEmpty();
-                return each(of=>{
-                    const had = of.spare() < bytes ? -1 : of.placeIfRoom(bytes);
-                    if (had < 0)
-                    {
-                        return undefined;
-                    }
+                for (let n = first; n >= 0 && found < 0; n = steps.next(n))
+                {
+                    const of = spans(n);
+                    found = of.spare() < bytes ? -1 : of.placeIfRoom(bytes);
                     // What is left in all only as the one placed in is nearly full.
-                    spare = of.spare();
-                    if (spare < step / 4)
-                    {
-                        spare = 0;
-                        each(one=>void (spare += one.spare()));
-                    }
-                    return had;
-                }) ?? -1;
-            });
+                    spare = found < 0 ? spare : of.spare();
+                }
+                spare = found >= 0 && spare < step / 4 ? spareInAll() : spare;
+            }
+            finally
+            {
+                steps.unlock();
+            }
             if (found < 0)
             {
                 return placeAhead(bytes, mayBlock());
@@ -187,13 +241,24 @@ export function growSpans(steps){
             }
         },
         /** `Spans.giveIfPlaced`. @param {number} at */
-        giveIfPlaced: at=>locked(()=>{
-            const given = each(of=>(of.reaches(at) ? of.giveIfPlaced(at) : undefined)) ?? false;
-            dropEmpty();
-            return given;
-        }),
+        giveIfPlaced(at){
+            steps.lock();
+            try
+            {
+                const n = stepAt(at);
+                const given = n >= 0 && spans(n).giveIfPlaced(at);
+                dropEmpty();
+                return given;
+            }
+            finally
+            {
+                steps.unlock();
+            }
+        },
         /** `Spans.grow`: within its step. @param {number} at @param {number} bytes */
         grow: (at, bytes)=>stepOf(at).grow(at, bytes),
+        /** `Spans.growIfRoom`: within its step. @param {number} at @param {number} bytes */
+        growIfRoom: (at, bytes)=>stepOf(at).growIfRoom(at, bytes),
         /** `Spans.lend`. @param {number} at @param {number} to */
         lend: (at, to)=>stepOf(at).lend(at, to),
         /** `Spans.takeBack`. @param {number} at */
