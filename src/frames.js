@@ -4750,12 +4750,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         let next = 0;
         // Only the unread suffix is private. A published or returned page
         // may already have been taken again, even by this opening.
+        // One that throws midway is made again from where it stopped (`rollback`): the frames
+        // first, as one left being read is waited for by every thread that wants it.
         const undo = ()=>{
-            for (let i = next; i < got.length; i++)
-            {
-                pages.give(got[i].page);
-            }
             unreadAll(first, generations);
+            for (; next < got.length; next++)
+            {
+                pages.takerOf(got[next].page) === id && pages.give(got[next].page);
+            }
             return false;
         };
         let rollingBack = false;
@@ -4763,7 +4765,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const finish = work=>{
             let entered = false;
             const publish = ()=>{
-                entered = true;
                 const result = work();
                 if (result === 'later')
                 {
@@ -4771,6 +4772,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     rollingBack = true;
                     undo();
                 }
+                // Not before: what threw in there is undone by the next lock taken.
+                entered = true;
                 return result;
             };
             try

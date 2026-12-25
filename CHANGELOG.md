@@ -75,7 +75,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   went behind all that came after its first ask.
 - A frame whose home was free but kept for another's run of pages was taken to have room: a fault
   asked for it again inside itself until the stack ran out, and a map ran round for a second. Such a
-  home is held: the frame lies elsewhere, or waits.
+  home is held: the frame lies elsewhere, or waits. And a roll-back that throws midway is made
+  whole by the next call: its frames were left as being read, `later` to every thread for good.
 - A wait for one page ends 5 s after its ask where givers took steps and none brought it: each step
   began its time anew, its own put-outs among them, so a page that always went to another was waited
   for without end. One slow step is waited for as before, up to 30 s. A taker whose every

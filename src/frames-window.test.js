@@ -1325,3 +1325,41 @@ test('room that is said to be there and never had ends a fault and a map in `lat
     assert.equal(space.audit().wrong, 0);
     run.close();
 });
+
+test('a roll-back that throws midway is made whole by the next call: no frame is left being read,'
+    + ' no page lost', async()=>{
+    for (const at of /** @type {const} */ (['give', 'takerOf']))
+    {
+        const { run, space } = await windowed({ flagged: true, asks: false });
+        assert.equal(space.map(0, 8 * F), 'ok');
+        assert.equal(space.evictNow(0, 4 * F), 4);
+        space.settle();
+        const free = run.pages.free();
+        const { take } = run.pages;
+        let takes = 0;
+        let thrown = 0;
+        const broken = ()=>{
+            if (thrown++ === 0)
+            {
+                throw new RangeError('out of stack');
+            }
+            return assert.fail('once');
+        };
+        // One page of four is had, and giving it back throws.
+        /** @param {() => unknown} act */
+        const short = act=>/** @type {const} */ (['takeGiven', 'takeAt', 'takeRun', 'takeInWord'])
+            .reduce((/** @type {() => unknown} */ within, name)=>()=>replacing(run.pages, name,
+                ()=>null, within), act)();
+        assert.throws(()=>short(()=>replacing(run.pages, 'take',
+            ()=>(takes++ === 0 ? take() : null), ()=>replacing(run.pages, at, broken,
+                ()=>space.pin(0, 4 * F)))), /out of stack/);
+        assert.equal(thrown, 1);
+        space.settle();
+        assert.equal(space.figures().restoring, 0, at);
+        assert.equal(run.pages.free(), free, at);
+        assert.equal(space.pin(0, 4 * F), 'ok');
+        space.release(0, 4 * F);
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    }
+});
