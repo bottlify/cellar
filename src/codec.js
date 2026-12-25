@@ -632,28 +632,7 @@ function put(out, value, depth){
     }
     else if (value instanceof Error)
     {
-        const kind = ERRORS.findIndex(Kind=>value instanceof Kind);
-        out.u8(ERROR);
-        out.u8(kind);
-        put(out, value.message, depth + 1);
-        const caused = Object.hasOwn(value, 'cause');
-        out.u8(caused ? 1 : 0);
-        if (caused)
-        {
-            put(out, value.cause, depth + 1);
-        }
-        if (value instanceof AggregateError)
-        {
-            put(out, value.errors, depth + 1);
-        }
-        const record = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (value));
-        const keys = Object.keys(value).filter(key=>key !== 'cause');
-        out.u32(keys.length);
-        for (let i = 0; i < keys.length; i++)
-        {
-            put(out, keys[i], depth + 1);
-            put(out, record[keys[i]], depth + 1);
-        }
+        putError(out, value, depth);
     }
     else if (Array.isArray(value))
     {
@@ -680,6 +659,36 @@ function put(out, value, depth){
     {
         throw new Error(`codec: a ${Object.prototype.toString.call(value)} cannot cross`
             + (isShared(value) ? ': a view of it does, where the link names it' : ''));
+    }
+}
+
+/**
+ * An error, apart from `put`, whose every call its closures would make a scope for.
+ *
+ * @param {ReturnType<typeof createWriter>} out @param {Error} value @param {number} depth
+ */
+function putError(out, value, depth){
+    const kind = ERRORS.findIndex(Kind=>value instanceof Kind);
+    out.u8(ERROR);
+    out.u8(kind);
+    put(out, value.message, depth + 1);
+    const caused = Object.hasOwn(value, 'cause');
+    out.u8(caused ? 1 : 0);
+    if (caused)
+    {
+        put(out, value.cause, depth + 1);
+    }
+    if (value instanceof AggregateError)
+    {
+        put(out, value.errors, depth + 1);
+    }
+    const record = /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (value));
+    const keys = Object.keys(value).filter(key=>key !== 'cause');
+    out.u32(keys.length);
+    for (let i = 0; i < keys.length; i++)
+    {
+        put(out, keys[i], depth + 1);
+        put(out, record[keys[i]], depth + 1);
     }
 }
 

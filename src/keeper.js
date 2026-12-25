@@ -4892,6 +4892,8 @@ async function keeperOf(options, taking){
         }
         return readFrom(file, at, view);
     };
+    /** Where a call of the disk is, set at each: a disk reads it before it answers. */
+    const placeAt = { at: 0 };
     /**
      * Writes `view` to `file` at `at`: at once where its memory is fixed, in
      * pieces through the keeper's own otherwise. Whether all of it was.
@@ -4902,7 +4904,8 @@ async function keeperOf(options, taking){
         forgetAhead(file);
         if (fixedMemory(view))
         {
-            const whole = file.write(view, { at }) === view.length;
+            placeAt.at = at;
+            const whole = file.write(view, placeAt) === view.length;
             if (whole)
             {
                 stepped();
@@ -4917,7 +4920,8 @@ async function keeperOf(options, taking){
                 return false;
             }
             piece.set(view.subarray(done, done + piece.length));
-            if (file.write(piece, { at: at + done }) !== piece.length)
+            placeAt.at = at + done;
+            if (file.write(piece, placeAt) !== piece.length)
             {
                 return false;
             }
@@ -4934,7 +4938,8 @@ async function keeperOf(options, taking){
     const readFrom = (file, at, view)=>{
         if (fixedMemory(view))
         {
-            return file.read(view, { at });
+            placeAt.at = at;
+            return file.read(view, placeAt);
         }
         let done = 0;
         while (done < view.length)
@@ -4944,7 +4949,8 @@ async function keeperOf(options, taking){
             {
                 break;
             }
-            const read = file.read(piece, { at: at + done });
+            placeAt.at = at + done;
+            const read = file.read(piece, placeAt);
             view.set(piece.subarray(0, read), done);
             done += read;
             if (read < piece.length)
@@ -6201,6 +6207,8 @@ async function keeperOf(options, taking){
         }
         const both = packsOwn > 0 ? Math.max(diskMost, packsOwn + diskPromised) : diskMost;
         pages = createPageFile(pagesFile, { write: writeTo, read: readFrom,
+            memory: arena.memory,
+            bytesTo: end=>(memoryBytes = viewReaching(memoryBytes, arena.memory, end)),
             room(bytes){
                 // Sooner by what is to be moved, whose copy is written before its pack goes.
                 const past = ()=>onDiskBytes + Math.min(lentToNeeded, packBytes) > both - bytes

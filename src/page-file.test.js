@@ -103,6 +103,55 @@ const refusing = ()=>{
     } } };
 };
 
+test('frames told by numbers and by name are the same frames, of several generations at once: each'
+    + ' reads what it put out last, and the file is as long as the most out', async()=>{
+    const { keeper, file } = await opened();
+    // One of them ends in a digit, so its frames are told from others' by their whole names alone.
+    const prefixes = ['frames/', 'p1/', 'p1', '', 'a.b/'];
+    const other = ['noFrame', 'x/01.2', 'x/1', '3.5000000000', '3.705032704'];
+    /** @type {Map<string, number>} */
+    const model = new Map();
+    let seed = 11;
+    const next = (/** @type {number} */ most)=>(seed = seed * 48271 % 2147483647) % most;
+    let most = 0;
+    for (let n = 0; n < 4000; n++)
+    {
+        const named = next(12) === 0;
+        const prefix = prefixes[next(prefixes.length)];
+        const frame = next(7) + 10;
+        const generation = next(3) === 0 ? 0xffff_fff0 + next(2) : next(3);
+        const name = named ? other[next(other.length)] : `${prefix}${frame}.${generation}`;
+        const byNumber = !named && next(2) === 0;
+        const view = new Uint8Array(F);
+        const act = next(10);
+        if (act < 5)
+        {
+            view[0] = n & 255;
+            view[F - 1] = n >>> 8;
+            assert.equal(byNumber ? file.evictFrame(prefix, frame, generation, view)
+                : file.evict(name, view), true);
+            model.set(name, n);
+            most = Math.max(most, model.size);
+        }
+        else if (act < 8)
+        {
+            const there = byNumber ? file.restoreFrame(prefix, frame, generation, view)
+                : file.restore(name, view);
+            assert.equal(there, model.has(name), name);
+            there && assert.equal(view[0] | view[F - 1] << 8, model.get(name), name);
+        }
+        else
+        {
+            assert.equal(byNumber ? file.dropFrame(prefix, frame, generation) : file.drop(name),
+                model.delete(name), name);
+        }
+        assert.equal(file.figures().frames, model.size);
+    }
+    // The page put out anew is written before the one before it goes: a slot more.
+    assert.ok(file.figures().bytes <= (most + 1) * F && file.figures().mostSlots === most);
+    keeper.close();
+});
+
 test('a disk that refuses a frame, or takes a part of it, leaves the copy there was and takes the'
     + ' frame once it can', async()=>{
     for (const says of ['throw', 'part'])

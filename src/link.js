@@ -87,7 +87,8 @@ function takeSettlers(resolve, reject){
  *
  * @typedef {{ resolve: (this: WaitingCall, value: any) => void,
  *     reject: (this: WaitingCall, error: Error) => void, target: string, method: string,
- *     value?: any, error?: Error, id?: number, timeoutMs?: number, again?: boolean }} WaitingCall
+ *     value?: any, error?: Error, id?: number, timeoutMs?: number, ticket?: number,
+ *     again?: boolean }} WaitingCall
  *     `id` and `timeoutMs` of one with a deadline, for its record that waits past it
  *     (`expireCall`); `again` where the record serves another call once this one is answered
  */
@@ -495,6 +496,24 @@ const namesMethods = only=>{
 const NO_NAMES = [];
 /** @param {number} length @returns {any[]} */
 const newList = length=>new Array(length);
+const NO_BYTES = new Uint8Array(0);
+/**
+ * `handler` called with `args`: up to four each by itself, as a spread makes a list of its own in
+ * JavaScriptCore at each call.
+ *
+ * @param {(...args: any[]) => any} handler @param {any[]} args
+ */
+const run = (handler, args)=>{
+    switch (args.length)
+    {
+        case 0: return handler();
+        case 1: return handler(args[0]);
+        case 2: return handler(args[0], args[1]);
+        case 3: return handler(args[0], args[1], args[2]);
+        case 4: return handler(args[0], args[1], args[2], args[3]);
+        default: return handler(...args);
+    }
+};
 /** The longest list of arguments kept for the calls after, and the most of one length. */
 const LIST_LONGEST = 16;
 const LISTS_KEPT = 64;
@@ -1393,8 +1412,19 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {WeakMap<ArrayBufferView, number>}
      */
     const lendsOf = new WeakMap();
-    /** @type {Map<number, number>} */
-    const held = new Map();
+    /**
+     * By the lend's low 32 bits, which tell apart any two held at once: a lend is its slot and a
+     * number above it. What is kept there says the whole lend, as one before it had the same bits:
+     * itself while it is read, -1 less it once kept.
+     *
+     * @type {import('./by-number.js').ByNumber<number>}
+     */
+    const held = byNumber();
+    /** How `lend` is held, `READ` or `KEPT`; -1 where it is not. @param {number} lend */
+    const holdOf = lend=>{
+        const what = held.get(lend | 0);
+        return what === lend ? READ : what === -1 - lend ? KEPT : -1;
+    };
     /** The lends the record being decoded began, given back as its handler settles. @type {number[] | null} */
     let takenLends = null;
     /** Whether the record being decoded has no handler (an answer): its bytes lent are copied out. */
@@ -1457,8 +1487,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             // A room starts on a grain: a view of any kind lies aligned in it.
             const view = new Kind(buffer, at, length / unit);
-            (takenLends ??= []).push(lend);
-            held.set(lend, READ);
+            (takenLends ??= spareLends.pop() ?? []).push(lend);
+            held.set(lend | 0, lend);
             lendsOf.set(view, lend);
             return view;
         },
@@ -1470,9 +1500,30 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return;
         }
-        held.delete(lend);
+        held.delete(lend | 0);
         borrower.done(lend);
         outbound.bell.ring();
+    };
+    /**
+     * Lists of lends read no more, for the next records. Emptied by its pops, which keep the room
+     * a `length = 0` would let go.
+     *
+     * @type {number[][]}
+     */
+    const spareLends = [];
+    /** @type {number[]} */
+    const NO_LENDS = [];
+    /** @param {number[]} lends */
+    const spendLends = lends=>{
+        if (lends === NO_LENDS || spareLends.length >= LISTS_KEPT)
+        {
+            return;
+        }
+        while (lends.length > 0)
+        {
+            lends.pop();
+        }
+        spareLends.push(lends);
     };
     /** The lends a handler was handed given back as it settled, but those it kept. @param {number[] | null} lends */
     const release = lends=>{
@@ -1480,13 +1531,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         {
             return;
         }
-        for (const lend of lends)
+        for (let k = 0; k < lends.length; k++)
         {
-            if (held.get(lend) === READ)
+            if (holdOf(lends[k]) === READ)
             {
-                giveBackLend(lend);
+                giveBackLend(lends[k]);
             }
         }
+        spendLends(lends);
     };
     /** Lends a record given up before it went took: back to the stash. @param {number[] | null} lends */
     const withdrawLends = lends=>{
@@ -1977,6 +2029,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         unsentAt = 0;
         unsentBytes = 0;
     };
+    /** A lend's number as its bytes go in a record: by a view of a record none is made for it. */
+    const lendWord = new Float64Array(1);
+    const lendBytes = new Uint8Array(lendWord.buffer);
+    /** What `lend` is told of bytes that are this thread's own, set at each. */
+    const ownBytes = { bytes: NO_BYTES };
     /**
      * The bytes of `pending`'s first `count` entries lent, each lend written in `target`
      * where it says: the lends; or null where one finds no room, those taken withdrawn. A
@@ -1988,19 +2045,25 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *     a lend @param {Uint8Array} target
      */
     const lendAll = (pending, count, target)=>{
-        const into = new DataView(target.buffer, target.byteOffset, target.byteLength);
         /** @type {number[]} */
-        const lends = [];
+        const lends = spareLends.pop() ?? [];
         for (let k = 0; k < count; k += 2)
         {
-            const lend = lender.lend(0, pending[k + 1].length, { bytes: pending[k + 1] });
+            ownBytes.bytes = pending[k + 1];
+            const lend = lender.lend(0, ownBytes.bytes.length, ownBytes);
+            ownBytes.bytes = NO_BYTES;
             if (lend < 0)
             {
                 withdrawLends(lends);
+                spendLends(lends);
                 return null;
             }
             lends.push(lend);
-            into.setFloat64(pending[k], lend, true);
+            lendWord[0] = lend;
+            for (let b = 0; b < 8; b++)
+            {
+                target[pending[k] + b] = lendBytes[b];
+            }
         }
         for (let k = 1; k < count; k += 2)
         {
@@ -2369,12 +2432,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                     }
                     // No room in the stash for all its bytes: the record is made apart, as
                     // one past the room tried, and waits for it.
-                    if (written >= 0 && (pendingCount === 0
-                        || lendAll(pendingNow, pendingCount, bytes) !== null))
+                    const lends = written < 0 || pendingCount === 0 ? NO_LENDS
+                        : lendAll(pendingNow, pendingCount, bytes);
+                    if (written >= 0 && lends !== null)
                     {
                         putHead(bytes, at, kind, first, second);
                         outbound.commit(RECORD_HEAD + written);
                         recordsOut++;
+                        spendLends(lends);
                     }
                     else
                     {
@@ -2719,7 +2784,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 throw new Error(`link: nothing answers ${target}.${method}`);
             }
-            result = handler(...args);
+            result = run(handler, args);
             argLists.letGo(args);
         }
         catch (e){
@@ -2771,15 +2836,45 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
     /**
-     * A handler's promise settled as `dispatch`'s answer, apart from it: its closures
-     * capture what a call answered at once never makes a context for.
+     * A handler's promise settled as `dispatch`'s answer: by a record used again once it is, whose
+     * two functions are made once.
      *
      * @param {Promise<unknown>} result @param {number} id
      * @param {Named | number} named
      */
-    const settleWhen = (result, id, named)=>result.then(
-        (/** @type {any} */ value)=>settleCall(id, named, true, value),
-        (/** @type {any} */ e)=>settleCall(id, named, false, e)).catch(failedLate);
+    const settleWhen = (result, id, named)=>{
+        const one = settlersFree.pop() ?? newSettler();
+        one.id = id;
+        one.named = named;
+        // The engine's own, itself where it is one: another's `then` may call more than once.
+        return Promise.resolve(result).then(one.done, one.failed);
+    };
+    /**
+     * @typedef {{ id: number, named: Named | number, done: (value: any) => void,
+     *     failed: (e: any) => void }} Settler
+     */
+    /** @type {Settler[]} */
+    const settlersFree = [];
+    /** @returns {Settler} */
+    const newSettler = ()=>{
+        /** @type {Settler} */
+        const one = { id: 0, named: 0, done: value=>settleBy(one, true, value),
+            failed: e=>settleBy(one, false, e) };
+        return one;
+    };
+    /** @param {Settler} one @param {boolean} ok @param {any} value */
+    const settleBy = (one, ok, value)=>{
+        const { id, named } = one;
+        one.named = 0;
+        settlersFree.push(one);
+        try
+        {
+            settleCall(id, named, ok, value);
+        }
+        catch (e){
+            failedLate(e);
+        }
+    };
     /**
      * The lends of a call's values given back but those its handler kept, once it
      * settled and its answer went - which may be those very bytes.
@@ -2792,6 +2887,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             release(lends);
             return;
         }
+        releaseWhen(settling, lends);
+    };
+    /**
+     * Apart from `releaseAfter`, whose closure every call with bytes would make a scope for.
+     *
+     * @param {Promise<unknown>} settling @param {number[]} lends
+     */
+    const releaseWhen = (settling, lends)=>{
         const done = ()=>release(lends);
         settling.then(done, done);
     };
@@ -3876,8 +3979,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {Map<string, Map<string, { count: number, waitedMs: number }>>}
      */
     const askedOf = new Map();
-    /** @param {string} target @param {string} method @param {number} waitedMs */
-    const note = (target, method, waitedMs)=>{
+    /** How long the call noted next was waited for: a word, as a fraction handed on is a number made. */
+    const waited = new Float64Array(1);
+    /** @param {string} target @param {string} method */
+    const note = (target, method)=>{
         let ofTarget = askedOf.get(target);
         if (ofTarget === undefined)
         {
@@ -3891,7 +3996,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             ofTarget.set(method, entry);
         }
         entry.count++;
-        entry.waitedMs += waitedMs;
+        entry.waitedMs += waited[0];
     };
 
     /**
@@ -4280,16 +4385,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const ended = ()=>{
         letGo();
         late.clear();
+        timers.end();
         for (const call of waiting.takeAll())
         {
-            timers.clear(/** @type {number} */ (call.id));
             call.reject(new LinkClosed(callName(call.target, call.method)));
         }
+        laterTimers.end();
         for (let slot = 0; slot < slots; slot++)
         {
             if (owners[slot] === LATER)
             {
-                laterTimers.clear(slot);
                 owners[slot] = FREE;
                 later--;
                 laterRejects[slot](new LinkClosed('a call in place'));
@@ -4535,8 +4640,22 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
-    /** The records of calls with no deadline that were answered, for the next ones. @type {WaitingCall[]} */
+    /** The records of calls that were answered, for the next ones. @type {WaitingCall[]} */
     const callsFree = [];
+    /**
+     * The record of the call being sent, settled by the two.
+     *
+     * @param {(value: any) => void} resolve @param {(error: Error) => void} reject
+     */
+    const callOf = (resolve, reject)=>{
+        const call = callsFree.pop() ?? { resolve, reject, target: '', method: '', id: 0,
+            timeoutMs: 0, ticket: -1, again: true };
+        call.resolve = resolve;
+        call.reject = reject;
+        call.target = callTarget;
+        call.method = callMethod;
+        return call;
+    };
     /** The call `sendNow` sends, set just before its promise is made. */
     let callId = 0;
     let callTarget = '';
@@ -4553,12 +4672,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const args = callArgs;
         // Not kept past the send: the arguments are the caller's.
         callArgs = NO_ARGS;
-        const call = callsFree.pop() ?? { resolve, reject, target: '', method: '', again: true };
-        call.resolve = resolve;
-        call.reject = reject;
-        call.target = callTarget;
-        call.method = callMethod;
-        sendCall(callId, args, call, Infinity, Infinity);
+        sendCall(callId, args, callOf(resolve, reject), Infinity, Infinity);
     };
 
     /**
@@ -4578,47 +4692,58 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             return Promise.reject(e);
         }
-        return new Promise((resolve, reject)=>{
-            /** @type {number} */
-            let ticket;
-            try
-            {
-                ticket = sendCall(id, args, { resolve, reject, target, method, id, timeoutMs },
-                    until, timeoutMs);
-            }
-            catch (e){
-                reject(e);
-                return;
-            }
-            const takeBack = ticket;
-            const what = `${target}.${method}`;
-            const call = waiting.get(id);
-            if (call === undefined)
-            {
-                // Its time ran out before it began: `expire` failed it.
-                return;
-            }
-            timers.arm(id, until, ()=>{
-                if (call === undefined || waiting.get(id) !== call)
-                {
-                    return;
-                }
-                // An answer already in the ring, not pumped yet: take it.
-                pump();
-                if (waiting.get(id) !== call)
-                {
-                    return;
-                }
-                waiting.delete(id);
-                if (takeUnsent(takeBack))
-                {
-                    reject(notSent(what, timeoutMs));
-                    return;
-                }
-                late.add(id);
-                reject(new LinkNotAnswered(what, timeoutMs));
-            });
-        });
+        callId = id;
+        callTarget = target;
+        callMethod = method;
+        callArgs = args;
+        callUntil = until;
+        callTimeoutMs = timeoutMs;
+        return new Promise(sendTimed);
+    };
+    let callUntil = 0;
+    let callTimeoutMs = 0;
+    /**
+     * The executor of every call with a deadline, as `sendNow`.
+     *
+     * @param {(value: any) => void} resolve @param {(error: Error) => void} reject
+     */
+    const sendTimed = (resolve, reject)=>{
+        const args = callArgs;
+        callArgs = NO_ARGS;
+        const id = callId;
+        const until = callUntil;
+        const call = callOf(resolve, reject);
+        const ticket = sendCall(id, args, call, until, callTimeoutMs);
+        // Its time may have run out before it began: `expireCall` failed it.
+        if (waiting.get(id) === call)
+        {
+            call.ticket = ticket;
+            timers.arm(id, until, callLate);
+        }
+    };
+    /** The time of call `id` ran out. @param {number} id */
+    const callLate = id=>{
+        const call = waiting.get(id);
+        if (call === undefined)
+        {
+            return;
+        }
+        // An answer already in the ring, not pumped yet: take it.
+        pump();
+        if (waiting.get(id) !== call)
+        {
+            return;
+        }
+        waiting.delete(id);
+        const what = `${call.target}.${call.method}`;
+        const timeoutMs = /** @type {number} */ (call.timeoutMs);
+        if (takeUnsent(/** @type {number} */ (call.ticket)))
+        {
+            call.reject(notSent(what, timeoutMs));
+            return;
+        }
+        late.add(id);
+        call.reject(new LinkNotAnswered(what, timeoutMs));
     };
 
     /** `serve`'s turns, until the side is closed, then the other side's last word. */
@@ -4839,15 +4964,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * record: `NOT_IN_PLACE`.
      *
      * @param {string} target @param {string} method @param {any[]} args
-     * @param {number} timeoutMs @param {FixedSchema} fixed
+     * @param {number} timeoutMs @param {number} until @param {FixedSchema} fixed
      */
-    const askInPlace = (target, method, args, timeoutMs, fixed)=>{
+    const askInPlace = (target, method, args, timeoutMs, until, fixed)=>{
         if (unsent.length > 0 || owners[slotOf(callsSent)] !== FREE || closed())
         {
             return NOT_IN_PLACE;
         }
         const started = performance.now();
-        const until = deadlineOf(timeoutMs);
         // Sent as a record before the call, the first time: what it sends meanwhile may
         // take the slot, or leave records waiting.
         const number = nameOf(target, method, null, until, timeoutMs);
@@ -4883,7 +5007,73 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         readPart = fixed.answer;
         answerView = mySlots[slot].answerView;
         const value = finish(slot, n, readInPlace, target, method);
-        note(target, method, performance.now() - started);
+        waited[0] = performance.now() - started;
+        note(target, method);
+        return value;
+    };
+    /**
+     * `ask` till `until`, the end of its `timeoutMs`.
+     *
+     * @param {string} target @param {string} method @param {any[]} args
+     * @param {number} timeoutMs @param {number} until @returns {any}
+     */
+    const askUntil = (target, method, args, timeoutMs, until)=>{
+        checkOpen(target, method);
+        // Made by what this side handles while it waits for room to send
+        // a record: this one would go out only after that one, which is
+        // after this wait. Refused before it is sent, so the other side
+        // never runs a call its caller was told failed.
+        if (flushing)
+        {
+            throw new Error(`link: ${target}.${method}: asked while this side waits to send`
+                + ' a record before it, which it cannot send until this is answered');
+        }
+        const fixed = fixedOf(target, method);
+        if (fixed !== null && fixedMost(fixed.args, args) <= size * 4
+            && fixed.answer.bytes <= size * 4)
+        {
+            const answered = askInPlace(target, method, args, timeoutMs, until, fixed);
+            if (answered !== NOT_IN_PLACE)
+            {
+                return answered;
+            }
+        }
+        const id = takeId(target, method);
+        const started = performance.now();
+        // One of those asks that ended made: a wait that throws leaves its own behind.
+        const got = asksFree.pop() ?? askMade();
+        got.target = target;
+        got.method = method;
+        got.id = id;
+        got.timeoutMs = until === Infinity ? 0 : timeoutMs;
+        const ticket = sendCall(id, args, got, until, timeoutMs);
+        try
+        {
+            waitFor(id, until, target, timeoutMs, 0, false, method);
+        }
+        catch (e){
+            // Its time ran out with the record still waiting behind others: not sent.
+            if (takeUnsent(ticket))
+            {
+                waiting.delete(id);
+                throw notSent(`${target}.${method}`, timeoutMs);
+            }
+            // It went, and nobody waits for it now: its answer may still come.
+            if (waiting.delete(id))
+            {
+                late.add(id);
+            }
+            throw e;
+        }
+        waited[0] = performance.now() - started;
+        note(target, method);
+        const { value, error } = got;
+        got.value = got.error = undefined;
+        asksFree.push(got);
+        if (error !== undefined)
+        {
+            throw error;
+        }
         return value;
     };
     const self = {
@@ -4988,7 +5178,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 return Promise.reject(e);
             }
             counts.promiseCalls++;
-            note(target, method, 0);
+            waited[0] = 0;
+            note(target, method);
             // A call with no deadline makes no timer, nor what one needs: a
             // throw in the executor rejects the promise.
             if (timeoutMs === Infinity)
@@ -5077,63 +5268,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
          * @returns {any}
          */
         ask(target, method, args = [], timeoutMs = Infinity){
-            checkOpen(target, method);
-            // Made by what this side handles while it waits for room to send
-            // a record: this one would go out only after that one, which is
-            // after this wait. Refused before it is sent, so the other side
-            // never runs a call its caller was told failed.
-            if (flushing)
-            {
-                throw new Error(`link: ${target}.${method}: asked while this side waits to send`
-                    + ' a record before it, which it cannot send until this is answered');
-            }
-            const fixed = fixedOf(target, method);
-            if (fixed !== null && fixedMost(fixed.args, args) <= size * 4
-                && fixed.answer.bytes <= size * 4)
-            {
-                const answered = askInPlace(target, method, args, timeoutMs, fixed);
-                if (answered !== NOT_IN_PLACE)
-                {
-                    return answered;
-                }
-            }
-            const id = takeId(target, method);
-            const started = performance.now();
-            const until = deadlineOf(timeoutMs);
-            // One of those asks that ended made: a wait that throws leaves its own behind.
-            const got = asksFree.pop() ?? askMade();
-            got.target = target;
-            got.method = method;
-            got.id = id;
-            got.timeoutMs = until === Infinity ? 0 : timeoutMs;
-            const ticket = sendCall(id, args, got, until, timeoutMs);
-            try
-            {
-                waitFor(id, until, target, timeoutMs, 0, false, method);
-            }
-            catch (e){
-                // Its time ran out with the record still waiting behind others: not sent.
-                if (takeUnsent(ticket))
-                {
-                    waiting.delete(id);
-                    throw notSent(`${target}.${method}`, timeoutMs);
-                }
-                // It went, and nobody waits for it now: its answer may still come.
-                if (waiting.delete(id))
-                {
-                    late.add(id);
-                }
-                throw e;
-            }
-            note(target, method, performance.now() - started);
-            const { value, error } = got;
-            got.value = got.error = undefined;
-            asksFree.push(got);
-            if (error !== undefined)
-            {
-                throw error;
-            }
-            return value;
+            // An endless one apart: its end, chosen between two, is a number V8 makes a call.
+            return timeoutMs === Infinity ? askUntil(target, method, args, Infinity, Infinity)
+                : askUntil(target, method, args, timeoutMs, deadlineOf(timeoutMs));
         },
 
         /**
@@ -5374,7 +5511,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             return {
                 ...counts,
                 copiedBytes: place.copied,
-                kept: [...held.values()].filter(was=>was === KEPT).length,
+                kept: held.count(was=>was < 0),
                 lateIds: late.size,
                 calls: rows.reduce((sum, row)=>sum + row.count, 0),
                 waitedMs: rows.reduce((sum, row)=>sum + row.waitedMs, 0),
@@ -5399,11 +5536,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 return false;
             }
-            if (!held.has(lend))
+            if (holdOf(lend) < 0)
             {
                 throw new Error('link: a view kept whose room was given back already');
             }
-            held.set(lend, KEPT);
+            held.set(lend | 0, -1 - lend);
             return true;
         },
 
@@ -5419,7 +5556,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 return lender.dropRoom(view);
             }
-            if (held.get(lend) !== KEPT && !state.let)
+            if (holdOf(lend) !== KEPT && !state.let)
             {
                 throw new Error('link: a view given back that is not kept');
             }

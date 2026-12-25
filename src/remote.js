@@ -68,7 +68,7 @@ import { ACCOUNT_UNIT } from './account.js';
 import { SERVE_MS, SPIN_MS, mayBlock, nextTurn, serveWhileWaiting } from './bell.js';
 import { bufferReaching, reaches } from './bytes.js';
 import { ChannelClosed, ChannelNotAnswered, ChannelNotSent, openServer } from './channel.js';
-import { frameName } from './frame-table.js';
+import { FRAME_BYTES, createFrameViews, frameName } from './frame-table.js';
 import { LinkClosed, LinkNotAnswered, LinkNotSent } from './link.js';
 import { PLACE_GRAIN, PLACE_WORDS, P_ID, P_MARK, P_OFFSET, P_SEGMENT, checkReserve, isFlags,
     placeWord, wordPlace } from './shared.js';
@@ -89,6 +89,10 @@ export const CLAIM = 11;
 export const PAGE_OUT = 12;
 export const PAGE_IN = 13;
 export const PAGE_DROP = 14;
+/** The three of a frame by numbers: its page's place, its number, its generation, its prefix. */
+export const FRAME_OUT = 15;
+export const FRAME_IN = 16;
+export const FRAME_DROP = 17;
 
 /** The answers' statuses. */
 const OK = 0;
@@ -96,6 +100,8 @@ const NONE = 1;
 const UNKNOWN = -1;
 const MALFORMED = -2;
 const FAILED = -3;
+/** What a page put out came to on this side: no answer in its time. */
+const LATE = -4;
 
 /**
  * The words before a request's name, and of an answer before its text. A name -
@@ -253,6 +259,65 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
         }
         return pagesNow;
     };
+    const frameViews = createFrameViews();
+    /** The prefix asked last, and its units: each frame's request names its space's again. */
+    let lastPrefix = '';
+    /** @param {Uint8Array} bytes @param {number} length */
+    const prefixOf = (bytes, length)=>{
+        const count = (length - HEAD) / 2;
+        let same = count === lastPrefix.length;
+        for (let k = 0; same && k < count; k++)
+        {
+            same = (bytes[HEAD + 2 * k] | bytes[HEAD + 2 * k + 1] << 8)
+                === lastPrefix.charCodeAt(k);
+        }
+        return same ? lastPrefix : (lastPrefix = readUnits(bytes, HEAD, count, true));
+    };
+    /**
+     * A frame's page put out, read back or its copy dropped, by numbers.
+     *
+     * @param {number} op @param {string} prefix @param {number} a @param {number} frame
+     * @param {number} generation
+     */
+    const answerFrame = (op, prefix, a, frame, generation)=>{
+        if (pageFile === undefined)
+        {
+            return sayText(FAILED, NO_PAGE_FILE);
+        }
+        if (pageFile === null)
+        {
+            return say(op === FRAME_DROP ? OK : NONE);
+        }
+        /** @type {any} the keeper's own takes them by numbers; a host's or a copy of it, by name */
+        const file = pageFile;
+        const byNumbers = file.byFrame !== undefined && file.evictFrame !== undefined;
+        if (op === FRAME_DROP)
+        {
+            byNumbers ? file.dropFrame(prefix, frame, generation)
+                : file.drop(frameName(prefix, frame, generation));
+            return say(OK);
+        }
+        const at = wordPlace(a);
+        const shared = pagesView(at + FRAME_BYTES);
+        if (!shared)
+        {
+            return sayText(FAILED, 'remote keeper: no pages are shared here');
+        }
+        if (at + FRAME_BYTES > shared.length)
+        {
+            return sayText(MALFORMED,
+                `remote keeper: ${FRAME_BYTES} bytes at ${at} are not in the pages shared`);
+        }
+        const view = frameViews(shared, at);
+        if (!byNumbers)
+        {
+            const name = frameName(prefix, frame, generation);
+            return say((op === FRAME_OUT ? file.evict(name, view) : file.restore(name, view))
+                ? OK : NONE);
+        }
+        return say((op === FRAME_OUT ? file.evictFrame(prefix, frame, generation, view)
+            : file.restoreFrame(prefix, frame, generation, view)) ? OK : NONE);
+    };
     return (request, length, answer, answerRoom)=>{
         out = answer;
         room = answerRoom;
@@ -268,7 +333,7 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
         const a = words[1];
         const b = words[2];
         const c = words[3];
-        if (op < RESERVE || op > PAGE_DROP)
+        if (op < RESERVE || op > FRAME_DROP)
         {
             return sayText(UNKNOWN, `remote keeper: no op ${op}`);
         }
@@ -278,6 +343,10 @@ export function answerKeeper({ keeper, owners, writer = 0, pages, pageFile }){
         }
         try
         {
+            if (op >= FRAME_OUT)
+            {
+                return answerFrame(op, prefixOf(request.bytes, length), a, b, c);
+            }
             const name = readUnits(request.bytes, HEAD, (length - HEAD) / 2, true);
             if (op === RESERVE || op === CLAIM)
             {
@@ -708,16 +777,39 @@ export function openKeeperClient(carrier, { onFailure = e=>{
      * @param {number} flags
      */
     const putOut = (op, name, offset, length, flags)=>{
-        if (late)
+        const done = late ? NONE : sentOut(pageOf(op, name, offset, length, flags));
+        done === LATE && takenBack(write(op === EVICT ? DROP : PAGE_DROP, name, 0, 0, 0));
+        return done === OK;
+    };
+    /** `putOut` of a frame by numbers. @type {import('./frames.js').PageFileByFrame['evict']} */
+    const frameOut = (prefix, frame, generation, offset, length)=>{
+        if (length !== FRAME_BYTES)
         {
-            return false;
+            return putOut(PAGE_OUT, frameName(prefix, frame, generation), offset, length, 0);
         }
+        const done = late ? NONE : sentOut(frameOf(FRAME_OUT, prefix, offset, frame, generation));
+        done === LATE && takenBack(write(FRAME_DROP, prefix, 0, frame, generation | 0));
+        return done === OK;
+    };
+    /**
+     * @param {number} op @param {string} prefix @param {number} offset @param {number} frame
+     * @param {number} generation
+     */
+    const frameOf = (op, prefix, offset, frame, generation)=>{
+        if (!Number.isInteger(offset) || offset < 0 || offset % PLACE_GRAIN !== 0)
+        {
+            throw new RangeError(`remote keeper: a frame's page at ${offset}`);
+        }
+        return write(op, prefix, placeWord(offset), frame, generation | 0);
+    };
+    /** A page's request sent: `OK`, `NONE` where it was refused, `LATE`. @param {Uint8Array} sent */
+    const sentOut = sent=>{
         const began = performance.now();
         try
         {
-            const done = carrier.ask(pageOf(op, name, offset, length, flags), outIn);
+            const done = carrier.ask(sent, outIn);
             heard('evict', began);
-            return done;
+            return done ? OK : NONE;
         }
         catch (e){
             if (!(e instanceof LinkNotAnswered || e instanceof LinkNotSent
@@ -726,26 +818,31 @@ export function openKeeperClient(carrier, { onFailure = e=>{
                 throw e;
             }
         }
+        return LATE;
+    };
+    /** The drop behind a page put out too late. @param {Uint8Array} sent */
+    const takenBack = sent=>{
         late = true;
         pageCalls.late++;
-        carrier.call(write(op === EVICT ? DROP : PAGE_DROP, name, 0, 0, 0), saidIn).then(()=>{
+        carrier.call(sent, saidIn).then(()=>{
             late = false;
         }, e=>{
             closedBy(e) || onFailure(e);
         });
-        return false;
     };
     /** @param {number} op @param {string} name @param {number} offset @param {number} length */
-    const readBack = (op, name, offset, length)=>{
+    const readBack = (op, name, offset, length)=>sentIn(pageOf(op, name, offset, length, 0));
+    /** @param {Uint8Array} sent */
+    const sentIn = sent=>{
         const began = performance.now();
-        const done = carrier.ask(pageOf(op, name, offset, length, 0), yesIn);
+        const done = carrier.ask(sent, yesIn);
         heard('restore', began);
         return done;
     };
-    /** @param {string} name */
-    const dropPage = name=>{
+    /** @param {Uint8Array} sent */
+    const dropped = sent=>{
         const began = performance.now();
-        carrier.ask(write(PAGE_DROP, name, 0, 0, 0), saidIn);
+        carrier.ask(sent, saidIn);
         heard('drop', began);
     };
     return {
@@ -807,13 +904,14 @@ export function openKeeperClient(carrier, { onFailure = e=>{
         pageFile: {
             evict: (name, view)=>putOut(PAGE_OUT, name, view.byteOffset, view.length, 0),
             restore: (name, view)=>readBack(PAGE_IN, name, view.byteOffset, view.length),
-            drop: dropPage,
+            drop: name=>dropped(write(PAGE_DROP, name, 0, 0, 0)),
             byFrame: {
-                evict: (prefix, frame, generation, offset, length)=>putOut(PAGE_OUT,
-                    frameName(prefix, frame, generation), offset, length, 0),
-                restore: (prefix, frame, generation, offset, length)=>readBack(PAGE_IN,
-                    frameName(prefix, frame, generation), offset, length),
-                drop: (prefix, frame, generation)=>dropPage(frameName(prefix, frame, generation)),
+                evict: frameOut,
+                restore: (prefix, frame, generation, offset, length)=>(length !== FRAME_BYTES
+                    ? readBack(PAGE_IN, frameName(prefix, frame, generation), offset, length)
+                    : sentIn(frameOf(FRAME_IN, prefix, offset, frame, generation))),
+                drop: (prefix, frame, generation)=>dropped(write(FRAME_DROP, prefix, 0, frame,
+                    generation | 0)),
             },
         },
 

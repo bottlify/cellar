@@ -731,9 +731,9 @@ export function openClient(memory, options = {}){
                 reject(e);
             }
             queuedHeld = 0;
+            timers.end();
             while (takers > 0)
             {
-                timers.clear(first);
                 const reject = rejects[first];
                 readers[first] = null;
                 resolves[first] = IGNORED;

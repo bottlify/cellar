@@ -399,7 +399,9 @@ const waitingWords = pageCount=>Math.ceil(pageCount / 32) + Math.ceil(pageCount 
  *     length: number) => boolean,
  *     restore: (prefix: string, frame: number, generation: number, offset: number,
  *     length: number) => boolean,
- *     drop: (prefix: string, frame: number, generation: number) => unknown }} PageFileByFrame
+ *     drop: (prefix: string, frame: number, generation: number) => unknown,
+ *     memory?: WebAssembly.Memory }} PageFileByFrame  `memory`, where it is given, the one the
+ *     offsets are of: a space of another is told by names
  */
 
 /**
@@ -1350,6 +1352,9 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
     /** @param {number} page */
     const bytesOfPage = page=>bytesTo((page + 1) * FRAME_BYTES).subarray(page * FRAME_BYTES,
         (page + 1) * FRAME_BYTES);
+    /** The page file's calls by numbers, where it takes them for pages of this memory. */
+    const byNumbers = pageFile?.byFrame !== undefined && (pageFile.byFrame.memory === undefined
+        || pageFile.byFrame.memory === memory) ? pageFile.byFrame : null;
     /**
      * The page file's three calls for a frame, by numbers where it takes them.
      *
@@ -1357,21 +1362,21 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
      */
     const evictToFile = (frame, generation, page)=>{
         const file = /** @type {PageFile} */ (pageFile);
-        return file.byFrame ? file.byFrame.evict(prefix, frame, generation >>> 0,
+        return byNumbers ? byNumbers.evict(prefix, frame, generation >>> 0,
             page * FRAME_BYTES, FRAME_BYTES)
             : file.evict(frameName(prefix, frame, generation), bytesOfPage(page));
     };
     /** @param {number} frame @param {number} generation @param {number} page */
     const restoreFromFile = (frame, generation, page)=>{
         const file = /** @type {PageFile} */ (pageFile);
-        return file.byFrame ? file.byFrame.restore(prefix, frame, generation >>> 0,
+        return byNumbers ? byNumbers.restore(prefix, frame, generation >>> 0,
             page * FRAME_BYTES, FRAME_BYTES)
             : file.restore(frameName(prefix, frame, generation), bytesOfPage(page));
     };
     /** @param {number} frame @param {number} generation */
     const dropFromFile = (frame, generation)=>{
         const file = /** @type {PageFile} */ (pageFile);
-        return file.byFrame ? file.byFrame.drop(prefix, frame, generation >>> 0)
+        return byNumbers ? byNumbers.drop(prefix, frame, generation >>> 0)
             : file.drop(frameName(prefix, frame, generation));
     };
     /**
