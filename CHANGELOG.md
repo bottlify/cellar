@@ -45,7 +45,6 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 - `link.pump({ words: true })` runs only the other side's calls of words, for a thread that must answer them while it waits. `link.figures().handed` counts the other side's calls by method.
 - A lender and a borrower opened over `{ window: space.window }` count their addresses from it. A lending's `figures().waitedFor` tells waits for a read from waits for room.
-- A lending's stash may grow by steps: `createLendingMemory({ stash, step })` holds one step, and `openLender(..., { steps })` takes the others as copies need them and gives back those empty some seconds. `run.step(at, bytes)` and `run.giveStep(at, step)` are such ranges, which go with the range at `at`.
 - A watch of write stamps fills the caller's array: `watcher.take(from, bytes, into)`.
 - `identities.gone(id, { ended, awaits })` says that a thread is known to be over, so nobody waits for it, and which other ends this thread is still to be told of. `identities.watchFreed(id, freed)` calls back once an identity's place is free.
 
@@ -61,8 +60,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
 - **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the shortest buffer already in use that reaches, one kept for each doubling of the length. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
-- **A claim that waits for a stash's next step has it as soon as there is room.** It slept until a lend was read, and could time out with room to be had.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
+- **`LendTimedOut` says what the claim waited for**: a borrower's read, or room for a copy, with what the stash had free.
 - **A memory is no longer than what is in use and a step.** A range that grows lay past the memory's end, and frames without a window 16 MiB apart: a small process had 109 MiB of length for 25 in use, and has 27. JavaScriptCore writes every page a memory grows by. A memory grows by 1 to 4 MiB at a time now.
 - **A miss in a full RAM with no disk costs the same whatever the RAM's size.** The frames' clock went over every frame that has nowhere to go, up to four times a miss; it looks at those that can leave.
 - **The cache gives back what a load left empty.** After a load its segments kept every page the bodies had taken till somebody asked: 114 MiB for 16 of bodies in a model of a game. A quiet sweep gives them back, and moves bodies together where half is holes.
