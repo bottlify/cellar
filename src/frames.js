@@ -4132,14 +4132,34 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return null;
     };
     /**
+     * The copies on the disk `changeSources` found of no use, each a frame and its generation:
+     * dropped by its caller once the lock is let go of; null for none, as for nearly every frame.
+     *
+     * @type {number[] | null}
+     */
+    let droppedNow = null;
+    /** `unmap`'s step for frames `[first, end)`: whether none is pinned. Under the lock; made once.
+     * @param {number} first @param {number} end */
+    const unmapFrames = (first, end)=>{
+        for (let frame = first; frame < end; frame++)
+        {
+            const state = stateOf(frame);
+            if (state >= PIN || (state & KIND) === ALIAS)
+            {
+                return false;
+            }
+        }
+        changeSources(first, end, null);
+        return true;
+    };
+    /**
      * Install or remove this opening's sources and invalidate outstanding reads
      * in the same critical section. A private disk copy remains the active
      * backing until restored, discarded or unmapped.
      *
      * @param {number} first @param {number} end @param {FrameSource | null} source
-     * @param {number[]} dropped
      */
-    const changeSources = (first, end, source, dropped)=>{
+    const changeSources = (first, end, source)=>{
         for (let frame = first; frame < end; frame++)
         {
             const state = stateOf(frame);
@@ -4177,13 +4197,26 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             else if (kind === ON_DISK || (kind === RESTORING && !clean(state)))
             {
-                dropped.push(frame, generation);
+                (droppedNow ??= []).push(frame, generation);
             }
             // WRITING: its writer gives the page back and drops what it wrote.
             setState(frame, FREE);
             count1('freed');
         }
-        sources = sources.filter(one=>one.first < first || one.end > end);
+        // In place, and no list of its own: nearly every frame unmapped has no source at all.
+        let left = 0;
+        for (let k = 0; k < sources.length; k++)
+        {
+            const one = sources[k];
+            if (one.first < first || one.end > end)
+            {
+                sources[left++] = one;
+            }
+        }
+        if (left < sources.length)
+        {
+            sources.length = left;
+        }
         if (source)
         {
             sources.push({ first, end, source });
@@ -4551,46 +4584,82 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const readBack = (frame, generation, budget)=>{
         const filling = clean(stateOf(frame));
-        /** @type {{ page: number, given: boolean }[]} */
-        let got = [];
-        /** @type {unknown} */
-        let threw = NOT_THROWN;
-        try
+        for (let turn = 0; ; turn++)
         {
-            got = takeFor(frame, 1);
+            /** @type {{ page: number, given: boolean }[]} */
+            let got = [];
+            /** @type {unknown} */
+            let threw = NOT_THROWN;
+            try
+            {
+                got = takeFor(frame, 1);
+            }
+            catch (e){
+                threw = e;
+            }
+            if (got.length === 0)
+            {
+                // No page at hand, as at most faults of a full RAM: the frame let go of, room made
+                // and all tried anew, here and with nothing made for it. What throws, or finds the
+                // lock held, goes on from the claim below.
+                if (threw !== NOT_THROWN || rollback !== null
+                    || locked(unreadOne, frame, generation, undefined, undefined, false) !== true)
+                {
+                    return restoreRun(frame, { expected: [generation],
+                        budget: budget ?? { waited: 0 }, countedRefusal: false },
+                    { candidate: null, error: NOT_THROWN, threw, got, how: 0 });
+                }
+                homeBusy && pages.apart();
+                const room = homeBusy ? 'later' : makeRoom(1);
+                if (room !== 'ok' || turn === ROOM_TURNS)
+                {
+                    return room === 'ok' ? 'later' : room;
+                }
+                if ((filling && cache !== null) || rollback !== null
+                    || locked(filling ? claimOne : claimDisk, frame, generation, undefined,
+                        undefined, false) !== true)
+                {
+                    // Lent by the cache now, maybe; the lock held; or no more there to be read.
+                    return restoreRun(frame, { expected: [generation],
+                        budget: budget ?? { waited: 0 }, countedRefusal: false });
+                }
+                continue;
+            }
+            const page = got[0].page;
+            const how = readInto(frame, generation, page);
+            const done = rollback !== null ? 0
+                : locked(publishRead, frame, generation, page, how, 0);
+            if (done === 0)
+            {
+                return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
+                    countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got,
+                    how });
+            }
+            if (done === READ_THREW)
+            {
+                throw chargeThrew;
+            }
+            if (done !== READ_DONE)
+            {
+                return done === READ_FAILED ? 'failed' : 'later';
+            }
+            if (!filling)
+            {
+                // The copy on the disk is of no use now: the frame is in memory.
+                dropFromFile(frame, generation);
+            }
+            return 'ok';
         }
-        catch (e){
-            threw = e;
-        }
-        if (got.length === 0)
-        {
-            return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
-                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got,
-                how: 0 });
-        }
-        const page = got[0].page;
-        const how = readInto(frame, generation, page);
-        const done = rollback !== null ? 0
-            : locked(publishRead, frame, generation, page, how, 0);
-        if (done === 0)
-        {
-            return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
-                countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got, how });
-        }
-        if (done === READ_THREW)
-        {
-            throw chargeThrew;
-        }
-        if (done !== READ_DONE)
-        {
-            return done === READ_FAILED ? 'failed' : 'later';
-        }
-        if (!filling)
-        {
-            // The copy on the disk is of no use now: the frame is in memory.
-            dropFromFile(frame, generation);
-        }
-        return 'ok';
+    };
+    /**
+     * Frame `frame`, claimed to be read and not read, where it was: true. Under the lock; made
+     * once.
+     *
+     * @param {number} frame @param {number} generation
+     */
+    const unreadOne = (frame, generation)=>{
+        restoreState(frame, generation) && unread(frame);
+        return true;
     };
 
     /**
@@ -6315,7 +6384,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             if (flagless(frame) === ZERO && (stateOf(frame) & SOURCE) === 0)
             {
-                changeSources(frame, frame + 1, null, []);
+                changeSources(frame, frame + 1, null);
             }
         }
     };
@@ -7365,7 +7434,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     return 'failed';
                 }
-                changeSources(first, end, source, []);
+                changeSources(first, end, source);
                 count1('sourced', fresh ? end - first : 0);
                 return 'ok';
             });
@@ -7476,21 +7545,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             rangeOf(from, length);
             const first = rangeFirst;
             const end = first + rangeCount;
-            /** @type {number[]} */
-            const dropped = [];
-            const done = locked(()=>{
-                let pinned = false;
-                for (let frame = first; frame < end && !pinned; frame++)
-                {
-                    const state = stateOf(frame);
-                    pinned = state >= PIN || (state & KIND) === ALIAS;
-                }
-                if (!pinned)
-                {
-                    changeSources(first, end, null, dropped);
-                }
-                return !pinned;
-            });
+            droppedNow = null;
+            const done = locked(unmapFrames, first, end);
+            const dropped = droppedNow;
+            droppedNow = null;
             if (!done)
             {
                 count1('refused');
@@ -7498,7 +7556,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             // Given back now where no thread is inside a section.
             settle();
-            dropAll(dropped);
+            dropped !== null && dropAll(dropped);
             return true;
         },
 
