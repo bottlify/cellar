@@ -44,7 +44,7 @@
  * Both can only list a page again, never hide one.
  */
 
-import { WrongLayout, bufferTo, placeIn } from './bytes.js';
+import { WrongLayout, bufferTo, placeIn, viewsTo } from './bytes.js';
 import { sharedOnly, whole } from './bell.js';
 
 /** What the words mean (`STAMPS_LAYOUT`): memory of another primitive is refused. */
@@ -155,10 +155,12 @@ export function createStampsTable({ pages, memory, at }){
 }
 
 /**
- * The words of stamps as one opening reads them: the view, and where each level's
- * words start and how many it has, pages first.
+ * The words of stamps as one opening reads them: the memory's (`viewsTo`; a view of its own would
+ * hold a buffer for each table laid as the memory grew), where its head begins in them, and
+ * where each level's words start and how many it has, pages first.
  *
- * @typedef {{ words: Int32Array, at: number[], counts: number[] }} Levels
+ * @typedef {{ views: import('./bytes.js').Views, base: number, at: number[],
+ *     counts: number[] }} Levels
  */
 
 /**
@@ -215,7 +217,7 @@ const scanUnder = (levels, level, word, from, to, since, all, into, n)=>{
     const end = Math.min(to >>> shift, ((word + 1) << fan) - 1);
     for (let child = Math.max(from >>> shift, word << fan); child <= end; child++)
     {
-        if (all || fresh(levels.words[start + child], since))
+        if (all || fresh(levels.views.ints[start + child], since))
         {
             if (level === 1)
             {
@@ -238,15 +240,15 @@ const scanUnder = (levels, level, word, from, to, since, all, into, n)=>{
  * @param {Levels} levels @param {number} now
  */
 const keepWindow = (levels, now)=>{
-    const { words, at, counts } = levels;
+    const { base, at, counts } = levels;
     // A watcher that slept through a whole turn cannot tell from CLOCK alone.
     // Count before touching stamps, including when another take races this walk.
-    Atomics.add(words, WINDOWS, 1);
+    Atomics.add(levels.views.ints, base + WINDOWS, 1);
     // One past the window: a watcher that looked at its edge lists none of them.
     const floor = (now - WINDOW - 1) | 0;
     /** @param {number} level @param {number} word */
     const keep = (level, word)=>{
-        const was = Atomics.load(words, at[level] + word);
+        const was = Atomics.load(levels.views.ints, at[level] + word);
         if (was === 0)
         {
             return;
@@ -255,7 +257,8 @@ const keepWindow = (levels, now)=>{
         // this clock is ahead of it, not a window behind, and is not lowered.
         if (((now - was) | 0) > WINDOW)
         {
-            Atomics.compareExchange(words, at[level] + word, was, floor);
+            Atomics.compareExchange(levels.views.ints, at[level] + word, was,
+                floor);
         }
         if (level > 0)
         {
@@ -279,10 +282,10 @@ const keepWindow = (levels, now)=>{
  * @param {Levels} levels
  */
 const tick = levels=>{
-    let was = Atomics.add(levels.words, CLOCK, 1);
+    let was = Atomics.add(levels.views.ints, levels.base + CLOCK, 1);
     while (((was + 1) | 0) === 0)
     {
-        was = Atomics.add(levels.words, CLOCK, 1);
+        was = Atomics.add(levels.views.ints, levels.base + CLOCK, 1);
     }
     const now = (was + 1) | 0;
     if ((now & (WINDOW - 1)) === 0)
@@ -324,19 +327,20 @@ class Opening {
     #tops;
 
     /**
-     * @param {StampsMemory} where @param {number} count @param {Int32Array} words
-     * @param {ReturnType<typeof shapeOf>} shape
+     * @param {StampsMemory} where @param {number} count @param {ReturnType<typeof shapeOf>} shape
      */
-    constructor(where, count, words, shape){
+    constructor(where, count, shape){
         /** Where they lie, to post to another thread. */
         this.memory = where;
         /** The pages they cover, from address 0. */
         this.pages = count;
-        this.#levels = { words, at: [shape.pagesAt, shape.blocksAt, shape.topsAt],
+        const base = where.at / 4;
+        this.#pageWords = base + shape.pagesAt;
+        this.#blocks = base + shape.blocksAt;
+        this.#tops = base + shape.topsAt;
+        this.#levels = { views: viewsTo(where.memory, where.at + 4 * shape.words), base,
+            at: [this.#pageWords, this.#blocks, this.#tops],
             counts: [count, shape.blocks, shape.tops] };
-        this.#pageWords = shape.pagesAt;
-        this.#blocks = shape.blocksAt;
-        this.#tops = shape.topsAt;
     }
 
     /**
@@ -352,11 +356,12 @@ class Opening {
             return;
         }
         const last = Math.floor((address + length - 1) / 2 ** PAGE_SHIFT);
-        const words = this.#levels.words;
+        const words = this.#levels.views.ints;
+        const clock = this.#levels.base + CLOCK;
         // The clock read plainly: a stale stamp is caught by the look after the
         // stores, the one load that orders a mark against a take's add, and so the
         // one sequentially consistent; its answer is the next stamp tried.
-        for (let stamp = words[CLOCK]; ;)
+        for (let stamp = words[clock]; ;)
         {
             // The instant a take moves the clock through 0: no stamp, looked again.
             if (stamp !== 0)
@@ -375,7 +380,7 @@ class Opening {
                     raiseLevel(words, this.#pageWords, 0, page, last, stamp);
                 }
             }
-            const now = Atomics.load(words, CLOCK);
+            const now = Atomics.load(words, clock);
             if (now === stamp && stamp !== 0)
             {
                 return;
@@ -422,8 +427,8 @@ class Watcher {
         this.#levels = levels;
         this.#first = first;
         this.#last = last;
-        this.#windows = Atomics.load(levels.words, WINDOWS);
-        this.#since = Atomics.load(levels.words, CLOCK) || 1;
+        this.#windows = Atomics.load(levels.views.ints, levels.base + WINDOWS);
+        this.#since = Atomics.load(levels.views.ints, levels.base + CLOCK) || 1;
         /** The pages it watches: what `take` lists at most. */
         this.pages = last - first + 1;
     }
@@ -448,21 +453,22 @@ class Watcher {
         const since = this.#since;
         // Bracket the tick: a thread paused on either side of it must not
         // advance its baseline past a concurrent window change it missed.
-        const windows = Atomics.load(levels.words, WINDOWS);
+        const windows = Atomics.load(levels.views.ints, levels.base + WINDOWS);
         const was = tick(levels);
         // Seven maintenance passes a turn (the clock skips zero). A short
         // interval may straddle a boundary at either sample, but not three.
         // Both samples of each bounded word are ordered and only advance.
         const all = ((was - since) >>> 0) >= WINDOW
             // A bounded word: maintenance only increments this count.
-            || ((Atomics.load(levels.words, WINDOWS) - this.#windows) >>> 0) >= 3;
+            || ((Atomics.load(levels.views.ints, levels.base + WINDOWS)
+                - this.#windows) >>> 0) >= 3;
         let n = 0;
         for (let top = first >>> TOP_SHIFT; top <= last >>> TOP_SHIFT; top++)
         {
             // The tops by atomic loads: the one look a take must make after its add on
             // the clock, as the mark's look again at the clock after its raises - each
             // orders the other.
-            if (all || fresh(Atomics.load(levels.words, levels.at[TOP] + top), since))
+            if (all || fresh(Atomics.load(levels.views.ints, levels.at[TOP] + top), since))
             {
                 n = scanUnder(levels, TOP, top, first, last, since, all, into, n);
             }
@@ -487,8 +493,8 @@ export function openStampsTable({ memory, at }){
         throw new WrongLayout('stamps', { at });
     }
     const shape = shapeOf(count);
-    const words = new Int32Array(bufferOf(memory, at, 4 * shape.words), at, shape.words);
-    return new Opening({ memory, at }, count, words, shape);
+    bufferOf(memory, at, 4 * shape.words);
+    return new Opening({ memory, at }, count, shape);
 }
 
 /** @typedef {Opening} StampsTable */
@@ -530,11 +536,11 @@ class PartialWatch {
      */
     take(first, last, into, n){
         const { parts, levels } = this;
-        const windows = Atomics.load(levels.words, WINDOWS);
+        const windows = Atomics.load(levels.views.ints, levels.base + WINDOWS);
         const was = tick(levels);
         // As for a full watch, compare after the tick and save the earlier
         // sample so a concurrent clock turn cannot disappear.
-        const after = Atomics.load(levels.words, WINDOWS);
+        const after = Atomics.load(levels.views.ints, levels.base + WINDOWS);
         let start = 0;
         while (parts[start].last < first)
         {
@@ -552,7 +558,7 @@ class PartialWatch {
                 || ((after - part.windows) >>> 0) >= 3;
             for (let top = low >>> TOP_SHIFT; top <= high >>> TOP_SHIFT; top++)
             {
-                if (all || fresh(Atomics.load(levels.words, levels.at[TOP] + top), since))
+                if (all || fresh(Atomics.load(levels.views.ints, levels.at[TOP] + top), since))
                 {
                     n = scanUnder(levels, TOP, top, low, high, since, all, into, n);
                 }

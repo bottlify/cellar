@@ -151,6 +151,7 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
             read: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 },
             room: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 } }, timedOut: 0, lostBegins: 0,
         withdrawn: 0, dropped: 0, pieced: 0, piecedBytes: 0, roomsGivenUp: 0,
+        stashMost: 512, stashLongest: 512,
         roomless: 0, idleWalks: 0, walked: 1,
         stashFree: 4096 });
 });

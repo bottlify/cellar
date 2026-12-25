@@ -61,7 +61,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
 - **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the first buffer of a doubling of the length that reaches, and past the last of those one somebody holds. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
 - **A room held for long holds the shortest buffer that reaches it.** `hold`, `reserve` and a body read again answered a part of the reader's longest view: 60 rooms low in a memory kept 52 buffers of it, 4 now. The views a reader remembers with the names it read are let go of as the memory grows past them: 73 buffers held after 73 steps, one a doubling now.
-- **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now. `viewsTo(memory, end)` of `@bottlify/cellar/advanced` is the same for a host's own tables.
+- **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now. So do the stamps of regions first marked while it grows. `viewsTo(memory, end)` of `@bottlify/cellar/advanced` is the same for a host's own tables.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
@@ -91,6 +91,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - A page the remote page file puts out waits 10 s for the keeper's thread, not for ever: refused then,
   the page stays, and those asked after are refused at once till that thread answers anything. A read
   back waits still. `client.pageCalls()` counts both, and those of a second and more.
+- A lending's `figures()` say the most its stash held at once (`stashMost`) and the longest copy
+  (`stashLongest`).
 - `pages.settledBy(fn)`: what a thread lets go of for others at each look of any wait for pages in
   Cellar. A program's thread slept for a page that only its own next step would have freed.
   `figures().longWaits` counts the waits of a second and more, and names the thread that held the longest.

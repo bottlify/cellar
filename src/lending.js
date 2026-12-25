@@ -214,8 +214,11 @@ const ROOM_SLEEPS = 33;
 const PIECED_GRAINS = 34;
 /** Rooms held for lends made ahead that a claim took for its copy (`giveUpHeld`). */
 const GIVEN_UP = 35;
-const HEAD_WORDS = 36;
-const LENDING_LAYOUT = 0x4c454e4d;
+/** The most bytes of the stash held at once, and the longest copy, by grains. */
+const HELD_MOST = 36;
+const LONGEST = 37;
+const HEAD_WORDS = 38;
+const LENDING_LAYOUT = 0x4c454e4e;
 /** How long a claim waits for a read to bring room before it takes that held for lends ahead. */
 const HELD_MS = 250;
 const clock = globalThis.performance ?? Date;
@@ -390,7 +393,7 @@ export const lendingBytes = ({ slots = 4096, stash = 1 << 24 } = {})=>
  * @typedef {{ outstanding: number, lent: number, refused: number, stashed: number,
  *     waited: number, waitedMs: number, waitedFor: { read: LendingWaits, room: LendingWaits },
  *     timedOut: number, lostBegins: number, withdrawn: number, dropped: number, pieced: number,
- *     piecedBytes: number, roomsGivenUp: number,
+ *     piecedBytes: number, roomsGivenUp: number, stashMost: number, stashLongest: number,
  *     roomless: number, idleWalks: number, walked: number, stashFree: number }} LendingFigures
  */
 
@@ -1204,6 +1207,8 @@ function openSides(lending, source, identity, side){
                 pieced: Atomics.load(words, PIECED) >>> 0,
                 piecedBytes: (Atomics.load(words, PIECED_GRAINS) >>> 0) * GRAIN,
                 roomsGivenUp: Atomics.load(words, GIVEN_UP) >>> 0,
+                stashMost: (Atomics.load(words, HELD_MOST) >>> 0) * GRAIN,
+                stashLongest: (Atomics.load(words, LONGEST) >>> 0) * GRAIN,
                 roomless: Atomics.load(words, ROOMLESS) >>> 0,
                 idleWalks: Atomics.load(words, IDLE_WALKS) >>> 0,
                 walked, stashFree: stash - held };
@@ -1474,6 +1479,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         {
             Atomics.store(words, s + ROOM_BYTES, grains);
             Atomics.store(words, s + ROOM, room + 1);
+            noteHeld(grains);
             return room;
         }
         const list = pieced ? piecesIn(slot, length) : -1;
@@ -1578,10 +1584,17 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             done += piece;
         }
         Atomics.add(words, PIECED_GRAINS, grainsOf(length) / GRAIN);
+        noteHeld(grainsOf(length));
         Atomics.store(words, s + ROOM_BYTES, GRAIN);
         Atomics.store(words, s + PIECES, count);
         Atomics.store(words, s + ROOM, list + 1);
         return list;
+    };
+    /** A room of `bytes` just taken: the most held at once, and the longest. @param {number} bytes */
+    const noteHeld = bytes=>{
+        const held = buddy.used() / GRAIN;
+        held > words[HELD_MOST] && Atomics.store(words, HELD_MOST, held);
+        bytes / GRAIN > words[LONGEST] && Atomics.store(words, LONGEST, bytes / GRAIN);
     };
     /** A slot no lend is in: its index, or -1 where every one is in use. */
     const freeSlot = ()=>{

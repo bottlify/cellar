@@ -20,6 +20,7 @@ import { cacheOf } from './cache.fixture.js';
 import { createAccountMemory } from './account.js';
 import { identity } from './identity.fixture.js';
 import { PAGE_BYTES, openPages, pageArena } from './pages.js';
+import { createStamps } from './stamps.js';
 import { test } from './test.fixture.js';
 
 const MIB = 1 << 20;
@@ -160,4 +161,30 @@ test('a view of the shared words kept in an object, an outer binding or a closur
     {
         assert.equal(await reports(code), 0, code);
     }
+});
+
+test('stamps of regions first marked as the memory grows hold no buffer of each step', async()=>{
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: 256, shared: true });
+    /** @type {WeakRef<object>[]} */
+    const buffers = [];
+    const stamps = createStamps(/** @type {any} */ ({ memory, give(){}, place(){
+        // Each lies at the memory's new end.
+        memory.grow(1);
+        buffers.push(new WeakRef(memory.buffer));
+        return memory.buffer.byteLength - PAGE_BYTES;
+    } }));
+    const watch = stamps.watch(0, 100 * MIB);
+    for (let region = 0; region < 100; region++)
+    {
+        stamps.mark(region * MIB + 5 * 4096, 1);
+    }
+    for (let turn = 0; turn < 3; turn++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        collect();
+    }
+    const held = buffers.filter(one=>one.deref() !== undefined).length;
+    assert.ok(held <= 9, `${held} held of ${buffers.length}`);
+    assert.deepEqual(watch.take(0, 100 * MIB),
+        Array.from({ length: 100 }, (_, region)=>region * 256 + 5));
 });
