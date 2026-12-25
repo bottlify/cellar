@@ -1007,3 +1007,34 @@ test('a thread that leaves its wait, or gives no more, as another asks who waits
     head[22] = 0;
     run.close();
 });
+
+test('a want that rises again while it is answered is answered after a turn of the loop: the calls'
+    + ' that only the loop serves are served between', async()=>{
+    const { mine, other } = account();
+    let answers = 0;
+    let served = 0;
+    /** How many answers there had been as each turn of the loop came. @type {number[]} */
+    const turns = [];
+    const end = mine.onWanted(()=>{
+        // Whoever waits wants again before the answer is done.
+        if (++answers < 300)
+        {
+            other.askRun(2);
+            other.dropRun();
+        }
+    });
+    const call = setInterval(()=>{
+        served++;
+        turns.push(answers);
+    }, 1);
+    other.askRun(2);
+    other.dropRun();
+    await new Promise(resolve=>{
+        const look = ()=>(answers < 300 ? setTimeout(look, 1) : resolve(undefined));
+        look();
+    });
+    clearInterval(call);
+    end();
+    assert.equal(answers, 300);
+    assert.ok(served > 3 && turns[0] < 200, `${served} served, the first after ${turns[0]}`);
+});

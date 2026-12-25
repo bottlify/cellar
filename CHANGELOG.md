@@ -69,6 +69,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- A keeper asked for pages again while it answers gives its thread's event loop a turn between: with
+  threads that waited and asked at each look it answered for ever, and a program that had asked it to
+  write a frame, which held the pages wanted, was never answered.
 - Without a window, frames mapped again after others were given back lie on the pages given back
   first: a page never touched is taken only where those run out.
 - In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the
