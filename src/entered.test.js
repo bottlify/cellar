@@ -75,8 +75,9 @@ test('a thread said gone is taken out of its long holds; a sync read writes no e
     assert.equal(owner.reader.unkeep('kept'), true);
     assert.equal(owner.reader.figures().leavesRefused, 2);
     assert.equal(keeper.figures().entered, 0);
-    const word = Atomics.load(viewIndex(keeper.shared).words,
-        viewIndex(keeper.shared).at(viewIndex(keeper.shared).find('kept')) + R_STATE);
+    const index = viewIndex(keeper.shared);
+    const kept = index.find('kept');
+    const word = Atomics.load(index.cover(kept), index.at(kept) + R_STATE);
     assert.deepEqual([stateOf(word), readersOf(word)], [HOT, 0], 'no count below nothing');
     // The zombie enters nothing more.
     assert.throws(()=>owner.reader.keep('read'), /said gone/);
@@ -268,7 +269,8 @@ test('the death probe: a reader stopped between any two changes of a long hold, 
                 probe.on = false;
                 identities.gone(dying.identity.id);
                 const index = viewIndex(keeper.shared);
-                const word = Atomics.load(index.words, index.at(index.find('a')) + R_STATE);
+                const id = index.find('a');
+                const word = Atomics.load(index.cover(id), index.at(id) + R_STATE);
                 const figures = keeper.figures();
                 const at = `${what}, stopped at change ${stop}`;
                 assert.equal(stateOf(word), HOT, at);

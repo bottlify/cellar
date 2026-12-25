@@ -46,8 +46,8 @@ const claimersOf = async(count = 2, options = {})=>{
 const recordOf = (keeper, name)=>{
     const index = viewIndex(keeper.shared);
     const id = index.find(name);
-    return id < 0 ? null : { id, state: stateOf(index.words[index.at(id) + R_STATE]),
-        owner: index.words[index.at(id) + R_OWNER] };
+    return id < 0 ? null : { id, state: stateOf(index.cover(id)[index.at(id) + R_STATE]),
+        owner: index.cover(id)[index.at(id) + R_OWNER] };
 };
 
 test('a miss claims the name for its caller: another reader is told it is being made, with no'
@@ -143,7 +143,7 @@ test('a put refused for room keeps the claim; a plain put of another overtakes i
     const index = viewIndex(keeper.shared);
     for (let id = 0; id < index.header[0]; id++)
     {
-        assert.notEqual(stateOf(index.words[index.at(id) + R_STATE]), CLAIMED, `record ${id}`);
+        assert.notEqual(stateOf(index.cover(id)[index.at(id) + R_STATE]), CLAIMED, `record ${id}`);
     }
 });
 

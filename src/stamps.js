@@ -44,9 +44,8 @@
  * Both can only list a page again, never hide one.
  */
 
-import { WrongLayout, placeIn, reaches } from './bytes.js';
+import { WrongLayout, bufferTo, placeIn } from './bytes.js';
 import { sharedOnly, whole } from './bell.js';
-import { isShared } from './memory64.js';
 
 /** What the words mean (`STAMPS_LAYOUT`): memory of another primitive is refused. */
 const LAYOUT = 0;
@@ -129,14 +128,12 @@ const bufferOf = (memory, at, bytes)=>{
     {
         throw new RangeError(`stamps: a place of ${at}, not a multiple of 64`);
     }
-    const shared = isShared(memory);
-    if (shared ? memory.byteLength < at + bytes
-        : !reaches(/** @type {WebAssembly.Memory} */ (memory), at + bytes))
+    const buffer = bufferTo(memory, at + bytes);
+    if (buffer.byteLength < at + bytes)
     {
         throw new RangeError(`stamps: ${bytes} bytes at ${at} lie past the memory`);
     }
-    return sharedOnly(shared ? memory : /** @type {WebAssembly.Memory} */ (memory).buffer,
-        'stamps');
+    return sharedOnly(buffer, 'stamps');
 };
 
 /**

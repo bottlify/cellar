@@ -13,6 +13,7 @@
  * done.
  */
 
+import { isBufferOf } from './bytes.js';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
@@ -637,12 +638,12 @@ test('a lend done that a walk lets go of from the index lets go of its pins with
 });
 
 /**
- * Runs `work` with the changes to `buffer` counted, stopped - thrown out of,
+ * Runs `work` with the changes to `memory` counted, stopped - thrown out of,
  * as a thread terminated - at the `stop`-th: whether it was stopped.
  *
- * @param {ArrayBufferLike} buffer @param {number} stop @param {() => void} work
+ * @param {WebAssembly.Memory} memory @param {number} stop @param {() => void} work
  */
-function stoppedAt(buffer, stop, work){
+function stoppedAt(memory, stop, work){
     const names = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'exchange',
         'compareExchange']);
     const real = Object.fromEntries(names.map(name=>[name, /** @type {any} */ (Atomics)[name]]));
@@ -651,7 +652,7 @@ function stoppedAt(buffer, stop, work){
     for (const name of names)
     {
         /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-            if (args[0].buffer === buffer && ++changes >= stop)
+            if (isBufferOf(memory, args[0].buffer) && ++changes >= stop)
             {
                 // From the stop on nothing goes through, a `finally` included.
                 throw STOP;
@@ -746,7 +747,7 @@ for (const [name, { side, before, work }] of Object.entries(stopCases))
             const slots = [l.lender.lend(l.from, 60), l.lender.lend(l.from + 60, 600)];
             before?.(l, slots);
             const dying = side === 'lender' ? l.lender : l.borrower;
-            if (!stoppedAt(l.arena.memory.buffer, stop, ()=>work(l, slots)))
+            if (!stoppedAt(l.arena.memory, stop, ()=>work(l, slots)))
             {
                 assert.ok(stop > 1, `${name} made no change to stop after`);
                 break;
@@ -797,7 +798,7 @@ function goneInside(l, dying, work){
             // Its mark inside (a compareExchange from 0 to its id), and its
             // clearing, pass: the gone comes after the first.
             const mark = name === 'compareExchange' && (args[3] === id || args[2] === id);
-            if (!said && args[0].buffer === l.arena.memory.buffer && !mark)
+            if (!said && isBufferOf(l.arena.memory, args[0].buffer) && !mark)
             {
                 said = true;
                 Object.assign(Atomics, real);
@@ -857,7 +858,7 @@ test('a borrower said gone just after its done read the state changes nothing of
     // repair ends it, and the lender lends again in its one slot.
     /** @type {any} */ (Atomics).compareExchange = (/** @type {any[]} */ ...args)=>{
         // One slot: the lend is its number, above the state in its word.
-        if (next === -1 && args[0].buffer === l.arena.memory.buffer
+        if (next === -1 && isBufferOf(l.arena.memory, args[0].buffer)
             && args[2] === (read << 3 | LEND.READING))
         {
             Atomics.compareExchange = compareExchange;
@@ -889,7 +890,7 @@ test('a borrower that begins the moment the claim moves the state finds the stas
     /** @type {any} */ (Atomics).compareExchange = (/** @type {any[]} */ ...args)=>{
         const was = /** @type {any} */ (compareExchange)(...args);
         // Just after the claim's: the borrower reads before the claim goes on.
-        if (got === null && args[0].buffer === arena.memory.buffer && (args[2] & 7) === LEND.LENT
+        if (got === null && isBufferOf(arena.memory, args[0].buffer) && (args[2] & 7) === LEND.LENT
             && (args[3] & 7) === LEND.STASHED)
         {
             Atomics.compareExchange = compareExchange;
@@ -1831,7 +1832,7 @@ test('a lender stopped after every change of a lend of pieces and its claim, the
             const out = fragmented(l);
             const lend = claimed ? l.lender.lend(l.from, 3000, { pieces: true }) : -1;
             const dying = l.lender;
-            if (!stoppedAt(l.arena.memory.buffer, stop, ()=>(claimed
+            if (!stoppedAt(l.arena.memory, stop, ()=>(claimed
                 ? l.lender.claim(l.from, 3000) : out.push(l.lender.lend(l.from, 3000,
                     { pieces: true })))))
             {
@@ -2167,7 +2168,7 @@ const whenLentSeen = (l, meanwhile, call)=>{
     let ran = false;
     /** @param {Int32Array} array @param {number} word */
     const seen = (array, word)=>{
-        if (!ran && array.buffer === l.arena.memory.buffer && array.byteOffset === l.lending.at
+        if (!ran && isBufferOf(l.arena.memory, array.buffer) && array.byteOffset === l.lending.at
             && (word & 7) === LEND.LENT)
         {
             Atomics.load = load;
@@ -2635,7 +2636,7 @@ test('a borrower that begins while the claim takes a room and copies reads in pl
     /** @param {[number, number, number?]} args @this {Uint8Array} */
     Uint8Array.prototype.copyWithin = function(...args){
         // The claim's copy into its room: the borrower begins before the state moves.
-        if (begun === -2 && this.buffer === arena.memory.buffer)
+        if (begun === -2 && isBufferOf(arena.memory, this.buffer))
         {
             begun = borrower.begin(first);
         }
@@ -2767,7 +2768,7 @@ test('a room goes idle and the next claim with no room walks for it: a copy with
         let begun = false;
         /** @param {[number, number, number?]} args @this {Uint8Array} */
         Uint8Array.prototype.copyWithin = function(...args){
-            if (!begun && this.buffer === l.arena.memory.buffer)
+            if (!begun && isBufferOf(l.arena.memory, this.buffer))
             {
                 begun = next.begin(raced) === IN_PLACE;
             }

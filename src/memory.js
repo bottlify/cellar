@@ -43,7 +43,9 @@
  * holds a page of the account for each of its pages only once `reach` says it reached.
  */
 
-import { WrongLayout, alignUp, bufferReaching, viewReaching, zero } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bufferTo,
+    isBufferOf, viewReaching, zero }
+    from './bytes.js';
 import { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, lockForRepair, lockOwned,
     openIdentities, unlockOwned } from './identity.js';
 import { NAMED, PAGE_BYTES, SETTLE_MS, namedMark, openPages, pageArena, pagesAccountBytes }
@@ -62,7 +64,7 @@ import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
 
 const MAGIC = RUN_MAGIC;
-const LAYOUT = 6;
+const LAYOUT = 7;
 /**
  * Where the homes of a space's frames begin (`window`): room below them for what never moves, as
  * the tables a translator keeps for a process, 85 MiB of one host's. The same place for every run
@@ -112,11 +114,11 @@ const PARTS_AT = 4096;
 const ADDRESSES_MOST = PLACE_REACH;
 /**
  * A run's record, by the page it starts: its length in pages, its holder's id (0
- * for no run), and its kind - a plain range, or spans (`spans(bytes)`), which the
- * memory's repair visits. A record a page of the account and of the room, so a
- * run never lacks one and a give finds its own by its page.
+ * for no run), its kind - a plain range, or spans (`spans(bytes)`), which the
+ * memory's repair visits - and the mark of its name (`namedMark`), 0 for none. A record a page
+ * of the account and of the room, so a run never lacks one and a give finds its own by its page.
  */
-const RUN_WORDS = 3;
+const RUN_WORDS = 4;
 const KIND_SPANS = 1;
 /**
  * A page of small ranges, taken once the head's segment has no block for one: spans any thread's
@@ -324,7 +326,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
             room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
     // The small ranges' segment: pages of the account, taken by this thread
     // before any other may take one.
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
@@ -373,14 +375,14 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
  * @returns {MemoryHandle}
  */
 export function openMemory(memory, { id } = {}){
-    const buffer = /** @type {any} */ (memory instanceof WebAssembly.Memory ? memory.buffer
-        : null);
+    const buffer = /** @type {any} */ (memory instanceof WebAssembly.Memory
+        ? bufferTo(memory, PARTS_AT) : null);
     if (buffer === null || !(typeof SharedArrayBuffer === 'function'
         && isShared(buffer)) || buffer.byteLength < PARTS_AT)
     {
         throw new TypeError('memory: not a shared WebAssembly.Memory Cellar made');
     }
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(buffer, 0, PARTS_AT / 4);
     const magic = Atomics.load(head, H_MAGIC);
     if (magic !== MAGIC)
     {
@@ -395,7 +397,7 @@ export function openMemory(memory, { id } = {}){
     }
     // Its kind as its maker wrote it, so it grows here as it does there.
     adoptMemory(memory, head[H_ADDRESS] === 64 ? 'i64' : 'i32');
-    const directory = JSON.parse(readText(new Uint8Array(memory.buffer), DIRECTORY_AT,
+    const directory = JSON.parse(readText(new Uint8Array(buffer), DIRECTORY_AT,
         head[H_DIRECTORY]));
     const identities = openIdentities({ memory, at: directory.identities.at,
         count: directory.identities.count });
@@ -499,13 +501,15 @@ function resumable(steps, done){
  * @param {import('./pages.js').Pages} pages
  */
 function handleOf(memory, directory, identities, identity, pages){
-    const head = new Int32Array(memory.buffer, 0, PARTS_AT / 4);
+    const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
     const small = directory.small;
     const smallBase = small.page * PAGE_BYTES;
     /** The small ranges: spans of the head's segment, their head in the memory's head. */
     const smalls = spansOver({ memory, head: small.at, base: smallBase, identity });
     /** The runs' records by the page each starts, from the account's first page (`RUN_WORDS`). */
-    const runs = new Int32Array(memory.buffer, directory.runs.at, directory.runs.count * RUN_WORDS);
+    const runs = new Int32Array(bufferReaching(memory,
+        directory.runs.at + directory.runs.count * RUN_WORDS * 4), directory.runs.at,
+    directory.runs.count * RUN_WORDS);
     const firstPage = directory.pages.first;
     /**
      * The record of the run that starts at byte `at`: its first word's index, -1
@@ -596,7 +600,9 @@ function handleOf(memory, directory, identities, identity, pages){
     // Of its own mark: a keeper a host opens on it is told from what else is placed (`movable`).
     const arena = pageArena(memory, pages, namedMark('arena'));
     /** A thread's bell its joining rings (`attach`, `joined`). @param {number} place */
-    const bellOf = place=>openDoorbell({ buffer: /** @type {any} */ (memory.buffer),
+    const bellOf = place=>openDoorbell({
+        buffer: /** @type {any} */ (bufferReaching(memory,
+            directory.bells.at + place * doorbellBytes())),
         index: (directory.bells.at + (place - 1) * doorbellBytes()) / 4 });
     /**
      * What this thread opened through the object and is still open, closed at its
@@ -609,7 +615,7 @@ function handleOf(memory, directory, identities, identity, pages){
     const opened = new Set();
     let closed = false;
     /** The memory's bytes as far as a place last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** @type {Uint8Array | undefined} */
     let readerBytes;
     /**
@@ -690,6 +696,11 @@ function handleOf(memory, directory, identities, identity, pages){
      * @param {number} n
      */
     const markOf = n=>-(2 + n / RUN_WORDS);
+    // Whose a run's pages are its record says, to `holderOf`: their mark only which record.
+    pages.nameBy(mark=>{
+        const n = (-mark - 2) * RUN_WORDS;
+        return n >= 0 && n < runs.length && runs[n + 1] !== 0 ? runs[n + 3] : 0;
+    });
     /**
      * The mark of the pages of keeper opening `serial`, past every run's: the marks
      * are allotted here alone, so a run and a keeper never share one, nor two keepers
@@ -1167,8 +1178,11 @@ function handleOf(memory, directory, identities, identity, pages){
     const writeRun = (n, length)=>{
         runs[n] = length;
         runs[n + 2] = 0;
+        runs[n + 3] = naming;
         runs[n + 1] = identity.id;
     };
+    /** The mark of the name the run being placed is under (`named`), 0 for none. */
+    let naming = 0;
     /** A run's length, grown. @param {number} n @param {number} length */
     const writeLength = (n, length)=>{
         runs[n] = length;
@@ -1177,10 +1191,11 @@ function handleOf(memory, directory, identities, identity, pages){
      * `place`'s run of whole pages, this thread's, recorded by its first page:
      * reserved in the address room where `reaching`, else taken of the account.
      *
-     * @param {number} bytes @param {boolean} reaching
+     * @param {number} bytes @param {boolean} reaching @param {boolean} [waits]
+     * @param {number} [mark]  its name's
      * @param {boolean} [waits]  for room; false: -1 where there is none now
      */
-    const placeRun = (bytes, reaching, waits = true)=>{
+    const placeRun = (bytes, reaching, waits = true, mark = 0)=>{
         identity.check();
         const length = Math.ceil(bytes / PAGE_BYTES);
         const reserved = reaching ? pages.reserveRun(length) : null;
@@ -1203,6 +1218,7 @@ function handleOf(memory, directory, identities, identity, pages){
         // `pages.gone`) or the record (`reclaim`) say whose the run is. Its record
         // is its first page's, which no other run holds while this one takes it.
         const n = (run.page - firstPage) * RUN_WORDS;
+        naming = mark;
         recordOrGive(run.page, length, writeRun, n, length);
         pages.placed(run.page, length, markOf(n));
         // Pages given before keep what they held; those the memory grew to are zeros.
@@ -1435,7 +1451,11 @@ function handleOf(memory, directory, identities, identity, pages){
          * `wait: false`: no wait for room, nor a throw for want of it: -1 where there is
          * none now, for a taker that has another way.
          *
-         * @param {number} bytes @param {{ reaching?: boolean, wait?: boolean }} [options]
+         * `name`, one to six letters from a to z: what `pages.holderOf` says its pages are, on
+         * any thread; a small range lies among others' and has none.
+         *
+         * @param {number} bytes
+         * @param {{ reaching?: boolean, wait?: boolean, name?: string }} [options]
          * @returns {number}
          */
         place(bytes, options){
@@ -1455,6 +1475,7 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 throw new TypeError(`memory: a place's wait of ${String(wait)}: a boolean`);
             }
+            const mark = options?.name === undefined ? 0 : namedMark(options.name);
             if (!reaching && bytes <= small.bytes / 4)
             {
                 // A primitive's range starts on a grain: a place of a grain is never packed.
@@ -1469,7 +1490,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     return placeSmall(length, wait);
                 }
             }
-            return placeRun(bytes, reaching, wait);
+            return placeRun(bytes, reaching, wait, mark);
         },
 
         /**
@@ -1603,12 +1624,15 @@ function handleOf(memory, directory, identities, identity, pages){
          * left in it is the giver's, and throws where another holds one. Opened on
          * another thread from its place with `spansAt(at)`.
          *
-         * @param {number} bytes
+         * `name` as `place`'s.
+         *
+         * @param {number} bytes @param {{ name?: string }} [options]
          */
-        spans(bytes){
+        spans(bytes, options){
             open();
+            const mark = options?.name === undefined ? 0 : namedMark(options.name);
             identity.check();
-            const at = placeRun(spansBytes({ bytes }), false);
+            const at = placeRun(spansBytes({ bytes }), false, true, mark);
             writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
             lock();
             try
@@ -1649,8 +1673,8 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 throw new RangeError(`memory: no account named ${name}`);
             }
-            return openAccount({ buffer: memory.buffer, at: where.at, kinds: where.kinds },
-                options);
+            const buffer = /** @type {any} */ (bufferReaching(memory, where.at + accountBytes()));
+            return openAccount({ buffer, at: where.at, kinds: where.kinds }, options);
         },
 
         /**
@@ -1811,7 +1835,7 @@ function handleOf(memory, directory, identities, identity, pages){
             // Attached workers and their parents open links here. Only a
             // range in this link's own memory can cross as an offset.
             const local = end.memory === memory
-                || end.memory === /** @type {ArrayBufferLike} */ (memory.buffer);
+                || isBufferOf(memory, end.memory);
             const link = openLink(end, handlers, { arena: local ? arena : undefined,
                 ...options, identity });
             // Let go of - closed, at once or as its own pump leaves, or ended by the

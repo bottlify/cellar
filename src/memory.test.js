@@ -25,7 +25,7 @@ import { createReader } from './reader.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { Fenced, GONE_BOUND_MS, LockHeld } from './identity.js';
-import { WrongLayout } from './bytes.js';
+import { WrongLayout, isBufferOf } from './bytes.js';
 
 const MIB = 1 << 20;
 const GIB = 2 ** 30;
@@ -189,7 +189,7 @@ test('a memory opened on another thread reads its head; a foreign or other head 
         const head = new Int32Array(run.memory.buffer, 0, 4);
         head[1] = 0;
         assert.throws(()=>openMemory(run.memory), e=>e instanceof WrongLayout
-            && /layout 0, 32-bit, and this Cellar reads layout 6/.test(e.message));
+            && /layout 0, 32-bit, and this Cellar reads layout 7/.test(e.message));
         head[1] = 1;
         other.close();
         run.close();
@@ -373,7 +373,7 @@ test('a reach stopped at any step on a thread then said gone: each page charged 
         for (const name of names)
         {
             /** @type {any} */ (Atomics)[name] = (/** @type {any[]} */ ...args)=>{
-                if (args[0].buffer === run.memory.buffer && ++step === last)
+                if (isBufferOf(run.memory, args[0].buffer) && ++step === last)
                 {
                     throw stop;
                 }
@@ -1779,5 +1779,41 @@ test('a table placed under a name and a body of a keeper on the run\'s arena are
     const marks = ['a', 'z', 'aa', 'az', 'ba', 'zzzzzz', 'tables', 'arena'];
     assert.equal(new Set(marks.map(pages.named)).size, marks.length);
     keeper.close();
+    run.close();
+});
+
+test('a place and spans under a name: holderOf says it of each of their pages, on any thread, and'
+    + ' nothing else of them changes', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 3 });
+    const sound = run.spans(MIB, { name: 'sound' });
+    const plain = run.place(MIB);
+    // Last: what lies after it is free for it to grow.
+    const files = run.place(5 * 65536, { name: 'files' });
+    const page = (/** @type {number} */ at)=>Math.floor(at / 65536);
+    const named = (/** @type {any} */ of, /** @type {number} */ at)=>of.pages.holderOf(page(at));
+    assert.deepEqual([named(run, files).by, named(run, files + 2 * 65536).name],
+        ['placed', 'files']);
+    assert.equal(named(run, sound.memory.at).name, 'sound');
+    assert.equal(named(run, plain).name, undefined);
+    assert.ok(named(run, plain).id > 0, 'its record, as before');
+    // Read by another thread's opening of the same memory.
+    const other = openMemory(run.memory);
+    assert.deepEqual([named(other, files).name, named(other, sound.memory.at).name],
+        ['files', 'sound']);
+    // Grown, it keeps its name; given back and placed again with none, it has none.
+    assert.equal(run.grow(files, 6 * 65536), files);
+    assert.equal(named(run, files + 5 * 65536).name, 'files');
+    run.give(files);
+    assert.equal(named(run, files).by, 'free');
+    const again = run.place(5 * 65536);
+    assert.equal(named(run, again).name, undefined);
+    other.close();
+    // A small range lies among others: its page is all of theirs.
+    assert.ok(run.place(100, { name: 'files' }) > 0);
+    for (const name of ['', 'toolong', 'Up'])
+    {
+        assert.throws(()=>run.place(MIB, { name }), RangeError, name);
+        assert.throws(()=>run.spans(MIB, { name }), RangeError, name);
+    }
     run.close();
 });

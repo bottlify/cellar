@@ -23,6 +23,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A place that does not wait.** `run.place(bytes, { wait: false })` answers -1 where there is no room now.
 - **Room made by a thread with no frames.** `await run.givesRoom(pageFile)` lets a thread that has no space of its own put out others' cold frames when it needs a page.
 - **Who holds a page.** `run.pages.holderOf(page)` says whether it is free, a space's, the cache's, or placed by the host; `run.pages.named(name)` gives the host's pages a name for that report.
+- **Places by name.** `run.place(bytes, { name })` and `run.spans(bytes, { name })` name the pages they take, which `pages.holderOf` answers on any thread.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
@@ -53,6 +54,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart. What a dropped body leaves is had at once too.
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
+- **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the shortest buffer already in use that reaches, one kept for each doubling of the length. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
+- **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
 - **A reader forgets names it has not met lately.** It remembers two generations of 1,024 names in place of 65,536: half a megabyte a thread at the most, where it could be 8.
 - **A thread loads the part of Cellar it uses.** A build that splits its code keeps in each thread the modules that thread names, and the keeper is loaded when one is opened.

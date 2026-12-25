@@ -42,7 +42,7 @@
  */
 
 import { GRAIN } from './buddy.js';
-import { WrongLayout, numberOf, reaches } from './bytes.js';
+import { WrongLayout, bufferReaching, bufferTo, numberOf, reaches } from './bytes.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /** Records a run holds at most: an id fits in 20 bits. */
@@ -530,21 +530,23 @@ export function viewIndex(place){
         throw new WrongLayout('cache');
     }
     /** The words of the whole memory, as long as it was when last made. */
-    let words = new Int32Array(memory.buffer);
+    /** @type {Int32Array} */
+    let words = new Int32Array(bufferReaching(memory, root + ROOT_BYTES));
     /** The names' units of the whole memory, likewise. */
-    let names = new Uint16Array(memory.buffer);
+    /** @type {Uint16Array} */
+    let names = new Uint16Array(words.buffer);
     /**
      * The root's words. A shared memory's views stay whole as it grows; a
      * memory of one thread's (a page that cannot share) detaches them, so
      * this too is made again.
      */
-    let header = new Int32Array(memory.buffer, root, ROOT_WORDS);
+    let header = new Int32Array(words.buffer, root, ROOT_WORDS);
     if (header[H_LAYOUT] !== CACHE_LAYOUT)
     {
         throw new WrongLayout('cache');
     }
     /** The table as this thread last read where it lies, and its generation. */
-    let table = new Int32Array(0);
+    let table = /** @type {Int32Array} */ (new Int32Array(0));
     let generation = -1;
     /**
      * Both views made again over the memory as it is now, as far as `end`
@@ -554,10 +556,10 @@ export function viewIndex(place){
      * @param {number} [end]
      */
     const grown = (end = 0)=>{
-        reaches(memory, end);
-        words = new Int32Array(memory.buffer);
-        names = new Uint16Array(memory.buffer);
-        header = new Int32Array(memory.buffer, root, ROOT_WORDS);
+        const buffer = bufferTo(memory, Math.max(end, root + ROOT_BYTES));
+        words = new Int32Array(buffer);
+        names = new Uint16Array(buffer);
+        header = new Int32Array(buffer, root, ROOT_WORDS);
         // The table read again where the root says it lies.
         generation = -1;
     };

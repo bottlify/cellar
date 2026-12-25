@@ -54,7 +54,7 @@
 
 import { createSpin, deadlineOf, ring, waitFor, waitForAsync, waitUntil, waitUntilAsync,
     whole } from './bell.js';
-import { alignUp, bytesOf } from './bytes.js';
+import { alignUp, bufferTo, bytesOf } from './bytes.js';
 import { isShared } from './memory64.js';
 import { CLOSED_WORD, LAYOUT_WORD, READ_WORD, WRAP, WRITERS_LAYOUT, closedOf,
     WRITERS_LAYOUT_8, WRITTEN_WORD, openSides } from './ring.js';
@@ -94,7 +94,7 @@ export const wordsBytes = ({ count })=>4 * (whole('words', 'a count of words', c
  */
 export function openWords(place){
     const { memory, at, count } = place ?? /** @type {any} */ ({});
-    const buffer = memory instanceof WebAssembly.Memory ? memory.buffer : memory;
+    const buffer = bufferTo(memory, at + wordsBytes({ count }));
     if (!isShared(buffer))
     {
         throw new RangeError('words: the memory is not shared, and its words are for threads');

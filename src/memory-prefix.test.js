@@ -14,6 +14,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { createMemory, openMemory } from './memory.js';
 
@@ -24,16 +25,16 @@ const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor'
 const real = Object.fromEntries([...CHANGES].map(name=>[name,
     /** @type {any} */ (Atomics)[name]]));
 /**
- * The memory's buffers watched - each the memory had when a view of it was made, as
- * it grows - how many changes are left before the stop, whether it came.
+ * The memory watched, whichever of its buffers a view was made over, how many changes are left
+ * before the stop, whether it came.
  */
-const probe = { buffers: /** @type {Set<ArrayBufferLike>} */ (new Set()), left: -1,
+const probe = { memory: /** @type {unknown} */ (null), left: -1,
     dead: false };
 test.before(()=>{
     for (const name of CHANGES)
     {
         /** @type {any} */ (Atomics)[name] = (/** @type {any} */ view, /** @type {any[]} */ ...rest)=>{
-            if (probe.buffers.has(view.buffer))
+            if (probe.memory !== null && isBufferOf(probe.memory, view.buffer))
             {
                 // Dead, it changes nothing more: what a `finally` would do after a
                 // throw, a thread terminated never does.
@@ -59,12 +60,12 @@ test.after(()=>{
 });
 
 /**
- * `work` run with `buffers` watched, stopped after `changes` changes: whether it was.
+ * `work` run with `memory` watched, stopped after `changes` changes: whether it was.
  *
- * @param {ArrayBufferLike[]} buffers @param {number} changes @param {() => void} work
+ * @param {WebAssembly.Memory} memory @param {number} changes @param {() => void} work
  */
-const stoppedAfter = (buffers, changes, work)=>{
-    Object.assign(probe, { buffers: new Set(buffers), left: changes, dead: false });
+const stoppedAfter = (memory, changes, work)=>{
+    Object.assign(probe, { memory, left: changes, dead: false });
     try
     {
         work();
@@ -77,7 +78,7 @@ const stoppedAfter = (buffers, changes, work)=>{
     }
     finally
     {
-        probe.buffers = new Set();
+        probe.memory = null;
     }
     return probe.dead;
 };
@@ -163,12 +164,11 @@ for (const [name, { before, full, work }] of Object.entries(CASES))
         {
             const run = await createMemory({ memory: { hot: 16 << 20 }, threads: 4, small: 65536 });
             full && placed(/** @type {any} */ (run), 128);
-            const opened = run.memory.buffer;
             const free = run.figures().pages.free;
             const small = run.figures().places.small.used;
             const dying = openMemory(run.memory);
             const at = before?.(run, dying) ?? -1;
-            if (!stoppedAfter([opened, run.memory.buffer], stop, ()=>work(dying, at)))
+            if (!stoppedAfter(run.memory, stop, ()=>work(dying, at)))
             {
                 run.close();
                 break;

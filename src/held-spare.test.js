@@ -332,6 +332,11 @@ test('a refusal leaves how things stood, for any thread to read: the limit\'s, a
         assert.ok(limit.committed + limit.wanted > limit.limit - limit.others + limit.spare,
             JSON.stringify(limit));
         assert.equal(limit.committed, b.space.figures().pages.committed);
+        // What the cache could not give: twelve scratches held, each to the end of its last page.
+        assert.ok(limit.memoryHeld >= 12 * 21 && limit.memoryHeld <= 12 * 22 + 4,
+            JSON.stringify(limit));
+        assert.equal(limit.stays, 0);
+        assert.ok(limit.cache >= limit.storage - limit.spare && limit.cache > limit.memoryHeld);
         assert.throws(()=>b.run.place(8 * MIB), { name: 'RoomRefused' });
         const pages = read();
         assert.equal(pages?.by, 'pages');

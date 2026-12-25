@@ -10,6 +10,7 @@
  * the host. A borrowed page is valid until the index changes.
  */
 
+import { bufferReaching } from './bytes.js';
 import { mergeCounted } from './merge.js';
 
 const PAGE = 4096;
@@ -87,7 +88,7 @@ export function createSectionStore(run){
         }
         const bit = range.free & -range.free;
         const at = range.at + (31 - Math.clz32(bit)) * PAGE;
-        const bytes = new Uint8Array(run.memory.buffer, at, PAGE);
+        const bytes = new Uint8Array(bufferReaching(run.memory, at + PAGE), at, PAGE);
         if (source)
         {
             bytes.set(source.bytes);
@@ -183,7 +184,8 @@ export function createSectionStore(run){
                 const frame = frames[i];
                 const at = frame * RANGE;
                 const range = { at, free: ALL, taken: account, capturedAt };
-                const words = new Uint32Array(run.memory.buffer, at, RANGE / 4);
+                const words = new Uint32Array(bufferReaching(run.memory, at + RANGE), at,
+                    RANGE / 4);
                 const entries = new Map();
                 for (let start = 0, bit = 1; start < RANGE; start += PAGE, bit *= 2)
                 {

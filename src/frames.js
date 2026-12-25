@@ -55,7 +55,9 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
-import { bufferReaching, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
+import { bufferReaching, bufferTo, bytesOptions, isBufferOf, lengthOf,
+    reaches, viewReaching, zero }
+    from './bytes.js';
 import { R_LENGTH, R_OFFSET, R_STATE, TRANSFER, viewIndex, wordPlace } from './shared.js';
 import { NoRoom } from './reader.js';
 import { openQuiet } from './quiet.js';
@@ -459,11 +461,11 @@ const apart = (memory, table, at, bytes, pages, quiet)=>{
     }
     // Quiet's words over the memory, or over its buffer: that one, or one it
     // had before it grew, whose words read the same.
-    if (quiet.memory !== memory && quiet.memory !== memory.buffer
+    if (quiet.memory !== memory && !isBufferOf(memory, quiet.memory)
         && (!isShared(quiet.memory)
             || !reaches(memory, quiet.at + quiet.bytes)
-            || Atomics.load(new Int32Array(quiet.memory, quiet.at, 2), 1)
-                !== Atomics.load(new Int32Array(memory.buffer, quiet.at, 2), 1)))
+            || Atomics.load(new Int32Array(quiet.memory, quiet.at, 2), 1) !== Atomics.load(
+                new Int32Array(bufferReaching(memory, quiet.at + 8), quiet.at, 2), 1)))
     {
         throw new RangeError('frames: quiet\'s words are not in the memory');
     }
@@ -684,7 +686,7 @@ const openByPlace = ({ pages, space: place, pageFile = null, debug = false })=>{
     {
         return null;
     }
-    const head = new Int32Array(memory.buffer, found.at, K_AT);
+    const head = new Int32Array(bufferReaching(memory, found.at + K_AT * 4), found.at, K_AT);
     const count = frameCount(head);
     if (count === 0 || Atomics.load(head, H_SPACE) - 1 !== found.space)
     {
@@ -695,10 +697,11 @@ const openByPlace = ({ pages, space: place, pageFile = null, debug = false })=>{
     const quietAt = (Atomics.load(head, H_QUIET) >>> 0) * 4;
     const wide = entryBytesFor({ address: memoryKind(memory),
         pagesEnd: (pages.first + pages.count) * PAGE_BYTES - base }) === 8;
-    const table = wide ? new BigInt64Array(memory.buffer, tableAt, count)
-        : new Int32Array(memory.buffer, tableAt, count);
+    const tableIn = bufferReaching(memory, tableAt + count * (wide ? 8 : 4));
+    const table = wide ? new BigInt64Array(tableIn, tableAt, count)
+        : new Int32Array(tableIn, tableAt, count);
     const quiet = openQuiet({ memory, at: quietAt, joins: false, identity: pages.identity,
-        slots: Atomics.load(new Int32Array(memory.buffer, quietAt, 2), 1) });
+        slots: Atomics.load(new Int32Array(bufferReaching(memory, quietAt + 8), quietAt, 2), 1) });
     try
     {
         return framesOf({ memory, table, at: found.at, nullFrame: Atomics.load(head, H_NULL)
@@ -850,7 +853,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             + ` ${entryBytes}-byte ones (entryBytesFor)`);
     }
     apart(memory, table, at, framesBytes({ count, pageCount: ram }), pages, quiet);
-    const words = new Int32Array(memory.buffer, at, framesBytes({ count, pageCount: ram }) / 4);
+    const wordsLength = framesBytes({ count, pageCount: ram });
+    const words = new Int32Array(bufferReaching(memory, at + wordsLength), at, wordsLength / 4);
     const chunks = chunksOf(count);
     const DIR = D_AT;
     const PAGES_AT = D_AT + chunks - pages.first * PAGE_WORDS;
@@ -980,7 +984,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     for (const [name, from, length] of /** @type {[string, number, number][]} */ ([
         ['the frames\' state', at, framesBytes({ count, pageCount: ram })],
-        ['the frame table', table.buffer === memory.buffer || table.buffer === words.buffer
+        ['the frame table', isBufferOf(memory, table.buffer)
             ? table.byteOffset : -1, table.byteLength]]))
     {
         const first = from < 0 ? 0 : Math.max(pages.first, Math.floor(from / PAGE_BYTES));
@@ -1049,7 +1053,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     // A table of another memory: the state's count read through the table's
     // buffer is not the count just said. (One of the same layout holding the
     // same count there passes: a check, not a proof.)
-    if (table.buffer !== memory.buffer && (at + 4 * (H_COUNT + 1) > table.buffer.byteLength
+    if (!isBufferOf(memory, table.buffer) && (at + 4 * (H_COUNT + 1) > table.buffer.byteLength
         || frameCount(new Int32Array(table.buffer, at, H_COUNT + 1)) !== count))
     {
         throw new RangeError('frames: the table is no view of the memory as it is now');
@@ -1100,7 +1104,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * The memory's words, as far as the state pages last read need them: a frame's
      * words, and the head's as `wake` and `waitFor` meet them there.
      */
-    let all = new Int32Array(memory.buffer);
+    let all = new Int32Array(bufferTo(memory, 0));
     /** The head's word `word` in `all`. */
     const HEAD = at / 4;
     /**
@@ -1296,7 +1300,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** @param {number} page */
     const physicalOf = page=>page * FRAME_BYTES - base;
     /** The memory's bytes, as far as the frames last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** The bytes as far as `end`, the view kept. @param {number} end */
     const bytesTo = end=>(memoryBytes = viewReaching(memoryBytes, memory, end));
     /** @param {number} page */
@@ -4836,9 +4840,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return false;
             }
             const record = index.at(hold);
-            const page = (wordPlace(index.words[record + R_OFFSET]) + offset) / FRAME_BYTES;
+            const its = index.cover(hold);
+            const page = (wordPlace(its[record + R_OFFSET]) + offset) / FRAME_BYTES;
             if (!Number.isInteger(page) || !(offset >= 0)
-                || offset + FRAME_BYTES > index.words[record + R_LENGTH]
+                || offset + FRAME_BYTES > its[record + R_LENGTH]
                 || page < pages.first || page >= pages.first + ram)
             {
                 return false;

@@ -51,7 +51,7 @@
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
-import { drawNumber, viewReaching, zero } from './bytes.js';
+import { bufferReaching, bufferTo, drawNumber, viewReaching, zero } from './bytes.js';
 import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
 import { BASE, DELTA, DOUBT, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
@@ -497,8 +497,10 @@ async function keeperOf(options, taking){
      * views: a memory of one thread's detaches them as it grows.
      */
     let afterTake = ()=>{};
+    /** Where the furthest range the keeper took for itself ends. */
+    let rangesEnd = 0;
     /** The memory's bytes, as far as the keeper last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(arena.memory.buffer);
+    let memoryBytes = new Uint8Array(bufferTo(arena.memory, 0));
     /**
      * The ranges the memory refused the keeper - a segment, a segment's growth, a range
      * of its own words (the index grown) - and the bytes of the last: a reserve refused
@@ -548,6 +550,7 @@ async function keeperOf(options, taking){
         memoryBytes = viewReaching(memoryBytes, arena.memory, at + bytes);
         zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
+        rangesEnd = Math.max(rangesEnd, at + bytes);
         afterTake();
         return at;
     };
@@ -612,7 +615,8 @@ async function keeperOf(options, taking){
         throw new RangeError('cache: the memory has no room for the index');
     }
     {
-        const rootWords = new Int32Array(arena.memory.buffer, root, ROOT_BYTES / 4);
+        const rootWords = new Int32Array(bufferReaching(arena.memory, root + ROOT_BYTES), root,
+            ROOT_BYTES / 4);
         rootWords[H_LAYOUT] = CACHE_LAYOUT;
         drawNumber(rootWords, H_KEEPER);
         rootWords[H_TABLE] = placeWord(firstTable);
@@ -635,22 +639,23 @@ async function keeperOf(options, taking){
     /** The root's words: the header, then the chunks' places. */
     let header = index.header;
     /**
-     * The keeper's own views of the whole memory, made again after it takes
-     * a range past them: the keeper takes every range of its own, so a
-     * growth of the memory by its host leaves them whole.
+     * The keeper's own views of the memory, made again after it takes a range of its own past
+     * them, or where a memory of one thread's grew, which detaches them.
      */
     let words = index.words;
     let names = index.names;
     const grownViews = ()=>{
-        if (words.buffer !== arena.memory.buffer)
+        if (words.byteLength < rangesEnd || words.length === 0)
         {
-            index.grown();
+            index.grown(rangesEnd);
             words = index.words;
             names = index.names;
             header = index.header;
         }
     };
     afterTake = grownViews;
+    // The index's ranges taken above lie past the root its views were made for.
+    grownViews();
     /** The memory's word each chunk of records begins at, as the root lists them. */
     /** @type {number[]} */
     const chunks = [firstRecords / 4];
@@ -4304,9 +4309,11 @@ async function keeperOf(options, taking){
                 // The pages no held body lies in can go, as those of any segment (`giveFree`).
                 heldMemory += heldIn(heldSegments[i]) - freeIn(heldSegments[i]);
             }
+            const stays = bytesThatStay();
             spareSaid = segmentStorage() === spareRefusedAt ? 0
-                : Math.max(0, Math.floor((segmentStorage() - heldMemory - bytesThatStay()) / unit));
-            arena.spare(spareSaid);
+                : Math.max(0, Math.floor((segmentStorage() - heldMemory - stays) / unit));
+            arena.spare(spareSaid, Math.ceil(segmentStorage() / unit),
+                Math.ceil(heldMemory / unit), Math.ceil(stays / unit));
         }
     };
 

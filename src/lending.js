@@ -98,7 +98,9 @@
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
-import { WrongLayout, alignUp, bufferReaching, placeIn, viewReaching } from './bytes.js';
+import { WrongLayout, alignUp, bufferReaching, bufferTo,
+    isBufferOf, placeIn, viewReaching }
+    from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { leftEnd, openEnd } from './identity.js';
 import { isShared } from './memory64.js';
@@ -403,7 +405,9 @@ const holderOf = memory=>(isShared(memory) ? { buffer: memory }
 export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 }){
     // Placed as every primitive is (`placeIn`), its range zeroed; always in a
     // memory, as what it lends lies there.
-    const { buffer } = placeIn('lending', { memory, at }, lendingBytes({ slots, stash }));
+    const bytes = lendingBytes({ slots, stash });
+    // The stash is not: a room of it is written before anyone reads it, whatever lay there.
+    const { buffer } = placeIn('lending', { memory, at }, bytes, bytes - stash);
     const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
     createBuddy(stash, { buffer, at: at + controlBytes(slots), fresh: true });
     // The bits past the last slot taken for good: no look finds a slot there.
@@ -736,18 +740,19 @@ function openSides(lending, source, identity, side){
     let closed = false;
     const { at, slots } = lending;
     const memory = holderOf(lending.memory);
-    const words = new Int32Array(memory.buffer, at, controlBytes(slots) / 4);
+    const buffer = bufferReaching(memory, at + lendingBytes({ slots, stash: lending.stash }));
+    const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
     if (words[LAYOUT] !== LENDING_LAYOUT || words[SLOTS] !== slots
         || words[STASH_BYTES] !== lending.stash)
     {
         throw new WrongLayout('lending');
     }
     const stash = lending.stash;
-    const buddy = createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
+    const buddy = createBuddy(stash, { buffer, at: at + controlBytes(slots),
         fresh: false });
     const stashAt = at + controlBytes(slots) + alignUp(buddyBytes(stash), 64);
     /** The stash as words: where the lists of pieces are read. */
-    const stashWords = new Int32Array(memory.buffer, stashAt, stash / 4);
+    const stashWords = new Int32Array(buffer, stashAt, stash / 4);
     /**
      * Slot `s`'s room as its pieces: `visit(offset, length, at)` for each, its offset
      * in the stash, the bytes of the lend it holds and where in the lend they begin;
@@ -825,14 +830,14 @@ function openSides(lending, source, identity, side){
         // Not by `length`, which V8 13.6's Maglev has below zero from 2 GiB on.
         if (inWindow.byteLength < end)
         {
-            const buffer = bufferReaching(memory, windowAt + end);
-            inWindow = new Uint8Array(buffer, windowAt,
-                Math.min(windowBytes, buffer.byteLength - windowAt));
+            const its = bufferReaching(memory, windowAt + end);
+            inWindow = new Uint8Array(its, windowAt,
+                Math.min(windowBytes, its.byteLength - windowAt));
         }
         return inWindow;
     };
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
-    let bytes = new Uint8Array(memory.buffer);
+    let bytes = new Uint8Array(bufferTo(memory, 0));
     /**
      * The memory's bytes as far as `end` at least: the view kept, made again
      * only where it falls short (`viewReaching`), never over the buffer this
@@ -1071,7 +1076,7 @@ function openSides(lending, source, identity, side){
     let last = null;
     const sides = {
         /** The stash's lists made anew, every room free (`remakeStash`). */
-        freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
+        freshStash: ()=>createBuddy(stash, { buffer, at: at + controlBytes(slots),
             fresh: true }),
         took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space,
         slots, BITS, bitCount, windowed, besideWindow, slotOf, slotOfLend, numberOf, moveFrom,
@@ -1841,9 +1846,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return undefined;
         }
         const room = rooms.get(view.byteOffset - stashAt);
-        // The memory's buffer, or one of it from before it grew.
+        // One of the memory's buffers, whichever the view was made over.
         return room !== undefined && (view.buffer === room.buffer
-            || view.buffer === bytesNow(view.byteOffset + view.byteLength).buffer) ? room
+            || isBufferOf(holderOf(lending.memory), view.buffer)) ? room
             : undefined;
     };
     /** A room lent once more: refused, its bytes its borrower's or given back. */
