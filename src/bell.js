@@ -37,7 +37,7 @@
  */
 
 import { placeIn } from './bytes.js';
-import { createTurns, losesWakes } from './lost-turns.js';
+import { createTurns, inWebKit, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /**
@@ -979,9 +979,9 @@ const endSleep = (sleeper, end, error)=>{
     {
         if (end === null)
         {
-            if (quit?.fail)
+            if (quit?.broke)
             {
-                quit.fail(error);
+                quit.broke(error);
                 return undefined;
             }
             throw error;
@@ -1434,16 +1434,12 @@ const immediate = resolve=>{
  */
 export const SERVE_MS = 8;
 /**
- * A promise settled after a turn of this thread's event loop (`Doorbell.turn`), null where the
- * platform has no way to one but a timer.
+ * An async wait on this thread's own word, notified at once: its promise, null where the platform
+ * has none.
  *
  * @returns {Promise<unknown> | null}
  */
-export const nextTurn = ()=>{
-    if (IMMEDIATE)
-    {
-        return new Promise(immediate);
-    }
+const wokenHere = ()=>{
     const word = ownWord();
     const waited = isShared(word.buffer)
         ? /** @type {any} */ (Atomics).waitAsync?.(word, 0, word[0]) : undefined;
@@ -1468,11 +1464,20 @@ const turned = ()=>{
     }
     then();
 };
+const WEBKIT = inWebKit(globalThis);
+const turnedByTimer = ()=>{
+    setTimeout(turned, 0);
+};
 /**
  * `then` called after a turn of this thread's event loop, as `nextTurn`'s promise is settled: in a
  * browser by a message this thread sends itself, whose handler is one for all. A wait on a word
  * makes the engine's answer, its promise and the one of its `then` at each turn, some 150 bytes in
  * Chrome where a message makes 16. The order is `nextTurn`'s (`hosts.cases.fixture.js`).
+ *
+ * In WebKit by a timer begun as a wait on this thread's own word wakes. The wait alone runs before
+ * every timer and message of a worker, which had one timer in a second of turns; a port's messages
+ * pass through the page's thread, and a turn took as long as that was busy, 41 ms; a timer begun
+ * by a timer is held back 4 ms, one begun by a wake is not: 8 us a turn (measured, 2.52.6).
  *
  * @param {() => void} then
  */
@@ -1482,14 +1487,33 @@ export const turnThen = then=>{
         setImmediate(setImmediate, then);
         return;
     }
+    turns[turnsTo++] = then;
+    if (WEBKIT)
+    {
+        const woken = wokenHere();
+        woken === null ? turnedByTimer() : void woken.then(turnedByTimer);
+        return;
+    }
     if (turnPort === null)
     {
         const { port1, port2 } = new MessageChannel();
         port1.onmessage = turned;
         turnPort = port2;
     }
-    turns[turnsTo++] = then;
     turnPort.postMessage(0);
+};
+/**
+ * A promise settled after a turn of this thread's event loop (`Doorbell.turn`), null where the
+ * platform has no way to one but a timer.
+ *
+ * @returns {Promise<unknown> | null}
+ */
+export const nextTurn = ()=>{
+    if (IMMEDIATE)
+    {
+        return new Promise(immediate);
+    }
+    return WEBKIT ? new Promise(/** @type {any} */ (turnThen)) : wokenHere();
 };
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
@@ -1501,12 +1525,12 @@ export const turnThen = then=>{
  *
  * `over`, where it is given, is told how the wait ended and answers what the wait's promise
  * is settled with, or throws what it fails with: what an owner does as its wait ends, with
- * no promise of its own over the wait's. `fail` is told in its place what the wait itself failed
+ * no promise of its own over the wait's. `broke` is told in its place what the wait itself failed
  * with, for one with no promise (`Doorbell.waitOver`). `idle`, the wait does not hold a Node
  * thread, as a watch kept beside waits that do.
  *
  * @typedef {{ asleep: boolean, ended: boolean, over?: (end: WaitEnd) => any,
- *     fail?: (error: unknown) => void,
+ *     broke?: (error: unknown) => void,
  *     idle?: boolean }} WaitQuit
  */
 

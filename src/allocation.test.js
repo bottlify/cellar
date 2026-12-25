@@ -442,6 +442,20 @@ test('a loop that a kept function goes on with makes at each wait what the engin
     ()=>writer.bell.ring());
     assert.ok(own - engine < 20, `${own.toFixed(1)} bytes a wait of a ring's loop, the engine's`
         + ` ${engine.toFixed(1)}: ${allocatedWhere(8)}`);
+    const ends = createLinkMemory({ words: 4 });
+    const side = openLink(ends.a, {});
+    const idle = await perWait(go=>side.idleThen(undefined, go, failed) === null,
+        ()=>side.bell.ring());
+    assert.ok(idle - engine < 20, `${idle.toFixed(1)} bytes a wait of a link's side: ${
+        allocatedWhere(8)}`);
+    // Ready ends it with no wait, and a close the wait that sleeps.
+    assert.equal(side.idleThen(()=>true, ()=>assert.fail('called'), failed), 'handled');
+    const closed = new Promise(resolve=>{
+        assert.equal(side.idleThen(undefined, resolve, failed), null);
+    });
+    side.close();
+    assert.equal(await closed, 'closed');
+    assert.equal(side.idleThen(undefined, ()=>assert.fail('called'), failed), 'closed');
     // It ends at once where the bell moved already, `then` not called.
     const seen = reader.bell.seen();
     writer.bell.ring();
