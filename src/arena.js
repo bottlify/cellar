@@ -92,6 +92,10 @@ export const RANGE_UNIT = 4096;
  * @property {(offset: number) => boolean} [taken]  {@internal}
  * @property {(length: number, pages: number[], most: number,
  *     into: { at: number, free: number, most: number }) => void} [stretchOf]  {@internal}
+ * @property {(bytes: number) => boolean} [lowRoom]  {@internal} whether a range of `bytes` lies
+ *     free below a program's homes, or there are none
+ * @property {() => ({ at: number, bytes: number } | null)} [lowShort]  {@internal} a range below
+ *     the program's homes to move bodies out of, where little is free there for what never moves
  * @property {() => ({ at: number, bytes: number } | null)} [homesAhead]  {@internal}
  * @property {(length: number) => number} [clearable]  {@internal}
  * @property {() => number} [overFloor]  {@internal}

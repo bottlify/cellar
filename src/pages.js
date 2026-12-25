@@ -348,6 +348,8 @@ const GROW_LEAST = 64;
  */
 const STEP_LEAST = 16;
 const STEP_MOST = 64;
+/** How much of it is emptied at a turn of the keeper, in pages. */
+const LOW_STEP = 128;
 /** The pages below a program's homes the cache leaves for what never moves: 16 MiB of them. */
 const LOW_KEPT = 256;
 /** A place wanted in one word: the page and 1 more in the low bits, the length above. */
@@ -423,6 +425,8 @@ export const namedMark = name=>{
     lastMark = -(NAMED + word);
     return lastMark;
 };
+/** What a keeper holds where it lies for as long as it runs: no page of it can be asked for. */
+const INDEX = namedMark('index');
 /** The name in mark `mark`, '' where it is no name's. @param {number} mark */
 const nameIn = mark=>{
     let name = '';
@@ -603,6 +607,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     ({ page: number, given: number[] } | null)} takeRow  {@internal}
  *     `length` pages in a row, taken: of those given before where so many free lie so, else the
  *     lowest row; null where there is none
+ * @property {(length: number) => boolean} lowRoom  {@internal} whether `length` pages lie free one
+ *     after another below the homes; true in an account without
+ * @property {() => ({ page: number, length: number } | null)} lowShort  {@internal} pages below the
+ *     homes for the keeper to move its bodies out of, where fewer are free there than are kept for
+ *     what never moves; null where enough are, or none can be
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -2624,6 +2633,58 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return lies >= tail && lies + length <= count && freeAll(lies, length) ? lies : -1;
     };
     /**
+     * The page as far as which a range that can move may lie past the program: the memory is as
+     * long as its last page, and an engine may hold all of that length. An eighth past what is
+     * held, or what the memory reaches already; the whole RAM once three quarters of it are held,
+     * as it will be that long anyway, and far off a body need not move again as the program comes.
+     */
+    const reachMost = ()=>{
+        const held = count - Math.max(0, freeNow());
+        return held >= count * 3 / 4 ? count
+            : Math.min(count, Math.max(reachedNow(), held + (held >>> 3)));
+    };
+    /**
+     * The lowest run of `length` pages free in `[from, to)`; -1 for none, the longest there is in
+     * `longestSeen`.
+     *
+     * @param {number} from @param {number} to @param {number} length @param {number} unit
+     */
+    const lowestIn = (from, to, length, unit)=>{
+        longestSeen = 0;
+        for (let index = from; index < to;)
+        {
+            const word = Atomics.load(used, index >>> 5);
+            if (word === -1)
+            {
+                index = (index | 31) + 1;
+                continue;
+            }
+            if ((word & (1 << (index & 31))) !== 0)
+            {
+                index++;
+                continue;
+            }
+            const start = aligned(index, unit, first);
+            while (index < to && index < start + length)
+            {
+                const bits = Atomics.load(used, index >>> 5) >>> (index & 31);
+                const free = bits === 0 ? 32 - (index & 31) : 31 - Math.clz32(bits & -bits);
+                index += free;
+                if (bits !== 0)
+                {
+                    break;
+                }
+            }
+            const end = Math.min(index, to);
+            if (end - start >= length)
+            {
+                return start;
+            }
+            longestSeen = Math.max(longestSeen, end - start);
+        }
+        return -1;
+    };
+    /**
      * Where `length` pages lie free for a range that grows and can move: below the homes while
      * enough is left there for what never moves, else at the far end, else below all the
      * same. -1 where there are none.
@@ -2631,32 +2692,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} length @param {number} unit
      */
     const besideRun = (length, unit)=>{
-        const low = highestIn(0, homesLo, length, unit);
-        if (low >= 0 && freeBelow() - length >= keptBelow())
+        const spare = freeBelow() - length >= keptBelow();
+        const low = spare ? highestIn(0, homesLo, length, unit) : -1;
+        if (low >= 0)
         {
             return low;
         }
-        // By places of that length, each to grow in its own: the one with the fewest pages never
-        // given, the highest of those (`besideHomes`).
-        let best = -1;
-        let least = length + 1;
-        for (let start = Math.floor(count / length - 1) * length; start >= edgeNow()
-            && least > 0; start -= length)
-        {
-            const lies = aligned(start, unit, first);
-            if (lies + length <= count && freeAll(lies, length))
-            {
-                const never = untouched(lies, length);
-                best = never < least ? lies : best;
-                least = Math.min(least, never);
-            }
-        }
-        if (best >= 0)
-        {
-            return best;
-        }
-        const past = highestIn(edgeNow(), count, length, unit);
-        return past >= 0 ? past : low;
+        // Past what the program has come to and is about to: as far from it as the memory reaches,
+        // so that it comes there last. Else the lowest, as the memory is as long as its last page:
+        // one at the far end of the RAM made it all of that.
+        const edge = edgeNow();
+        const within = highestIn(edge, reachMost(), length, unit);
+        const past = within >= 0 ? within : lowestIn(edge, count, length, unit);
+        return past >= 0 ? past : highestIn(0, homesLo, length, unit);
     };
     /**
      * Whether the `length` pages from `start` are free now.
@@ -2769,9 +2817,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * A run for a take that says no place, in an account with homes. What never moves goes below
      * them, the keeper's bodies leaving for it; what can move only while enough is left there.
-     * Else at the far end of the RAM: a program grows up from its lowest homes, and even a body
-     * that could move may be lent as its home is wanted. Laid nearer, to keep the memory short,
-     * up to 1,000 frames of a program of 600 MiB lay away and maps waited 15 to 40 ms.
+     * Past them, what can move goes no farther than the memory may reach for it (`reachMost`), as an
+     * engine may hold all the length it has: the keeper moves it on ahead of the program, at its own
+     * turns. What cannot goes to the far end of the RAM, where the program comes last.
      *
      * @param {number} length @param {number} unit @param {TakeKind} kind
      */
@@ -2796,7 +2844,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return made;
         }
         return (kind === 'stays' ? clearedBelow(length, unit) : null)
-            ?? highestTaken(edge, count, length, unit) ?? lowestRun(edge, count, length, unit)
+            // What can move as far as the memory may reach for it (`reachMost`), or straight past
+            // that; what stays at the far end, where the program comes last.
+            ?? highestTaken(edge, moves ? reachMost() : count, length, unit)
+            ?? lowestRun(edge, count, length, unit)
             ?? (moves ? lowestRun(0, homesLo, length, unit) : null)
             ?? highestTaken(0, edge, length, unit);
     };
@@ -3566,6 +3617,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             Atomics.store(head, H_CLEARED, cleared + length);
             cleared + length < edge && wanting();
             return { page: first + cleared, length };
+        },
+        lowRoom: length=>homes.count === 0 || highestIn(0, homesLo, length, 1) >= 0,
+        lowShort(){
+            if (homes.count === 0 || freeBelow() >= keptBelow())
+            {
+                return null;
+            }
+            readKept();
+            const start = clearableBelow(LOW_STEP, 1);
+            return start < 0 ? null : { page: first + start, length: LOW_STEP };
         },
         placeWanted(){
             for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)
@@ -5007,7 +5068,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             const page = pages.roomToGrow(free, unit, among);
             run = page === null ? null : pages.takeAt(page, length, taken);
             // One walk of all says how long a run there is: none is made for a longer.
-            const most = page === null && !beside ? pages.longestSeen() : free;
+            const most = page === null && !among ? pages.longestSeen() : free;
             longest = page === null && !beside ? most : longest;
             free = Math.floor(free / 2);
             while (free > most)
@@ -5045,7 +5106,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         }
         // The keeper records the range as this answers, on the thread that took it:
         // a thread gone there is the keeper gone, and its cache with it.
-        pages.placed(start, length, mark);
+        pages.placed(start, length, stays && beside ? INDEX : mark);
         // A range taken: the run asked for one is no longer waited for (taken as it,
         // or the memory had room elsewhere), so no pages stay kept for nothing.
         if (asked !== 0)
@@ -5096,7 +5157,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                         (at >= 0 && at < count) || zeroAt.push((page + k) * PAGE_BYTES);
                     }
                 }
-                pages.placed(page, length, mark);
+                pages.placed(page, length, pages.markOf(page - 1) === INDEX ? INDEX : mark);
             }
             catch (e){
                 floored && pages.cached(-length);
@@ -5150,6 +5211,12 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             return ahead === null ? null : { at: ahead.page * PAGE_BYTES,
                 bytes: ahead.length * PAGE_BYTES };
         },
+        lowShort(){
+            const low = pages.lowShort();
+            return low === null ? null : { at: low.page * PAGE_BYTES,
+                bytes: low.length * PAGE_BYTES };
+        },
+        lowRoom: bytes=>pages.lowRoom(Math.ceil(bytes / PAGE_BYTES)),
         placeWanted: ()=>pages.placeWanted(),
         placeAt: word=>pages.placePage(word) * PAGE_BYTES,
         placeBytes: word=>pages.placeLength(word) * PAGE_BYTES,
@@ -5294,6 +5361,10 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             }
             // None of them its any more, those a thread gone counted before it had them too.
             cache && pages.cachedNone();
+            for (const page of pages.homes > 0 ? pages.marked(INDEX) : [])
+            {
+                pages.retake(page, INDEX) && pages.give(page);
+            }
             for (const page of pages.marked(mark))
             {
                 if (pages.retake(page, mark))
