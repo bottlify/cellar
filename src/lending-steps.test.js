@@ -209,6 +209,47 @@ test('no room for a step: the stash is as full as what it has, and grows once th
     l.run.close();
 });
 
+test('a claim that waits for room has the next step soon after it can be had, no lend done'
+    + ' meanwhile; one never to be had is waited for to the limit, and no longer', async()=>{
+    const l = await opened({ waitLimitMs: 2000 });
+    const { take } = l.steps;
+    const lends = Array.from({ length: 4 }, (_, n)=>[l.stashed(n, 60 * KIB), n]);
+    let from = Infinity;
+    let refused = 0;
+    l.steps.take = bytes=>{
+        // Refused from the first ask on, for 100 ms.
+        from = Math.min(from, performance.now() + 100);
+        refused += performance.now() < from ? 1 : 0;
+        return performance.now() < from ? -1 : take(bytes);
+    };
+    // Filled till a claim had to wait for the step.
+    for (let n = 4; n < 12; n++)
+    {
+        lends.push([l.stashed(n, 60 * KIB), n]);
+    }
+    const { waitedFor } = l.lender.figures();
+    assert.equal(waitedFor.room.count, 1);
+    assert.ok(waitedFor.room.msPeak >= 50 && waitedFor.room.msPeak < 1000,
+        `${waitedFor.room.msPeak} ms`);
+    assert.ok(refused > 1);
+    lends.forEach(([lend, n])=>l.read(lend, n, 60 * KIB));
+    l.guarded();
+    l.run.close();
+
+    const none = await opened({ waitLimitMs: 100 });
+    none.steps.take = ()=>-1;
+    const began = performance.now();
+    assert.throws(()=>{
+        for (let n = 0; n < 12; n++)
+        {
+            none.stashed(n, 60 * KIB);
+        }
+    }, { name: 'LendTimedOut' });
+    const ms = performance.now() - began;
+    assert.ok(ms >= 100 && ms < 1000, `${ms} ms`);
+    none.run.close();
+});
+
 test('a lender gone with copies in several steps: the one being read is read whole, and the next'
     + ' lender goes on with every step there', async()=>{
     const l = await opened();

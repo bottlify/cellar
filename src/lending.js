@@ -227,6 +227,8 @@ const LENDING_LAYOUT = 0x4c454e4b;
 /** How long a step is empty before it is given back, and how often a lend looks. */
 const EMPTY_MS = 3000;
 const LOOK_MS = 500;
+/** How soon a claim that waits for room tries again for a step it was refused, in ms. */
+const STEP_LOOK_MS = 2;
 const clock = globalThis.performance ?? Date;
 
 /**
@@ -1402,6 +1404,27 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         return first;
     };
+    /**
+     * Whether steps for `length` bytes more may yet come: the stash is not all there.
+     *
+     * @param {number} length
+     */
+    const mayStep = length=>{
+        if (steps === null)
+        {
+            return false;
+        }
+        const count = Math.ceil(length / step);
+        for (let k = 0, run = 0; k < stepsMost; k++)
+        {
+            run = there(k) ? 0 : run + 1;
+            if (run === count)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     /** When each step was seen empty, by its first; 0 where it was not. */
     const emptySince = new Int32Array(stepsMost);
     let looked = Date.now() | 0;
@@ -1894,7 +1917,12 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     return state;
                 }
-                if (waitFor(words, ROOM_BELL, seen, ROOM_SLEEPS, deadline) === 'timed-out')
+                // Nobody rings here as a step refused for a moment can be had, so it is tried for
+                // again soon: the borrower may finish no lend till this thread goes on.
+                const until = mayStep(lent)
+                    ? Math.min(deadline, deadlineOf(STEP_LOOK_MS)) : deadline;
+                if (waitFor(words, ROOM_BELL, seen, ROOM_SLEEPS, until) === 'timed-out'
+                    && until === deadline)
                 {
                     return LENT;
                 }
