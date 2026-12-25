@@ -913,9 +913,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     // The binding guard admits just one journal entry at a time.
     const H_RETURN = bindingJournal(spaces);
     const H_HERE = H_RETURN + 2;
-    /** Moved at every page given back: while it stands, no page that was not free is. */
-    const H_GIVES = H_HERE + HERE * HERE_WORDS;
-    const HEAD_WORDS = H_GIVES + 1;
+    /** 1 while no page given before is free, or one looks: a page given back clears it. */
+    const H_NONE_GIVEN = H_HERE + HERE * HERE_WORDS;
+    const HEAD_WORDS = H_NONE_GIVEN + 1;
     /**
      * The epochs a word of a space goes by before they come round: a space is its word's
      * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
@@ -1135,7 +1135,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** @param {number} index */
     const clearBit = index=>{
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
-        Atomics.add(head, H_GIVES, 1);
+        Atomics.load(head, H_NONE_GIVEN) !== 0 && Atomics.store(head, H_NONE_GIVEN, 0);
     };
     /**
      * The hint of page `index` set by one that did not take it in its word's step
@@ -2184,8 +2184,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return never;
     };
-    /** `H_GIVES` as it stood when no page given before was free (`givenBack`). */
-    let noneAt = -1;
     /** The pages of hint word `word` given before and free now, the run kept as taken. @param {number} word */
     const givenBits = word=>{
         const past = count - (word << 5);
@@ -2199,17 +2197,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} most
      */
     const givenBack = most=>{
-        const gives = Atomics.load(head, H_GIVES);
-        if (gives === noneAt)
+        if (Atomics.load(head, H_NONE_GIVEN) !== 0)
         {
             return 0;
         }
+        // Set before the look: a page given back during it clears it again.
+        Atomics.store(head, H_NONE_GIVEN, 1);
         let found = 0;
         for (let word = 0; word << 5 < count && found < most; word++)
         {
             found += bitsOf(givenBits(word));
         }
-        noneAt = found === 0 && keptTo === keptFrom ? gives : -1;
+        if (found > 0 || keptTo > keptFrom)
+        {
+            Atomics.store(head, H_NONE_GIVEN, 0);
+        }
         return Math.min(found, most);
     };
     /** The run of free pages given before `givenRun` found: its first index and its length. */
