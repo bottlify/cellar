@@ -44,7 +44,7 @@
  */
 
 import { WrongLayout, alignUp, bufferReaching, bufferTo,
-    isBufferOf, viewReaching, zero }
+    isBufferOf, viewReaching, zeroPages }
     from './bytes.js';
 import { Fenced, GONE_BOUND_MS, LockHeld, identitiesBytes, lockForRepair, lockOwned,
     openIdentities, unlockOwned } from './identity.js';
@@ -675,23 +675,8 @@ function handleOf(memory, directory, identities, identity, pages){
      */
     const opened = new Set();
     let closed = false;
-    /** The memory's bytes as far as a place last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** @type {Uint8Array | undefined} */
     let readerBytes;
-    /**
-     * The range at `at` of `bytes` made zeros, and this thread's view of the memory -
-     * and its `memory.buffer` - made to reach it: a range given back keeps the bytes
-     * it held, and a thread may still see the memory as long as it was before another
-     * thread grew it. Its place.
-     *
-     * @param {number} at @param {number} bytes
-     */
-    const fresh = (at, bytes)=>{
-        memoryBytes = viewReaching(memoryBytes, memory, at + bytes);
-        zero(memoryBytes, at, bytes);
-        return at;
-    };
     /** Throws where this thread closed the object: its pages and its place are let go of. */
     const open = ()=>{
         if (closed)
@@ -1435,7 +1420,7 @@ function handleOf(memory, directory, identities, identity, pages){
         const { given, count } = placedRun;
         for (let i = 0; i < count; i++)
         {
-            fresh(given[i] * PAGE_BYTES, PAGE_BYTES);
+            zeroPages(memory, given[i], 1);
         }
         // Its pages' take grew this thread's view of the memory to them (`reaches`).
         return run.page * PAGE_BYTES;
@@ -1844,7 +1829,7 @@ function handleOf(memory, directory, identities, identity, pages){
             pages.placed(from, wanted - length, markOf(n));
             for (let i = 0; i < placedRun.count; i++)
             {
-                fresh(placedRun.given[i] * PAGE_BYTES, PAGE_BYTES);
+                zeroPages(memory, placedRun.given[i], 1);
             }
             return at;
         },

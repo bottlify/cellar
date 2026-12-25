@@ -300,6 +300,14 @@ test('a frame put out and read back makes its name in the page file and the view
     const yes = { evict: ()=>true, restore: ()=>true, drop: ()=>true };
     const space = openFrames({ ...parts, pageFile: yes });
     space.map(0, 65536);
+    // Frames mapped and unmapped: the pages in a list used again, the entries read signed.
+    const mapped = await measured(()=>{
+        space.map(8 * 65536, 8 * 65536);
+        space.unmap(8 * 65536, 8 * 65536);
+        space.settle();
+        return undefined;
+    });
+    assert.ok(mapped < 8, `${mapped.toFixed(1)} bytes a map and unmap of 8: ${allocatedWhere()}`);
     let out = 0;
     /** @param {typeof space} from */
     const outAndBack = from=>measured(()=>{

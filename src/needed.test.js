@@ -424,6 +424,7 @@ test('a sweep, and what it may give said, make nothing for the bodies needed', a
         keeper.sweep();
         return undefined;
     }, { empty: ()=>undefined });
-    assert.ok(made < 100, `${made.toFixed(1)} bytes a sweep: ${allocatedWhere(8)}`);
+    // The room of the disk asked for, and the sweep's own list: none a body needed.
+    assert.ok(made < 200, `${made.toFixed(1)} bytes a sweep: ${allocatedWhere(8)}`);
     run.close();
 });

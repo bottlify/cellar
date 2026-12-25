@@ -899,6 +899,8 @@ function openSides(lending, source, identity, side){
     };
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
     let bytes = new Uint8Array(bufferTo(memory, 0));
+    /** The whole pages `bytes` has. */
+    let bytesPages = 0;
     /**
      * The memory's bytes as far as `end` at least: the view kept, made again
      * only where it falls short (`viewReaching`), never over the buffer this
@@ -906,7 +908,15 @@ function openSides(lending, source, identity, side){
      *
      * @param {number} end
      */
-    const bytesNow = end=>(bytes = viewReaching(bytes, memory, end));
+    const bytesNow = end=>{
+        // Told by pages: a length past 2^30 is a number made on the heap by Chrome at each read.
+        if (end / 65536 > bytesPages)
+        {
+            bytes = viewReaching(bytes, memory, end);
+            bytesPages = Math.floor(bytes.byteLength / 65536);
+        }
+        return bytes;
+    };
     /**
      * Views of runs copied out to a thread's own bytes, by where they begin (`viewOfRun`).
      *
@@ -1197,6 +1207,25 @@ function openSides(lending, source, identity, side){
             leftEnd(words, borrower ? BORROWER : LENDER, id, identities);
             finish(borrower ? OUT : NOT_READ);
             return true;
+        },
+        /** How many lends are out: neither done nor taken back. */
+        outstanding(){
+            if (last !== null)
+            {
+                return last.outstanding;
+            }
+            let out = 0;
+            for (let w = 0; w < bitCount; w++)
+            {
+                for (let bits = Atomics.load(words, BITS + w); bits !== 0; bits &= bits - 1)
+                {
+                    const slot = w * 32 + 31 - Math.clz32(bits & -bits);
+                    const state = slot < slots ? Atomics.load(words, slotOf(slot) + STATE)
+                        & STATE_BITS : FREE;
+                    out += state !== FREE && state !== DONE ? 1 : 0;
+                }
+            }
+            return out;
         },
         /**
          * The lends out, and what was lent, refused, stashed, waited for, lost,
@@ -2568,6 +2597,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             sides.end();
         },
         gone: sides.gone,
+        /** `figures().outstanding` alone, with no report made: why a lend was refused, say. */
+        outstanding: sides.outstanding,
         figures: ()=>sides.figures(walked()),
     };
     return self;

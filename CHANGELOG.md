@@ -15,6 +15,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 - **Do not compare buffers.** A view of a memory that grew may lie over an earlier buffer of it, not over `memory.buffer`: ask `sameRun(a, b)`.
 - **`run.limit` can be lower on a small disk.** Half of the disk's room counts for the page file, no longer all of it: it shows where the disk has less than four times the RAM.
 - **Copies of `keeper.figures()` have no `entered`.** Read `figures.entered` itself.
+- **A mark of `pages.placed` goes down to -(2^30 - 2^16)**, where it went to -(2^31 - 2^16): one below is a `RangeError`.
 - **Give pages of `run.arena` back by `arena.give`.** `pages.retake(page)` answers false for them.
 - **Worth doing:** pass `await keeper.openPageFile()` to `openFrames` as its `pageFile`. Frames put out through the keeper's own `evict` still work, but fill the disk with old copies.
 

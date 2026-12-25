@@ -1135,8 +1135,8 @@ async function keeperOf(options, taking){
     const needs = new Map();
     /**
      * The records those names lead to, the first `neededCount` of `neededList`, and the place of
-     * each there by record, from 1. Kept as a name comes to lead to another: the bytes that stay are
-     * asked for at each demand of pages, and every name looked up anew made some 100 MB a load.
+     * each there by record, from 1. Kept as a name comes to lead to another: the bytes that stay
+     * are asked for at each demand of pages, and every name looked up anew made 100 MB a load.
      */
     let neededAt = new Int32Array(0);
     /** @type {number[]} */

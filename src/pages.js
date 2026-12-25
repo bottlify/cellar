@@ -54,7 +54,7 @@ import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PI
     RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
     from './frame-words.js';
 import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
-    reaches, viewReaching, zero }
+    reaches, viewReaching, viewsTo, zeroPages }
     from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
@@ -74,7 +74,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b40000;
+const PAGES_LAYOUT = -0x50b60000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -379,9 +379,10 @@ const PLACED = -1;
  * A page's word once a space of frames placed it for a frame, this plus the space's place
  * (`framedBy`): a page that can leave, by its frame put out - by that space, or by any
  * thread short of pages (`framer` names the space it opens). Below every owner's mark,
- * which is never past `MARK_MOST`.
+ * which is never past `MARK_MOST`. Every word fits 31 bits: one that needs its 32nd is a number
+ * made on the heap by Chrome at each look, and most pages of a game are frames'.
  */
-export const FRAMED = -(2 ** 31);
+export const FRAMED = -(2 ** 30);
 /** The page word of a frame of the space at place `place` (`placed(page, 1, framedBy(place))`). @param {number} place */
 export const framedBy = place=>FRAMED + place;
 /** Whether a page's word is a frame's (`framedBy`). @param {number} word */
@@ -391,12 +392,12 @@ const isFramed = word=>word < FRAMED + SPACES_MOST;
 // Place zero is never issued by identities. Leave all marks available.
 const RETURNING = MOST_PLACES + 1;
 /** The largest owner's mark (its size). Lower words are reserved by frames. */
-const MARK_MOST = 2 ** 31 - SPACES_MOST;
+const MARK_MOST = 2 ** 30 - SPACES_MOST;
 /**
  * The marks of names (`namedMark`), from this size: above every run's and keeper's of a memory. The
  * name is in the mark, so any thread reads it off the page's word, and nothing keeps a list.
  */
-export const NAMED = 2 ** 30;
+export const NAMED = 2 ** 29;
 const LETTERS = 27;
 const NAME_MOST = 6;
 /** The last name asked for and its mark: a host places under one name again and again. */
@@ -662,7 +663,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(page: number, length?: number, mark?: number) => void} placed  the `length`
  *     pages from `page`, taken by this opening, placed where its owner keeps them: no
  *     longer given back if this opening is said gone; throws for one this opening did not
- *     take. `mark` (-2 down to -(2^31 - 1)) names whose placed pages they are, where an
+ *     take. `mark` (-2 down to -(2^30 - 2^16)) names whose placed pages they are, where an
  *     owner gives them back by it (`retake`): a memory's run its slot's; `FRAMED` a
  *     space's frame's; the rest -1, placed
  * @property {(page: number, mark?: number) => boolean} retake  page `page`, placed with
@@ -1332,7 +1333,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     };
     /** Whether `index` was given once (charged, in the room). @param {number} index */
     const wasGiven = index=>(Atomics.load(once, index >>> 5) & 1 << (index & 31)) !== 0;
-    /** The memory's bytes as far as a reservation last zeroed (`viewReaching`). */
+    /** The memory's bytes as far as a page last looked at (`wordsOf`). */
     let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     // The run kept for its asker, read once by a take (`readKept`): indices
     // `[keptFrom, keptTo)`, none where they are equal. No object a take.
@@ -1657,6 +1658,37 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         into.given = given;
         return into;
     };
+    /** The epoch of the space `spaceHeadAt` found last. */
+    let headEpoch = 0;
+    /**
+     * The byte the words of the space at `place` begin at, -1 for none there: `spaceAt` with no
+     * object made, for a wait's every look.
+     *
+     * @param {number} place
+     */
+    const spaceHeadAt = place=>{
+        // The epoch read on both sides of the head's place: a space ended and another
+        // joined between is read again, never one's epoch with the other's head.
+        for (;;)
+        {
+            const epoch = Atomics.load(head, H_SPACE_AT + 2 * spaces + place);
+            const held = Atomics.load(head, H_SPACE_AT + place);
+            const headAt = Atomics.load(head, H_SPACE_AT + 3 * spaces + place) >>> 0;
+            if (Atomics.load(head, H_SPACE_AT + 2 * spaces + place) === epoch)
+            {
+                headEpoch = epoch;
+                return held > 0 && headAt !== 0 ? (headAt - 1) * 4 : -1;
+            }
+        }
+    };
+    /**
+     * Word `word` of the space whose words begin at `from`: read through the thread's one view of
+     * the memory, none made for it.
+     *
+     * @param {number} from @param {number} word
+     */
+    const spaceSays = (from, word)=>Atomics.load(
+        viewsTo(memory, from + (SPACE_KINDS + KIND_WRITING + 1) * 4).ints, from / 4 + word);
     /** What a give read before it freed a page: whether any was charged, the word, the counts made. */
     let leftNoted = false;
     let leftWas = 0;
@@ -2046,6 +2078,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             unlockOwned(head, H_LOCK, identity);
         }
     };
+    /** The index the memory is known on this thread to reach: it never shrinks. */
+    let reachedTo = 0;
     /**
      * The memory made to hold pages up to index `end` (exclusive), grown under the
      * account's lock so two threads growing at once grow it once: whether it holds them.
@@ -2053,9 +2087,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} end
      */
     const holding = end=>{
+        // Pages told against pages: the memory's length in bytes is a number made at each look.
+        if (end <= reachedTo)
+        {
+            return true;
+        }
         const bytes = (first + end) * PAGE_BYTES;
         if (reaches(memory, bytes))
         {
+            reachedTo = end;
             return true;
         }
         lockAccount();
@@ -2148,9 +2188,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // cleared, so one this stops between is zeroed by the next.
                 else if (wasGiven(index))
                 {
-                    const byte = (first + index) * PAGE_BYTES;
-                    memoryBytes = viewReaching(memoryBytes, memory, byte + PAGE_BYTES);
-                    zero(memoryBytes, byte, PAGE_BYTES);
+                    zeroPages(memory, first + index, 1);
                     Atomics.and(once, index >>> 5, ~(1 << (index & 31)));
                 }
             }
@@ -2963,33 +3001,6 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         /** The last run asked, whose answer a refusal says. */
         let asks = 0;
         let place = -1;
-        /**
-         * Whether this taker is refused, as its look at `refusals` found nothing that could give.
-         * It waits no more first; another refused since that look waited then, and its frames may
-         * be what this one needs: it looks again. Of two short of each other's one goes on so.
-         *
-         * @param {number} refusals
-         */
-        const refusedAlone = refusals=>{
-            if (place >= 0)
-            {
-                leaveHere(place, id);
-                place = -1;
-            }
-            // But not for ever: others' refusals may come at each of its looks.
-            if (Atomics.compareExchange(head, H_REFUSALS, refusals, (refusals + 1) | 0)
-                === refusals || performance.now() - asked >= RUN_MS)
-            {
-                return true;
-            }
-            // The spaces said no to this ask: asked anew.
-            if (generation !== 0 && self.runAsks(generation))
-            {
-                letGoRun(generation);
-            }
-            generation = 0;
-            return false;
-        };
         /** When the run was made the keeper's alone, 0 before. */
         let handed = 0;
         // The clock runs from the last step of a giver, never from the ask alone: a
@@ -3017,15 +3028,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (place < 0)
                 {
                     // Refused a moment ago it goes before those that came after its ask then.
-                    place = comeHere(wanted > 1 && !row ? 0 : wanted, performance.now()
-                        - refusedAt < KEPT_MS ? refusedTicket : 0);
+                    // Each number of the clock is made on the heap: read only where it can say.
+                    place = comeHere(wanted > 1 && !row ? 0 : wanted, refusedAt !== -Infinity
+                        && performance.now() - refusedAt < KEPT_MS ? refusedTicket : 0);
                     refusedAt = -Infinity;
                     wantStill();
                 }
                 const ticket = place < 0 ? 0 : Atomics.load(head, hereAt(place) + 1);
                 ticketed ||= ticket;
                 const out = outStill();
-                if (holder < 0 && performance.now() - asked >= LONG_MS)
+                if (holder < 0 && looks > 0 && performance.now() - asked >= LONG_MS)
                 {
                     holder = holdsBack();
                 }
@@ -3110,10 +3122,30 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     generation = row ? 0 : generation;
                     continue;
                 }
-                if ((typeof coming === 'string' || none !== 0 || stays !== 0 || pinned)
-                    && !refusedAlone(refusals))
+                // Refused, as this look at `refusals` found nothing that could give: here and not
+                // in a function, whose hold on what it changes made a scope at every wait.
+                if (typeof coming === 'string' || none !== 0 || stays !== 0 || pinned)
                 {
-                    continue;
+                    // It waits no more first; another refused since that look waited then, and its
+                    // frames may be what this one needs: it looks again. Of two short of each
+                    // other's one goes on so.
+                    if (place >= 0)
+                    {
+                        leaveHere(place, id);
+                        place = -1;
+                    }
+                    // But not for ever: others' refusals may come at each of its looks.
+                    if (Atomics.compareExchange(head, H_REFUSALS, refusals, (refusals + 1) | 0)
+                        !== refusals && performance.now() - asked < RUN_MS)
+                    {
+                        // The spaces said no to this ask: asked anew.
+                        if (generation !== 0 && self.runAsks(generation))
+                        {
+                            letGoRun(generation);
+                        }
+                        generation = 0;
+                        continue;
+                    }
                 }
                 if (typeof coming === 'string')
                 {
@@ -3283,7 +3315,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         for (let place = 0; place < spaces; place++)
         {
             // One that said no place for its words answers for itself.
-            if (Atomics.load(head, H_SPACE_AT + place) > 1 && self.spaceAt(place) === null)
+            if (Atomics.load(head, H_SPACE_AT + place) > 1 && spaceHeadAt(place) < 0)
             {
                 return 0;
             }
@@ -3333,7 +3365,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         // One that said no place for its words answers for itself.
         for (let place = 0; place < spaces; place++)
         {
-            if (Atomics.load(head, H_SPACE_AT + place) > 1 && self.spaceAt(place) === null)
+            if (Atomics.load(head, H_SPACE_AT + place) > 1 && spaceHeadAt(place) < 0)
             {
                 return 0;
             }
@@ -3381,10 +3413,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const beingWritten = ()=>{
         for (let place = 0; place < spaces; place++)
         {
-            const there = self.spaceAt(place);
-            if (there !== null && Atomics.load(new Int32Array(bufferTo(memory, there.at
-                + (SPACE_KINDS + KIND_WRITING + 1) * 4), there.at,
-            SPACE_KINDS + KIND_WRITING + 1), SPACE_KINDS + KIND_WRITING) > 0)
+            const there = spaceHeadAt(place);
+            if (there >= 0 && spaceSays(there, SPACE_KINDS + KIND_WRITING) > 0)
             {
                 return true;
             }
@@ -3550,10 +3580,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             // Those given back that wait for the readers inside are as good as free.
             for (let place = 0; lack > 0 && lack <= count && place < spaces; place++)
             {
-                const there = self.waitedIn(place) ? null : self.spaceAt(place);
-                lack -= there === null ? 0 : Math.max(0, Atomics.load(
-                    new Int32Array(bufferTo(memory, there.at + SPACE_GIVING * 4 + 4),
-                        there.at, SPACE_GIVING + 1), SPACE_GIVING));
+                const there = self.waitedIn(place) ? -1 : spaceHeadAt(place);
+                lack -= there < 0 ? 0 : Math.max(0, spaceSays(there, SPACE_GIVING));
             }
             return lack <= 0;
         },
@@ -4653,16 +4681,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             let pagesComing = 0;
             for (let n = place < 0 ? 0 : place; n < (place < 0 ? spaces : place + 1); n++)
             {
-                const there = here && self.waitedIn(n) ? null : self.spaceAt(n);
-                if (there !== null)
+                const there = here && self.waitedIn(n) ? -1 : spaceHeadAt(n);
+                if (there >= 0)
                 {
-                    const its = new Int32Array(bufferTo(memory, there.at
-                        + (SPACE_KINDS + KIND_WRITING + 1) * 4), there.at,
-                    SPACE_KINDS + KIND_WRITING
-                        + 1);
-                    pagesComing += Math.max(0, Atomics.load(its, SPACE_GIVING))
-                        + Atomics.load(its, SPACE_KINDS + KIND_EVICTING)
-                        + Atomics.load(its, SPACE_KINDS + KIND_WRITING);
+                    pagesComing += Math.max(0, spaceSays(there, SPACE_GIVING))
+                        + spaceSays(there, SPACE_KINDS + KIND_EVICTING)
+                        + spaceSays(there, SPACE_KINDS + KIND_WRITING);
                 }
             }
             return pagesComing;
@@ -4786,20 +4810,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         spaceAt: place=>{
             whole('pages', 'a space\'s place', place, 0, spaces - 1);
-            // The epoch read on both sides of the head's place: a space ended and another
-            // joined between is read again, never one's epoch with the other's head.
-            for (;;)
-            {
-                const epoch = Atomics.load(head, H_SPACE_AT + 2 * spaces + place);
-                const held = Atomics.load(head, H_SPACE_AT + place);
-                const headAt = Atomics.load(head, H_SPACE_AT + 3 * spaces + place) >>> 0;
-                if (Atomics.load(head, H_SPACE_AT + 2 * spaces + place) !== epoch)
-                {
-                    continue;
-                }
-                return held > 0 && headAt !== 0
-                    ? { space: epoch * spaces + place, at: (headAt - 1) * 4 } : null;
-            }
+            const from = spaceHeadAt(place);
+            return from < 0 ? null : { space: headEpoch * spaces + place, at: from };
         },
         giveBy: (give, spaceless = false)=>{
             spaceless ? spacelessGiver = give : ownGiver = give;
@@ -4851,8 +4863,6 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
     }
     /** What a take or an extend took, filled by each. @type {TakenRun} */
     const taken = { page: 0, given: [], count: 0 };
-    /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** The generation of the run this arena asked (`ask`), 0 for none. */
     let asked = 0;
     /** `runOver`'s work: the words of the spaces' frames are read in it. @type {NonNullable<import('./arena.js').Arena['runOver']>} */
@@ -4983,8 +4993,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             const page = given[i];
             if (page >= start && page < start + length)
             {
-                memoryBytes = viewReaching(memoryBytes, memory, (page + 1) * PAGE_BYTES);
-                zero(memoryBytes, page * PAGE_BYTES, PAGE_BYTES);
+                zeroPages(memory, page, 1);
             }
         }
         // The keeper records the range as this answers, on the thread that took it:
@@ -5048,8 +5057,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 const { given, count } = taken;
                 for (let i = asIs ? count : 0; i < count; i++)
                 {
-                    memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
-                    zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);
+                    zeroPages(memory, given[i], 1);
                 }
                 if (zeroAt !== NOT_ASKED)
                 {
