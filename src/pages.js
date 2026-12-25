@@ -1135,7 +1135,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** @param {number} index */
     const clearBit = index=>{
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
-        Atomics.load(head, H_NONE_GIVEN) !== 0 && Atomics.store(head, H_NONE_GIVEN, 0);
+        // Read plain, as every give pays for it: one missed leaves its page to a later take.
+        if (head[H_NONE_GIVEN] !== 0)
+        {
+            Atomics.store(head, H_NONE_GIVEN, 0);
+        }
     };
     /**
      * The hint of page `index` set by one that did not take it in its word's step
