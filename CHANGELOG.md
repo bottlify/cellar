@@ -69,6 +69,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- `diskWrites.unreadBy` says by which way the writes nobody read left the disk, and
+  `figures().holdRoomPeak` what the longest hold for room did.
 - A refusal of pages that timed out, and `pages.stands()` at any moment and from any thread,
   say in words who waits, the oldest first, whose the pages are, and each space's pins and put-outs.
 - A taker refused room that asks again within a second keeps its place among those that wait: it

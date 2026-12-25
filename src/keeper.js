@@ -864,8 +864,20 @@ async function keeperOf(options, taking){
      * cache makes some at each put, and the clock read twice was a tenth of a small one's.
      */
     let roomBegan = 0;
+    /** The keeper's counts as the work for room under way began, and what the longest did. */
+    const roomFrom = { cooled: 0, written: 0, moved: 0, movedBytes: 0, oldestListed: 0 };
+    /** @type {typeof roomFrom | null} */
+    let roomPeakWork = null;
+    const roomNoted = ()=>{
+        roomFrom.cooled = counts.cooled;
+        roomFrom.written = counts.written;
+        roomFrom.moved = counts.moved;
+        roomFrom.movedBytes = counts.movedBytes;
+        roomFrom.oldestListed = counts.oldestListed;
+    };
     /** A walk over the bodies or a call of the disk begins, maybe for a body's room. */
     const roomCosts = (began = roomBegan < 0 ? now() : 0)=>{
+        roomBegan < 0 && roomNoted();
         roomBegan = roomBegan < 0 ? began : roomBegan;
     };
     /**
@@ -879,6 +891,12 @@ async function keeperOf(options, taking){
         {
             holdPeak[what] = took;
             holdCalls[what] = longest.ms >= 0 ? { ...longest } : null;
+            roomPeakWork = what !== 'room' ? roomPeakWork : {
+                cooled: counts.cooled - roomFrom.cooled,
+                written: counts.written - roomFrom.written,
+                moved: counts.moved - roomFrom.moved,
+                movedBytes: counts.movedBytes - roomFrom.movedBytes,
+                oldestListed: counts.oldestListed - roomFrom.oldestListed };
         }
     };
     /**
@@ -1418,7 +1436,7 @@ async function keeperOf(options, taking){
         {
             giveBack(id);
         }
-        forgetDisk(id, false);
+        forgetDisk(id, false, 'anew');
         set(id, R_FLAGS, 0);
         // No name leads to it: nothing of it is the saved index's.
         oweNoMore(id);
@@ -2633,7 +2651,7 @@ async function keeperOf(options, taking){
             giveBack(id);
             if ((flags & F_DROP) !== 0)
             {
-                forgetDisk(id);
+                forgetDisk(id, true, 'dropped');
                 set(id, R_FLAGS, 0);
                 store(id, GONE);
                 wentFor('asked');
@@ -3893,6 +3911,7 @@ async function keeperOf(options, taking){
      */
     const coolFor = (enough, arg, spare = -1)=>{
         const began = beginHold();
+        roomNoted();
         const was = segmentStorage();
         let listed = false;
         while (!enough(arg, 0))
@@ -5233,14 +5252,15 @@ async function keeperOf(options, taking){
      *
      * @param {number} id
      * @param {boolean} [hasName]  whether its name leads to it: a record retired is no name's
+     * @param {Parameters<typeof bodies.copyGone>[1]} [door]  how it went, for the writes unread
      */
-    const forgetDisk = (id, hasName = true)=>{
+    const forgetDisk = (id, hasName = true, door = 'other')=>{
         let copyLost = false;
         if (get(id, R_FLAGS) & F_ON_DISK)
         {
             counts.deadDiskBytes += get(id, R_LENGTH);
             addLive(get(id, R_PACK), -get(id, R_LENGTH));
-            bodies.copyGone(id);
+            bodies.copyGone(id, door);
             copyLost = true;
             if (hasName)
             {
@@ -5346,7 +5366,7 @@ async function keeperOf(options, taking){
         if ((get(id, R_FLAGS) & F_DROP) !== 0)
         {
             giveBack(id);
-            forgetDisk(id);
+            forgetDisk(id, true, 'dropped');
             set(id, R_FLAGS, 0);
             store(id, GONE);
             wentFor('asked');
@@ -5615,7 +5635,7 @@ async function keeperOf(options, taking){
         {
             return state === GONE;
         }
-        forgetDisk(id);
+        forgetDisk(id, true, why === 'evicted' || why === 'old' ? why : 'dropped');
         set(id, R_FLAGS, 0);
         store(id, GONE);
         wentFor(why);
@@ -5635,7 +5655,7 @@ async function keeperOf(options, taking){
      */
     const dropRead = id=>{
         giveUpOutgoing(id);
-        forgetDisk(id, false);
+        forgetDisk(id, false, 'dropped');
         if (replaceRecord(id) < 0)
         {
             set(id, R_FLAGS, get(id, R_FLAGS) | F_DROP);
@@ -5780,7 +5800,7 @@ async function keeperOf(options, taking){
             counts.replaced++;
             id = fresh;
         }
-        forgetDisk(id);
+        forgetDisk(id, true, 'anew');
         return id;
     };
 
@@ -6147,7 +6167,7 @@ async function keeperOf(options, taking){
             if (state !== COLD && state !== HOT)
             {
                 // Retired and no name's: its copy here is no one's.
-                forgetDisk(id, false);
+                forgetDisk(id, false, 'anew');
                 continue;
             }
             const flags = get(id, R_FLAGS);
@@ -6160,7 +6180,7 @@ async function keeperOf(options, taking){
                 }
                 else
                 {
-                    forgetDisk(id);
+                    forgetDisk(id, true, 'evicted');
                 }
                 continue;
             }
@@ -6930,7 +6950,7 @@ async function keeperOf(options, taking){
         {
             return placeInClaim(id, word, found, length, flags, place, owner, writer);
         }
-        forgetDisk(id);
+        forgetDisk(id, true, 'anew');
         set(id, R_FLAGS, flags);
         store(id, MOVING);
         placeBody(id, segmentOf(found), offsetOf(found), length, false);
@@ -8763,6 +8783,7 @@ async function keeperOf(options, taking){
                 holdMsPeak: { ...holdPeak },
                 // And the longest call of the disk within each: which, on what, its ms and bytes.
                 holdDiskPeak: { ...holdCalls },
+                holdRoomPeak: roomPeakWork === null ? null : { ...roomPeakWork },
                 // What the longest part of a save was at (`savePart`'s steps), '' before any.
                 savePartStep,
                 hotMost: Object.fromEntries(hotBounds.map(one=>[one.prefix, { most: one.most,

@@ -47,11 +47,17 @@ export const AGES_MS = Object.freeze([1000, 3000, 10_000, 30_000, 120_000]);
  * The copies written to the disk by this run, how many and their bytes, and of them those that
  * left it - dropped, written anew, given up or gone by age - with no read of them there.
  *
- * @typedef {{ times: number, bytes: number, unread: number, unreadBytes: number }} DiskWrites
+ * `unreadBy`: the bytes of those by how they left: dropped by who made them, written anew under
+ * the same name, given up as the disk was at its bound, gone by age, or otherwise.
+ *
+ * @typedef {{ times: number, bytes: number, unread: number, unreadBytes: number,
+ *     unreadBy: { dropped: number, anew: number, evicted: number, old: number, other: number }
+ * }} DiskWrites
  */
 
 /** @returns {DiskWrites} */
-const noneWritten = ()=>({ times: 0, bytes: 0, unread: 0, unreadBytes: 0 });
+const noneWritten = ()=>({ times: 0, bytes: 0, unread: 0, unreadBytes: 0,
+    unreadBy: { dropped: 0, anew: 0, evicted: 0, old: 0, other: 0 } });
 /** @returns {BodyCount} */
 const nothing = ()=>({ hot: 0, hotBytes: 0, placedBytes: 0, cold: 0, coldBytes: 0 });
 /** @returns {BroughtBack} */
@@ -136,7 +142,11 @@ export function openBodyCounts(isUnder, inMemory){
     };
     /** @param {string} prefix */
     const bitOf = prefix=>counted.findIndex(one=>one !== null && one.prefix === prefix);
-    /** A copy of record `id`'s body written, or gone unread. @param {number} id @param {boolean} gone */
+    /**
+     * A copy of record `id`'s body written, or gone unread by way of `gone`.
+     *
+     * @param {number} id @param {keyof DiskWrites['unreadBy']} [gone]
+     */
     const noteWrite = (id, gone)=>{
         for (let bits = underOf(id); bits !== 0; bits &= bits - 1)
         {
@@ -146,6 +156,7 @@ export function openBodyCounts(isUnder, inMemory){
             {
                 writes[gone ? 'unread' : 'times']++;
                 writes[gone ? 'unreadBytes' : 'bytes'] += sizes[id * 2];
+                writes.unreadBy[gone ?? 'other'] += gone ? sizes[id * 2] : 0;
             }
         }
     };
@@ -271,17 +282,21 @@ export function openBodyCounts(isUnder, inMemory){
         /** Record `id`'s body, counted here, was written to the disk by this run. @param {number} id */
         written(id){
             where[id] = (where[id] & ~READ) | WRITTEN;
-            noteWrite(id, false);
+            noteWrite(id);
         },
         /** The disk's copy of record `id`'s body was read into its caller's place. @param {number} id */
         readThere(id){
             where[id] |= READ;
         },
-        /** The disk's copy of record `id`'s body is its no more. @param {number} id */
-        copyGone(id){
+        /**
+         * The disk's copy of record `id`'s body is its no more, gone by way of `door`.
+         *
+         * @param {number} id @param {keyof DiskWrites['unreadBy']} [door]
+         */
+        copyGone(id, door = 'other'){
             if ((where[id] & (WRITTEN | READ)) === WRITTEN)
             {
-                noteWrite(id, true);
+                noteWrite(id, door);
             }
             where[id] &= ~(WRITTEN | READ);
         },
@@ -293,7 +308,8 @@ export function openBodyCounts(isUnder, inMemory){
          */
         writesOf(prefix){
             const writes = prefix === null ? allWrites : counted[bitOf(prefix)]?.writes;
-            return writes === undefined ? null : { ...writes };
+            return writes === undefined ? null
+                : { ...writes, unreadBy: { ...writes.unreadBy } };
         },
         /**
          * What came back under `prefix` since it is counted, all with none given; null for one
