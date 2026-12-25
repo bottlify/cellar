@@ -696,9 +696,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     a space chose it (-1 while none did), its generation, and the page below which none
  *     is chosen any more (`unchooseRun`), and whether it is the keeper's alone to make for now;
  *     null where none is
- * @property {(generation: number, page: number) => number} chooseRun  {@internal} the run of
- *     `generation` made at `page`, where no space chose it yet: the first page it is made
- *     at, this space's choice or one before it; -1 where that ask was let go of
+ * @property {(generation: number, page: number, keepers?: boolean) => number} chooseRun
+ *     {@internal} the run of `generation` made at `page`, where no space chose it yet: the
+ *     first page it is made at, this space's choice or one before it; -1 where that ask was let
+ *     go of, or is the keeper's alone by now and this is not its choice (`keepers`)
  * @property {(generation: number, page: number, past: number) => void} unchooseRun  the
  *     choice of `page` for the run of `generation` taken back, a frame at `past - 1` unable
  *     to leave: the next space to look chooses again, from `past` on (its floor rises,
@@ -4031,7 +4032,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 toKeeper: (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0,
                 floor: first + (Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1) };
         },
-        chooseRun(generation, page){
+        chooseRun(generation, page, keepers = false){
             const index = whole('pages', 'a page', page) - first;
             const length = Atomics.load(head, H_RUN);
             if (!(index >= 0 && index + length <= count))
@@ -4040,8 +4041,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     + ' outside the account');
             }
             Atomics.compareExchange(head, H_RUN_AT, 0, index + 1);
-            // Chosen for an ask let go of meanwhile: none of the next's.
-            if (Atomics.load(head, H_RUN_GEN) !== generation)
+            // Chosen for an ask let go of meanwhile: none of the next's. Nor a space's choice of
+            // one left to the keeper since the space read it: the frames that did not go.
+            if (Atomics.load(head, H_RUN_GEN) !== generation
+                || (!keepers && (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0))
             {
                 Atomics.compareExchange(head, H_RUN_AT, index + 1, 0);
                 return -1;
@@ -4902,7 +4905,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         placeCleared: ({ at, bytes })=>pages.placeCleared({ page: at / PAGE_BYTES,
             length: bytes / PAGE_BYTES }),
         keeperRun: (generation, says, free, most)=>pages.keeperRun(generation, says, free, most),
-        chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES) >= 0,
+        chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES,
+            true) >= 0,
         /**
          * Where `length` pages lie one after another, each free or in one of `ranges` (a byte
          * offset, a length and a number each), what goes for it as little as can be: a range

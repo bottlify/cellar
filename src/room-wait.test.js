@@ -1114,16 +1114,21 @@ test('a run left to a keeper that does not answer is its alone for half a second
     const began = performance.now();
     /** When it was the keeper's alone, first and last. @type {number[]} */
     const alone = [];
+    /** @type {Set<number>} */
+    const late = new Set();
     let says = false;
     const unserve = serveWhileWaiting(()=>{
         const run = other.run();
         run !== null && run.page < 0 && !run.toKeeper && other.chooseRun(run.generation, 1);
         run?.toKeeper && alone.push(performance.now() - began);
+        // A space that read the ask before it was left to the keeper chooses too late.
+        run?.toKeeper && late.add(other.chooseRun(run.generation, 1));
         run?.toKeeper && says && keeping.keeperRun(run.generation, 'none');
     });
     const asked = ()=>ended(()=>mine.withRoom(3, ()=>mine.takeRun(3), ()=>'no run', undefined,
         undefined, performance.now() + 800));
     assert.equal(asked().refused?.why, 'timed-out');
+    assert.deepEqual([...late], [-1]);
     const silent = [...alone];
     // One that says none is done with it at once.
     alone.length = 0;
