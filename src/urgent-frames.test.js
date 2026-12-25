@@ -199,6 +199,12 @@ test('the RAM held by a space whose put-outs nobody serves, or whose frames are 
         assert.ok(pinned.ms > 950 && pinned.ms < 1500, `${pinned.ms} ms`);
         assert.equal(space.figures().pagesOut, 0, 'nothing put out');
         assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        // By its caller's time where that is shorter, the reason said all the same.
+        const began = performance.now();
+        assert.throws(()=>run.pages.withRoom(1, ()=>null, ()=>'none', undefined, undefined,
+            began + 200), /no frame of any space can go \(pinned/);
+        const ms = performance.now() - began;
+        assert.ok(ms >= 195 && ms < 400, `${ms} ms`);
         space.release(0, frames * 65536);
     }
     finally

@@ -20,8 +20,8 @@ import { memoryDisk } from './disk.fixture.js';
 import { framesBytes, openFrames } from './frames.js';
 import { closeTable, fileSource } from './frames-space.fixture.js';
 import { identitiesBytes, openIdentities } from './identity.js';
-import { createMemory } from './memory.js';
-import { RoomRefused, bindingJournal, openPages } from './pages.js';
+import { createMemory, openMemory } from './memory.js';
+import { KIND_WRITING, RoomRefused, SPACE_KINDS, bindingJournal, openPages } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 
 const KIB = 1024;
@@ -1008,6 +1008,187 @@ test('a thread that leaves its wait, or gives no more, as another asks who waits
     head[22] = 0;
     run.close();
 });
+
+for (const [how, choose] of /** @type {[string, boolean][]} */ ([['on their way, held back by another thread\'s long section', false],
+    ['chosen by a space that then does nothing', true],
+    ['pinned right after they were chosen', true]]))
+{
+    test(`a run whose frames are ${how}: the keeper, which can make it of its bodies, is asked for`
+        + ' it soon', async()=>{
+        const { run, keeper, fill } = await bodiesOf(MIB, false);
+        try
+        {
+            const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+            closeTable(table);
+            const at = run.place(quietBytes({ slots: 8 }));
+            // The space another thread's, so this one has no way to put its frames out itself.
+            const its = choose ? openMemory(run.memory) : run;
+            const quiet = openQuiet({ memory: run.memory, at, slots: 8, identity: its.identity });
+            const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: its.pages,
+                quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+                pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+            assert.equal(space.map(0, 8 * F), 'ok');
+            fill(8);
+            assert.ok(run.pages.spare() >= 40, `the keeper may give ${run.pages.spare()}`);
+            const reader = openQuiet({ memory: run.memory, at, slots: 8,
+                identity: run.identity.identities.join() });
+            reader.enter(reader.join());
+            let chosen = 0;
+            const unserve = serveWhileWaiting(()=>{
+                const asked = run.pages.run();
+                if (choose && asked !== null && asked.page < 0 && chosen === 0)
+                {
+                    chosen = run.pages.chooseRun(asked.generation, framePage(run));
+                    how.startsWith('pinned') && assert.equal(space.pin(0, 8 * F), 'ok');
+                }
+            });
+            const { got, refused, ms } = ended(()=>run.place(8 * F));
+            unserve();
+            assert.equal(refused, undefined, `${ms} ms: ${refused?.message}`);
+            assert.ok(got > 0 && ms < 500, `${ms} ms`);
+            assert.ok(keeper.figures().gaveForDemand >= 8);
+            assert.equal(run.pages.run(), null);
+        }
+        finally
+        {
+            run.close();
+        }
+    });
+}
+/** The first page a frame of a space lies on. @param {any} run */
+const framePage = run=>{
+    for (let page = run.pages.first; ; page++)
+    {
+        if (run.pages.framer(page) >= 0)
+        {
+            return page;
+        }
+    }
+};
+
+test('a run whose frames wait for a section, the keeper\'s bodies no run: the frames are chosen'
+    + ' again and make it once the section is left', async()=>{
+    const { run, keeper, fill } = await bodiesOf(64 * KIB, true);
+    try
+    {
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const at = run.place(quietBytes({ slots: 8 }));
+        const quiet = openQuiet({ memory: run.memory, at, slots: 8, identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+            quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+            pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+        assert.equal(space.map(0, 8 * F), 'ok');
+        const bodies = fill(4);
+        const reader = openQuiet({ memory: run.memory, at, slots: 8,
+            identity: run.identity.identities.join() });
+        const slot = reader.join();
+        reader.enter(slot);
+        const left = performance.now() + 150;
+        let inside = true;
+        const unserve = serveWhileWaiting(()=>{
+            if (inside && performance.now() > left)
+            {
+                inside = false;
+                reader.leave(slot);
+            }
+        });
+        const { got, refused, ms } = ended(()=>run.place(8 * F));
+        unserve();
+        assert.equal(refused, undefined, `${ms} ms: ${refused?.message}`);
+        assert.ok(got > 0 && ms >= 145 && ms < 400, `${ms} ms`);
+        assert.equal(keeper.figures().hot, bodies, 'no body went for it');
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a run left to a keeper that does not answer is its alone for half a second, then any'
+    + ' space\'s to choose again', ()=>{
+    const { ids, mine, other, space } = account();
+    const keeping = openPages({ identity: ids.join(), memory: mine.memory, at: 0, first: 1,
+        count: 8 });
+    keeping.setSpare(4);
+    const began = performance.now();
+    /** When it was the keeper's alone, first and last. @type {number[]} */
+    const alone = [];
+    let says = false;
+    const unserve = serveWhileWaiting(()=>{
+        const run = other.run();
+        run !== null && run.page < 0 && !run.toKeeper && other.chooseRun(run.generation, 1);
+        run?.toKeeper && alone.push(performance.now() - began);
+        run?.toKeeper && says && keeping.keeperRun(run.generation, 'none');
+    });
+    const asked = ()=>ended(()=>mine.withRoom(3, ()=>mine.takeRun(3), ()=>'no run', undefined,
+        undefined, performance.now() + 800));
+    assert.equal(asked().refused?.why, 'timed-out');
+    const silent = [...alone];
+    // One that says none is done with it at once.
+    alone.length = 0;
+    says = true;
+    assert.equal(asked().refused?.why, 'timed-out');
+    unserve();
+    assert.equal(alone.length, 1);
+    assert.ok(silent[0] >= 45 && silent[0] < 200, `from ${silent[0]} ms`);
+    const last = silent.at(-1) ?? 0;
+    assert.ok(last > 450 && last < 700, `to ${last} ms`);
+    assert.equal(mine.run(), null);
+    assert.ok(space >= 0);
+});
+
+test('a run left to the keeper is not chosen by a space, nor left to it while a frame is written',
+    async()=>{
+        const { run, space, keeper } = await withFrames();
+        try
+        {
+            const { run: asked } = run.pages;
+            const generation = run.pages.askRun(8);
+            assert.ok(generation !== 0);
+            run.pages.run = ()=>{
+                const got = asked();
+                return got && { ...got, toKeeper: true };
+            };
+            space.settle();
+            assert.equal(asked()?.page, -1, 'the keeper\'s alone');
+            run.pages.run = asked;
+            space.settle();
+            assert.ok((asked()?.page ?? -1) > 0, 'any space\'s again');
+            run.pages.dropRun();
+            // A write under way, as its space counts it.
+            const { at } = /** @type {{ at: number }} */ (run.pages.spaceAt(0));
+            const writing = new Int32Array(run.memory.buffer, at);
+            Atomics.add(writing, SPACE_KINDS + KIND_WRITING, 1);
+            const { hot } = keeper.figures();
+            const { refused } = ended(()=>run.pages.withRoom(8, ()=>run.pages.takeRun(8),
+                ()=>'no run', undefined, undefined, performance.now() + 300));
+            Atomics.sub(writing, SPACE_KINDS + KIND_WRITING, 1);
+            assert.equal(refused?.why, 'timed-out');
+            assert.equal(keeper.figures().hot, hot, 'no body went');
+        }
+        finally
+        {
+            run.close();
+        }
+    });
+/** The keeper's bodies and 8 frames beside them, another thread inside its section for good. */
+const withFrames = async()=>{
+    const { run, keeper, fill } = await bodiesOf(MIB, false);
+    const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+    closeTable(table);
+    const at = run.place(quietBytes({ slots: 8 }));
+    const quiet = openQuiet({ memory: run.memory, at, slots: 8, identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+        quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+        pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+    assert.equal(space.map(0, 8 * F), 'ok');
+    fill(8);
+    const reader = openQuiet({ memory: run.memory, at, slots: 8,
+        identity: run.identity.identities.join() });
+    reader.enter(reader.join());
+    return { run, keeper, space };
+};
 
 test('a taker refused that asks again goes before those that came after its first ask, and one that'
     + ' asks again late does not', ()=>{

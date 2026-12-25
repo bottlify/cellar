@@ -5,4 +5,4 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { copyWithinRun } from '../same-memory.js';
+export { copyWithinRun, sameRun } from '../same-memory.js';

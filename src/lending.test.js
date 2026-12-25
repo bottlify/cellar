@@ -18,7 +18,7 @@ import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { createArena } from './arena.js';
-import { IN_PIECES, IN_PLACE, LEND, LendTimedOut, MOST_PIECES, createLendingMemory,
+import { IN_PIECES, IN_PLACE, LEND, LendTimedOut, createLendingMemory,
     lendingBytes, openBorrower, openLender } from './lending.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { buddyBytes } from './buddy.js';
@@ -150,7 +150,8 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
         waited: 0, waitedMs: 0, waitedFor: {
             read: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 },
             room: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 } }, timedOut: 0, lostBegins: 0,
-        withdrawn: 0, dropped: 0, pieced: 0, roomless: 0, idleWalks: 0, walked: 1,
+        withdrawn: 0, dropped: 0, pieced: 0, piecedBytes: 0, roomsGivenUp: 0,
+        roomless: 0, idleWalks: 0, walked: 1,
         stashFree: 4096 });
 });
 
@@ -1783,7 +1784,7 @@ test('a lend no one room of the stash holds is made of pieces, one lend: claimed
         joined.set(bytes.subarray(offset, offset + length), at);
     }), true);
     assert.deepEqual(joined, expected(3000, 11), 'the pieces in order, byte for byte');
-    assert.ok(ats.length / 2 > 1 && ats.length / 2 <= MOST_PIECES, `${ats.length / 2} pieces`);
+    assert.ok(ats.length / 2 > 1, `${ats.length / 2} pieces`);
     assert.equal(ats[0], 0);
     const third = l.lender.lend(l.from + 9000, 3000, { pieces: true });
     l.lender.claim(l.from + 9000, 3000);
@@ -1849,23 +1850,6 @@ test('a lender stopped after every change of a lend of pieces and its claim, the
             assert.equal(wholeStash(lender, l.from), true, `${said}: the whole stash one room`);
         }
     }
-});
-
-test('a copy of more pieces than MOST_PIECES finds no room though the stash holds it in all', ()=>{
-    const l = lendingOf(512, 1 << 18, 1 << 18);
-    const lends = Array.from({ length: 256 }, (_, k)=>l.lender.lend(l.from + k * 1024, 1024));
-    l.lender.claim(l.from, 1 << 18);
-    for (let k = 1; k < 256; k += 2)
-    {
-        l.borrower.borrow(lends[k], ()=>{});
-    }
-    // 128 holes of 1 KiB free, no two together: its copy finds no room.
-    const many = l.lender.lend(l.from, (MOST_PIECES + 4) * 1024, { pieces: true });
-    assert.equal(l.lender.claim(l.from, 1, { wait: false }), 1);
-    assert.equal(l.lender.withdraw(many), true);
-    l.lender.lend(l.from, (MOST_PIECES - 4) * 1024, { pieces: true });
-    assert.equal(l.lender.claim(l.from, 1, { wait: false }), 0);
-    assert.equal(l.lender.figures().pieced, 1);
 });
 
 /** A borrower's index of the lends it was told of: its pages. */

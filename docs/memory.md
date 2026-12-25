@@ -35,6 +35,13 @@ Four sizes, each saying one thing:
   default. JavaScriptCore writes every page a shared memory grows by, and none of one made at its length: in
   Safari 1,024 MiB grown to took 984 MB and made whole 22. The pages the run writes are as many either way.
   Where the engine refuses the length the memory grows as any, said on the console.
+- **`cacheFloor`** - the bytes of the hot RAM that are the cache's whatever a program wants, 0 by default, in
+  whole pages, half the RAM at the most. While the cache holds fewer, no other take has the pages it lacks: a
+  program that keeps the RAM full goes over its own frames that much sooner, and a body that comes later has its
+  room at once, waiting for nobody. The cache gives a demand only what it holds past the floor. The commit limit
+  is less by it from the start. Without a page file a program has that much less for good, and nothing it holds
+  can go to the disk for it, so a host gives a floor where there is a disk. `pages.figures()` says the `floor`,
+  the pages `cached`, those it lacks (`floorLacks`), and how many takes had none for it (`floorStops`).
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every
@@ -159,6 +166,15 @@ thread wait for it.
   is wanted past that. Nobody holds a lock between the look and the put-out: threads that look in
   the same instant may each put out for the same wants, so the most past them is the wants once
   more for each such thread; a keeper gives page by page, by whole segments for a run.
+- **A caller's own time comes first**: `withRoom(..., until)` answers by it, for one page or many,
+  whoever is at it. An urgent reserve's second is such a time.
+- **The thread that sleeps with the keeper puts out frames for a run too.** A keeper may choose a run
+  of bodies and frames together; where its thread sleeps in some other wait, outside every section,
+  nobody else may come to put those frames out, so it does as it answers for the keeper.
+- **A run whose frames do not come is the keeper's.** Chosen of frames that make no step for 50 ms
+  - their space's thread inside its section, or waiting for the asker - it is left to the keeper, to
+  make of its bodies alone. It says none, or half a second goes by: the spaces choose again. Not
+  while a frame is being written, which a slow disk may take long over.
 - **The clock runs from a giver's last step**, not from the ask: a page given back, a frame or, by
   a keeper that may give, a body written. With no giver known to be at it the taker waits a second
   past the last step (a thread's end is one, as it gives back what it held), 30 s where one is: a

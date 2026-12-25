@@ -27,6 +27,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Places by name.** `run.place(bytes, { name })` and `run.spans(bytes, { name })` name the pages they take, which `pages.holderOf` answers on any thread.
 - **A memory made whole.** `createMemory({ memory: { whole: true } })` makes it as long as it may ever be, and it never grows. `run.growIfRoom(at, bytes)` is `grow` that answers -1 where there is no room after the range.
 - **Cellar's own pages have names too:** `small` for small ranges, `link` for a worker's link, `states` for the words of a space's frames.
+- **A floor for the cache.** `createMemory({ memory: { cacheFloor: bytes } })` keeps that much of the RAM for the cache: in a RAM a program keeps full, a body put later was refused every time.
+- **`sameRun(a, b)`** says whether two buffers are one run's memory.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
@@ -43,7 +45,6 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 - `link.pump({ words: true })` runs only the other side's calls of words, for a thread that must answer them while it waits. `link.figures().handed` counts the other side's calls by method.
 - A lender and a borrower opened over `{ window: space.window }` count their addresses from it. A lending's `figures().waitedFor` tells waits for a read from waits for room.
-- A lending's stash may grow by steps: `createLendingMemory({ stash, step })` holds one step, and `openLender(..., { steps })` takes the others as copies need them and gives back those empty some seconds. `run.step(at, bytes)` and `run.giveStep(at, step)` are such ranges, which go with the range at `at`.
 - A watch of write stamps fills the caller's array: `watcher.take(from, bytes, into)`.
 - `identities.gone(id, { ended, awaits })` says that a thread is known to be over, so nobody waits for it, and which other ends this thread is still to be told of. `identities.watchFreed(id, freed)` calls back once an identity's place is free.
 
@@ -62,8 +63,16 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A room held for long holds the shortest buffer that reaches it.** `hold`, `reserve` and a body read again answered a part of the reader's longest view: 60 rooms low in a memory kept 52 buffers of it, 4 now.
 - **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now. `viewsTo(memory, end)` of `@bottlify/cellar/advanced` is the same for a host's own tables.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
+- **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
+- **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
+- A claim that finds the stash full and no read bringing room for 250 ms takes the rooms held for lends made ahead (`figures().roomsGivenUp`).
+- **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
+- **A run of frames and bodies together is made while its thread sleeps.** The keeper chose it, nobody put its frames out, and it was refused after a second.
+- **A run the frames do not give is made of the cache.** Its frames chosen and held up, the keeper was not asked, and the run refused after 1 or 5 s with room there.
+- **`LendTimedOut` says what the claim waited for**: a borrower's read, or room for a copy, with what the stash had free.
 - **A memory is no longer than what is in use and a step.** A range that grows lay past the memory's end, and frames without a window 16 MiB apart: a small process had 109 MiB of length for 25 in use, and has 27. JavaScriptCore writes every page a memory grows by. A memory grows by 1 to 4 MiB at a time now.
 - **A miss in a full RAM with no disk costs the same whatever the RAM's size.** The frames' clock went over every frame that has nowhere to go, up to four times a miss; it looks at those that can leave.
+- **The cache gives back what a load left empty.** After a load its segments kept every page the bodies had taken till somebody asked: 114 MiB for 16 of bodies in a model of a game. A quiet sweep gives them back, and moves bodies together where half is holes.
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
 - **A reader forgets names it has not met lately.** It remembers two generations of 1,024 names in place of 65,536: half a megabyte a thread at the most, where it could be 8.
 - **A thread loads the part of Cellar it uses.** A build that splits its code keeps in each thread the modules that thread names, and the keeper is loaded when one is opened.

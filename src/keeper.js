@@ -49,7 +49,8 @@
  */
 
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
-import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
+import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf, watchSegments }
+    from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
 import { bufferReaching, bufferTo, drawNumber, viewReaching, viewsTo, zero } from './bytes.js';
 import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
@@ -360,6 +361,16 @@ export async function openKeeper(options){
  */
 const PACK_STEP = 1 << 20;
 const PACK_BODY = 1024;
+/**
+ * What a sweep does for room nobody asked for, once no more than `QUIET_BYTES` of bodies came since
+ * the last: the pages no body lies in given back, but for an eighth of what the bodies take and
+ * `SLACK_BYTES` at least, which the next bodies grow into; and where more than half of the rest is
+ * holes, bodies moved together, `IDLE_STEP` of them a sweep, till a quarter is.
+ */
+const QUIET_BYTES = 1 << 20;
+const SLACK_BYTES = 1 << 20;
+const IDLE_GIVES = 1 << 24;
+const IDLE_STEP = 1 << 18;
 
 /**
  * `openKeeper`'s work, each range it takes recorded in `taking` while it opens.
@@ -427,7 +438,7 @@ async function keeperOf(options, taking){
         throw new RangeError(`cache: packs of ${packBytes} bytes: a pack holds under 2 GiB`);
     }
     /** The memory everything the keeper holds lies in. */
-    const under = options.memory ?? createArena({ bytes: 0,
+    const under = options.memory?.forCache?.() ?? options.memory ?? createArena({ bytes: 0,
         most: Math.min(MEMORY_MOST, Math.ceil((budget + CONTROL_MOST) / 65536) * 65536) });
     /** The room bodies left, where it is watched (`watchLeft`). @type {ReturnType<typeof openLeftRooms> | null} */
     const leftRooms = options.watchLeft === undefined ? null : openLeftRooms({ now,
@@ -554,7 +565,9 @@ async function keeperOf(options, taking){
         indexRefused = null;
         taking.ranges?.set(at, bytes);
         memoryBytes = viewReaching(memoryBytes, arena.memory, at + bytes);
-        zero(memoryBytes, at, bytes);
+        // One that clears the pages somebody had: the others are zeros nobody has written yet, and
+        // clearing them would have the process hold them all, used or not.
+        arena.takesZero === true || zero(memoryBytes, at, bytes);
         controlTaken += heldOf(bytes);
         rangesEnd = Math.max(rangesEnd, at + bytes);
         rangesTaken++;
@@ -3794,15 +3807,15 @@ async function keeperOf(options, taking){
      * for the next. A body read or written stays, and so its page; one larger than a page, too.
      * Whether it stopped at the step's end.
      *
-     * @param {Enough} done @param {number} arg
+     * @param {Enough} done @param {number} arg @param {number} [most]  the step
      */
-    const packPages = (done, arg)=>{
+    const packPages = (done, arg, most = PACK_STEP)=>{
         if (!reaching)
         {
             return false;
         }
         holes ??= new Int32Array(segmentBytes / holdUnit);
-        let step = PACK_STEP;
+        let step = most;
         for (let share = 3; share > 0; share--)
         {
             let all = 0;
@@ -4083,6 +4096,17 @@ async function keeperOf(options, taking){
     };
     /** Whether a page of what `chooseSegments` read could go, now or once a body is in use no more. */
     let runMay = false;
+    /** The pages the segments chosen hold, their room lists with them. */
+    const chosenPages = ()=>{
+        let bytes = 0;
+        for (const at of runSegments)
+        {
+            const one = segmentAt(at);
+            bytes += (one.buddy === null ? one.size : heldIn(at))
+                + (one.lists >= 0 ? listsOf(one.cover) : 0);
+        }
+        return bytes / holdUnit;
+    };
     /** The segments chosen let go of with their bodies: whether every one went. */
     const emptyChosen = ()=>{
         let made = true;
@@ -4247,15 +4271,25 @@ async function keeperOf(options, taking){
      * once they went. Said none where there is no such run: pages given apart would empty the
      * cache and make none.
      *
-     * @param {{ length: number, generation: number }} run
+     * @param {{ length: number, generation: number, toKeeper?: boolean }} run
      */
-    const answerRun = ({ length, generation })=>{
+    const answerRun = ({ length, generation, toKeeper = false })=>{
+        // Its pages under its floor go for no run either: the frames make it, or none.
+        if ((arena.overFloor?.() ?? Infinity) < length)
+        {
+            arena.keeperRun?.(generation, 'none', 0, 0);
+            return;
+        }
         // Free as it lies: nothing leaves and nothing is moved for it.
         if (runInside(length, generation, 0))
         {
             return;
         }
-        const offset = chooseSegments(length, true);
+        // Whole segments go with every page they hold: not where the floor needs some of those.
+        // Left to it alone, frames in the way stay: they were chosen, and did not go.
+        const chosen = chooseSegments(length, !toKeeper);
+        const offset = chosen >= 0 && chosenPages() <= (arena.overFloor?.() ?? Infinity) ? chosen
+            : -1;
         if (offset < 0)
         {
             if (runInside(length, generation, PACK_STEP))
@@ -4329,7 +4363,9 @@ async function keeperOf(options, taking){
             clearPlace(ahead.at, ahead.bytes, false, arena.homesEnd?.());
         }
         const unit = arena.holds ?? 0;
-        const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
+        // Its floor is not given, whoever wants it.
+        const over = arena.overFloor?.() ?? Infinity;
+        const wanted = unit > 0 ? Math.min(arena.wanted?.() ?? 0, over) : 0;
         if (wanted > 0)
         {
             heldAt = segmentStorage();
@@ -4381,6 +4417,7 @@ async function keeperOf(options, taking){
      * @param {boolean} same  the body it had, not a new one
      */
     const placeBody = (id, segment, offset, length, same)=>{
+        cameBytes += length;
         const one = segmentAt(segment);
         roomChanged();
         leftRooms?.granted(one.base + offset, one.base + offset + grainsOf(length));
@@ -6822,6 +6859,8 @@ async function keeperOf(options, taking){
     };
     const answerInWait = ()=>{
         answerWant();
+        // The frames of a run chosen, too: their space's thread may be this one, asleep.
+        arena.putOutChosen?.();
         // This thread waits, so its event loop opens no pack: nothing to wait for here.
         if (wantWaitsForPack && spareSaid > 0)
         {
@@ -7206,6 +7245,42 @@ async function keeperOf(options, taking){
     };
     let passBytes = 0;
     /** After a sweep's look: the names packed where half are gone, empty segments let go of. */
+    /** The bytes of bodies placed ever, those moved too; and those but the moved as of the last sweep. */
+    let cameBytes = 0;
+    let cameBefore = 0;
+    /** Whether the sweeps move bodies together now; and the storage held as none could be moved. */
+    let gathering = false;
+    let gatheredAt = -1;
+    /** The room nobody asked for (`QUIET_BYTES`), a part of it a sweep. */
+    const tidyRoom = ()=>{
+        const came = cameBytes - counts.movedBytes;
+        const quiet = came - cameBefore <= QUIET_BYTES;
+        cameBefore = came;
+        if (!reaching || !quiet)
+        {
+            gathering = false;
+            return;
+        }
+        const bare = keeper.freeInsideBytes() + keeper.freeEndBytes();
+        const placed = keeper.placedBytes();
+        const over = bare - Math.max(SLACK_BYTES, placed / 8);
+        if (over >= holdUnit)
+        {
+            heldAt = segmentStorage();
+            giveFree(gaveBack, Math.min(over, IDLE_GIVES));
+        }
+        const between = heldBytes - placed - bare;
+        gathering = between * (gathering ? 4 : 2) > between + placed
+            && segmentStorage() !== gatheredAt;
+        if (gathering)
+        {
+            const was = counts.movedBytes;
+            packPages(noneEnough, 0, IDLE_STEP);
+            gatheredAt = counts.movedBytes === was ? segmentStorage() : -1;
+        }
+    };
+    /** @type {Enough} */
+    const noneEnough = ()=>false;
     const sweepTidy = ()=>{
         const deadUnits = header[H_NAMES] - namedUnits;
         if (deadUnits >= PACK_NAMES_UNITS && deadUnits >= namedUnits)
@@ -7217,6 +7292,7 @@ async function keeperOf(options, taking){
         letGoEmpty(releaseAfterMs);
         // A body read or written as none could go tells nobody that it was left.
         spareRefusedAt = -1;
+        tidyRoom();
         answerDemand();
     };
     /**
@@ -8835,6 +8911,14 @@ async function keeperOf(options, taking){
     }
     // Its own memory counted from the start, not from its first sweep.
     settleControl();
+    // What no walk of a segment's pages may meet: a reach past what its room lists cover. One no
+    // longer than a page holds that page from its take, and is not walked by pages.
+    reaching && watchSegments.opened?.(keeper, ()=>{
+        const past = [...liveSegments, ...heldSegments].map(segmentAt)
+            .find(one=>one.buddy !== null && one.reach > one.cover);
+        return past === undefined ? null
+            : `a segment reaches ${past.reach} bytes, its room lists ${past.cover}`;
+    });
     return keeper;
 }
 

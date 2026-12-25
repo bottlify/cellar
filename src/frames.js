@@ -2755,7 +2755,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * the next choice. Where none can be made, it is refused, saying why
      * (`pages.refuseRun`). How many evictions began.
      *
-     * @param {{ length: number, page: number, generation: number, floor: number }} run
+     * @param {NonNullable<ReturnType<import('./pages.js').Pages['run']>>} run
      */
     const answerRun = run=>{
         pages.seeWaited();
@@ -2768,7 +2768,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         let page = run.page;
         if (page < 0)
         {
-            if (run.generation === runRefused)
+            if (run.generation === runRefused || run.toKeeper)
             {
                 return 0;
             }
@@ -3732,10 +3732,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * every space, saying why; a page found in the way since raises the floor past it;
      * then each frame in it put out by its space's own look (`runOut`) and settled.
      *
-     * @param {{ length: number, page: number, generation: number, floor: number }} run
+     * @param {NonNullable<ReturnType<import('./pages.js').Pages['run']>>} run
      */
     const answerRunAny = run=>looking(makeRunAny, run);
-    /** @param {{ length: number, page: number, generation: number, floor: number }} run */
+    /** @param {NonNullable<ReturnType<import('./pages.js').Pages['run']>>} run */
     const makeRunAny = run=>{
         pages.seeWaited();
         movesNow = pages.movesAside();
@@ -3747,7 +3747,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             // Refused once an ask, as a space's: a refusal rings the bell its asker sleeps on,
             // which refused at every look would never sleep, nor serve a keeper of its thread.
-            if (run.generation === runRefusedAny)
+            if (run.generation === runRefusedAny || run.toKeeper)
             {
                 return;
             }

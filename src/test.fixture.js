@@ -12,7 +12,36 @@
  * would fail with none of its tests slow.
  */
 
-import { test as nodeTest } from 'node:test';
+import { afterEach, test as nodeTest } from 'node:test';
+
+import { watchSegments } from './buddy.js';
+
+/**
+ * Every keeper a test opened, looked at as the test ends: a segment that reaches past its room
+ * lists stays so, whatever the test asked of it. Held weakly, for the tests of what is let go of.
+ *
+ * @type {WeakRef<object>[]}
+ */
+let keepers = [];
+/** @type {WeakMap<object, () => string | null>} */
+const looks = new WeakMap();
+watchSegments.opened = (keeper, pastLists)=>{
+    looks.set(keeper, pastLists);
+    keepers.push(new WeakRef(keeper));
+};
+afterEach(()=>{
+    keepers = keepers.filter(keeper=>keeper.deref() !== undefined);
+    for (const keeper of keepers)
+    {
+        const one = keeper.deref();
+        const said = one === undefined ? null : looks.get(one)?.() ?? null;
+        if (said !== null)
+        {
+            keepers = [];
+            throw new Error(`a keeper left not whole: ${said}`);
+        }
+    }
+});
 
 /** A test takes 30 s at most; its limit leaves room over that, as a hung one still fails. */
 export const TEST_TIMEOUT_MS = 40_000;
