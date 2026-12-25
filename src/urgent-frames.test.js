@@ -804,3 +804,27 @@ test('a run asked by a thread that does not wait for it, as a keeper\'s of its a
     assert.ok(performance.now() - started < 900, `${performance.now() - started} ms`);
     run.close();
 });
+
+test('a page whose every put-out goes to another is refused in a few seconds from its ask, not'
+    + ' waited for anew at each', async()=>{
+    const { run, space, frames } = await fullOfFrames();
+    let asks = 0;
+    const began = performance.now();
+    assert.throws(()=>run.pages.withRoom(1, ()=>{
+        assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
+        // Another thread's faults, which take each page as it comes free.
+        asks++;
+        space.settle();
+        for (let frame = 0; frame < frames && run.pages.free() > 0; frame++)
+        {
+            space.fault(frame);
+        }
+        return null;
+    }, ()=>'no page'), e=>{
+        assert.ok(e instanceof RoomRefused);
+        assert.equal(e.why, 'timed-out', e.message);
+        return true;
+    });
+    const took = performance.now() - began;
+    assert.ok(took > 4000 && took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+});

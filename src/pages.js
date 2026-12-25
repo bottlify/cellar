@@ -412,7 +412,8 @@ const STEP_MS = 30_000;
  * The longest a taker waits for more than a page, while a giver is at it: a fault has nothing
  * but its page to go on with, a run's asker (a table, a heap's growth) is told no and goes on
  * another way, so it is told in the time of a few slow writes and never holds its thread as
- * long as a fault may.
+ * long as a fault may. Of a fault too, from its ask, where givers took steps meanwhile and
+ * none brought its page: only one step may take as long as `STEP_MS`.
  */
 const RUN_MS = 5000;
 /** How long a taker sleeps at most before it looks again, and where its own put-outs wait. */
@@ -2788,11 +2789,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const bound = !atIt ? ROOM_MS : wanted > 1 ? RUN_MS : STEP_MS;
                 // The clock read as well as the bell: a take that rings it as it fails
                 // (a range of it given back) would wake every wait, and none would end.
-                // A run is made of a bounded work: its whole wait is bounded.
-                const over = now - since >= bound || (row && now - asked >= RUN_MS);
+                // A run is made of a bounded work: its whole wait is bounded. So is a page's once a
+                // giver took a step: what it gave went elsewhere, and its own put-outs are steps
+                // too, so a taker whose pages go to others would wait for ever.
+                const spent = (row || stepped) && now - asked >= RUN_MS;
+                const over = now - since >= bound || spent;
                 if (over)
                 {
-                    const bounded = row && now - asked >= RUN_MS ? RUN_MS : bound;
+                    const bounded = spent ? RUN_MS : bound;
                     // The numbers of that moment, so a run in the field says what was short.
                     const numbers = ` (waited ${Math.round(now - asked)} ms, ${
                         stepped ? `a giver's last step ${Math.round(now - since)} ms ago`
