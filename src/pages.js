@@ -47,7 +47,8 @@
  * the hints and counts made again from the words.
  */
 
-import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
+import { TURNS, deadlineOf, hold, letGo, mayBlock, nextTurn, publish, sharedOnly, waitFor, wake,
+    whole }
     from './bell.js';
 import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PINNED,
     RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
@@ -3891,24 +3892,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             let seen = Atomics.load(head, H_WANTS);
             const sleep = ()=>{
-                for (;;)
+                if (!live)
                 {
-                    if (!live)
-                    {
-                        return;
-                    }
-                    const waited = waitAsync(head, H_WANTS, seen);
-                    if (waited.async)
-                    {
-                        // Nothing here keeps a thread of Node's: a wait counted is for the turns.
-                        TURNS !== null && hold();
-                        waited.value.then(woken);
-                        return;
-                    }
-                    // Moved before the sleep: answered now.
-                    seen = Atomics.load(head, H_WANTS);
-                    answer();
+                    return;
                 }
+                const waited = waitAsync(head, H_WANTS, seen);
+                // Moved while it answered: answered after a turn of the loop, never at once. Those
+                // that wait want again at each look, an answer itself wakes them, and what they
+                // wait for may be a call of another thread's that only this loop serves.
+                const wakes = waited.async ? waited.value : nextTurn() ?? Promise.resolve();
+                // Nothing here keeps a thread of Node's: a wait counted is for the turns.
+                TURNS !== null && hold();
+                wakes.then(woken);
             };
             // Read before the answer: a want risen while it answers is answered next.
             const woken = ()=>{
