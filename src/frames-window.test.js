@@ -1212,3 +1212,29 @@ test('a place that does not wait has no body leave for it: it lies past the prog
     run.give(at);
     run.close();
 });
+
+test('a wait for one page of a frame\'s own, which no page that comes free is, ends though frames'
+    + ' come back and go out all the while', async()=>{
+    const { run, space } = await windowed({ hot: 32 * MIB, window: 16 * MIB, count: 1024, flagged: true });
+    let frames = 0;
+    while (run.pages.free() > 0 && frames < 1024)
+    {
+        assert.equal(space.map(frames++ * F, F), 'ok');
+    }
+    let asks = 0;
+    const began = performance.now();
+    assert.throws(()=>run.pages.withRoom(1, ()=>{
+        assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
+        // What it gets is not the page it wants.
+        const got = run.pages.take();
+        got !== null && run.pages.give(got.page);
+        const back = ++asks % 3 === 0;
+        for (let frame = 0; back && frame < frames && run.pages.free() > 0; frame++)
+        {
+            space.fault(frame);
+        }
+        return null;
+    }, ()=>'no page'), /no page; 1 page asked/);
+    const took = performance.now() - began;
+    assert.ok(took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+});
