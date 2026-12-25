@@ -248,3 +248,89 @@ test('bodies in the way with no place to go, though as much is free in all: the 
     }
     b.run.close();
 });
+
+test('a segment filled to the end of its room lists, the page after it free and none for longer'
+    + ' lists: it does not reach past them, and a run asked of it then is answered', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+    const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null, coldAfterMs: 1e6 });
+    const reader = run.reader({ ...keeper.calls });
+    const body = (/** @type {number} */ n)=>new Uint8Array(32_000).fill(n);
+    reader.put('body/0', body(0), STAYS);
+    const base = /** @type {number} */ (reader.with('body/0', b=>b.byteOffset)) / F;
+    const { first, count } = run.pages;
+    // The segment has its 4 MiB, which its lists cover by then, and the page after them.
+    const others = [];
+    for (let page = first; page < first + count; page++)
+    {
+        page > base + 64 && page < base + 256 && others.push(run.pages.takeAt(page, 1));
+    }
+    let n = 1;
+    while (n < 128 && reader.put(`body/${n}`, body(n), STAYS))
+    {
+        n++;
+    }
+    assert.equal(n, 128);
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        page.page === base + 64 || run.pages.placed(page.page);
+    }
+    run.pages.give(base + 64);
+    assert.equal(run.pages.free(), 1);
+    assert.equal(reader.put('more', body(1), STAYS), false);
+    assert.equal(run.pages.free(), 1, 'the page past the lists is not kept for nothing');
+    // Every other body: no page of it free, so the run is made by moving what is left.
+    for (let k = 20; k < 100; k += 2)
+    {
+        reader.drop(`body/${k}`);
+    }
+    assert.ok(run.place(MIB) > 0);
+    for (let k = 0; k < 128; k++)
+    {
+        (k < 20 || k >= 100 || k % 2 === 1) && assert.ok(reader.with(`body/${k}`,
+            (/** @type {Uint8Array} */ b)=>b.every(byte=>byte === k)), `body ${k}`);
+    }
+    run.close();
+});
+
+test('a segment of 4 MiB, as its lists cover, of a page more and of a MiB more: a run asked of it'
+    + ' is made of its holes, its bodies whole', async()=>{
+    for (const pages of [64, 65, 80])
+    {
+        const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2 });
+        const keeper = await run.openKeeper({ segmentBytes: 16 * MIB, disk: null,
+            coldAfterMs: 1e6 });
+        const reader = run.reader({ ...keeper.calls });
+        const put = (/** @type {number} */ n)=>reader.put(`body/${n}`,
+            new Uint8Array(32_000).fill(n), STAYS);
+        put(0);
+        const pageOf = (/** @type {number} */ n)=>/** @type {number} */ (
+            reader.with(`body/${n}`, b=>b.byteOffset)) / F;
+        const base = pageOf(0);
+        for (let page = base + pages; page < base + 256; page++)
+        {
+            run.pages.takeAt(page, 1);
+        }
+        for (let n = 1; n < 2 * pages; n++)
+        {
+            assert.ok(put(n), `body ${n}`);
+            assert.equal(Math.floor(pageOf(n)), base + (n >>> 1), 'in the one segment');
+        }
+        for (let page = run.pages.take(); page !== null; page = run.pages.take())
+        {
+            run.pages.placed(page.page);
+        }
+        // The last pages among them, where the lists end.
+        const from = 2 * pages - 80;
+        for (let n = from; n < 2 * pages; n += 2)
+        {
+            reader.drop(`body/${n}`);
+        }
+        assert.ok(run.place(MIB) > 0, `${pages} pages`);
+        for (let n = 0; n < 2 * pages; n++)
+        {
+            (n < from || n % 2 === 1) && assert.ok(reader.with(`body/${n}`,
+                (/** @type {Uint8Array} */ b)=>b.every(byte=>byte === n)), `body ${n}`);
+        }
+        run.close();
+    }
+});
