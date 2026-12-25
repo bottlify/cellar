@@ -1140,7 +1140,7 @@ test('what a run holds for good, lends and keeps in its cache lies in no home of
         assert.equal(space.map(frame * F, 32 * F), 'ok', `frame ${frame}`);
     }
     const { away, homeWaits } = space.figures();
-    assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0 });
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0, names: {} });
     assert.deepEqual([homeWaits, keeper.figures().moved, s.state()], [0, 0, 0]);
     run.close();
 });
@@ -1151,7 +1151,7 @@ test('a home another keeps, placed or never said what for, refuses no map: its f
     const { run, space } = s;
     const placed = run.pages.takeHome(run.pages.homesAt + 3);
     assert.ok(placed !== null);
-    run.pages.placed(placed.page);
+    run.pages.placed(placed.page, 1, run.pages.named('ring'));
     // By another thread's opening of the account, which never says what it took it for.
     const other = openPages({ memory: run.memory, at: run.pages.at, first: run.pages.first,
         count: run.pages.count, spaces: run.pages.spaces, room: run.pages.room,
@@ -1166,7 +1166,8 @@ test('a home another keeps, placed or never said what for, refuses no map: its f
     }
     assert.ok(performance.now() - started < 500);
     const { away } = space.figures();
-    assert.deepEqual(away, { frames: 0, cache: 0, placed: 1, taken: 1, free: 0 });
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 1, taken: 1, free: 0,
+        names: { ring: 1 } });
     run.pages.give(placed.page);
     other.give(kept.page);
     for (let turn = 0; turn < 100 && !space.becomeWhole(); turn++)
@@ -1436,3 +1437,40 @@ test('a frame astray goes home though a run is asked of the spaces, but not into
         assert.equal(space.audit().wrong, 0);
         run.close();
     });
+
+test('a run made in a full RAM lies on the homes of no frame the program has, where others\' frames'
+    + ' can leave instead', async()=>{
+    const s = await windowed({ hot: 64 * MIB, window: 2 ** 31, count: 4096, flagged: true });
+    const { run, space, make } = s;
+    assert.equal(space.map(0, 400 * F), 'ok');
+    const other = make(false, 1024);
+    // Below the homes there is no more room for what never moves.
+    let table = run.place(4 * F);
+    while (table / F < run.pages.homesAt)
+    {
+        table = run.place(4 * F);
+    }
+    run.give(table);
+    let frames = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(other.space.map(frames++ * F, F), 'ok');
+    }
+    assert.ok(frames > 100, `${frames} of another program's`);
+    const unserve = serveWhileWaiting(()=>{
+        space.settle();
+        other.space.settle();
+    });
+    const at = run.place(64 * F);
+    const first = at / F - run.pages.homesAt;
+    assert.ok(first < -63 || first >= 400, `on the homes of frames ${first} and on`);
+    for (let turn = 0; turn < 100; turn++)
+    {
+        space.settle();
+        await new Promise(resolve=>setTimeout(resolve, 3));
+    }
+    assert.equal(space.figures().away?.placed, 0);
+    assert.equal(space.audit().wrong + other.space.audit().wrong, 0);
+    unserve();
+    run.close();
+});

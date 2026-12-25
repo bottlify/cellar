@@ -1917,22 +1917,28 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
     /**
      * The frames in the RAM and not at their homes, by who has the home now: another frame, the
-     * cache, a page placed for good (a ring, a table), one taken and not said what for, nobody.
+     * cache, a page placed for good (a ring, a table) and under what name, one taken and not said
+     * what for, nobody.
      */
     const awayBy = ()=>{
         const by = { frames: 0, cache: 0, placed: 0, taken: 0, free: 0 };
+        /** Of the placed, by the name each was placed under, '' for none. @type {Record<string, number>} */
+        const names = {};
         for (let frame = 0, end = homes(); frame < end; frame++)
         {
             const kind = stateOf(frame) & KIND;
             const home = homeOf(frame);
             if (kind === RESIDENT && pageOf(frame) !== home)
             {
-                by[!pages.taken(home) ? 'free' : pages.framer(home) >= 0 ? 'frames'
-                    : pages.movable(home) ? 'cache' : pages.takerOf(home) !== 0 ? 'taken'
-                        : 'placed']++;
+                const held = pages.holderOf(home);
+                by[held.by]++;
+                if (held.by === 'placed')
+                {
+                    names[held.name ?? ''] = (names[held.name ?? ''] ?? 0) + 1;
+                }
             }
         }
-        return by;
+        return { ...by, names };
     };
     /** Of those, the ones unmapped for the move, waiting for quiet. @type {Set<number>} */
     const homeward = new Set();

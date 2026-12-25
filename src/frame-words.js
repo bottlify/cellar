@@ -130,13 +130,49 @@ export function frameCount(words){
     return count;
 }
 
+/** How many runs are chosen by the homes they lie on before the lowest is taken as it comes. */
+export const RUNS_WEIGHED = 8;
+/** What a program's page kept from its home costs a run, beside a page that leaves for it. */
+export const HOME_COST = 4;
+
+/**
+ * Whether page `page` is the home of a frame its program has mapped (`Pages.homes`): what is laid
+ * there for long keeps that frame away for as long. As any thread reads it; null where no space
+ * has the homes.
+ *
+ * @param {import('./pages.js').Pages} pages @returns {((page: number) => boolean) | null}
+ */
+export const homesWanted = pages=>{
+    const place = pages.homes === 0 ? -1 : pages.windowPlace();
+    const space = place < 0 ? null : pages.spaceAt(place);
+    if (space === null)
+    {
+        return null;
+    }
+    const { buffer } = pages.memory;
+    const count = Math.min(pages.homes, frameCount(new Int32Array(buffer, space.at, 1)));
+    const chunks = new Int32Array(buffer, space.at + D_AT * 4, chunksOf(Math.max(1, count)));
+    const all = new Int32Array(buffer);
+    return page=>{
+        const frame = page - pages.homesAt;
+        if (frame < 0 || frame >= count)
+        {
+            return false;
+        }
+        const states = Atomics.load(chunks, frame >>> CHUNK_SHIFT);
+        return states !== 0 && (Atomics.load(all, states * (PAGE_BYTES / 4)
+            + (frame & CHUNK_FRAMES - 1) * FRAME_WORDS + F_STATE) & KIND) !== 0;
+    };
+};
+
 /**
  * Where a run of `length` pages is made, as `kindOf` sees its pages: the first page of
- * the lowest run from `floor` on whose every page is free, on its way back, or a
- * frame that can leave (`runKindOf`) - the lowest, so a floor raised past a page in
- * the way passes over no run that could be made. Where none is, the refusal,
- * negated: `RUN_PINNED` where a run would be but for frames pinned (or one
- * passed over below the floor), `RUN_WAITED` where but for frames held up by takers
+ * a run whose every page is free, on its way back, or a frame that can leave (`runKindOf`).
+ * Beside a program's homes the one that keeps the fewest of its frames from theirs, the lowest of
+ * those; once `RUNS_WEIGHED` of these had a page in the way after all, and with no homes, the
+ * lowest from `floor` on, so a floor raised past a page in the way passes over no run that could
+ * be made. Where none is, the refusal, negated: `RUN_PINNED` where a run would be but for frames
+ * pinned (or one passed over below the floor), `RUN_WAITED` where but for frames held up by takers
  * that wait, else `RUN_APART`. One walk of the RAM's pages.
  *
  * @param {import('./pages.js').Pages} pages @param {number} length @param {number} floor
@@ -144,6 +180,11 @@ export function frameCount(words){
  *     or one that reads every space's words
  */
 export const runFor = (pages, length, floor, kindOf)=>{
+    const wanted = floor - pages.first < RUNS_WEIGHED ? homesWanted(pages) : null;
+    const from = wanted === null ? floor : pages.first;
+    let best = -1;
+    let least = Infinity;
+    let homes = 0;
     let pinnedOnly = false;
     // A window contains a blocker exactly while its last occurrence is in it.
     let lastPinned = -1;
@@ -153,6 +194,7 @@ export const runFor = (pages, length, floor, kindOf)=>{
     for (let k = 0; k < pages.count; k++)
     {
         const kind = kindOf(pages.first + k);
+        homes += wanted?.(pages.first + k) ? 1 : 0;
         if (kind === RUN_PINNED)
         {
             lastPinned = k;
@@ -166,10 +208,11 @@ export const runFor = (pages, length, floor, kindOf)=>{
             lastWaited = k;
         }
         const first = k - length + 1;
+        homes -= first > 0 && wanted?.(pages.first + first - 1) ? 1 : 0;
         if (first >= 0 && lastHeld < first)
         {
             const start = pages.first + first;
-            if (lastPinned >= first || start < floor)
+            if (lastPinned >= first || start < from)
             {
                 pinnedOnly = true;
             }
@@ -177,13 +220,18 @@ export const runFor = (pages, length, floor, kindOf)=>{
             {
                 waitedOnly = true;
             }
-            else
+            else if (wanted === null)
             {
                 return start;
             }
+            else if (homes < least)
+            {
+                best = start;
+                least = homes;
+            }
         }
     }
-    return waitedOnly ? -RUN_WAITED : pinnedOnly ? -RUN_PINNED : -RUN_APART;
+    return best >= 0 ? best : waitedOnly ? -RUN_WAITED : pinnedOnly ? -RUN_PINNED : -RUN_APART;
 };
 
 /**

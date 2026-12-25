@@ -49,8 +49,9 @@
 
 import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
     from './bell.js';
-import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
-    SPACE_KINDS, SPACE_PINS, runFor, runKinds } from './frame-words.js';
+import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PINNED,
+    RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
+    from './frame-words.js';
 import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
     reaches, viewReaching, zero }
     from './bytes.js';
@@ -857,6 +858,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the one whose frames have the places best for them, until it ends; false where another open
  *     space is, or the account has homes
  * @property {(space: number) => boolean} homesHeld  whether space `space` has the homes
+ * @property {() => number} windowPlace  {@internal} the place of the space whose frames have the
+ *     homes, -1 for none
  * @property {(frames: number) => void} homesFor  the first `frames` homes are the program's from
  *     now on: others take them last, and the cache moves its bodies out as far as others are free
  * @property {(end: number) => boolean} reach  the memory grown to page `end`, not taken: whether it
@@ -3104,6 +3107,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         homes: homes.count,
         holdHomes: space=>homes.count > 0 && holdPlaces(space),
         holdHome: space=>homes.count === 0 && holdPlaces(space),
+        windowPlace: ()=>(homes.count === 0 || Atomics.load(head, H_WINDOW) === 0 ? -1
+            : ((Atomics.load(head, H_WINDOW) >>> 0) - 1) % spaces),
         homesHeld: space=>homes.count > 0 && Atomics.load(head, H_WINDOW) === space + 1,
         homesFor(frames){
             // By steps of 4 MiB: the keeper is told of a few homes at a time, not of each.
@@ -3878,7 +3883,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         unchooseRun(generation, page, past){
             // The floor first: the next to choose looks past the page in the way.
-            if (!sayRun(H_RUN_FLOOR, floorBits, generation, higher, past - first))
+            const floor = Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1;
+            // One weighed by the homes it lies on says nothing of the runs below it (`runFor`):
+            // counted, till as many had a page in the way that the lowest is taken.
+            const next = homes.count > 0 && floor < RUNS_WEIGHED ? Math.min(past - first, floor + 1)
+                : past - first;
+            if (!sayRun(H_RUN_FLOOR, floorBits, generation, higher, next))
             {
                 return;
             }
@@ -4440,6 +4450,10 @@ export function pageArena(memory, pages, mark = PLACED){
         {
             weighs[ranges[i + 2]] += Math.ceil(ranges[i + 1] / PAGE_BYTES);
         }
+        // A run on the homes of mapped frames keeps those away: dearer than a page that leaves.
+        const wanted = homesWanted(pages);
+        const costOf = (/** @type {number} */ index)=>(wanted?.(pages.first + index)
+            ? HOME_COST : 0);
         let best = -1;
         let least = Infinity;
         let goes = 0;
@@ -4457,6 +4471,7 @@ export function pageArena(memory, pages, mark = PLACED){
             {
                 const its = start < index ? owner[start] : none;
                 goes -= its === frame ? 1 : its >= 0 && --inside[its] === 0 ? weighs[its] : 0;
+                goes -= start < index ? costOf(start) : 0;
             }
             if (kind > 0)
             {
@@ -4464,6 +4479,7 @@ export function pageArena(memory, pages, mark = PLACED){
             }
             const its = owner[index];
             goes += its === frame ? 1 : its >= 0 && inside[its]++ === 0 ? weighs[its] : 0;
+            goes += costOf(index);
             if (index - start + 1 === length && goes < least)
             {
                 best = start;

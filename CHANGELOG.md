@@ -75,6 +75,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   say in words who waits, the oldest first, whose the pages are, and each space's pins and put-outs.
 - A taker refused room that asks again within a second keeps its place among those that wait: it
   went behind all that came after its first ask.
+- A run of pages made in a full RAM lies where it keeps the fewest of a program's frames from their
+  homes: it lay on the first of them, for as long as it was held. `figures().away.names` says whose
+  the placed pages are that hold homes.
 - A frame away from its home goes back though a run of pages is asked: while one was, none did.
 - A frame whose home was free but kept for another's run of pages was taken to have room: a fault
   asked for it again inside itself until the stack ran out, and a map ran round for a second. Such a
