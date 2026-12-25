@@ -17,6 +17,7 @@ import { FRAME_BYTES as F, frameAt, mapFrame } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
 import { createMemory, openMemory } from './memory.js';
 import { openQuiet, quietBytes } from './quiet.js';
+import { reserveFlags } from './shared.js';
 
 const MIB = 1 << 20;
 const COUNT = 4096;
@@ -316,4 +317,40 @@ test('a disk that takes no more: bodies still have the floor, and the program is
     }
     counted(b);
     b.run.close();
+});
+
+test('a floor full of bodies: one more has its place as the coldest go to the disk; refused, and'
+    + ' counted, only where none may go', async()=>{
+    for (const [flags, all] of /** @type {[number, boolean][]} */ ([[0, true],
+        [reserveFlags({ onlyCopy: true, disk: 'run' }), true],
+        [reserveFlags({ onlyCopy: true, disk: 'never' }), false]]))
+    {
+        const b = await bottle({ floor: 2 * MIB });
+        b.fill(700);
+        let put = 0;
+        for (let n = 0; n < 200; n++)
+        {
+            put += b.reader.put(`code/${n}`, new Uint8Array(30_000).fill(n), flags) ? 1 : 0;
+            n % 20 === 0 && await new Promise(resolve=>setTimeout(resolve, 1));
+        }
+        assert.ok(b.held() <= 32, `${b.held()} pages of a floor of 32`);
+        assert.equal(b.keeper.figures().refusedRoom, 200 - put);
+        if (all)
+        {
+            assert.equal(put, 200);
+            for (let n = 0; n < 200; n++)
+            {
+                const whole = ()=>b.reader.with(`code/${n}`,
+                    (/** @type {Uint8Array} */ v)=>v.every(byte=>byte === n));
+                // A cold one is brought back by the first read, for the next.
+                assert.equal(whole() ?? whole(), true, `code ${n}`);
+            }
+        }
+        else
+        {
+            assert.ok(put > 30 && put < 70, `${put} put`);
+        }
+        counted(b);
+        b.run.close();
+    }
 });
