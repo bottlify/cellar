@@ -275,7 +275,8 @@ export const framesBytes = options=>{
     const { count, pageCount } = bytesOptions('framesBytes', '{ count, pageCount }', options);
     return (D_AT + chunksOf(count) + pageCount * PAGE_WORDS + waitingWords(pageCount)
         + DETACHED_WORDS + 1 + Math.ceil(count / EXTENT)
-        + (pageCount >= 2 * EXTENT ? Math.ceil(count / 32) : 0) + WINDOW_WORDS) * 4;
+        + (pageCount >= 2 * EXTENT ? Math.ceil(count / 32) : 0)
+        + 2 + waitingWords(pageCount) + WINDOW_WORDS) * 4;
 };
 
 /**
@@ -648,7 +649,8 @@ const prefixIn = words=>{
  *     alias: (page: number) => number, clearAlias: (page: number) => void,
  *     resumeWait: (page: number, retire: boolean) => void,
  *     restoreSole: (page: number) => void, repairAliases: (dead: number) => void,
- *     refusals: () => number, open: () => boolean, ending: () => boolean,
+ *     refusals: () => number, stuck: () => boolean, cleanOut: (wanted: number) => number,
+ *     open: () => boolean, ending: () => boolean,
  *     give: (wanted: number, run: ReturnType<import('./pages.js').Pages['run']>)
  *         => string | number }} Inner
  * @type {WeakMap<object, Inner>}
@@ -659,6 +661,10 @@ const LOOK_BEGUN = 1;
 const LOOK_ON_WAY = 2;
 const LOOK_PINNED = 3;
 const LOOK_NO_FILE = 4;
+/** How long after a page file refused a frame it is asked again, in ms. */
+const REFUSED_MS = 1000;
+/** The lent frames looked at in passing, where only frames with nothing to write may go. */
+const LENT_LOOKS = 256;
 /**
  * The opening of each account that puts out frames for a take that is no space's
  * (`Pages.giveBy`): the first on that thread's opening of the account, or the first with a page
@@ -867,6 +873,28 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const HOMES = LAYOUT + 1;
     const ALTERNATES = HOMES + Math.ceil(count / EXTENT);
     const WINDOW_AT = words.length - WINDOW_WORDS;
+    /** When the page file last refused a frame, in ms of every thread's clock; 0 since it took one. */
+    const REFUSED_AT = WINDOW_AT - 2 - waitingWords(ram);
+    /** The page the look at clean frames goes on from (`cleanClock`). */
+    const CLEAN_HAND = REFUSED_AT + 1;
+    /**
+     * The pages that may hold a clean frame: a bit a page, then a bit a word of them. A bit is set
+     * before the frame is there, and cleared by a look that finds none: one too many is a look,
+     * one missing would be a frame that never leaves.
+     */
+    const CLEAN_AT = CLEAN_HAND + 1;
+    const CLEAN_ABOVE = CLEAN_AT + Math.ceil(ram / 32);
+    /** Page `page` may hold a clean frame. Under the lock. @param {number} page */
+    const maybeClean = page=>{
+        const index = page - pages.first;
+        const word = CLEAN_AT + (index >>> 5);
+        const bit = 1 << (index & 31);
+        if (index >= 0 && index < ram && (Atomics.load(words, word) & bit) === 0)
+        {
+            Atomics.or(words, CLEAN_ABOVE + (index >>> 10), 1 << ((index >>> 5) & 31));
+            Atomics.or(words, word, bit);
+        }
+    };
     /** The page guest frame `frame` lies on where it has a home. @param {number} frame */
     const homeOf = frame=>pages.homesAt + frame;
     /** Whether the space has a window, as its head says once it is made: so for its life. */
@@ -1161,6 +1189,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const pageOf = frame=>get(frame, F_PAGE) & PAGE_MASK;
     /** Frame `frame` on page `page` from now on, its `MOVED` kept. @param {number} frame @param {number} page */
     const setPage = (frame, page)=>{
+        clean(get(frame, F_STATE)) && page !== NO_PAGE && maybeClean(page);
         put(frame, F_PAGE, page | (get(frame, F_PAGE) & MOVED));
     };
     /** Frame `frame` said moved or not (`MOVED`), its page kept. @param {number} frame @param {boolean} moved */
@@ -1217,6 +1246,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (index < 0)
         {
             throw new Error(`frames: frame ${frame} written with no state page`);
+        }
+        if ((state & KIND) === RESIDENT && clean(state))
+        {
+            maybeClean(pageOf(frame));
         }
         const was = Atomics.exchange(all, index, state);
         // The negative FREE count already counts all backed frames. Aliases
@@ -2543,12 +2576,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (!stale && written)
         {
             kindTo(frame, ON_DISK);
+            Atomics.store(words, REFUSED_AT, 0);
             count1('pagesOut');
         }
         else if (!stale)
         {
             remap(frame, 0);
             kindTo(frame, RESIDENT);
+            Atomics.store(words, REFUSED_AT, Date.now() | 0 || 1);
             count1('evictFailed');
         }
         return stale;
@@ -3237,6 +3272,105 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         unlendFrame(frame);
         setZero(frame, 'lentEvicted');
     };
+    /**
+     * Whether a frame with something to write has nowhere to go, as far as is known: no page file
+     * here, or one that refused a frame and took none since.
+     */
+    const stuck = ()=>pageFile === null || Atomics.load(words, REFUSED_AT) !== 0;
+    /** Whether the page file is to be asked again: with one frame, not a lap over all. */
+    const askFile = ()=>{
+        const refusedAt = Atomics.load(words, REFUSED_AT);
+        return pageFile !== null && refusedAt !== 0 && (Date.now() - refusedAt | 0) >= REFUSED_MS;
+    };
+    /**
+     * The clock over the frames with nothing to write alone, by the pages that may hold one: what
+     * it costs goes by how many there are, not by how many frames cannot leave. Trimmed at a first
+     * round, put out at a second, at once at a third. How many began.
+     *
+     * @param {number} wanted
+     */
+    const cleanClock = wanted=>{
+        if (homes() > 0 && !byTable && !mayGo())
+        {
+            return 0;
+        }
+        clockPass = Atomics.load(words, H_PASS);
+        clockEvicts = true;
+        clockClean = true;
+        let begun = 0;
+        let looked = 0;
+        for (let round = 0; round < 3 && begun < wanted; round++)
+        {
+            clockForce = round === 2;
+            const before = looked;
+            // Once round, from the hand to the end and from the first to the hand.
+            const hand = (Atomics.load(words, CLEAN_HAND) >>> 0) % ram;
+            for (let half = 0, from = hand; half < 2; half++, from = 0)
+            {
+                const to = half === 0 ? ram : hand;
+                for (let index = nextClean(from, to); index >= 0 && begun < wanted;
+                    index = nextClean(index + 1, to))
+                {
+                    looked++;
+                    Atomics.store(words, CLEAN_HAND, index + 1);
+                    begun += locked(cleanLook, index);
+                }
+            }
+            if (looked === before)
+            {
+                break;
+            }
+        }
+        count1('looked', looked);
+        inState(LENT) > 0 && begun < wanted && sweepLent(LENT_LOOKS);
+        return begun;
+    };
+    /** The first page's index of `[from, to)` that may hold a clean frame, -1 for none. @param {number} from @param {number} to */
+    const nextClean = (from, to)=>{
+        const words32 = Math.ceil(to / 32);
+        for (let index = from; index < to;)
+        {
+            const bits = Atomics.load(words, CLEAN_AT + (index >>> 5)) & -1 << (index & 31);
+            if (bits !== 0)
+            {
+                const found = (index >>> 5 << 5) + 31 - Math.clz32(bits & -bits);
+                return found < to ? found : -1;
+            }
+            // To the next word that has one, by the bits a word.
+            let word = (index >>> 5) + 1;
+            for (let marks = 0; word < words32 && marks === 0;)
+            {
+                marks = Atomics.load(words, CLEAN_ABOVE + (word >>> 5)) & -1 << (word & 31);
+                word = (word >>> 5 << 5) + (marks === 0 ? 32 : 31 - Math.clz32(marks & -marks));
+            }
+            index = word << 5;
+        }
+        return -1;
+    };
+    /**
+     * The look at the page at index `index` for a clean frame: `clockLook`'s, or its mark cleared
+     * where it holds none. Under the lock; made once.
+     *
+     * @param {number} index
+     */
+    const cleanLook = index=>{
+        const page = pages.first + index;
+        const frame = Atomics.load(words, pw(page, P_OWNER)) - 1;
+        const its = frame < 0 ? -1 : fw(frame, 0);
+        const state = its < 0 ? 0 : Atomics.load(all, its + F_STATE);
+        if (its < 0 || (state & KIND) !== RESIDENT || !clean(state)
+            || (Atomics.load(all, its + F_PAGE) & PAGE_MASK) !== page)
+        {
+            const word = CLEAN_AT + (index >>> 5);
+            const bit = 1 << (index & 31);
+            if ((Atomics.and(words, word, ~bit) & ~bit) === 0)
+            {
+                Atomics.and(words, CLEAN_ABOVE + (index >>> 10), ~(1 << ((index >>> 5) & 31)));
+            }
+            return 0;
+        }
+        return clockLook(page, frame, its);
+    };
     // The clock's pass, whether it evicts and whether at once, for `clockLook`: no
     // closure a page.
     let clockPass = 0;
@@ -3412,8 +3546,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         anyRefused = 0;
         passedOver = false;
         pages.seeWaited();
-        let begun = lapAny(wanted, skip, 2 * ram, false, mine);
-        if (begun < wanted)
+        const noLap = pageFile !== null && othersStuck(skip);
+        let begun = noLap ? cleanAny(wanted, skip, mine)
+            : lapAny(wanted, skip, 2 * ram, false, mine);
+        if (begun < wanted && !noLap)
         {
             begun += lapAny(wanted - begun, skip, ram, true, mine);
         }
@@ -3423,7 +3559,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             settleOthers();
             // The page file took none: a frame with nothing to write may go all the same.
             const more = anyRefused >= begun && othersOut.size === 0
-                ? lapAny(wanted, skip, ram, true, mine, true) : 0;
+                ? cleanAny(wanted, skip, mine) : 0;
             if (more > 0)
             {
                 count1('othersPutOut', more);
@@ -3432,6 +3568,35 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
         return begun;
+    };
+    /** Whether every space but `skip` is one whose written frames have nowhere to go. @param {number} skip */
+    const othersStuck = skip=>{
+        for (let there = 0; there < pages.spaces; there++)
+        {
+            const other = there === skip ? null : otherAt(there);
+            if (other !== null && !other.stuck())
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    /**
+     * The frames with nothing to write of every space but `skip`, each by its own clock over them;
+     * one that must be written where none can go (`makeRoom`'s).
+     *
+     * @param {number} wanted @param {number} skip @param {boolean} mine
+     */
+    const cleanAny = (wanted, skip, mine)=>{
+        let begun = 0;
+        for (let there = 0; there < pages.spaces && begun < wanted; there++)
+        {
+            const other = there === skip || (mine && passed(there)) ? null : otherAt(there);
+            const its = other === null ? 0 : other.cleanOut(wanted - begun);
+            its > 0 && othersOut.add(/** @type {Inner} */ (other));
+            begun += its;
+        }
+        return begun > 0 ? begun : lapAny(1, skip, ram, true, mine);
     };
     /** Whether the run's clock passed over frames held up by another taker that waits. */
     let passedOver = false;
@@ -3746,7 +3911,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 + (pageFile === null ? 0 : inState(EVICTING));
             const due = Math.min(wanted - free, Math.max(wanted, pages.demand()) - free - onWay);
             toldNow = homes() > 0 && !mayGo() && goingSoon();
-            if (due > 0)
+            if (due > 0 && stuck())
+            {
+                // What must be written has nowhere to go: no lap over it. One is offered now and
+                // then, and where nothing else can go, so that a disk with room again is found.
+                begun += askFile() ? clock(1, ram, true) : 0;
+                begun += begun < due ? cleanClock(due - begun) : 0;
+                begun += begun === 0 && pageFile !== null ? clock(1, ram, true) : 0;
+            }
+            else if (due > 0)
             {
                 const laps = clock(due, 2 * ram);
                 begun += laps < due ? laps + clock(due - laps, ram, true) : laps;
@@ -3757,7 +3930,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // all the same, whichever the clock met first.
             if (due > 0 && free < wanted && refusedAll(begun, refusedWas))
             {
-                const more = clock(due, ram, true, true);
+                const more = cleanClock(due);
                 if (more > 0)
                 {
                     begun += more;
@@ -8058,7 +8231,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     }, true, 'a space of frames');
     inner.set(frames, { space, place, frames, look: lookFromRun, runKind: runKindOf, runOut,
         settleOut, alias, clearAlias, restoreSole, resumeWait, repairAliases,
-        refusals: ()=>Atomics.load(words, C('evictFailed')), open: ()=>!closed,
+        refusals: ()=>Atomics.load(words, C('evictFailed')), stuck, cleanOut: cleanClock,
+        open: ()=>!closed,
         ending: ()=>Atomics.load(words, H_ENDING) !== 0, give: giveForTake });
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
     pages.insideBy(frames, place, ()=>quiet.mine());

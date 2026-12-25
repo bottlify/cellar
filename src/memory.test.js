@@ -1926,3 +1926,24 @@ test('whole, and an engine without the room: a memory that grows, and the consol
             console.warn = warn;
         }
     });
+
+test('growIfRoom in a page of small ranges, and a refusal that names whose the page after is',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 2, small: 65536 });
+        /** @type {number[]} */
+        const small = [];
+        for (let k = 0; k < 400; k++)
+        {
+            small.push(run.place(600));
+        }
+        // The segment of small ranges holds 64 KiB of them: the last lies in a page of its own.
+        const later = small[small.length - 1];
+        assert.equal(run.growIfRoom(later, 1000), later);
+        assert.equal(run.growIfRoom(later, 40_000), -1);
+        const at = run.place(MIB);
+        const after = run.pages.takeAt(at / 65536 + 16, 1);
+        assert.ok(after !== null);
+        run.pages.placed(after.page, 1, run.pages.named('sound'));
+        assert.throws(()=>run.grow(at, 2 * MIB), /page \d+ is placed as sound/);
+        run.close();
+    });
