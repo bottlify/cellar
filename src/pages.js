@@ -577,6 +577,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     for as many as those lack: from page `beside` on where it lies free, else where `row` of
  *     them lie. Fewer where they ran out or the memory would not have it; null where none given
  *     before is free
+ * @property {(length: number) => ({ page: number, given: number[] } | null)} takeRow  {@internal}
+ *     `length` pages in a row, taken: of those given before where so many free lie so, else the
+ *     lowest row; null where there is none
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -3643,6 +3646,22 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 next = first + start + long;
             }
             return got;
+        },
+        takeRow(length){
+            readKept();
+            // Whole of pages given before, where those free lie so: a touched one is the
+            // machine's for good. Else the lowest row there is, never touched it may be.
+            if (givenBack(length) === length)
+            {
+                givenRun(length);
+                const run = foundRun.length >= length ? self.takeAt(first + foundRun.start, length)
+                    : null;
+                if (run !== null)
+                {
+                    return run;
+                }
+            }
+            return self.takeRun(length, 1, 'moves');
         },
         roomToGrow(length, unit = 1, among = false){
             readKept();
