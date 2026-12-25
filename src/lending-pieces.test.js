@@ -12,6 +12,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
+import { NOISE_BYTES, bytesPerCall } from './allocation.fixture.js';
+import { serveWhileWaiting } from './bell.js';
 import { IN_PIECES, IN_PLACE, createLendingMemory, lendingBytes, openBorrower, openLender }
     from './lending.js';
 import { createMemory, openMemory } from './memory.js';
@@ -19,15 +21,15 @@ import { createMemory, openMemory } from './memory.js';
 const KIB = 1024;
 const MIB = 1 << 20;
 
-/** @param {{ stash?: number, slots?: number }} [options] */
-const opened = async({ stash = 16 * MIB, slots = 4096 } = {})=>{
+/** @param {{ stash?: number, slots?: number, waitLimitMs?: number }} [options] */
+const opened = async({ stash = 16 * MIB, slots = 4096, waitLimitMs = 50 } = {})=>{
     const run = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
     const from = run.place(24 * MIB);
     const at = run.place(lendingBytes({ slots, stash }));
     const lending = createLendingMemory({ memory: run.memory, at, slots, stash });
     const other = openMemory(run.memory);
     const third = openMemory(run.memory);
-    const lender = openLender(lending, {}, { identity: run.identity, waitLimitMs: 50 });
+    const lender = openLender(lending, {}, { identity: run.identity, waitLimitMs });
     const borrower = openBorrower(lending, {}, { identity: other.identity });
     const bytes = new Uint8Array(run.memory.buffer, from, 24 * MIB);
     return { run, from, lending, lender, borrower, bytes, third,
@@ -182,7 +184,7 @@ test('a lend begun is read by its number, any part, as often as asked: in place,
 
 test('a stash full of rooms held for lends made ahead: a claim has their rooms, not the lends,'
     + ' which are read in place all the same; where they would not do, none is given up', async()=>{
-    const l = await opened({ stash: MIB, slots: 64 });
+    const l = await opened({ stash: MIB, slots: 64, waitLimitMs: 2000 });
     /** @type {number[]} */
     const ahead = [];
     for (let n = 0; n < 16; n++)
@@ -203,9 +205,14 @@ test('a stash full of rooms held for lends made ahead: a claim has their rooms, 
     l.bytes.fill(0xee, 9 * MIB - 65536, 9 * MIB);
     const want = marked(l.bytes, 200_000);
     const lend = l.lender.lend(l.from, want.length, { pieces: true });
+    // One that does not wait leaves them; one that does first gives a read time to bring room.
+    assert.equal(l.lender.claim(l.from, want.length, { wait: false }), 1);
+    assert.equal(l.lender.figures().roomsGivenUp, 0);
+    const began = performance.now();
     l.lender.claim(l.from, want.length);
+    const ms = performance.now() - began;
+    assert.ok(ms >= 245 && ms < 600, `${ms} ms`);
     l.bytes.fill(0xee, 0, want.length);
-    assert.equal(l.lender.figures().waited, 0);
     assert.ok(l.lender.figures().roomsGivenUp > 0);
     const into = new Uint8Array(want.length);
     assert.equal(l.borrower.copyInto(lend, into), true);
@@ -218,5 +225,60 @@ test('a stash full of rooms held for lends made ahead: a claim has their rooms, 
         assert.equal(l.borrower.copyInto(one, its), true);
         assert.ok(its.every(byte=>byte === n + 1), `ahead ${n}`);
     });
+    l.run.close();
+});
+
+test('a read of a part of a lend begun makes no garbage up to 64 bytes, nor into the run\'s memory;'
+    + ' longer, into bytes of its reader\'s own, a view a stretch', async()=>{
+    const l = await opened({ stash: MIB });
+    const size = 300_000;
+    const into = new Uint8Array(size);
+    const inRun = l.bytes.subarray(MIB, 2 * MIB);
+    for (const how of ['in place', 'one room', 'pieces'])
+    {
+        how === 'pieces' && l.cut(4 * KIB, 2);
+        const lend = l.lender.lend(l.from, size, { pieces: true });
+        how === 'in place' || l.lender.claim(l.from, 1);
+        const where = l.borrower.begin(lend);
+        assert.equal(where === IN_PIECES, how === 'pieces');
+        let at = 0;
+        const read = (/** @type {number} */ length, /** @type {Uint8Array} */ target)=>
+            bytesPerCall(()=>{
+                at = (at + 4099) % (size - length);
+                l.borrower.readBegun(lend, at, length, target, at % 7);
+            }, { calls: 4000, empty: ()=>undefined });
+        for (const [length, target, most] of /** @type {[number, Uint8Array, number][]} */ ([
+            [4, into, NOISE_BYTES], [64, into, NOISE_BYTES], [1500, inRun, NOISE_BYTES],
+            // A view is 104 bytes: one a stretch, of which 1,500 bytes meet two at most.
+            [1500, into, how === 'pieces' ? 210 : 106]]))
+        {
+            const bytes = await read(length, target);
+            assert.ok(bytes < most, `${how}, ${length}: ${bytes} bytes a read`);
+        }
+        l.borrower.done(lend);
+    }
+    l.run.close();
+});
+
+test('a room held for a lend made ahead is not taken where a read brings room in time: its own'
+    + ' claim waits for none', async()=>{
+    const l = await opened({ stash: MIB, slots: 64, waitLimitMs: 2000 });
+    const ahead = l.lender.lend(l.from + 8 * MIB, 4096, { pieces: true, room: true });
+    // The rest of the stash but its list.
+    const full = l.lender.lend(l.from, MIB - 4096 - 1024, { pieces: true });
+    l.lender.claim(l.from, 1);
+    assert.equal(l.lender.figures().waited, 0);
+    const began = performance.now();
+    const stop = serveWhileWaiting(()=>{
+        performance.now() - began > 60 && l.borrower.borrow(full, ()=>{});
+    });
+    l.lender.lend(l.from + 4 * MIB, 4096, { pieces: true });
+    l.lender.claim(l.from + 4 * MIB, 1);
+    stop();
+    const { waited, roomsGivenUp } = l.lender.figures();
+    assert.deepEqual([waited, roomsGivenUp], [1, 0]);
+    l.lender.claim(l.from + 8 * MIB, 1);
+    assert.equal(l.lender.figures().waited, 1);
+    assert.equal(l.borrower.borrow(ahead, ()=>{}), true);
     l.run.close();
 });

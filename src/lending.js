@@ -216,6 +216,8 @@ const PIECED_GRAINS = 34;
 const GIVEN_UP = 35;
 const HEAD_WORDS = 36;
 const LENDING_LAYOUT = 0x4c454e4d;
+/** How long a claim waits for a read to bring room before it takes that held for lends ahead. */
+const HELD_MS = 250;
 const clock = globalThis.performance ?? Date;
 
 /**
@@ -1479,10 +1481,10 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         return list;
     };
     /**
-     * The rooms held for lends not begun given back for a copy of `bytes` that found none: only the
-     * thread that would wait can give them. The lends stay, read where they lie: a reader finds one
-     * by its range, and would take newer bytes for those of a lend withdrawn. Its own claim takes a
-     * room again. False, none given, where `bytes` are not there even so.
+     * The rooms held for lends not begun given back for a copy of `bytes` that waited and found
+     * none: only the thread that waits can give them. The lends stay, read where they lie: a reader
+     * finds one by its range, and would take newer bytes for those of a lend withdrawn. Its own
+     * claim looks for a room again. False, none given, where `bytes` are not there even so.
      *
      * @param {number} bytes
      */
@@ -1528,8 +1530,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return room;
         }
         giveIdleRooms();
-        const other = roomFor(slot, length, pieced);
-        return other < 0 && giveUpHeld(grainsOf(length)) ? roomFor(slot, length, pieced) : other;
+        return roomFor(slot, length, pieced);
     };
     /**
      * A room of pieces for a lend of `length` in free slot `slot`, where no one room
@@ -1790,6 +1791,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      */
     const waitForRoom = (slot, from, lent, lendNumber, deadline)=>{
         const s = slotOf(slot);
+        let gaveUp = false;
         Atomics.add(words, ROOM_SLEEPS, 1);
         try
         {
@@ -1807,9 +1809,17 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     return state;
                 }
-                if (waitFor(words, ROOM_BELL, seen, ROOM_SLEEPS, deadline) === 'timed-out')
+                // The last resort once: a lend made ahead was promised its room, so it is not taken
+                // while a read may yet bring some.
+                const until = gaveUp ? deadline : Math.min(deadline, deadlineOf(HELD_MS));
+                if (waitFor(words, ROOM_BELL, seen, ROOM_SLEEPS, until) === 'timed-out')
                 {
-                    return LENT;
+                    if (gaveUp || until === deadline)
+                    {
+                        return LENT;
+                    }
+                    gaveUp = true;
+                    lent <= stash && giveUpHeld(grainsOf(lent));
                 }
             }
         }
@@ -2902,7 +2912,8 @@ export function openBorrower(lending, source, { identity }){
          * `length` bytes from byte `at` of a lend begun and not done, copied into `target` from
          * `offset`, wherever they lie: in place, stashed whole or in pieces. For a reader that
          * reads parts of one lend, as often as it likes, by its number. False, nothing copied,
-         * where the lend is not being read. Makes nothing.
+         * where the lend is not being read. Makes nothing up to 64 bytes, or into the run's
+         * memory; else a view for each stretch it copies.
          *
          * @param {number} lend @param {number} at @param {number} length
          * @param {Uint8Array} target @param {number} [offset]
