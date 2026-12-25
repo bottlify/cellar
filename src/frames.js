@@ -196,6 +196,8 @@ const H_TRANSFER = H_CACHE_HIGH + 1;
 const H_TRANSFER_PAGE = H_TRANSFER + 1;
 const H_UNCHARGED = H_TRANSFER_PAGE + 1;
 const EXTENT = 256;
+/** The pages a row of frames has room for where it goes on elsewhere: 4 MiB. */
+const ROW = 64;
 const counterAt = Object.fromEntries(COUNTERS.map((name, i)=>[name, C_AT + i]));
 /** @param {(typeof COUNTERS)[number]} name */
 const C = name=>counterAt[name];
@@ -2273,14 +2275,21 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 run = pages.takeAt(last, length);
             }
         }
-        // By the table a place past the memory's length is worth no longer one: the lowest free.
-        const near = (/** @type {number} */ page)=>pages.homes > 0
-            || (page + length) * PAGE_BYTES <= lengthOf(memory);
-        if (!run && home && preferred >= pages.first && near(preferred))
+        // Without a window a stretch's place is worth no longer memory; the page after a
+        // neighbour is, as a row grows by it, and comes first: the row may have moved.
+        const rows = pages.homes === 0;
+        const beside = before >= 0 && before + 1 !== preferred;
+        if (!run && rows && beside)
+        {
+            run = pages.takeAt(before + 1, length);
+        }
+        if (!run && home && preferred >= pages.first
+            && (!rows || before >= 0 && !beside
+                || (preferred + length) * PAGE_BYTES <= lengthOf(memory)))
         {
             run = pages.takeAt(preferred, length);
         }
-        if (!run && before >= 0 && before + 1 !== preferred && near(before + 1))
+        if (!run && !rows && beside)
         {
             run = pages.takeAt(before + 1, length);
         }
@@ -2312,6 +2321,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 count1('alternatePages');
             }
+        }
+        // A row that met another's page goes on where one has room: read whole it is a view, not
+        // a copy, where its frames lie in a row.
+        if (!run && before >= 0 && rows && pages.count >= 2 * EXTENT)
+        {
+            const next = pages.rowRoom(Math.max(ROW, length));
+            run = next === null ? null : pages.takeAt(next, length);
         }
         run ??= length > 1 ? pages.takeRun(length, 1, 'moves') : null;
         if (run && pages.count >= 2 * EXTENT)

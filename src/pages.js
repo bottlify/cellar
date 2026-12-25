@@ -533,6 +533,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     {@internal} the first page of a free run of `length`, inside the memory's length or as near
  *     past it as can be; in an account with homes beside its program's, or `among` them. Null
  *     where there is none
+ * @property {(length: number) => (number | null)} rowRoom  {@internal} in an account without homes,
+ *     where a row of frames goes on: `length` free pages inside the memory's length, or half as
+ *     many, or `length` past its end. Null where there are none
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -2177,11 +2180,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * Where a range that grows to `length` pages is laid in an account without homes: inside the
      * memory's length, over the fewest pages never given; else just past those in use, a step left
-     * below it; -1 where there is no such room.
+     * below it, but with `inside`; -1 where there is no such room.
      *
-     * @param {number} length @param {number} unit
+     * @param {number} length @param {number} unit @param {boolean} [inside]
      */
-    const roomFor = (length, unit)=>{
+    const roomFor = (length, unit, inside = false)=>{
         const held = reachedNow();
         let best = -1;
         let least = length + 1;
@@ -2205,6 +2208,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         if (best >= 0)
         {
             return best;
+        }
+        if (inside)
+        {
+            return -1;
         }
         const tail = pastRun(held, 0);
         longestSeen = Math.max(longestSeen, count - tail);
@@ -3090,6 +3097,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return spared(length) ? pastWaiters(anyRun(length, unit, kind), length) : null;
         },
         besideHomes: length=>homes.count === 0 || besideRun(length, 1) >= 0,
+        rowRoom(length){
+            readKept();
+            const half = Math.ceil(length / 2);
+            let start = roomFor(length, 1, true);
+            start = start < 0 ? roomFor(half, 1, true) : start;
+            start = start < 0 ? roomFor(length, 1) : start;
+            return start < 0 ? null : first + start;
+        },
         roomToGrow(length, unit = 1, among = false){
             readKept();
             const start = homes.count === 0 ? roomFor(length, unit)

@@ -6,7 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { FRAME_BYTES as F, deltaOf } from './frame-table.js';
+import { FRAME_BYTES as F, deltaOf, frameAt } from './frame-table.js';
 import { lentRun } from './frames-lent.fixture.js';
 
 test('without a window frames far apart in their addresses lie side by side: the memory is as long'
@@ -30,12 +30,50 @@ test('without a window frames far apart in their addresses lie side by side: the
         assert.equal(space.map(at * F, 8 * F), 'ok');
         assert.equal(deltaOf(table[at + 7]), deltaOf(table[780]));
     }
+    // Another's page in its way: it goes on in a row again, with room, and not a page at a time.
+    assert.ok(r.pages.takeAt(frameAt(table, 979) / F + 1, 1));
+    assert.equal(space.map(980 * F, F), 'ok');
+    r.pages.take();
+    r.pages.take();
+    for (let at = 981; at < 1012; at++)
+    {
+        assert.equal(space.map(at * F, F), 'ok');
+        assert.equal(deltaOf(table[at]), deltaOf(table[980]));
+    }
     const delta = deltaOf(table[804]);
     write(804 * F, 42);
     space.evictNow(800 * F, 8 * F);
     space.settle();
     assert.equal(read(804 * F), 42);
     assert.equal(deltaOf(table[804]), delta);
+});
+
+test('ranges that grow by turns, a frame at a time, stay in rows: few neighbours part', async()=>{
+    for (const [ranges, each] of [[2, 64], [4, 64], [8, 64]])
+    {
+        const r = await lentRun({ frames: 1024, ram: 1024 });
+        const [{ space, table }] = r.spaces;
+        const wide = 1024 / ranges;
+        const lengths = Array.from({ length: ranges }, ()=>0);
+        let seed = 5;
+        for (let left = ranges * each; left > 0;)
+        {
+            seed = Math.imul(seed, 48271) >>> 1;
+            const k = seed % ranges;
+            if (lengths[k] < each)
+            {
+                assert.equal(space.map((k * wide + lengths[k]++) * F, F), 'ok');
+                left--;
+            }
+        }
+        let apart = 0;
+        for (let frame = 1; frame < 1024; frame++)
+        {
+            apart += frame % wide > 0 && frame % wide < each
+                && deltaOf(table[frame]) !== deltaOf(table[frame - 1]) ? 1 : 0;
+        }
+        assert.ok(apart <= 0.1 * ranges * each, `${apart} of ${ranges * each}`);
+    }
 });
 
 test('layout changes invalidate readers on every opening', async()=>{

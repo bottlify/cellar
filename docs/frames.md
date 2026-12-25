@@ -200,13 +200,14 @@ rules still apply.
 A space remembers a preferred page delta per 256 virtual frames. It next tries
 this place for the whole request, then the page after its resident neighbour.
 
-In an account without homes both are tried only inside the length the memory
-has. A request that finds neither takes the lowest free pages. An engine that
-writes every page a memory grows by has its whole length in use, and by the
-table every access reads its frame's entry, so one delta over a stretch of
-addresses is not worth a longer memory. Frames far apart in their addresses
-lie side by side, a range that grows is one run while the pages after it are
-free, and single faults in any order beside another space may each lie apart.
+In an account without homes the first is tried only inside the length the
+memory has: an engine that writes every page a memory grows by has its whole
+length in use. Where neither is free a range far from any other takes the
+lowest free pages, so frames far apart in their addresses lie side by side.
+A row that met another's page goes on where 64 pages are free, or 32, inside
+the length first: a host reads frames in a row as one view, and copies those
+that lie apart. Single faults in any order beside another space may each lie
+apart.
 
 In an account with homes, a new extent of a space that has none starts
 beside them. A single page that missed these choices can still follow its
