@@ -131,9 +131,36 @@ export function growSpans(steps){
         }
         return bytes;
     };
+    /** Whether a step but the first is empty, or was as they were looked at last. Under the lock. */
+    const mayGo = ()=>{
+        for (let n = steps.next(first); n >= 0; n = steps.next(n))
+        {
+            if (steps.emptySince(n) !== 0 || spans(n).empty())
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    /** Whether no step has a span. Under the lock. */
+    const allEmpty = ()=>{
+        for (let n = first; n >= 0; n = steps.next(n))
+        {
+            if (!spans(n).empty())
+            {
+                return false;
+            }
+        }
+        return true;
+    };
     let looked = clock() - LOOK_MS | 0;
     /** The steps empty a while given back, but the first. Under the lock. */
     const dropEmpty = ()=>{
+        // The clock's number is made on the heap: read only while a step may have to go.
+        if (!mayGo())
+        {
+            return;
+        }
         const now = clock();
         if ((now - looked | 0) >= LOOK_MS)
         {
@@ -270,13 +297,33 @@ export function growSpans(steps){
         /** `Spans.lenderOf`. @param {number} at */
         lenderOf: at=>stepOf(at).lenderOf(at),
         /** `Spans.reaches`: any step does. @param {number} at */
-        reaches: at=>locked(()=>stepAt(at)) >= 0,
+        reaches(at){
+            steps.lock();
+            try
+            {
+                return stepAt(at) >= 0;
+            }
+            finally
+            {
+                steps.unlock();
+            }
+        },
         /** `Spans.spare`, of the steps there are. */
-        spare: ()=>locked(spareInAll),
+        spare(){
+            steps.lock();
+            try
+            {
+                return spareInAll();
+            }
+            finally
+            {
+                steps.unlock();
+            }
+        },
         /** `Spans.lengthOf`. @param {number} at */
         lengthOf: at=>stepOf(at).lengthOf(at),
         /** `Spans.empty`: no step has a span. */
-        empty: ()=>locked(()=>each(of=>of.empty() ? undefined : false)) ?? true,
+        empty: ()=>locked(allEmpty),
         /** `Spans.gone`, of every step. @param {number} id */
         gone(id){
             let changed = 0;

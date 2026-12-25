@@ -399,8 +399,15 @@ const MARK_MOST = 2 ** 31 - SPACES_MOST;
 export const NAMED = 2 ** 30;
 const LETTERS = 27;
 const NAME_MOST = 6;
+/** The last name asked for and its mark: a host places under one name again and again. */
+let lastName = '';
+let lastMark = 0;
 /** The mark of pages placed under `name`, one to six letters from a to z. @param {string} name */
 export const namedMark = name=>{
+    if (name === lastName && lastMark !== 0)
+    {
+        return lastMark;
+    }
     if (typeof name !== 'string' || !/^[a-z]+$/.test(name) || name.length > NAME_MOST)
     {
         throw new RangeError(`pages: a name is 1 to ${NAME_MOST} letters from a to z, not`
@@ -411,7 +418,9 @@ export const namedMark = name=>{
     {
         word = word * LETTERS + name.charCodeAt(i) - 96;
     }
-    return -(NAMED + word);
+    lastName = name;
+    lastMark = -(NAMED + word);
+    return lastMark;
 };
 /** The name in mark `mark`, '' where it is no name's. @param {number} mark */
 const nameIn = mark=>{
@@ -542,12 +551,22 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *
  * @typedef {'moves' | 'stays' | 'stays-here'} TakeKind
  */
+/**
+ * A run taken: its first page, and those of it given before, the first `count` of `given`. A
+ * record handed to a take (`into`) is filled anew by each; past `count` its list keeps what
+ * another take left.
+ *
+ * @typedef {{ page: number, given: number[], count: number }} TakenRun
+ */
 
 /**
  * @typedef {Object} Pages
- * @property {() => ({ page: number, given: boolean } | null)} take
- *     the lowest free page; null where none is, or the memory would not grow to it
- * @property {(length: number, unit?: number, kind?: TakeKind) =>
+ * @property {(into?: { page: number, given: boolean }) =>
+ *     ({ page: number, given: boolean } | null)} take
+ *     the lowest free page; null where none is, or the memory would not grow to it. `into`, here
+ *     and in each take of a run (`TakenRun`): a record of the caller's own, filled and answered in
+ *     place of a new one, so a take that is made again and again makes nothing
+ * @property {(length: number, unit?: number, kind?: TakeKind, into?: TakenRun) =>
  *     ({ page: number, given: number[] } | null)} takeRun  `length` pages one after another from
  *     a page whose number is a multiple of `unit` (1 by default), the lowest such run free: its
  *     first page and those of it given before; null where none is, or the memory would not grow
@@ -571,12 +590,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(length: number) => (number | null)} rowRoom  {@internal} in an account without homes,
  *     where a row of frames goes on: `length` free pages inside the memory's length, or half as
  *     many, or `length` past its end. Null where there are none
- * @property {(length: number, beside: number, row: number) =>
- *     ({ page: number, given: number[], length: number }[] | null)} takeGiven  {@internal}
+ * @property {(length: number, beside: number, row: number, into: { page: number,
+ *     given: number[], count: number, length: number }[]) => number} takeGiven  {@internal}
  *     `length` pages in as few runs as may be, of those given before, and never given ones only
  *     for as many as those lack: from page `beside` on where it lies free, else where `row` of
- *     them lie. Fewer where they ran out or the memory would not have it; null where none given
- *     before is free
+ *     them lie. How many runs, put first in `into`, the caller's own list; fewer pages where they
+ *     ran out or the memory would not have it; -1 where none given before is free
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -586,10 +605,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(place: { page: number, length: number }) => void} placeCleared  {@internal}
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
- * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
+ * @property {(page: number, length: number, into?: TakenRun) =>
+ *     ({ page: number, given: number[] } | null)}
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
- * @property {(offset: number, avoid: number, length: number) =>
+ * @property {(offset: number, avoid: number, length: number, into?: TakenRun) =>
  *     ({ page: number, given: number[] } | null)}
  *     takeInWord  {@internal} take just one page at offset 0..31 in a free bitmap word
  * @property {(length: number) => (number | null)} reserveRun  {@internal} `length` pages of the
@@ -922,7 +942,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     now on: others take them last, and the cache moves its bodies out as far as others are free
  * @property {(end: number) => boolean} reach  {@internal} the memory grown to page `end`, not
  *     taken: whether it reaches there now
- * @property {(page: number, length?: number) => ({ page: number, given: number[] } | null)}
+ * @property {(page: number, length?: number, into?: TakenRun) =>
+ *     ({ page: number, given: number[] } | null)}
  *     takeHome  homes, by the space that has them alone: as `takeAt`, null where one is taken
  *     still or the RAM has no page more
  * @property {(page: number, length: number, ms: number) => void} clearHomes  {@internal} the
@@ -1617,6 +1638,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         self.ringRoom();
         return null;
     };
+    /**
+     * One page's answer, in the caller's record where it gave one.
+     *
+     * @param {{ page: number, given: boolean } | undefined} into
+     * @param {number} page @param {boolean} given
+     */
+    const pageInto = (into, page, given)=>{
+        if (into === undefined)
+        {
+            return { page, given };
+        }
+        into.page = page;
+        into.given = given;
+        return into;
+    };
     /** What a give read before it freed a page: whether any was charged, the word, the counts made. */
     let leftNoted = false;
     let leftWas = 0;
@@ -2051,6 +2087,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
     };
     /**
+     * The record the take under way is answered in, its caller's (`into`), or null for a new one:
+     * said by each take as it begins.
+     *
+     * @type {TakenRun | null}
+     */
+    let lentRun = null;
+    /** This account's own, for a take whose answer leaves as a number. @type {TakenRun} */
+    const ownRun = { page: 0, given: [], count: 0 };
+    /**
      * The `length` pages from index `start` claimed whole, the memory grown to them: the
      * run; null where one was taken (another thread's, meanwhile), false where the memory
      * would not grow or charges need them, those claimed given back either way.
@@ -2083,14 +2128,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return false;
             }
             /** @type {number[]} */
-            const given = [];
+            const given = lentRun === null ? [] : lentRun.given;
+            let had = 0;
             for (let index = start; index < start + length; index++)
             {
                 if (index < count)
                 {
                     if (givenOnce(index))
                     {
-                        given.push(first + index);
+                        // Written over, never cut short: a list emptied gives up its store.
+                        given[had++] = first + index;
                     }
                 }
                 // A room page charged under a reservation before: zeroed, then its bit
@@ -2103,7 +2150,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     Atomics.and(once, index >>> 5, ~(1 << (index & 31)));
                 }
             }
-            run = { page: first + start, given };
+            if (lentRun === null)
+            {
+                run = { page: first + start, given };
+                return run;
+            }
+            lentRun.page = first + start;
+            lentRun.count = had;
+            run = lentRun;
             return run;
         }
         finally
@@ -2352,7 +2406,22 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return Math.min(found, most);
     };
     /** The run of free pages given before `givenRun` found: its first index and its length. */
-    const foundRun = { start: -1, length: 0 };
+    const foundRun = { start: -1, length: 0, since: 0 };
+    /**
+     * The free run begun at `foundRun.since` ends at index `end`: kept where it is the better.
+     *
+     * @param {number} end @param {number} length
+     */
+    const runEnds = (end, length)=>{
+        const long = end - foundRun.since;
+        const best = foundRun.length;
+        if (long > 0 && (long >= length ? best < length || long < best : long > best))
+        {
+            foundRun.start = foundRun.since;
+            foundRun.length = long;
+        }
+        foundRun.since = end + 1;
+    };
     /**
      * The shortest run of free pages given before that holds `length`, else the longest there is,
      * left in `foundRun`.
@@ -2362,17 +2431,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const givenRun = length=>{
         foundRun.start = -1;
         foundRun.length = 0;
-        let since = 0;
-        const ends = (/** @type {number} */ end)=>{
-            const long = end - since;
-            const best = foundRun.length;
-            if (long > 0 && (long >= length ? best < length || long < best : long > best))
-            {
-                foundRun.start = since;
-                foundRun.length = long;
-            }
-            since = end + 1;
-        };
+        foundRun.since = 0;
         for (let word = 0; word << 5 < count; word++)
         {
             const bits = givenBits(word);
@@ -2383,16 +2442,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const from = word << 5;
             if (bits === 0)
             {
-                ends(from);
-                since = from + 32;
+                runEnds(from, length);
+                foundRun.since = from + 32;
                 continue;
             }
             for (let taken = ~bits; taken !== 0; taken &= taken - 1)
             {
-                ends(from + 31 - Math.clz32(taken & -taken));
+                runEnds(from + 31 - Math.clz32(taken & -taken), length);
             }
         }
-        ends(count);
+        runEnds(count, length);
     };
     /**
      * How many pages from `start`, `length` at most, are free, `fresh` of them never given.
@@ -3498,11 +3557,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             check();
             readKept();
             // Whoever waits for a page loses none: the one it leaves is given for it.
+            lentRun = ownRun;
             const one = homes.count > 0 ? besideHomes(1, 1, 'moves') : lowestRun(0, count, 1, 1);
             return one === null ? -1 : one.page;
         },
-        takeHome(page, length = 1){
+        takeHome(page, length = 1, into){
             check();
+            lentRun = into ?? null;
             const start = whole('pages', 'a home', page, first + homesLo, first + homesHi - 1)
                 - first;
             whole('pages', 'homes', length, 1, homesHi - start);
@@ -3515,7 +3576,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const run = claimRun(start, length) || null;
             return waited ? pastWaiters(run, length) : run;
         },
-        take(){
+        take(into){
             check();
             const waited = anyWaits();
             if (waited && !spared(1))
@@ -3529,9 +3590,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             if (homes.count > 0)
             {
+                lentRun = ownRun;
                 const run = besideHomes(1, 1, 'moves');
-                const one = run === null ? null
-                    : { page: run.page, given: run.given.length > 0 };
+                const one = run === null ? null : pageInto(into, run.page, ownRun.count > 0);
                 return waited ? pastWaiters(one, 1) : one;
             }
             // The words past which nothing is kept: read bare, as with no run kept.
@@ -3566,15 +3627,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                                 unclaim(free, counted);
                             }
                         }
-                        const got = held ? { page: first + free, given: givenOnce(free) } : null;
+                        const got = held ? pageInto(into, first + free, givenOnce(free)) : null;
                         return waited ? pastWaiters(got, 1) : got;
                     }
                 }
             }
             return null;
         },
-        takeAt(page, length){
+        takeAt(page, length, into){
             check();
+            lentRun = into ?? null;
             const start = whole('pages', 'a page', page) - first;
             whole('pages', 'a run of', length, 1);
             const waited = anyWaits();
@@ -3588,8 +3650,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const run = claimRun(start, length) || null;
             return waited ? pastWaiters(run, length) : run;
         },
-        takeRun(length, unit = 1, kind = 'stays'){
+        takeRun(length, unit = 1, kind = 'stays', into){
             check();
+            lentRun = into ?? null;
             if (!(Number.isInteger(unit) && unit > 0))
             {
                 throw new RangeError(`pages: runs aligned to ${unit} pages`);
@@ -3615,15 +3678,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             start = start < 0 ? roomFor(length, 1) : start;
             return start < 0 ? null : first + start;
         },
-        takeGiven(length, beside, row){
+        takeGiven(length, beside, row, runs){
             readKept();
             const back = givenBack(length);
             if (back === 0)
             {
-                return null;
+                return -1;
             }
-            /** @type {{ page: number, given: number[], length: number }[]} */
-            const got = [];
+            let got = 0;
             let fresh = length - back;
             let left = length;
             for (let next = beside; left > 0;)
@@ -3636,14 +3698,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     start = foundRun.start;
                     long = Math.min(left, foundRun.length);
                 }
-                const run = long > 0 ? self.takeAt(first + start, long) : null;
-                if (run === null)
+                if (got === runs.length)
+                {
+                    runs.push({ page: 0, given: [], count: 0, length: 0 });
+                }
+                const run = runs[got];
+                if (long <= 0 || self.takeAt(first + start, long, run) === null)
                 {
                     break;
                 }
-                got.push({ ...run, length: long });
+                run.length = long;
+                got++;
                 left -= long;
-                fresh -= long - run.given.length;
+                fresh -= long - run.count;
                 next = first + start + long;
             }
             return got;
@@ -3675,8 +3742,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return null;
         },
         longestSeen: ()=>longestSeen,
-        takeInWord(offset, avoid, length){
+        takeInWord(offset, avoid, length, into){
             check();
+            lentRun = into ?? null;
             if (!(Number.isInteger(offset) && offset >= 0 && offset < 32))
             {
                 throw new RangeError(`pages: offset ${offset} in a word`);
@@ -3711,6 +3779,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         reserveRun(length){
             check();
+            lentRun = ownRun;
             return lowestRun(count, total, length, 1)?.page ?? null;
         },
         charge(page){
@@ -4760,6 +4829,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
     {
         whole('pages', 'an arena\'s mark\'s size', -mark, 2, MARK_MOST);
     }
+    /** What a take or an extend took, filled by each. @type {TakenRun} */
+    const taken = { page: 0, given: [], count: 0 };
     /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
     let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** The generation of the run this arena asked (`ask`), 0 for none. */
@@ -4857,7 +4928,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         while (run === null && free > length)
         {
             const page = pages.roomToGrow(free, unit, among);
-            run = page === null ? null : pages.takeAt(page, length);
+            run = page === null ? null : pages.takeAt(page, length, taken);
             // One walk of all says how long a run there is: none is made for a longer.
             const most = page === null && !beside ? pages.longestSeen() : free;
             longest = page === null && !beside ? most : longest;
@@ -4878,7 +4949,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         {
             return -1;
         }
-        run ??= pages.takeRun(length, unit, stays ? 'stays-here' : 'moves');
+        run ??= pages.takeRun(length, unit, stays ? 'stays-here' : 'moves', taken);
         if (run === null)
         {
             return -1;
@@ -4886,8 +4957,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         const start = run.page;
         // Indexed: an iterator of the array is an object a take makes where the
         // engine does not elide it (Node 26).
-        const given = run.given;
-        for (let i = 0; i < given.length; i++)
+        const { given, count } = taken;
+        for (let i = 0; i < count; i++)
         {
             const page = given[i];
             if (page >= start && page < start + length)
@@ -4945,7 +5016,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                     + ` bytes of ${offset}: whole pages`);
             }
             floored && pages.cached(length);
-            const run = pages.takeAt(page, length);
+            const run = pages.takeAt(page, length, taken);
             if (run === null)
             {
                 floored && pages.cached(-length);
@@ -4954,8 +5025,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             // Given back where it cannot be placed: a page taken here is no one's else.
             try
             {
-                const given = run.given;
-                for (let i = asIs ? given.length : 0; i < given.length; i++)
+                const { given, count } = taken;
+                for (let i = asIs ? count : 0; i < count; i++)
                 {
                     memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
                     zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);
@@ -4964,7 +5035,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 {
                     for (let k = 0; k < length; k++)
                     {
-                        given.includes(page + k) || zeroAt.push((page + k) * PAGE_BYTES);
+                        const at = given.indexOf(page + k);
+                        (at >= 0 && at < count) || zeroAt.push((page + k) * PAGE_BYTES);
                     }
                 }
                 pages.placed(page, length, mark);

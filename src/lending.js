@@ -119,6 +119,8 @@ const STATE_BITS = 7;
 const NUMBER_MASK = 0x1fffffff;
 /** What `takeRoom` lends as its bytes: a room taken, nothing copied into it. */
 const NO_COPY = new Uint8Array(0);
+/** A lend of a room alone (`takeRoom`): one record for all. */
+const ROOM_ALONE = { bytes: NO_COPY };
 /**
  * Sets of states, a bit a state, for `isIn`: a lend not begun (a claim may move it
  * from LENT to STASHED at any time), one being read, and one out - either.
@@ -316,6 +318,10 @@ const addressOf = (words, s)=>joinWords(words[s + ADDRESS_HIGH], words[s + ADDRE
 const NO_BYTES = new Uint8Array(0);
 /** The longest copy a reader makes byte by byte: past it, one copy of the run. */
 const SHORT_COPY = 64;
+/** How many views of runs copied to a thread's own bytes are kept: a power of two. */
+const VIEWS = 64;
+/** A page of the memory, by which most buffers lent lie. */
+const PAGE_BYTES = 65536;
 /** The last place a word holds without its sign. */
 const WORD_MOST = 2 ** 31 - 1;
 /** No array: where the lender's `found` rests between its `outOver`s, holding no caller's. @type {number[]} */
@@ -902,6 +908,37 @@ function openSides(lending, source, identity, side){
      */
     const bytesNow = end=>(bytes = viewReaching(bytes, memory, end));
     /**
+     * Views of runs copied out to a thread's own bytes, by where they begin (`viewOfRun`).
+     *
+     * @type {(Uint8Array | null)[]}
+     */
+    const runViews = new Array(VIEWS).fill(null);
+    /** The buffer they lie over. @type {ArrayBufferLike | null} */
+    let viewsOver = null;
+    /**
+     * `all`'s bytes `[from, from + length)`: the view made for the last copy of the same, as a
+     * frame reads the buffers the one before it read. None is kept over a buffer read no more.
+     *
+     * @param {Uint8Array} all @param {number} from @param {number} length
+     */
+    const viewOfRun = (all, from, length)=>{
+        if (all.buffer !== viewsOver)
+        {
+            runViews.fill(null);
+            viewsOver = all.buffer;
+        }
+        // Places apart by a page or by a stash's grain both spread over the slots.
+        const slot = (from / GRAIN ^ from / PAGE_BYTES) & VIEWS - 1;
+        const kept = runViews[slot];
+        if (kept !== null && kept.byteOffset === all.byteOffset + from && kept.length === length)
+        {
+            return kept;
+        }
+        const made = all.subarray(from, from + length);
+        runViews[slot] = made;
+        return made;
+    };
+    /**
      * `length` bytes of the memory from `from` copied into `target` at `to`: a short run
      * byte by byte, a run within the memory `target` lies in by one `copyWithin`, else
      * through a view of the run (`copyWithinRun`): a reader's copy makes no view of its own.
@@ -943,7 +980,7 @@ function openSides(lending, source, identity, side){
         }
         else if (!copyWithinRun(target, to, all, from, length))
         {
-            target.set(all.subarray(from, from + length), to);
+            target.set(viewOfRun(all, from, length), to);
         }
     };
     /** Slot `slot`'s first word. @param {number} slot */
@@ -1993,7 +2030,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      * The rooms `takeRoom` handed out, by where they lie in the memory: the slot of the
      * lend each one is (stashed from its taking, its number known to no one until it is
      * lent), and whether it was lent. One lent stays until another room is taken there,
-     * so a second lend of it is refused, and a lend of it taken back finds it.
+     * so a second lend of it is refused, and a lend of it taken back finds it. One given back
+     * unlent keeps its record, of slot -1, for the next room there: a room taken makes its view.
      *
      * @type {Map<number, { slot: number, number: number, length: number, lent: boolean,
      *     buffer: ArrayBufferLike }>}
@@ -2007,7 +2045,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         const room = rooms.get(view.byteOffset);
         // One of the memory's buffers, whichever the view was made over.
-        return room !== undefined && (view.buffer === room.buffer
+        return room !== undefined && room.slot >= 0 && (view.buffer === room.buffer
             || isBufferOf(holderOf(lending.memory), view.buffer)) ? room
             : undefined;
     };
@@ -2215,7 +2253,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
          */
         takeRoom(length){
             whole('lending', 'a length', length, 1, stash);
-            const lend = self.lend(0, length, { bytes: NO_COPY });
+            const lend = self.lend(0, length, ROOM_ALONE);
             if (lend < 0)
             {
                 return null;
@@ -2223,8 +2261,18 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             const slot = lend & (slots - 1);
             const at = atOf(words[slotOf(slot) + ROOM] - 1);
             const view = bytesKept(holderOf(lending.memory), at, length);
-            rooms.set(at, { slot, number: numberOf(lend), length, lent: false,
-                buffer: view.buffer });
+            const room = rooms.get(at);
+            if (room === undefined)
+            {
+                rooms.set(at, { slot, number: numberOf(lend), length, lent: false,
+                    buffer: view.buffer });
+                return view;
+            }
+            room.slot = slot;
+            room.number = numberOf(lend);
+            room.length = length;
+            room.lent = false;
+            room.buffer = view.buffer;
             return view;
         },
         /**
@@ -2239,7 +2287,6 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 return false;
             }
-            rooms.delete(view.byteOffset);
             enter();
             try
             {
@@ -2248,6 +2295,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             finally
             {
+                room.slot = -1;
+                // An old buffer of the memory is not held for a room nobody has.
+                room.buffer = NO_BYTES.buffer;
                 leave();
             }
         },
@@ -2442,7 +2492,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 {
                     for (const room of rooms.values())
                     {
-                        if (!room.lent)
+                        if (!room.lent && room.slot >= 0)
                         {
                             dropTaken(room);
                         }

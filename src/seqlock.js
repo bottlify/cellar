@@ -49,7 +49,7 @@
  */
 
 import { WrongLayout, placeIn } from './bytes.js';
-import { deadlineOf, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { checkTimeout, deadlineOf, sharedOnly, waitFor, wake, whole } from './bell.js';
 import { GONE_BOUND_MS } from './identity.js';
 
 /** What the words mean (`SEQLOCK_LAYOUT`): memory of another primitive is refused. */
@@ -273,6 +273,13 @@ export function openSeqlock({ buffer, at = 0 }){
          * @param {Int32Array | number[]} into @param {number} [timeoutMs]
          */
         read(into, timeoutMs = GONE_BOUND_MS){
+            checkTimeout(timeoutMs);
+            // Read at once, mostly: no clock asked for it, whose number is made on the heap.
+            const first = tryRead(into);
+            if (first >= 0)
+            {
+                return first;
+            }
             const started = performance.now();
             const deadline = deadlineOf(timeoutMs);
             for (;;)
