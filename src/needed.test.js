@@ -10,6 +10,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { test } from './test.fixture.js';
 import { bodyOf, cacheOf } from './cache.fixture.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
@@ -403,5 +404,26 @@ test('a needed body comes back from the disk, and a new one is made, though anot
         assert.equal(reader.with('image/new', body=>body[0]), 7);
     }, { wait: true });
     assert.ok(keeper.figures().pastBudget > 0);
+    run.close();
+});
+
+test('a sweep, and what it may give said, make nothing for the bodies needed', async()=>{
+    const { run, keeper, reader } = await crowded();
+    for (let k = 0; k < 60; k++)
+    {
+        reader.put(`a/${k}`, bodyOf(2 * KIB, k));
+        keeper.need(`a/${k}`);
+    }
+    for (let k = 0; k < 20; k++)
+    {
+        reader.put(`a/${k}`, bodyOf(3 * KIB, k));
+        k % 2 === 0 && keeper.needNoMore(`a/${k + 20}`);
+    }
+    assert.deepEqual(keeper.figures().needed.names, 50);
+    const made = await bytesPerCall(()=>{
+        keeper.sweep();
+        return undefined;
+    }, { empty: ()=>undefined });
+    assert.ok(made < 100, `${made.toFixed(1)} bytes a sweep: ${allocatedWhere(8)}`);
     run.close();
 });

@@ -1133,19 +1133,40 @@ async function keeperOf(options, taking){
      * @type {Map<string, number>}
      */
     const needs = new Map();
-    let neededIds = new Uint8Array(0);
+    /**
+     * The records those names lead to, the first `neededCount` of `neededList`, and the place of
+     * each there by record, from 1. Kept as a name comes to lead to another: the bytes that stay are
+     * asked for at each demand of pages, and every name looked up anew made some 100 MB a load.
+     */
+    let neededAt = new Int32Array(0);
+    /** @type {number[]} */
+    const neededList = [];
+    let neededCount = 0;
+    /** @param {number} id */
+    const isNeeded = id=>id < neededAt.length && neededAt[id] !== 0;
     /** @param {number} id @param {boolean} is */
     const sayNeeded = (id, is)=>{
-        if (is && id >= neededIds.length)
+        if (is === isNeeded(id))
         {
-            const longer = new Uint8Array(Math.max(1024, id + 1, neededIds.length * 2));
-            longer.set(neededIds);
-            neededIds = longer;
+            return;
         }
-        if (id < neededIds.length)
+        if (id >= neededAt.length)
         {
-            neededIds[id] = is ? 1 : 0;
+            const longer = new Int32Array(Math.max(1024, id + 1, neededAt.length * 2));
+            longer.set(neededAt);
+            neededAt = longer;
         }
+        if (is)
+        {
+            neededList[neededCount++] = id;
+            neededAt[id] = neededCount;
+            return;
+        }
+        // The last one into its place: the list keeps its room.
+        const last = neededList[--neededCount];
+        neededList[neededAt[id] - 1] = last;
+        neededAt[last] = neededAt[id];
+        neededAt[id] = 0;
     };
     /**
      * Whether body `id`, of `flags`, may leave memory only with a copy on the disk, and its copy
@@ -1154,7 +1175,7 @@ async function keeperOf(options, taking){
      * @param {number} id @param {number} flags
      */
     const mustStay = (id, flags)=>(flags & F_ONLY_COPY) !== 0
-        || (id < neededIds.length && neededIds[id] === 1);
+        || isNeeded(id);
     /**
      * The room of only copies in memory with none on the disk, by record, below 0 where the disk
      * is never to have it; and their sums, those that may go there and those that may not.
@@ -1447,7 +1468,7 @@ async function keeperOf(options, taking){
             takeRetired(old);
         }
         // The name leads to the new record: its entry is said by that one, and its need.
-        sayNeeded(id, old < neededIds.length && neededIds[old] === 1);
+        sayNeeded(id, isNeeded(old));
         sayNeeded(old, false);
         oweNoMore(old);
         owe(id);
@@ -1775,7 +1796,7 @@ async function keeperOf(options, taking){
     const controlBytes = ()=>controlTaken
         + readAhead.bytes.byteLength + sumBytes + carried.view.byteLength
         + oldestKeys.byteLength + oldestTicks.byteLength + (hotCount?.bytes() ?? 0)
-        + bodies.bytes() + neededIds.byteLength + aloneRoom.byteLength;
+        + bodies.bytes() + neededAt.byteLength + aloneRoom.byteLength;
     /**
      * The control kind made to hold the keeper's own memory: run where that
      * memory changes (the index, the names, the room lists, the disk's piece,
@@ -3122,7 +3143,7 @@ async function keeperOf(options, taking){
      * @param {number} id @param {number} length @param {number} flags
      */
     const roomPast = (id, length, flags)=>{
-        if (!(id < neededIds.length && neededIds[id] === 1))
+        if (!isNeeded(id))
         {
             return -1;
         }
@@ -4323,16 +4344,17 @@ async function keeperOf(options, taking){
      */
     const bytesThatStay = ()=>{
         let needed = 0;
-        for (const name of needs.keys())
+        for (let k = 0; k < neededCount; k++)
         {
-            const id = index.find(name);
-            const alone = id >= 0 && stateOf(stateWordOf(id)) === HOT
+            const id = neededList[k];
+            const alone = stateOf(stateWordOf(id)) === HOT
                 && (get(id, R_FLAGS) & (F_ON_DISK | F_DROP | F_ONLY_COPY)) === 0;
             needed += alone ? grainsOf(get(id, R_LENGTH)) : 0;
         }
-        const takes = disk !== null && !refused;
-        const takesNow = takes ? Math.max(0, stayRoom()) : 0;
-        const stay = stuckBytes + Math.max(0, needed + aloneBytes - takesNow);
+        const only = needed + aloneBytes;
+        // The disk's room is asked only for some: it is past a small integer, a number made a call.
+        const takesNow = only > 0 && disk !== null && !refused ? Math.max(0, stayRoom()) : 0;
+        const stay = stuckBytes + Math.max(0, only - takesNow);
         // The segments they lie in keep their room lists: any of them, not looked for here.
         return stay === 0 ? 0 : stay + listsHeld(liveSegments);
     };
