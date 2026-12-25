@@ -73,7 +73,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b10000;
+const PAGES_LAYOUT = -0x50b20000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -217,8 +217,11 @@ const H_REFUSALS = 37;
  */
 const H_EDGE = 38;
 const H_CLEARED = 39;
-/** Homes wanted now that the cache has a page of (`clearHomes`): a page, 1 more, and a length above it. */
-const H_PLACE = 40;
+/**
+ * How many threads may each have homes wanted now that the cache has a page of (`clearHomes`), a
+ * word each: a page, 1 more, and a length above it. One more thread waits for a word.
+ */
+const PLACES = 8;
 /** The mark the keeper's pages are placed with, 0 while there is no keeper to move out of one. */
 const H_MOVES = 41;
 /**
@@ -446,7 +449,8 @@ export const ROOM_PINNED = 3;
 export const pagesAccountBytes = options=>{
     const { count, spaces = SPACES, room = 0 } = bytesOptions('pagesAccountBytes',
         '{ count, spaces, room }', options);
-    return (bindingJournal(spaces) + 3 + HERE * HERE_WORDS + 2 * Math.ceil((count + room) / 32)
+    return (bindingJournal(spaces) + 3 + PLACES + HERE * HERE_WORDS
+        + 2 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
 };
 
@@ -926,7 +930,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const H_HERE = H_RETURN + 2;
     /** 1 while no page given before is free, or one looks: a page given back clears it. */
     const H_NONE_GIVEN = H_HERE + HERE * HERE_WORDS;
-    const HEAD_WORDS = H_NONE_GIVEN + 1;
+    const H_PLACES = H_NONE_GIVEN + 1;
+    const HEAD_WORDS = H_PLACES + PLACES;
     /**
      * The epochs a word of a space goes by before they come round: a space is its word's
      * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
@@ -2290,6 +2295,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return index - start;
     };
+    /** The place's word (`PLACES`) that holds `word`, -1 for none. @param {number} word */
+    const placeOfWord = word=>{
+        for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)
+        {
+            if (Atomics.load(head, slot) === word)
+            {
+                return slot;
+            }
+        }
+        return -1;
+    };
+    /** `word` put in a place's word that is free: whether one was. @param {number} word */
+    const takePlace = word=>{
+        for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)
+        {
+            if (Atomics.compareExchange(head, slot, 0, word) === 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
     /** How many pages below the homes what can move leaves for what never moves. */
     const keptBelow = ()=>(
         // Before a program is there most of it: what never moves comes with one, in long ranges.
@@ -3138,14 +3165,20 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return { page: first + cleared, length };
         },
         placeWanted(){
-            const word = Atomics.load(head, H_PLACE);
-            return word === 0 ? null : { page: first + (word & PLACE_PAGE) - 1,
-                length: word >>> PLACE_SHIFT };
+            for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)
+            {
+                const word = Atomics.load(head, slot);
+                if (word !== 0)
+                {
+                    return { page: first + (word & PLACE_PAGE) - 1, length: word >>> PLACE_SHIFT };
+                }
+            }
+            return null;
         },
         homesEnd: ()=>(homes.count > 0 ? first + edgeNow() : 0),
         placeCleared({ page, length }){
-            const word = placeAsked(page - first, length);
-            if (Atomics.compareExchange(head, H_PLACE, word, 0) === word)
+            const slot = placeOfWord(placeAsked(page - first, length));
+            if (slot >= 0 && Atomics.exchange(head, slot, 0) !== 0)
             {
                 self.ringRoom();
             }
@@ -3157,13 +3190,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             for (;;)
             {
                 const seen = Atomics.load(head, H_ROOM);
-                const held = asked ? Atomics.load(head, H_PLACE)
-                    : Atomics.compareExchange(head, H_PLACE, 0, word);
-                if (asked && held !== word)
+                if (asked && placeOfWord(word) < 0)
                 {
                     return;
                 }
-                if (!asked && held === 0)
+                if (!asked && (placeOfWord(word) >= 0 || takePlace(word)))
                 {
                     asked = true;
                     wanting();
@@ -3175,7 +3206,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (now >= until || !mayBlock())
                 {
                     // Not waited for: the keeper sees to it when it can.
-                    asked && ms > 0 && Atomics.compareExchange(head, H_PLACE, word, 0);
+                    const slot = asked && ms > 0 ? placeOfWord(word) : -1;
+                    slot >= 0 && Atomics.compareExchange(head, slot, word, 0);
                     return;
                 }
                 askKeeperHere();

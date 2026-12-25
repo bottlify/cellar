@@ -94,3 +94,34 @@ test('a body moved from pack to pack is written once', async()=>{
     assert.equal(keeper.figures().diskWrites.unread, 1, 'the dead one');
     keeper.close();
 });
+
+test('calls of the disk that hold the keeper\'s thread are counted by how long they take',
+    async()=>{
+        const disk = memoryDisk();
+        let ms = 0;
+        const slow = { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            /** @type {typeof file.write} */
+            const write = (bytes, at)=>{
+                for (const until = performance.now() + ms; performance.now() < until;)
+                {
+                    // The disk takes its time.
+                }
+                return file.write(bytes, at);
+            };
+            return { ...file, write };
+        } };
+        const { keeper, reader } = await cacheOf({ disk: slow, now: ()=>performance.now() });
+        for (const [n, took] of [0, 10, 60].entries())
+        {
+            ms = took;
+            reader.put(`b${n}`, bodyOf(40 * KIB, 1));
+            keeper.save();
+        }
+        const { overMs, write, read } = keeper.figures().slowDiskCalls;
+        assert.deepEqual(overMs, [8, 50, 200]);
+        assert.ok(write[0] >= 2 && write[1] >= 1 && write[1] < write[0] && write[2] === 0,
+            `${write}`);
+        assert.deepEqual(read, [0, 0, 0]);
+        keeper.close();
+    });

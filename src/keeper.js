@@ -158,6 +158,10 @@ const COMPACT_PASS_BYTES = 1 << 20;
  * Room a reserve wants now (`room`) cools what it needs, past this.
  */
 const COOL_PASS_BYTES = 4 << 20;
+/** The lengths by which slow calls of the disk are counted (`slowCalls`), in ms. */
+const CALL_MS = [8, 50, 200];
+/** The homes frames wait for (`placeWanted`) cleared in one answer at most: 8 ms each may wait. */
+const PLACES_AT_ONCE = 8;
 /**
  * What one part of a sweep or a save does (`sweepPart`, `savePart`): bytes written and records
  * looked at, each well under a millisecond on a disk of its own, about one where a write crosses
@@ -849,6 +853,14 @@ async function keeperOf(options, taking){
     const holdCalls = { save: null, savePart: null, sweep: null, sweepPart: null, bound: null,
         raise: null, room: null };
     let savePartStep = '';
+    /**
+     * How many calls of the disk took so long or longer, by `CALL_MS`: each holds this thread, and
+     * whoever asks something of it.
+     *
+     * @type {Record<DiskCall['call'], number[]>}
+     */
+    const slowCalls = { read: CALL_MS.map(()=>0), write: CALL_MS.map(()=>0),
+        flush: CALL_MS.map(()=>0), truncate: CALL_MS.map(()=>0) };
     /** The longest call of the disk since the last `beginHold`, `ms` -1 for none. @type {DiskCall} */
     const longest = { call: 'read', file: 'pack', ms: -1, bytes: 0 };
     /**
@@ -911,6 +923,10 @@ async function keeperOf(options, taking){
         const note = (call, began, bytes)=>{
             roomCosts(began);
             const took = now() - began;
+            for (let k = 0; k < CALL_MS.length && took >= CALL_MS[k]; k++)
+            {
+                slowCalls[call][k]++;
+            }
             if (took > longest.ms)
             {
                 longest.call = call;
@@ -4300,8 +4316,9 @@ async function keeperOf(options, taking){
         // What others let go of counts in what it may give, asked with no page wanted too.
         takeLetGo();
         // Places first: a frame waits for one, and pages given go to whoever takes them.
-        const place = arena.placeWanted?.() ?? null;
-        if (place !== null)
+        // Those asked by now, each but once: what is asked meanwhile is the next want's.
+        for (let k = 0, place = arena.placeWanted?.() ?? null; k < PLACES_AT_ONCE && place !== null;
+            k++, place = arena.placeWanted?.() ?? null)
         {
             clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
             arena.placeCleared?.(place);
@@ -8783,6 +8800,9 @@ async function keeperOf(options, taking){
                 holdMsPeak: { ...holdPeak },
                 // And the longest call of the disk within each: which, on what, its ms and bytes.
                 holdDiskPeak: { ...holdCalls },
+                slowDiskCalls: { overMs: [...CALL_MS], read: [...slowCalls.read],
+                    write: [...slowCalls.write], flush: [...slowCalls.flush],
+                    truncate: [...slowCalls.truncate] },
                 holdRoomPeak: roomPeakWork === null ? null : { ...roomPeakWork },
                 // What the longest part of a save was at (`savePart`'s steps), '' before any.
                 savePartStep,

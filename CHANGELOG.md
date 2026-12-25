@@ -69,6 +69,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- Threads that wait for homes the cache has a page of ask each in a word of its own, eight at once: a
+  second one's wait ran out while the first was answered. `figures().slowDiskCalls` counts the calls
+  of the disk that took 8, 50 and 200 ms.
 - `diskWrites.unreadBy` says by which way the writes nobody read left the disk, and
   `figures().holdRoomPeak` what the longest hold for room did.
 - A refusal of pages that timed out, and `pages.stands()` at any moment and from any thread,
