@@ -861,6 +861,29 @@ export function waitForAsync(words, index, seen, sleeps, deadline = Infinity,
     }
 }
 
+/**
+ * `waitForAsync` with no promise of its own: how the wait ended where it did without sleeping,
+ * its caller going on at once, or null, and `quit.over` is called with the end as it wakes. What
+ * a loop waits with that a kept function goes on with: a promise handed out is one more, and
+ * each that waits on it makes another.
+ *
+ * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
+ * @param {number} deadline @param {WaitQuit} quit  with its `over`
+ * @returns {WaitEnd | null}
+ */
+const waitOver = (words, index, seen, sleeps, deadline, quit)=>{
+    seen |= 0;
+    checkTimes(deadline, 0);
+    const first = lookAsync(words, index, seen, sleeps, deadline, -1, index);
+    if (typeof first === 'string')
+    {
+        return first;
+    }
+    // What `over` throws is nobody's to catch: said as any error of the loop is.
+    void sleptAsync(first, words, index, seen, sleeps, deadline, -1, index, quit);
+    return null;
+};
+
 /** What a wait on the event loop that ended without sleeping answers, by how. */
 const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
     moved: Promise.resolve('moved'),
@@ -956,6 +979,11 @@ const endSleep = (sleeper, end, error)=>{
     {
         if (end === null)
         {
+            if (quit?.fail)
+            {
+                quit.fail(error);
+                return undefined;
+            }
             throw error;
         }
         const answer = quit?.over ? quit.over(end) : end;
@@ -978,7 +1006,7 @@ const endSleep = (sleeper, end, error)=>{
  * @param {Sleeper} sleeper @returns {WaitEnd | Promise<WaitEnd> | undefined}
  */
 const sleepOver = sleeper=>{
-    const { words, index, seen, sleeps, deadline, closed, bell, quit } = sleeper;
+    const { words, index, seen, sleeps, quit } = sleeper;
     // Ended by its owner (`Doorbell.quit`): off the count already.
     if (quit === null || !quit.ended)
     {
@@ -992,6 +1020,13 @@ const sleepOver = sleeper=>{
             return endSleep(sleeper, 'closed');
         }
     }
+    // Its word moved, as nearly every wake is for: its time is a fraction, a number made as it
+    // is read.
+    if (Atomics.load(words, index) !== seen)
+    {
+        return endSleep(sleeper, 'woke');
+    }
+    const { deadline, closed, bell } = sleeper;
     let end;
     try
     {
@@ -1327,6 +1362,16 @@ export function openDoorbell(memory){
         waitAsync: (seen, timeoutMs, quit)=>waitForAsync(words, at, seen, sleeps,
             deadlineOf(timeoutMs), -1, at, quit),
         /**
+         * `waitAsync` for a loop: how it ended, where it did without sleeping, or null, and
+         * `quit.over` is told as it wakes. Makes what the platform makes for a wait alone.
+         *
+         * @param {number} seen @param {number | undefined} timeoutMs
+         * @param {import('./bell.js').WaitQuit} quit
+         * @returns {WaitEnd | null}
+         */
+        waitOver: (seen, timeoutMs, quit)=>waitOver(words, at, seen, sleeps,
+            deadlineOf(timeoutMs), quit),
+        /**
          * Ends at once the wait on the event loop made with `quit`, where it sleeps: rung
          * awake, taken off the count of sleepers and its thread let go of here, so once
          * this returns it reads and writes nothing of the doorbell's memory again - its
@@ -1351,9 +1396,8 @@ export function openDoorbell(memory){
          * immediate after its I/O but its timers only at the start of the next, so a
          * timer due before a turn begun inside a timer runs only before the second
          * (measured, Node 24). Elsewhere an async wait on this thread's own word, which
-         * the thread notifies itself at once: its waking is a task of its own, neither a
-         * nested zero timeout, which a browser clamps to 4 ms, nor a message, which
-         * would run before the other tasks waiting. Notified before this answers, it
+         * the thread notifies itself at once: its waking is a task of its own, not a
+         * nested zero timeout, which a browser clamps to 4 ms. Notified before this answers, it
          * sleeps no more: nothing counts it, and its promise is the platform's own.
          *
          * @returns {Promise<unknown>}
@@ -1369,6 +1413,12 @@ export function openDoorbell(memory){
             ring(words, at, sleeps);
             return woken;
         },
+        /**
+         * `turn` for a loop: `then`, a function its caller keeps, called after the turn.
+         *
+         * @param {() => void} then
+         */
+        turnThen: then=>turnThen(then),
     };
 }
 
@@ -1401,6 +1451,47 @@ export const nextTurn = ()=>{
     return waited?.async ? waited.value : null;
 };
 
+const noTurn = ()=>{};
+/** The functions turns under way go on with, in their order. @type {(() => void)[]} */
+const turns = [];
+let turnsFrom = 0;
+let turnsTo = 0;
+/** @type {MessagePort | null} */
+let turnPort = null;
+const turned = ()=>{
+    const then = turns[turnsFrom];
+    turns[turnsFrom++] = noTurn;
+    // Written over from the start once all went on: the list keeps its room.
+    if (turnsFrom === turnsTo)
+    {
+        turnsFrom = turnsTo = 0;
+    }
+    then();
+};
+/**
+ * `then` called after a turn of this thread's event loop, as `nextTurn`'s promise is settled: in a
+ * browser by a message this thread sends itself, whose handler is one for all. A wait on a word
+ * makes the engine's answer, its promise and the one of its `then` at each turn, some 150 bytes in
+ * Chrome where a message makes 16. The order is `nextTurn`'s (`hosts.cases.fixture.js`).
+ *
+ * @param {() => void} then
+ */
+export const turnThen = then=>{
+    if (IMMEDIATE)
+    {
+        setImmediate(setImmediate, then);
+        return;
+    }
+    if (turnPort === null)
+    {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = turned;
+        turnPort = port2;
+    }
+    turns[turnsTo++] = then;
+    turnPort.postMessage(0);
+};
+
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
 
 /**
@@ -1410,10 +1501,12 @@ export const nextTurn = ()=>{
  *
  * `over`, where it is given, is told how the wait ended and answers what the wait's promise
  * is settled with, or throws what it fails with: what an owner does as its wait ends, with
- * no promise of its own over the wait's. `idle`, the wait does not hold a Node thread, as a
- * watch kept beside waits that do.
+ * no promise of its own over the wait's. `fail` is told in its place what the wait itself failed
+ * with, for one with no promise (`Doorbell.waitOver`). `idle`, the wait does not hold a Node
+ * thread, as a watch kept beside waits that do.
  *
  * @typedef {{ asleep: boolean, ended: boolean, over?: (end: WaitEnd) => any,
+ *     fail?: (error: unknown) => void,
  *     idle?: boolean }} WaitQuit
  */
 

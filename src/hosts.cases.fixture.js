@@ -187,7 +187,13 @@ export const hostCases = {
                 Promise.resolve().then(go);
             },
         };
-        for (const [where, begin] of Object.entries(from))
+        // As a promise, and as a function kept by its caller: the same order of either.
+        /** @type {Record<string, () => Promise<unknown>>} */
+        const turns = { 'turn': ()=>bell.turn(),
+            'turnThen': ()=>new Promise(resolve=>bell.turnThen(()=>resolve(undefined))) };
+        for (const [where, begin, turn] of Object.entries(from).flatMap(([name, go])=>
+            Object.entries(turns).map(([as, one])=>/** @type {const} */ (
+                [`${name} (${as})`, go, one]))))
         {
             for (let round = 0; round < 10; round++)
             {
@@ -207,7 +213,7 @@ export const hostCases = {
                     {
                         // Spun: the thread's own tasks wait behind it.
                     }
-                    resolve(bell.turn().then(()=>seen.push('turn')));
+                    resolve(turn().then(()=>seen.push('turn')));
                 }));
                 if (seen.at(-1) !== 'turn' || !seen.includes('timer') || !seen.includes('message'))
                 {
