@@ -810,3 +810,59 @@ test('a run asked by a thread that does not wait for it, as a keeper\'s of its a
     assert.ok(performance.now() - started < 900, `${performance.now() - started} ms`);
     run.close();
 });
+
+test('a page whose every put-out goes to another is refused in a few seconds from its ask, not'
+    + ' waited for anew at each', async()=>{
+    const { run, space, frames } = await fullOfFrames();
+    assert.equal(space.pin(5 * 65536, 2 * 65536), 'ok');
+    let asks = 0;
+    let stands = '';
+    const began = performance.now();
+    assert.throws(()=>run.pages.withRoom(1, ()=>{
+        assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
+        // Another thread's faults, which take each page as it comes free.
+        if (++asks === 3)
+        {
+            // Told while it waits still, to any thread that asks.
+            stands = run.pages.stands();
+        }
+        space.settle();
+        for (let frame = 0; frame < frames && run.pages.free() > 0; frame++)
+        {
+            space.fault(frame);
+        }
+        return null;
+    }, ()=>'no page'), e=>{
+        assert.ok(e instanceof RoomRefused);
+        assert.equal(e.why, 'timed-out', e.message);
+        assert.match(e.message, /asked \d+ times; 1 wait: thread \d+ for 1; of \d+ pages/);
+        return true;
+    });
+    assert.match(stands, /^1 wait: thread \d+ for 1; of \d+ pages \d+ free, \d+ on their way back,/);
+    assert.match(stands, /\d+ the frames', \d+ the cache's \(\d+ it may give\), \d+ placed, 0 taken/);
+    assert.match(stands, /space 0: \d+ frames, 2 pins, \d+ going out, \d+ being written, \d+ waiting/);
+    assert.ok(stands.includes(`thread ${run.identity.id} for 1`), stands);
+    assert.match(run.pages.stands(), /^0 wait; /);
+    const took = performance.now() - began;
+    assert.ok(took > 4000 && took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+});
+
+test('a taker whose every look another\'s refusal overtakes is refused in a bound from its ask',
+    async()=>{
+        // Every frame pinned, no page file: nothing can go, and the taker would be refused at once.
+        const { run, space, frames } = await fullOfFrames(0, false);
+        assert.equal(space.pin(0, frames * 65536), 'ok');
+        // The account's count of takers refused (`H_REFUSALS`).
+        const refusals = new Int32Array(run.memory.buffer, run.pages.at, 38);
+        let asks = 0;
+        const began = performance.now();
+        assert.throws(()=>run.pages.withRoom(1, ()=>{
+            assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
+            asks++;
+            Atomics.add(refusals, 37, 1);
+            return null;
+        }, ()=>'no page'), RoomRefused);
+        assert.ok(asks > 1, 'it looked again');
+        const took = performance.now() - began;
+        assert.ok(took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+    });

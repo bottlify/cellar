@@ -219,6 +219,38 @@ export function viewReaching(view, memory, end){
 }
 
 /**
+ * A memory's words on this thread, made again in the one place that says so (`viewsTo`).
+ *
+ * @typedef {{ ints: Int32Array }} Views
+ */
+/** @type {WeakMap<object, Views>} */
+const wholeViews = new WeakMap();
+const NO_INTS = new Int32Array(0);
+
+/**
+ * `memory`'s words as far as `end` at least, in an object that is the same for all of this thread:
+ * what a table laid while the memory grows keeps, with its place, in the stead of a view. A view
+ * holds the buffer it was made of, and JavaScriptCore counts every buffer held at the memory's
+ * whole length: 46 of them put its full collections off for minutes. So `ints` is read of it at
+ * each call and never kept (eslint's `style/no-kept-view`).
+ *
+ * @param {{ buffer: ArrayBufferLike } | ArrayBufferLike} memory  the memory itself: a buffer of
+ *     one that grows is only as long as it was
+ * @param {number} end
+ * @returns {Views}
+ */
+export function viewsTo(memory, end){
+    let views = wholeViews.get(memory);
+    if (views === undefined)
+    {
+        views = { ints: NO_INTS };
+        wholeViews.set(memory, views);
+    }
+    views.ints = viewReaching(views.ints, /** @type {any} */ (memory), end);
+    return views;
+}
+
+/**
  * The options a `...Bytes` takes, checked to be an object: one of 1.4.3's took a
  * number, which read as options would size nothing and say so nowhere.
  *
@@ -302,6 +334,16 @@ export const drawNumber = (words, at)=>{
  * @param {Int32Array} words @param {number} at
  */
 export const numberOf = (words, at)=>(words[at] & 0x1fffff) * 2 ** 32 + (words[at + 1] >>> 0);
+
+/**
+ * The number whose words are `high`, signed, and `low`. One that `low` alone says is answered as
+ * the word it is: a sum of the two is a double in JavaScriptCore for good, however small, and so
+ * is each place reckoned from it, at which a view's access leaves the optimized code.
+ *
+ * @param {number} high @param {number} low
+ */
+export const joinWords = (high, low)=>(high === 0 && (low | 0) >= 0 ? low | 0
+    : high * 2 ** 32 + (low >>> 0));
 
 /**
  * The one refusal of every primitive opened from memory by its layout word (a

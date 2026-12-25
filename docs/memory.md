@@ -181,11 +181,14 @@ thread wait for it.
   page on its way in any space, a keeper that says it may give (`pages.spare()`) and whose thread
   lives. One long write makes no step it could write down, so it cannot be told
   from a hung one: 30 s, as long as a fault waits for another thread's write of a frame, is its
-  bound. Steps that help others only, the taker's own put-outs among them, do not keep it waiting:
-  30 s after its ask a page is refused all the same. So the clock finds a giver that stopped. One said gone (`gone`) counts for
+  bound. So the clock finds a giver that stopped. One said gone (`gone`) counts for
   nothing from then on. The refusal is `'timed-out'`, and its words
   say how long it waited, when a giver last made a step, and the pages wanted, on their way and that
   the keeper may give at that moment.
+  But a wait in which givers took steps and none brought its page ends 5 s after its ask, as a
+  run's does: what they gave went elsewhere, or was the taker's own put-outs.
+- **A taker refused keeps its place for a second.** Asked again by the same thread within it, a wait
+  goes before those of the takers that came after the first ask.
 - **A pin is waited for a second.** Pins are held for a copy or a draw and end by themselves, and a
   taker refused does not ask again: a program's call or access fails. So where a page or a run would
   come but for frames pinned, any of the three - a thread with frames, one with none, a run's asker -

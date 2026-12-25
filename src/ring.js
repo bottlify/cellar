@@ -44,6 +44,7 @@ import { WrongLayout, alignUp, bufferReaching, bufferTo,
     bytesOf, isBufferOf, placeIn }
     from './bytes.js';
 import { openEnd } from './identity.js';
+import { copyWithinRun } from './same-memory.js';
 
 /**
  * Words of the control block, on three cache lines by who writes them. The
@@ -1233,9 +1234,18 @@ export function openRing(memory, opening){
             {
                 break;
             }
-            if (ArrayBuffer.isView(run))
+            if (granted === run.length)
             {
-                bytes.set(/** @type {Uint8Array} */ (run).subarray(done, done + granted), at);
+                // All of it, as most runs go: no view of a part.
+                bytes.set(run, at);
+            }
+            else if (ArrayBuffer.isView(run))
+            {
+                const from = /** @type {Uint8Array} */ (run);
+                if (!copyWithinRun(bytes, at, from, done, granted))
+                {
+                    bytes.set(from.subarray(done, done + granted), at);
+                }
             }
             else
             {

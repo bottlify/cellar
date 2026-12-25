@@ -243,7 +243,7 @@ for (const at of ['take', 'fill'])
             Atomics.store(lock, 1, holders[1]);
         };
         const reader = openSpace(s.memory, 8, 6, keeperFile(s.keeper), at === 'take'
-            ? { before: { at: 'pages.takeRun', run: take } } : {});
+            ? { before: { at: 'pages.takeGiven', run: take } } : {});
         const { source } = fileSource(()=>true);
         assert.equal(s.space.source(0, 2 * F, source), 'ok');
         /** @param {number} frame @param {Uint8Array} bytes */

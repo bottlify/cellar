@@ -31,6 +31,9 @@ import { identity, idsWhere, tableOf } from './identity.fixture.js';
  */
 const memoryOf = count=>new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
 
+/** A wait's refusal, its time left out, and how things stood, which its end says. @param {unknown} e */
+const saidOf = e=>String(e).replace(/waited 1\d\d\d ms/, 'waited N ms').split('; asked ')[0];
+
 test('pages from the bottom, single or in runs; the memory grows a step at a time', ()=>{
     const memory = memoryOf(64);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
@@ -395,7 +398,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes({ count: 12 }), (645 + 4 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes({ count: 12 }), (654 + 4 * 64 + 2 + 12) * 4,
         'head and binding journal, four words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -701,9 +704,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (645 + 4 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (654 + 4 * 2 + 2 * 1 + 8) * 4);
     assert.equal(pagesAccountBytes({ count: 8, spaces: 2, room: 40 }),
-        (645 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        (654 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
         'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });
@@ -1031,7 +1034,7 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     const started = performance.now();
     assert.throws(()=>pages.withRoom(1, ()=>pages.take(), refused),
         (/** @type {any} */ e)=>e.why === 'timed-out' && e instanceof RangeError
-            && String(e).replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no page;'
+            && saidOf(e) === 'RoomRefused: no page;'
                 + ' 1 page asked of the spaces of frames, none given in 1000 ms (waited N ms,'
                 + ' no step of a giver; 6 wanted, 0 on the way, 0 the keeper may give)');
     assert.ok(performance.now() - started >= 990, 'waited its second');
@@ -1090,8 +1093,7 @@ test('a run not found among the pages free is asked of the spaces as a run, not 
     assert.throws(()=>pages.withRoom(3, ()=>{
         seen.push([pages.demand(), pages.run()?.length ?? 0]);
         return pages.takeRun(3);
-    }, ()=>'no run'), (/** @type {any} */ e)=>e.why === 'timed-out' && String(e)
-        .replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no run; a run of 3 pages'
+    }, ()=>'no run'), (/** @type {any} */ e)=>e.why === 'timed-out' && saidOf(e) === 'RoomRefused: no run; a run of 3 pages'
             + ' asked of the spaces of frames, not made in 1000 ms (waited N ms, no step of a'
             + ' giver; 0 wanted, 0 on the way, 0 the keeper may give)');
     assert.deepEqual(seen[0], [0, 0], 'nothing asked before the first take');
@@ -1700,8 +1702,8 @@ test('homes for one space\'s frames: others take below them, then from the far e
     assert.equal(pages.holdHomes(space), false, 'an ended space has none');
 });
 
-test('homes wanted that the cache has a page of: asked of the keeper in one word, answered on its'
-    + ' thread at once, and not waited for past the time given', ()=>{
+test('homes wanted that the cache has a page of: asked of the keeper, a word for each asker,'
+    + ' answered on its thread at once, and not waited for past the time given', ()=>{
     const memory = memoryOf(101);
     const pages = openPages({ memory, at: 0, first: 1, count: 100, homes: { at: 21, count: 80 },
         identity: identity() });
@@ -1720,6 +1722,20 @@ test('homes wanted that the cache has a page of: asked of the keeper in one word
     pages.clearHomes(40, 7, 1000);
     assert.deepEqual(asked.filter(one=>one !== null), [{ page: 40, length: 7 }]);
     assert.equal(pages.placeWanted(), null);
+    // Not waited for, and nobody answers yet: each stands in a word of its own, one asked twice in
+    // one, and one more than there are words is not asked.
+    pages.onWanted(()=>{}, ()=>{})();
+    for (const page of [30, 31, 30, 32, 33, 34, 35, 36, 37, 38])
+    {
+        pages.clearHomes(page, 1, 0);
+    }
+    const stood = [];
+    for (let place = pages.placeWanted(); place !== null; place = pages.placeWanted())
+    {
+        stood.push(place.page);
+        pages.placeCleared(place);
+    }
+    assert.deepEqual(stood, [30, 31, 32, 33, 34, 35, 36, 37]);
 });
 
 test('a range that grows is laid over pages given before, those the fewest of which are new; with'

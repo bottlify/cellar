@@ -54,3 +54,15 @@ A doorbell's memory is a plain value, `{ buffer, index }` (the shared buffer and
 `turn()` is a promise settled after one turn of the thread's event loop: the timers due and the messages queued before it run first, for a thread that runs its work in slices between turns. In Node it is `setImmediate` twice: one pass of the loop runs an immediate after its I/O but its timers only at the start of the next, so a timer due before a turn begun inside a timer would run only before the second. Elsewhere it is an async wait on the doorbell that the thread rings itself at once, whose waking is a task of its own - not a nested zero timeout, which a browser clamps to 4 ms, nor a message, which would run before the tasks already waiting. A wait sharing the doorbell is woken by that ring too, and looks again. [`src/hosts.cases.fixture.js`](../src/hosts.cases.fixture.js) checks the order in Node and in Chrome, on a page and in a worker, begun from a timer, a message and a promise.
 
 Two waits on the event loop are in `@bottlify/cellar/advanced`. `timerAt(deadline, fire)` calls `fire` once a finite deadline of `deadlineOf` passes, however far: a host timer holds 2^31 - 1 ms at most, so a longer wait is armed in steps; its answer's `clear()` ends it. `waitForWake(look, wakes)` waits for a short one-shot wait (`look`, a promise) beside answers of the host that live longer (`wakes`): it answers what `look` settles to, or `'woke'` where one of `wakes` settled first, and throws the first rejection. Waits that share an answer of `wakes` share one subscription to it, so a loop that waits many times on one answer adds nothing each time; the caller cancels its `look` where it lost.
+
+## WebKit loses wakes
+
+A worker of WebKit's may miss a wake of `Atomics.waitAsync` that comes just as its event loop
+turns, and then misses every one after it until something else turns the loop. Every wait of
+Cellar's on the event loop (`waitAsync`, and all that sleep by it) is guarded: while one sleeps
+in such a worker, one timer turns the loop every 8 to 16 ms, however many waits begin, and stops
+about a second after the last. A blocking wait (`wait`) and a page's own thread lose none, and
+other engines pay nothing. `WebAssembly.compile` and `instantiate` are
+answered the same way and lost the same way: `turning(promise)` (`@bottlify/cellar/advanced`)
+guards one. A worker's own `Atomics.waitAsync` has no such guard. `npm run
+test:webkit` shows the wakes lost and the guard at work, in WebKitGTK.

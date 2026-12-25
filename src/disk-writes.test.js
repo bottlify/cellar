@@ -20,7 +20,8 @@ test('bodies written to the disk are counted by prefix, and those that left it u
     + ' written anew, or gone by age; one read back there is none of them', async()=>{
     const { keeper, reader, step } = await cacheOf({ disk: memoryDisk() });
     const ends = ['a/', 'b/'].map(prefix=>keeper.countUnder(prefix));
-    const none = { times: 0, bytes: 0, unread: 0, unreadBytes: 0 };
+    const by = { dropped: 0, anew: 0, evicted: 0, old: 0, other: 0 };
+    const none = { times: 0, bytes: 0, unread: 0, unreadBytes: 0, unreadBy: by };
     assert.deepEqual(keeper.diskWritesUnder('a/'), none);
     assert.equal(keeper.diskWritesUnder('c/'), null, 'not counted');
     for (const name of ['a/dropped', 'a/anew', 'a/read', 'a/old', 'b/kept'])
@@ -30,20 +31,25 @@ test('bodies written to the disk are counted by prefix, and those that left it u
     // Large ones go to the disk alone, small ones gathered: one count for both.
     reader.put('b/large', bodyOf(40 * KIB, 1));
     step(200);
-    const wrote = (/** @type {number} */ times, /** @type {number} */ kib, unread = 0)=>({ times,
-        bytes: kib * KIB, unread, unreadBytes: unread * 4 * KIB });
+    const wrote = (/** @type {number} */ times, /** @type {number} */ kib, unread = 0,
+        more = {})=>({ times, bytes: kib * KIB, unread, unreadBytes: unread * 4 * KIB,
+        unreadBy: { ...by, ...more } });
+    const two = { dropped: 4 * KIB, anew: 4 * KIB };
     assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16));
     assert.deepEqual(keeper.diskWritesUnder('b/'), wrote(2, 44));
     keeper.drop('a/dropped');
     reader.put('a/anew', bodyOf(KIB, 2));
-    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2));
+    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2, two));
     assert.ok(reader.with('a/read', ()=>true, { wait: true }));
     keeper.drop('a/read');
-    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2), 'read there first');
+    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2, two),
+        'read there first');
     keeper.drop('a/anew');
-    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2), 'its new body never there');
+    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 2, two),
+        'its new body never there');
     step(2000);
-    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 3), 'gone by age');
+    assert.deepEqual(keeper.diskWritesUnder('a/'), wrote(4, 16, 3, { ...two, old: 4 * KIB }),
+        'gone by age');
     const { diskWrites, written, writtenBytes } = keeper.figures();
     assert.deepEqual([diskWrites.times, diskWrites.bytes], [written, writtenBytes]);
     ends.forEach(end=>end());
@@ -88,3 +94,34 @@ test('a body moved from pack to pack is written once', async()=>{
     assert.equal(keeper.figures().diskWrites.unread, 1, 'the dead one');
     keeper.close();
 });
+
+test('calls of the disk that hold the keeper\'s thread are counted by how long they take',
+    async()=>{
+        const disk = memoryDisk();
+        let ms = 0;
+        const slow = { ...disk, open: async(/** @type {string} */ name)=>{
+            const file = await disk.open(name);
+            /** @type {typeof file.write} */
+            const write = (bytes, at)=>{
+                for (const until = performance.now() + ms; performance.now() < until;)
+                {
+                    // The disk takes its time.
+                }
+                return file.write(bytes, at);
+            };
+            return { ...file, write };
+        } };
+        const { keeper, reader } = await cacheOf({ disk: slow, now: ()=>performance.now() });
+        for (const [n, took] of [0, 10, 60].entries())
+        {
+            ms = took;
+            reader.put(`b${n}`, bodyOf(40 * KIB, 1));
+            keeper.save();
+        }
+        const { overMs, write, read } = keeper.figures().slowDiskCalls;
+        assert.deepEqual(overMs, [8, 50, 200]);
+        assert.ok(write[0] >= 2 && write[1] >= 1 && write[1] < write[0] && write[2] === 0,
+            `${write}`);
+        assert.deepEqual(read, [0, 0, 0]);
+        keeper.close();
+    });

@@ -11,7 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import { FRAME_BYTES, FRAME_CHECK, deltaOf, frameAt, frameBits, isUnmapped, mapFrame }
     from './frame-table.js';
 import { serveWhileWaiting } from './bell.js';
@@ -1140,7 +1140,7 @@ test('what a run holds for good, lends and keeps in its cache lies in no home of
         assert.equal(space.map(frame * F, 32 * F), 'ok', `frame ${frame}`);
     }
     const { away, homeWaits } = space.figures();
-    assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0 });
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0, names: {} });
     assert.deepEqual([homeWaits, keeper.figures().moved, s.state()], [0, 0, 0]);
     run.close();
 });
@@ -1151,7 +1151,7 @@ test('a home another keeps, placed or never said what for, refuses no map: its f
     const { run, space } = s;
     const placed = run.pages.takeHome(run.pages.homesAt + 3);
     assert.ok(placed !== null);
-    run.pages.placed(placed.page);
+    run.pages.placed(placed.page, 1, run.pages.named('ring'));
     // By another thread's opening of the account, which never says what it took it for.
     const other = openPages({ memory: run.memory, at: run.pages.at, first: run.pages.first,
         count: run.pages.count, spaces: run.pages.spaces, room: run.pages.room,
@@ -1166,7 +1166,8 @@ test('a home another keeps, placed or never said what for, refuses no map: its f
     }
     assert.ok(performance.now() - started < 500);
     const { away } = space.figures();
-    assert.deepEqual(away, { frames: 0, cache: 0, placed: 1, taken: 1, free: 0 });
+    assert.deepEqual(away, { frames: 0, cache: 0, placed: 1, taken: 1, free: 0,
+        names: { ring: 1 } });
     run.pages.give(placed.page);
     other.give(kept.page);
     for (let turn = 0; turn < 100 && !space.becomeWhole(); turn++)
@@ -1210,5 +1211,276 @@ test('a place that does not wait has no body leave for it: it lies past the prog
     assert.equal(keeper.figures().moved, 0, 'no wait for the keeper');
     assert.ok(at / F >= run.pages.homesEnd(), 'past what the program has of the homes');
     run.give(at);
+    run.close();
+});
+
+test('a wait for one page of a frame\'s own, which no page that comes free is, ends though frames'
+    + ' come back and go out all the while', async()=>{
+    const { run, space } = await windowed({ hot: 32 * MIB, window: 16 * MIB, count: 1024,
+        flagged: true });
+    let frames = 0;
+    while (run.pages.free() > 0 && frames < 1024)
+    {
+        assert.equal(space.map(frames++ * F, F), 'ok');
+    }
+    let asks = 0;
+    const began = performance.now();
+    assert.throws(()=>run.pages.withRoom(1, ()=>{
+        assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
+        // What it gets is not the page it wants.
+        const got = run.pages.take();
+        got !== null && run.pages.give(got.page);
+        if (++asks % 3 === 0)
+        {
+            for (let frame = 0; frame < frames && run.pages.free() > 0; frame++)
+            {
+                space.fault(frame);
+            }
+        }
+        return null;
+    }, ()=>'no page'), /no page; 1 page asked/);
+    const took = performance.now() - began;
+    assert.ok(took < 8000, `${Math.round(took)} ms, ${asks} asks`);
+});
+
+test('a home that is free and kept for another\'s run is a busy one: a fault, a pin of many, a map'
+    + ' and a fill are answered in a moment, and every frame is whole after', async()=>{
+    for (const table of [false, true])
+    {
+        for (const what of /** @type {const} */ (['fault', 'pin', 'map', 'fill']))
+        {
+            const s = await windowed({ flagged: true });
+            const { run, space, home, writes } = s;
+            assert.equal(space.map(0, 64 * F), 'ok');
+            if (table)
+            {
+                // Its readers go by the table already: a frame may lie away from its home at once.
+                const one = space.share(40 * F, 2 * F);
+                space.share(44 * F, 2 * F,
+                    /** @type {NonNullable<typeof one>} */ (one));
+            }
+            for (let frame = 0; frame < 32; frame++)
+            {
+                writes(frame * F + 7, frame + 1);
+            }
+            what === 'map' && space.unmap(0, 32 * F);
+            what === 'fill' && space.unmap(0, 32 * F) && space.source(0, 32 * F, {
+                writable: ()=>true, fill: (_, bytes)=>{
+                    bytes.fill(9);
+                    return true;
+                } });
+            (what === 'fault' || what === 'pin') && run.pages.withRoom(1, ()=>{
+                // The window is given up for the frames to go.
+                space.evictNow(0, 32 * F);
+                space.settle();
+                return space.figures().onDisk > 0 ? { page: 0 } : null;
+            }, ()=>'none out');
+            space.settle();
+            const ask = run.pages.askRun(16);
+            assert.ok(ask !== 0);
+            run.pages.chooseRun(ask, home / F);
+            const act = { fault: ()=>space.fault(0), pin: ()=>space.pin(0, 4 * F),
+                map: ()=>space.map(0, 4 * F), fill: ()=>space.fault(1) }[what];
+            const began = performance.now();
+            const answer = act();
+            assert.ok(performance.now() - began < 1000, `${what}, ${table}: ${answer}`);
+            assert.ok(answer === 'ok' || answer === 'later', `${what}, ${table}: ${answer}`);
+            answer === 'ok' && what === 'pin' && space.release(0, 4 * F);
+            run.pages.dropRun();
+            for (let turn = 0; turn < 50 && act() !== 'ok'; turn++)
+            {
+                space.settle();
+                await new Promise(resolve=>setTimeout(resolve, 1));
+            }
+            assert.equal(space.audit().wrong, 0, `${what}, ${table}`);
+            assert.equal(space.figures().restoring, 0, `${what}, ${table}`);
+            what !== 'map' && assert.equal(new Uint8Array(run.memory.buffer)[frameAt(s.table,
+                what === 'fill' ? 1 : 0) + 7],
+            what === 'fill' ? 9 : 1, `${what}, ${table}`);
+            run.close();
+        }
+    }
+});
+
+test('room that is said to be there and never had ends a fault and a map in `later`, not round and'
+    + ' round; and what throws on the way leaves the frame where it was', async()=>{
+    const { run, space } = await windowed({ flagged: true, asks: false });
+    assert.equal(space.map(0, 8 * F), 'ok');
+    assert.equal(space.evictNow(0, F), 1);
+    space.settle();
+    /** @param {() => unknown} act */
+    const hadByOthers = act=>/** @type {const} */ (['takeGiven', 'takeAt', 'takeRun', 'takeInWord',
+        'take']).reduce((/** @type {() => unknown} */ within, name)=>()=>replacing(run.pages, name,
+        ()=>null, within), act)();
+    assert.ok(run.pages.free() > 100);
+    assert.equal(hadByOthers(()=>space.fault(0)), 'later');
+    assert.equal(hadByOthers(()=>space.map(16 * F, 2 * F)), 'later');
+    assert.equal(space.figures().restoring, 0);
+    // Room made throws, with no page had: as a hook of the wait may.
+    assert.throws(()=>hadByOthers(()=>replacing(run.pages, 'free', ()=>{
+        throw new Error('thrown');
+    }, ()=>space.fault(0))), /thrown/);
+    assert.equal(space.figures().restoring, 0);
+    assert.equal(space.fault(0), 'ok');
+    assert.equal(space.map(16 * F, 2 * F), 'ok');
+    assert.equal(space.audit().wrong, 0);
+    run.close();
+});
+
+test('a roll-back that throws midway is made whole by the next call: no frame is left being read,'
+    + ' no page lost', async()=>{
+    for (const at of /** @type {const} */ (['give', 'takerOf']))
+    {
+        const { run, space } = await windowed({ flagged: true, asks: false });
+        assert.equal(space.map(0, 8 * F), 'ok');
+        assert.equal(space.evictNow(0, 4 * F), 4);
+        space.settle();
+        const free = run.pages.free();
+        const { take } = run.pages;
+        let takes = 0;
+        let thrown = 0;
+        const broken = ()=>{
+            if (thrown++ === 0)
+            {
+                throw new RangeError('out of stack');
+            }
+            return assert.fail('once');
+        };
+        // One page of four is had, and giving it back throws.
+        /** @param {() => unknown} act */
+        const short = act=>/** @type {const} */ (['takeGiven', 'takeAt', 'takeRun', 'takeInWord'])
+            .reduce((/** @type {() => unknown} */ within, name)=>()=>replacing(run.pages, name,
+                ()=>null, within), act)();
+        assert.throws(()=>short(()=>replacing(run.pages, 'take',
+            ()=>(takes++ === 0 ? take() : null), ()=>replacing(run.pages, at, broken,
+                ()=>space.pin(0, 4 * F)))), /out of stack/);
+        assert.equal(thrown, 1);
+        space.settle();
+        assert.equal(space.figures().restoring, 0, at);
+        assert.equal(run.pages.free(), free, at);
+        assert.equal(space.pin(0, 4 * F), 'ok');
+        space.release(0, 4 * F);
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    }
+});
+
+test('a file\'s frames whose homes are kept for another\'s run are filled elsewhere: the'
+    + ' cache\'s body named or not, a space with homes is lent none of its pages', async()=>{
+    for (const named of [true, false])
+    {
+        const s = await windowed({ flagged: true });
+        const { run, home } = s;
+        const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
+        const cache = run.reader({ ...keeper.calls });
+        const file = new Uint8Array(4 * F);
+        file.forEach((_, at)=>{
+            file[at] = 1 + (at >>> 16);
+        });
+        assert.equal(cache.put('file', file), true);
+        const space = openFrames({ ...s.options, cache });
+        assert.equal(space.source(0, 4 * F, { writable: ()=>false, fill: (frame, bytes)=>{
+            bytes.set(file.subarray(frame * F, (frame + 1) * F));
+            return true;
+        }, ...named ? { body: (/** @type {number} */ frame)=>({ name: 'file', offset: frame * F }) }
+            : {} }), 'ok');
+        const ask = run.pages.askRun(16);
+        assert.ok(ask !== 0);
+        run.pages.chooseRun(ask, home / F);
+        const began = performance.now();
+        assert.equal(space.pin(0, 4 * F), 'ok');
+        assert.ok(performance.now() - began < 1000, `${named}`);
+        assert.equal(space.figures().lentNow, 0);
+        const bytes = new Uint8Array(run.memory.buffer);
+        for (let frame = 0; frame < 4; frame++)
+        {
+            assert.equal(bytes[frameAt(s.table, frame) + 9], frame + 1, `frame ${frame}, ${named}`);
+        }
+        space.release(0, 4 * F);
+        run.pages.dropRun();
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    }
+});
+
+test('a frame astray goes home though a run is asked of the spaces, but not into that run',
+    async()=>{
+        const s = await windowed({ flagged: true });
+        const { run, space, home } = s;
+        const page = home / F;
+        const held = [3, 40].map(frame=>run.pages.takeHome(page + frame));
+        held.forEach(one=>run.pages.placed(/** @type {{ page: number }} */ (one).page));
+        for (let turn = 0; turn < 50 && space.map(0, 64 * F) !== 'ok'; turn++)
+        {
+            space.settle();
+        }
+        assert.equal(space.figures().away?.placed, 2);
+        // One that nobody waits for stands a while: chosen over the home of the second.
+        const ask = run.pages.askRun(16);
+        assert.ok(ask !== 0);
+        run.pages.chooseRun(ask, page + 32);
+        held.forEach(one=>run.pages.give(/** @type {{ page: number }} */ (one).page));
+        const settled = async()=>{
+            for (const until = performance.now() + 300; performance.now() < until;)
+            {
+                space.settle();
+                await new Promise(resolve=>setTimeout(resolve, 2));
+            }
+        };
+        await settled();
+        assert.ok(run.pages.runAsks(ask), 'the run stands yet');
+        assert.equal(frameAt(s.table, 3), home + 3 * F);
+        assert.notEqual(frameAt(s.table, 40), home + 40 * F);
+        run.pages.dropRun();
+        await settled();
+        assert.equal(frameAt(s.table, 40), home + 40 * F);
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    });
+
+test('a run made in a full RAM lies on the homes of no frame the program has, where others\' frames'
+    + ' can leave instead', async()=>{
+    const s = await windowed({ hot: 64 * MIB, window: 2 ** 31, count: 4096, flagged: true });
+    const { run, space, make } = s;
+    assert.equal(space.map(0, 400 * F), 'ok');
+    const other = make(false, 1024);
+    // Below the homes there is no more room for what never moves.
+    let table = run.place(4 * F);
+    while (table / F < run.pages.homesAt)
+    {
+        table = run.place(4 * F);
+    }
+    run.give(table);
+    let frames = 0;
+    while (run.pages.free() > 0)
+    {
+        assert.equal(other.space.map(frames++ * F, F), 'ok');
+    }
+    assert.ok(frames > 100, `${frames} of another program's`);
+    const unserve = serveWhileWaiting(()=>{
+        space.settle();
+        other.space.settle();
+    });
+    const at = run.place(64 * F);
+    const first = at / F - run.pages.homesAt;
+    assert.ok(first < -63 || first >= 400, `on the homes of frames ${first} and on`);
+    for (let turn = 0; turn < 100; turn++)
+    {
+        space.settle();
+        await new Promise(resolve=>setTimeout(resolve, 3));
+    }
+    assert.equal(space.figures().away?.placed, 0);
+    assert.equal(space.audit().wrong + other.space.audit().wrong, 0);
+    unserve();
+    run.close();
+});
+
+test('a page of a space\'s frame words says so by its name', async()=>{
+    const { run, space } = await windowed({});
+    assert.equal(space.map(0, F), 'ok');
+    const { pages } = run;
+    const names = Array.from({ length: pages.count }, (_, k)=>pages.holderOf(pages.first + k))
+        .filter(one=>one.by === 'placed').map(one=>one.name);
+    assert.equal(names.filter(name=>name === 'states').length, 1, names.join(' '));
     run.close();
 });

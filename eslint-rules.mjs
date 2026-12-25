@@ -528,6 +528,57 @@ const noLoopClosure = context=>{
         FunctionDeclaration: check };
 };
 
+/**
+ * The words of a memory shared by all that lies in it on a thread (`viewsTo` in src/bytes.js) are
+ * read of their object, `views.ints`, at each call: a view of them kept - in an object, an outer
+ * binding, a closure - holds the buffer it was made of for as long, and each buffer held is
+ * counted at the memory's whole length. Allowed: `views.ints[i]`, `views.ints.length` and the
+ * like, an argument of a call, and a `const` read only in the function that declares it.
+ */
+const noKeptView = context=>{
+    const src = context.sourceCode;
+    const KEPT = 'A view kept holds its buffer, counted at the memory\'s whole length: read'
+        + ' `views.ints` in the call that uses it, a `const` of that function at most';
+    /** Whether every use of the binding `id` declares is in its own function. @param {any} id */
+    const staysIn = id=>{
+        const scope = src.getScope(id);
+        const variable = id.type === 'Identifier' ? scope.set.get(id.name) : undefined;
+        // Of a whole module a const lives as long as the module.
+        return variable !== undefined && scope.variableScope.type === 'function'
+            && variable.references.every((/** @type {any} */ one)=>
+                one.from.variableScope === scope.variableScope
+                && (one.init || !['ReturnStatement', 'Property'].includes(
+                    one.identifier.parent.type)
+                    && !(one.identifier.parent.type === 'AssignmentExpression'
+                        && one.identifier.parent.right === one.identifier)));
+    };
+    return {
+        MemberExpression: (/** @type {any} */ node)=>{
+            const { parent } = node;
+            if (node.computed || node.property.name !== 'ints'
+                || (parent.type === 'MemberExpression' && parent.object === node
+                    // A part of it holds the buffer as it does, its buffer all the more.
+                    && !['subarray', 'buffer'].includes(parent.property.name))
+                || (parent.type === 'AssignmentExpression' && parent.left === node)
+                || parent.type === 'CallExpression' || parent.type === 'BinaryExpression'
+                || (parent.type === 'VariableDeclarator' && parent.parent.kind === 'const'
+                    && staysIn(parent.id)))
+            {
+                return;
+            }
+            context.report({ node, message: KEPT });
+        },
+        ObjectPattern: (/** @type {any} */ node)=>{
+            const one = node.properties.find((/** @type {any} */ of)=>of.key?.name === 'ints');
+            if (one !== undefined && !(node.parent.type === 'VariableDeclarator'
+                && node.parent.parent.kind === 'const' && staysIn(one.value)))
+            {
+                context.report({ node: one, message: KEPT });
+            }
+        },
+    };
+};
+
 export const houseStyle = {
     meta: { name: 'bottlify-style', version: '1.0.0' },
     rules: {
@@ -540,5 +591,6 @@ export const houseStyle = {
         'no-bit-align': { create: noBitAlign },
         'word-wrap': { create: wordWrap },
         'no-loop-closure': { create: noLoopClosure },
+        'no-kept-view': { create: noKeptView },
     },
 };

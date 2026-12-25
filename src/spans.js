@@ -135,14 +135,16 @@ export const spansBytes = ({ bytes })=>spansHeadBytes(bytes) + spanRoom(bytes);
  * where their opener says (`spansOver`'s `base`), right after it by default. The
  * memory's own small ranges keep their head in the memory's head.
  *
- * @param {ArrayBufferLike} buffer @param {number} head @param {number} bytes
+ * @param {{ buffer: ArrayBufferLike } | ArrayBufferLike} memory
+ * @param {number} head @param {number} bytes
  */
-export const writeSpansHead = (buffer, head, bytes)=>{
+export const writeSpansHead = (memory, head, bytes)=>{
+    const buffer = bufferTo(memory, head + HEAD_BYTES);
     const room = spanRoom(bytes);
     const words = new Int32Array(buffer, head, HEAD_BYTES / 4);
     words[BYTES] = room;
     words[SEGMENT] = segmentOf(room);
-    createBuddy(segmentOf(room), { buffer, at: head + HEAD_BYTES, fresh: true });
+    createBuddy(segmentOf(room), { memory, at: head + HEAD_BYTES, fresh: true });
     Atomics.store(words, LAYOUT, SPANS_LAYOUT);
 };
 
@@ -157,7 +159,7 @@ export const writeSpansHead = (buffer, head, bytes)=>{
  */
 export function createSpansMemory({ bytes, memory, at }){
     const place = placeIn('spans', { memory, at }, spansBytes({ bytes }));
-    writeSpansHead(place.buffer, place.at, bytes);
+    writeSpansHead(memory ?? place.buffer, place.at, bytes);
     return { memory: memory ?? place.buffer, at: place.at };
 }
 
@@ -226,7 +228,7 @@ export function spansOver({ memory, head, base: said, identity }){
     const words = new Int32Array(buffer, head, HEAD_BYTES / 4);
     const segment = words[SEGMENT];
     const base = said ?? head + spansHeadBytes(room);
-    const buddy = createBuddy(segment, { buffer, at: head + HEAD_BYTES, fresh: false });
+    const buddy = createBuddy(segment, { memory, at: head + HEAD_BYTES, fresh: false });
     const lenders = new Int32Array(buffer, alignUp(head + HEAD_BYTES + buddyBytes(segment), 4),
         segment / GRAIN);
     const { identities } = identity;

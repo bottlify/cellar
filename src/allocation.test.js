@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { replacing, test } from './test.fixture.js';
 import { cacheOf } from './cache.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { createBuddy } from './buddy.js';
 import { createRingMemory, openRing } from './ring.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { createLinkMemory, openLink } from './link.js';
@@ -108,6 +109,23 @@ test('a journal\'s commit and read make nothing, of one writer and of many', asy
         assert.ok(bytes < NOISE_BYTES, `${bytes.toFixed(1)} bytes a commit and read, ${what}`
             + ` writer: ${allocatedWhere()}`);
     }
+});
+
+test('a run of bytes written into a record makes no view of itself', async()=>{
+    const ring = openRing(createRingMemory({ capacity: 4096 }));
+    const run = new Uint8Array(300).fill(7);
+    /** @param {Uint8Array} bytes @param {number} at @param {number} length */
+    const take = (bytes, at, length)=>bytes[at] + length;
+    const made = await measured(()=>{
+        // Held, a record of a said length lies whole.
+        ring.record.expect(run.length);
+        ring.record.hold();
+        ring.record.write(run);
+        ring.record.end();
+        ring.drainAt(take);
+        return undefined;
+    });
+    assert.ok(made < 8, `${made.toFixed(1)} bytes a run, a view a hundred: ${allocatedWhere()}`);
 });
 
 test('a link\'s word call makes nothing; a call in place makes its promise; a value call its'
@@ -412,4 +430,17 @@ test('what the bodies take in memory, and what of it they do not fill, asked as 
         assert.ok(sum > 0 && made < 1, `${made} bytes: ${allocatedWhere()}`);
         keeper.close();
     }
+});
+
+test('a walk over a segment\'s room lists makes nothing at a step', async()=>{
+    const buddy = createBuddy(1 << 20);
+    for (let owner = 0; owner < 200; owner++)
+    {
+        buddy.own(buddy.place(4096), owner);
+    }
+    /** @type {number[]} */
+    const owners = [];
+    const made = await measured(()=>void buddy.ownersInto(0, 1 << 20, owners));
+    assert.equal(owners.length, 200);
+    assert.ok(made < 100, `${made.toFixed(1)} bytes a walk of 200 steps: ${allocatedWhere()}`);
 });

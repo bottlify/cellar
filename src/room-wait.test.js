@@ -12,7 +12,7 @@
  * `room-wait.itest.js` has them on threads of their own.
  */
 
-import { replacing, test } from './test.fixture.js';
+import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { serveWhileWaiting } from './bell.js';
 import { bodyOf } from './cache.fixture.js';
@@ -280,7 +280,8 @@ test('a page file that refuses a put-out for now is asked again; one that refuse
             ()=>never.run.pages.take(), ()=>'no page'));
         assert.equal(refused?.why, 'timed-out');
         assert.match(refused?.message ?? '', new RegExp('none given in 1000 ms \\(waited 1\\d+ ms,'
-            + ' no step of a giver; 1 wanted, 0 on the way, 0 the keeper may give\\)$'));
+            + ' no step of a giver; 1 wanted, 0 on the way,'
+            + ' 0 the keeper may give\\); asked \\d+ times; '));
         assert.ok(ms < 1500, `${ms} ms`);
     }
     finally
@@ -511,7 +512,7 @@ test('a giver whose put-out fails after a while and is then said gone is waited 
         assert.equal(refused?.why, 'timed-out');
         assert.match(refused?.message ?? '', new RegExp('^no page; 1 page asked of the spaces of'
             + ' frames, none given in 1000 ms \\(waited 2\\d\\d\\d ms, .*; 1 wanted,'
-            + ' 0 on the way, 0 the keeper may give\\)$'));
+            + ' 0 on the way, 0 the keeper may give\\); asked \\d+ times; '));
         assert.ok(ms > 900 && ms < 1500, `${ms} ms after its end`);
     }
     finally
@@ -1189,28 +1190,44 @@ const withFrames = async()=>{
     return { run, keeper, space };
 };
 
-test('a wait for one page ends 30 s after its ask, whatever steps are made that do not help it',
-    ()=>{
-        const { mine, other } = account();
-        const { performance: clock } = globalThis;
-        const real = clock.now.bind(clock);
-        const from = real();
-        const unserve = serveWhileWaiting(()=>other.step());
-        try
-        {
-            // The clock runs 40 times as fast: 30 s of it are under one.
-            const { refused, ms } = replacing(clock, 'now', ()=>from + (real() - from) * 40,
-                ()=>ended(()=>mine.withRoom(1, ()=>{
-                    assert.ok(real() - from < 3000, 'waits for ever');
-                    return null;
-                }, ()=>'no page')));
-            assert.equal(refused?.why, 'timed-out');
-            assert.match(refused?.message ?? '', /1 page asked .* none given in 30000 ms \(waited 3/);
-            assert.ok(ms >= 30_000 && ms < 36_000, `${ms} ms`);
-            assert.deepEqual([mine.demand(), mine.takersDemand()], [0, 0]);
-        }
-        finally
-        {
-            unserve();
-        }
-    });
+test('a taker refused that asks again goes before those that came after its first ask, and one that'
+    + ' asks again late does not', ()=>{
+    for (const [late, wants] of /** @type {[number, boolean][]} */ ([[0, true], [1100, false]]))
+    {
+        const { mine, other, pages } = account();
+        const no = ()=>'no page';
+        assert.ok(ended(()=>mine.withRoom(1, ()=>mine.take(), no)).refused);
+        held(late);
+        // The first take of each is before it waits.
+        let takes = 0;
+        let looks = 0;
+        /** @type {{ page: number } | null} */
+        let first = null;
+        const got = other.withRoom(1, ()=>{
+            if (++takes === 2)
+            {
+                // One page comes free as both want it.
+                other.give(/** @type {number} */ (pages.pop()));
+                try
+                {
+                    mine.withRoom(1, ()=>{
+                        if (++looks === 1)
+                        {
+                            return null;
+                        }
+                        first = mine.take();
+                        // The one look it has here: the other thread waits beneath it.
+                        throw new Error('looked');
+                    }, no);
+                }
+                catch (e){
+                    assert.match(String(e), /looked/);
+                }
+                first === null || other.give(pages.pop() ?? NaN);
+            }
+            return other.take();
+        }, no);
+        assert.ok(got !== null);
+        assert.equal(first !== null, wants, `${late} ms after the refusal`);
+    }
+});

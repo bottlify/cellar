@@ -396,7 +396,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     {
         throw new RangeError('memory: its directory does not fit its head');
     }
-    writeSpansHead(memory.buffer, smallAt, small);
+    writeSpansHead(memory, smallAt, small);
     head[H_ADDRESS] = kind === 'i64' ? 64 : 32;
     head[H_ENTRY_BYTES] = entryBytesFor({ address: kind, pagesEnd: hotPages * PAGE_BYTES });
     head[H_DIRECTORY] = written;
@@ -872,7 +872,7 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 return -1;
             }
-            writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
+            writeSpansHead(memory, at, bytes);
             return recordAt(at);
         },
         link: one=>linkStep(n, one),
@@ -1091,7 +1091,7 @@ function handleOf(memory, directory, identities, identity, pages){
         {
             return -1;
         }
-        writeSpansHead(bufferReaching(memory, page + PAGE_BYTES), page, SMALL_ROOM);
+        writeSpansHead(memory, page, SMALL_ROOM);
         lock();
         try
         {
@@ -1864,7 +1864,7 @@ function handleOf(memory, directory, identities, identity, pages){
             most === 0 || whole('memory', 'the most of spans', most, bytes, 2 ** 31 - 1);
             identity.check();
             const at = placeRun(spansBytes({ bytes }), false, true, mark);
-            writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
+            writeSpansHead(memory, at, bytes);
             lock();
             try
             {

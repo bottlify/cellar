@@ -5,4 +5,5 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { createSpin, publish, ring, timerAt, wake, waitFor, waitForAsync } from '../bell.js';
+export { createSpin, publish, ring, timerAt, turning, wake, waitFor, waitForAsync }
+    from '../bell.js';

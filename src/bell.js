@@ -37,6 +37,7 @@
  */
 
 import { placeIn } from './bytes.js';
+import { createTurns, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 
 /**
@@ -1090,24 +1091,45 @@ export function awake(words, sleeps){
 let held = 0;
 /** @type {ReturnType<typeof setInterval> | null} */
 let holding = null;
+/** What turns the loop while a wait sleeps, where the platform loses wakes. */
+export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0) : null;
 /**
  * Node lets a thread whose loop has only async waits end: something of the
  * loop's own keeps it while any sleeps, one for all of them, not a timer
- * made a sleep. A browser keeps its threads, and a wait costs no timer there.
+ * made a sleep. A browser keeps its threads, and a wait costs a timer in WebKit
+ * alone, which loses wakes (`lost-turns.js`).
  */
-const hold = ()=>{
-    if (NODE && held++ === 0)
+export const hold = ()=>{
+    held++;
+    TURNS?.began();
+    if (NODE && held === 1)
     {
         holding ??= setInterval(()=>{}, 1 << 30);
         // Kept between waits, holding the thread only while one sleeps.
         /** @type {any} */ (holding).ref();
     }
 };
-const letGo = ()=>{
-    if (NODE && --held === 0 && holding !== null)
+export const letGo = ()=>{
+    if (--held === 0 && holding !== null)
     {
         /** @type {any} */ (holding).unref();
     }
+};
+
+/**
+ * `promise`, the thread's loop turned while it is awaited: for one the engine itself settles from
+ * another thread as it settles `Atomics.waitAsync` (`WebAssembly.compile` and `instantiate`),
+ * whose wake a worker of WebKit's loses the same way (`lost-turns.js`). Itself elsewhere.
+ *
+ * @template T @param {Promise<T>} promise @returns {Promise<T>}
+ */
+export const turning = promise=>{
+    if (TURNS === null)
+    {
+        return promise;
+    }
+    hold();
+    return promise.finally(letGo);
 };
 
 /**

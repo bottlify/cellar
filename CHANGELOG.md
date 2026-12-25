@@ -60,12 +60,12 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
 - **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the shortest buffer already in use that reaches, one kept for each doubling of the length. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
+- **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
 - A claim that finds the stash full and no read bringing room for 250 ms takes the rooms held for lends made ahead (`figures().roomsGivenUp`).
 - **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
-- **A wait for one page ends 30 s after its ask.** It counted from the last step of any giver, so steps that never helped it, its own among them, kept it for ever.
 - **A run of frames and bodies together is made while its thread sleeps.** The keeper chose it, nobody put its frames out, and it was refused after a second.
 - **A run the frames do not give is made of the cache.** Its frames chosen and held up, the keeper was not asked, and the run refused after 1 or 5 s with room there.
 - **`LendTimedOut` says what the claim waited for**: a borrower's read, or room for a copy, with what the stash had free.
@@ -79,6 +79,33 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- Threads that wait for homes the cache has a page of ask each in a word of its own, eight at once: a
+  second one's wait ran out while the first was answered. `figures().slowDiskCalls` counts the calls
+  of the disk that took 8, 50 and 200 ms.
+- `diskWrites.unreadBy` says by which way the writes nobody read left the disk, and
+  `figures().holdRoomPeak` what the longest hold for room did.
+- A refusal of pages that timed out, and `pages.stands()` at any moment and from any thread,
+  say in words who waits, the oldest first, whose the pages are, and each space's pins and put-outs.
+- A taker refused room that asks again within a second keeps its place among those that wait: it
+  went behind all that came after its first ask.
+- A run of pages made in a full RAM lies where it keeps the fewest of a program's frames from their
+  homes: it lay on the first of them, for as long as it was held. `figures().away.names` says whose
+  the placed pages are that hold homes.
+- A frame away from its home goes back though a run of pages is asked: while one was, none did.
+- A frame whose home was free but kept for another's run of pages was taken to have room: a fault
+  asked for it again inside itself until the stack ran out, and a map ran round for a second. Such a
+  home is held: the frame lies elsewhere, or waits. And a roll-back that throws midway is made
+  whole by the next call: its frames were left as being read, `later` to every thread for good.
+- A wait for one page ends 5 s after its ask where givers took steps and none brought it: each step
+  began its time anew, its own put-outs among them, so a page that always went to another was waited
+  for without end. One slow step is waited for as before, up to 30 s. A taker whose every
+  look another's refusal overtook had no bound either, and has the same now.
+- Without a window, frames mapped again after others were given back lie on the pages given back
+  first: a page never touched is taken only where those run out.
+- In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the
+  engine loses a wake that comes as the worker's loop turns. While such a wait sleeps one timer now
+  turns the loop every 8 to 16 ms. `turning(promise)` guards a `WebAssembly.compile` in such a
+  worker, which is lost the same way.
 - Memory of a run that ended was kept: by a ring closed between two waits, and by the last buffers `copyWithinRun` had seen.
 - A thread that ended holding a lock made every other wait a second for it, and could have a third give up on a live holder (`LockHeld`).
 - Two threads that ended one space at once, or a thread that looked at a space as it ended, could write into pages that were another's by then.
@@ -97,6 +124,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 ### Less garbage, less waiting
 
 - A wait on the event loop makes 392 bytes where it made 1,217, most of them the engine's own. A link's makes 552 for 1,267, and a ring's no more than the engine's. A timed wait on Node sleeps once.
+- A walk over a segment's room lists, which a put into a full cache makes, makes nothing: it made some 40 bytes a body.
+- A run of bytes written into a ring's record is copied with no view made of it.
 - `lend`'s numbers, a table's `add` and `set`, a watch's take, a frame put out and read back, and copies past the first GiB of a memory make little or nothing.
 - A claim that finds the stash full takes the first room given back and no longer waits for its own lend's read.
 - Small bodies that lie together are read from the disk together, and saved together.
