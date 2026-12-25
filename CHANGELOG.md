@@ -87,6 +87,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 ### Less garbage, less waiting
 
 - A wait on the event loop makes 392 bytes where it made 1,217, most of them the engine's own. A link's makes 552 for 1,267, and a ring's no more than the engine's. A timed wait on Node sleeps once.
+- A walk over a segment's room lists, which a put into a full cache makes, makes nothing: it made some 40 bytes a body.
 - A run of bytes written into a ring's record is copied with no view made of it.
 - `lend`'s numbers, a table's `add` and `set`, a watch's take, a frame put out and read back, and copies past the first GiB of a memory make little or nothing.
 - A claim that finds the stash full takes the first room given back and no longer waits for its own lend's read.

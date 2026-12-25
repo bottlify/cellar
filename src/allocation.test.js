@@ -17,6 +17,7 @@ import assert from 'node:assert/strict';
 import { replacing, test } from './test.fixture.js';
 import { cacheOf } from './cache.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { createBuddy } from './buddy.js';
 import { createRingMemory, openRing } from './ring.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { createLinkMemory, openLink } from './link.js';
@@ -429,4 +430,17 @@ test('what the bodies take in memory, and what of it they do not fill, asked as 
         assert.ok(sum > 0 && made < 1, `${made} bytes: ${allocatedWhere()}`);
         keeper.close();
     }
+});
+
+test('a walk over a segment\'s room lists makes nothing at a step', async()=>{
+    const buddy = createBuddy(1 << 20);
+    for (let owner = 0; owner < 200; owner++)
+    {
+        buddy.own(buddy.place(4096), owner);
+    }
+    /** @type {number[]} */
+    const owners = [];
+    const made = await measured(()=>void buddy.ownersInto(0, 1 << 20, owners));
+    assert.equal(owners.length, 200);
+    assert.ok(made < 100, `${made.toFixed(1)} bytes a walk of 200 steps: ${allocatedWhere()}`);
 });
