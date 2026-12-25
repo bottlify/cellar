@@ -129,6 +129,11 @@ export default [
         rules: { 'style/no-loop-closure': 'error', 'style/no-kept-view': 'error' },
     },
     {
+        // The one place that makes the views again.
+        files: ['src/bytes.js'],
+        rules: { 'style/no-kept-view': 'off' },
+    },
+    {
         // A test's time limit is its own: `test` comes from the fixture that
         // gives each one, so the rule cannot lapse with a test that has none.
         files: ['src/**/*.test.js', 'src/**/*.itest.js'],

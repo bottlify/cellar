@@ -7,7 +7,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { alignDown, alignUp, bufferReaching, bytesOf, isBufferOf, joinWords, reaches,
-    viewReaching, zero } from './bytes.js';
+    viewReaching, viewsTo, zero } from './bytes.js';
 import { newMemory } from './memory64.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { PAGE_BYTES, openPages, pageArena } from './pages.js';
@@ -304,3 +304,26 @@ test('a number of two words is the low one where that says it, and their sum oth
         assert.equal(joinWords(high, value | 0), value);
     }
 });
+
+test('a memory has one set of views a thread, made again together only for a place past their end',
+    ()=>{
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 8, shared: true });
+        const views = viewsTo(memory, 65536);
+        const { ints, doubles } = views;
+        views.doubles[8191] = 2.5;
+        views.signed[3] = -7;
+        memory.grow(2);
+        assert.equal(viewsTo(memory, 65536), views);
+        assert.equal(views.ints, ints, 'they reach: nothing is made');
+        assert.equal(viewsTo(memory, 3 * 65536), views);
+        assert.notEqual(views.doubles, doubles);
+        assert.deepEqual([views.doubles[8191], views.signed[3], views.ints[0] >>> 24],
+            [2.5, -7, 249]);
+        assert.equal(views.ints.buffer, views.doubles.buffer);
+        assert.equal(views.ints.buffer, views.signed.buffer);
+        const { signed } = views;
+        assert.throws(()=>viewsTo(memory, 4 * 65536), RangeError);
+        assert.equal(views.signed, signed, 'a refusal leaves them as they were');
+        const other = new WebAssembly.Memory({ initial: 1, maximum: 8, shared: true });
+        assert.notEqual(viewsTo(other, 8), views);
+    });

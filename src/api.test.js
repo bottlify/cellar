@@ -57,8 +57,8 @@ const ADVANCED = [
     'decodeValue', 'encodeInto', 'encodeValue', 'packFile', 'placeWord', 'readSaved',
     'savedBodyWhole', 'textOf',
     'wordPlace', 'mergeByteChanges', 'createSectionStore', 'createStamps',
-    'timerAt', 'turning', 'waitForWake', 'createSpin', 'publish', 'ring', 'wake', 'waitFor',
-    'waitForAsync',
+    'timerAt', 'turning', 'viewsTo', 'waitForWake', 'createSpin', 'publish', 'ring', 'wake',
+    'waitFor', 'waitForAsync',
 ];
 
 test('the root and the advanced entry export what the API says, each name in one of them', ()=>{

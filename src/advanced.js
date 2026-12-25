@@ -25,3 +25,4 @@ export * from './exports/advanced-sections.js';
 export * from './exports/advanced-stamps.js';
 export * from './exports/advanced-bell.js';
 export * from './exports/advanced-wake.js';
+export * from './exports/advanced-views.js';

@@ -34,7 +34,7 @@ import {
     checkName,
     checkReserve, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
-import { bufferTo, bytesOf, viewReaching } from './bytes.js';
+import { bufferTo, bytesKept, bytesOf, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { checkTimeout, deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
@@ -255,17 +255,8 @@ export function createReader({ shared, keeper, identity, pages }){
     /** The long holds' entries: reads held until a promise settles, and keeps. */
     const entries = readerEntries(index, identity);
     const memory = shared.memory;
-    /** The memory's bytes, as long as it was when last made (`bytesAt`). */
+    /** The memory's bytes, as long as it was when last made (`reach`). */
     let memoryBytes = new Uint8Array(bufferTo(memory, 0));
-    /**
-     * `length` bytes of the memory at `offset`, the view of the memory made
-     * again where they lie past it: the keeper placed them after it grew (or
-     * a memory of one thread's detached it). Never shorter: a place past the
-     * memory throws.
-     *
-     * @param {number} offset @param {number} length
-     */
-    const bytesAt = (offset, length)=>reach(offset + length).subarray(offset, offset + length);
     /** The view of the memory as far as `end` at least. @param {number} end */
     const reach = end=>{
         // Never the view this thread made before another grew the memory, nor
@@ -462,7 +453,7 @@ export function createReader({ shared, keeper, identity, pages }){
             return view;
         }
         const made = written !== undefined && lies(written, offset, length) ? written
-            : bytesAt(offset, length);
+            : bytesKept(memory, offset, length);
         found.view = made;
         return made;
     };
@@ -1027,7 +1018,7 @@ export function createReader({ shared, keeper, identity, pages }){
         const offset = wordPlace(places[slot + P_OFFSET]);
         const last = younger.get(name)?.view;
         written = last !== undefined && lies(last, offset, length) ? last
-            : bytesAt(offset, length);
+            : bytesKept(memory, offset, length);
         return written;
     };
     /**

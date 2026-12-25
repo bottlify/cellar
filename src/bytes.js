@@ -185,6 +185,16 @@ export function bufferReaching(memory, end){
 }
 
 /**
+ * `length` bytes of `memory` at `at`, for one that keeps them for long: over the shortest buffer
+ * in use that reaches them (`bufferTo`), where a part cut of a thread's long view holds the
+ * longest there is, however low the bytes lie.
+ *
+ * @param {{ buffer: ArrayBufferLike }} memory @param {number} at @param {number} length
+ */
+export const bytesKept = (memory, at, length)=>
+    new Uint8Array(bufferReaching(memory, at + length), at, length);
+
+/**
  * The view to use over `memory` as far as `end` at least: `view` itself where
  * it reaches `end` - one length compare, nothing read of the memory - and only
  * where it falls short a view of the same type made again over the memory as
@@ -219,20 +229,22 @@ export function viewReaching(view, memory, end){
 }
 
 /**
- * A memory's words on this thread, made again in the one place that says so (`viewsTo`).
+ * A memory's views on this thread, made again in the one place that does so (`viewsTo`): its
+ * words, its bytes, signed, and its doubles, all over one buffer.
  *
- * @typedef {{ ints: Int32Array }} Views
+ * @typedef {{ ints: Int32Array, signed: Int8Array, doubles: Float64Array }} Views
  */
 /** @type {WeakMap<object, Views>} */
 const wholeViews = new WeakMap();
-const NO_INTS = new Int32Array(0);
 
 /**
- * `memory`'s words as far as `end` at least, in an object that is the same for all of this thread:
- * what a table laid while the memory grows keeps, with its place, in the stead of a view. A view
- * holds the buffer it was made of, and JavaScriptCore counts every buffer held at the memory's
- * whole length: 46 of them put its full collections off for minutes. So `ints` is read of it at
- * each call and never kept (eslint's `style/no-kept-view`).
+ * The views of `memory` as far as `end` at least, in an object that is the same for all of this
+ * thread: what a table laid while the memory grows keeps, with its place, in the stead of a view.
+ * A view holds the buffer it was made of, and JavaScriptCore counts every buffer held at the
+ * memory's whole length: 46 of them put its full collections off for minutes. So a view is read
+ * of the object at each call and never kept (eslint's `style/no-kept-view`). The end is asked
+ * once, as a table is opened: a shared memory never shrinks. A place past the memory as it truly
+ * is is a `RangeError`, the views left as they were.
  *
  * @param {{ buffer: ArrayBufferLike } | ArrayBufferLike} memory  the memory itself: a buffer of
  *     one that grows is only as long as it was
@@ -241,12 +253,25 @@ const NO_INTS = new Int32Array(0);
  */
 export function viewsTo(memory, end){
     let views = wholeViews.get(memory);
-    if (views === undefined)
+    if (views === undefined || views.signed.byteLength < end)
     {
-        views = { ints: NO_INTS };
-        wholeViews.set(memory, views);
+        const buffer = bufferReaching(/** @type {any} */ (memory), end);
+        const { byteLength } = buffer;
+        const made = { ints: new Int32Array(buffer, 0, Math.floor(byteLength / 4)),
+            signed: new Int8Array(buffer),
+            doubles: new Float64Array(buffer, 0, Math.floor(byteLength / 8)) };
+        if (views === undefined)
+        {
+            views = made;
+            wholeViews.set(memory, views);
+        }
+        else
+        {
+            views.ints = made.ints;
+            views.signed = made.signed;
+            views.doubles = made.doubles;
+        }
     }
-    views.ints = viewReaching(views.ints, /** @type {any} */ (memory), end);
     return views;
 }
 

@@ -41,7 +41,7 @@
  *     then    the spans, from a multiple of 512 past the range's start
  */
 
-import { WrongLayout, alignUp, bufferTo, placeIn, viewReaching, zero } from './bytes.js';
+import { WrongLayout, alignUp, bufferTo, placeIn, viewsTo, zero } from './bytes.js';
 import { GRAIN, blockOf, buddyBytes, createBuddy } from './buddy.js';
 import { lockForRepair, lockOwned, unlockOwned } from './identity.js';
 import { NoRoom } from './reader.js';
@@ -217,31 +217,28 @@ export function spansOver({ memory, head, base: said, identity }){
     {
         throw new TypeError('spans: opened with no identity (identity.js\'s join)');
     }
-    const host = memory instanceof WebAssembly.Memory ? memory : { buffer: memory };
     const its = new Int32Array(bufferTo(memory, head + HEAD_BYTES), head, HEAD_BYTES / 4);
     if (Atomics.load(its, LAYOUT) !== SPANS_LAYOUT)
     {
         throw new WrongLayout('spans', { at: head });
     }
     const room = its[BYTES];
-    const buffer = bufferTo(memory, (said ?? head + spansHeadBytes(room)) + room);
-    const words = new Int32Array(buffer, head, HEAD_BYTES / 4);
-    const segment = words[SEGMENT];
+    const segment = its[SEGMENT];
     const base = said ?? head + spansHeadBytes(room);
     const buddy = createBuddy(segment, { memory, at: head + HEAD_BYTES, fresh: false });
-    const lenders = new Int32Array(buffer, alignUp(head + HEAD_BYTES + buddyBytes(segment), 4),
-        segment / GRAIN);
+    const grains = segment / GRAIN;
+    /** The word the head begins at, and the one the grains' lenders do, of the memory's. */
+    const HEAD = head / 4;
+    const LENDERS = alignUp(head + HEAD_BYTES + buddyBytes(segment), 4) / 4;
+    /** The memory's words as far as the spans go: read of here at each call, never kept. */
+    const views = viewsTo(memory, base + room);
     const { identities } = identity;
-    /** This thread's view of the memory as far as a span last needed it. */
-    let view = new Uint8Array(buffer);
-    /** The same, by word: the heads of the slabs. */
-    let ints = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
 
     const lock = ()=>{
-        lockOwned(words, LOCK, identity, self.gone, 'spans');
+        lockOwned(views.ints, HEAD + LOCK, identity, self.gone, 'spans');
     };
     const unlock = ()=>{
-        unlockOwned(words, LOCK, identity);
+        unlockOwned(views.ints, HEAD + LOCK, identity);
     };
     /**
      * The span at byte `at` of the memory, as an offset of the buddy's; throws where
@@ -251,45 +248,45 @@ export function spansOver({ memory, head, base: said, identity }){
      */
     const spanOf = at=>{
         const offset = at - base;
-        if (!buddy.holds(offset) || lenders[offset / GRAIN] === SLAB)
+        if (!buddy.holds(offset) || views.ints[LENDERS + offset / GRAIN] === SLAB)
         {
             throw new RangeError(`spans: no span placed at ${at}`);
         }
         return offset;
     };
-    /** Word `w` of the head of the slab at grain `g`, as an index of `ints`. @param {number} g @param {number} w */
+    /** Word `w` of the head of the slab at grain `g`, as a place in `views.ints`. @param {number} g @param {number} w */
     const slabWord = (g, w)=>(base + g * GRAIN) / 4 + w;
     /** The slab at grain `g` put first on its class's list. Under the lock. @param {number} g @param {number} k */
     const listSlab = (g, k)=>{
-        const first = words[FIRST_SLAB + k];
-        ints[slabWord(g, S_NEXT)] = first;
+        const first = views.ints[HEAD + FIRST_SLAB + k];
+        views.ints[slabWord(g, S_NEXT)] = first;
         step();
-        ints[slabWord(g, S_PREVIOUS)] = 0;
+        views.ints[slabWord(g, S_PREVIOUS)] = 0;
         step();
         if (first !== 0)
         {
-            ints[slabWord(first - 1, S_PREVIOUS)] = g + 1;
+            views.ints[slabWord(first - 1, S_PREVIOUS)] = g + 1;
             step();
         }
-        words[FIRST_SLAB + k] = g + 1;
+        views.ints[HEAD + FIRST_SLAB + k] = g + 1;
         step();
     };
     /** The slab at grain `g` taken off its class's list. Under the lock. @param {number} g @param {number} k */
     const unlistSlab = (g, k)=>{
-        const next = ints[slabWord(g, S_NEXT)];
-        const previous = ints[slabWord(g, S_PREVIOUS)];
+        const next = views.ints[slabWord(g, S_NEXT)];
+        const previous = views.ints[slabWord(g, S_PREVIOUS)];
         if (previous !== 0)
         {
-            ints[slabWord(previous - 1, S_NEXT)] = next;
+            views.ints[slabWord(previous - 1, S_NEXT)] = next;
         }
         else
         {
-            words[FIRST_SLAB + k] = next;
+            views.ints[HEAD + FIRST_SLAB + k] = next;
         }
         step();
         if (next !== 0)
         {
-            ints[slabWord(next - 1, S_PREVIOUS)] = previous;
+            views.ints[slabWord(next - 1, S_PREVIOUS)] = previous;
             step();
         }
     };
@@ -300,18 +297,17 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} at
      */
     const packedAt = at=>{
-        ints = viewReaching(ints, host, base + room);
         const offset = at - base;
         const into = offset % GRAIN;
         const g = (offset - into) / GRAIN;
-        if (!(into >= SLAB_HEAD && offset < room && lenders[g] === SLAB))
+        if (!(into >= SLAB_HEAD && offset < room && views.ints[LENDERS + g] === SLAB))
         {
             return null;
         }
-        const k = ints[slabWord(g, S_CLASS)];
+        const k = views.ints[slabWord(g, S_CLASS)];
         const slot = (into - SLAB_HEAD) / CLASSES[k];
         return Number.isInteger(slot) && slot < slotsOf(k)
-            && (ints[slabWord(g, S_BITS + (slot >>> 5))] & 1 << (slot & 31)) !== 0
+            && (views.ints[slabWord(g, S_BITS + (slot >>> 5))] & 1 << (slot & 31)) !== 0
             ? { g, slot, k } : null;
     };
     /**
@@ -322,13 +318,12 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} k
      */
     const packLocked = k=>{
-        ints = viewReaching(ints, host, base + room);
         let g = -1;
-        for (let next = words[FIRST_SLAB + k], seen = 0; next !== 0;
-            next = ints[slabWord(next - 1, S_NEXT)])
+        for (let next = views.ints[HEAD + FIRST_SLAB + k], seen = 0; next !== 0;
+            next = views.ints[slabWord(next - 1, S_NEXT)])
         {
             // A list longer than the grains is no list: said, never walked for ever.
-            if (++seen > lenders.length)
+            if (++seen > grains)
             {
                 throw new Error(`spans: the list of slabs of ${CLASSES[k]} bytes goes round`);
             }
@@ -347,28 +342,29 @@ export function spansOver({ memory, head, base: said, identity }){
             }
             g = offset / GRAIN;
             step();
-            lenders[g] = SLAB;
+            views.ints[LENDERS + g] = SLAB;
             step();
-            ints.fill(0, slabWord(g, 0), slabWord(g, SLAB_HEAD / 4));
+            views.ints.fill(0, slabWord(g, 0), slabWord(g, SLAB_HEAD / 4));
             step();
-            ints[slabWord(g, S_CLASS)] = k;
+            views.ints[slabWord(g, S_CLASS)] = k;
             step();
             listSlab(g, k);
         }
-        const low = ints[slabWord(g, S_BITS)];
+        const low = views.ints[slabWord(g, S_BITS)];
         const slot = ~low !== 0 ? 31 - Math.clz32(~low & low + 1)
-            : 63 - Math.clz32(~ints[slabWord(g, S_BITS + 1)] & ints[slabWord(g, S_BITS + 1)] + 1);
-        ints[slabWord(g, S_BITS + (slot >>> 5))] |= 1 << (slot & 31);
+            : 63 - Math.clz32(~views.ints[slabWord(g, S_BITS + 1)]
+                & views.ints[slabWord(g, S_BITS + 1)] + 1);
+        views.ints[slabWord(g, S_BITS + (slot >>> 5))] |= 1 << (slot & 31);
         step();
-        const held = ++ints[slabWord(g, S_HELD)];
+        const held = ++views.ints[slabWord(g, S_HELD)];
         step();
         if (held === slotsOf(k))
         {
             unlistSlab(g, k);
         }
-        words[PACKED]++;
+        views.ints[HEAD + PACKED]++;
         step();
-        words[PACKED_BYTES] += CLASSES[k];
+        views.ints[HEAD + PACKED_BYTES] += CLASSES[k];
         step();
         return g * GRAIN + SLAB_HEAD + slot * CLASSES[k];
     };
@@ -378,22 +374,21 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} g
      */
     const giveSlabLocked = g=>{
-        ints = viewReaching(ints, host, base + room);
-        const k = ints[slabWord(g, S_CLASS)];
-        const held = ints[slabWord(g, S_HELD)];
+        const k = views.ints[slabWord(g, S_CLASS)];
+        const held = views.ints[slabWord(g, S_HELD)];
         if (held < slotsOf(k))
         {
             unlistSlab(g, k);
         }
-        words[PACKED] -= held;
+        views.ints[HEAD + PACKED] -= held;
         step();
-        words[PACKED_BYTES] -= held * CLASSES[k];
+        views.ints[HEAD + PACKED_BYTES] -= held * CLASSES[k];
         step();
         // The grain first, its mark after: a mark left on a grain free is cleared by a
         // repair, where a grain held with no mark would be a span its owner never gives.
         buddy.give(g * GRAIN, GRAIN);
         step();
-        lenders[g] = 0;
+        views.ints[LENDERS + g] = 0;
         step();
     };
     /**
@@ -403,13 +398,13 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {{ g: number, slot: number, k: number }} value
      */
     const unpackLocked = ({ g, slot, k })=>{
-        ints[slabWord(g, S_BITS + (slot >>> 5))] &= ~(1 << (slot & 31));
+        views.ints[slabWord(g, S_BITS + (slot >>> 5))] &= ~(1 << (slot & 31));
         step();
-        words[PACKED]--;
+        views.ints[HEAD + PACKED]--;
         step();
-        words[PACKED_BYTES] -= CLASSES[k];
+        views.ints[HEAD + PACKED_BYTES] -= CLASSES[k];
         step();
-        const held = --ints[slabWord(g, S_HELD)];
+        const held = --views.ints[slabWord(g, S_HELD)];
         step();
         if (held === 0)
         {
@@ -427,13 +422,12 @@ export function spansOver({ memory, head, base: said, identity }){
      * once, an empty one given back, the counts summed. Under the lock.
      */
     const relistLocked = ()=>{
-        ints = viewReaching(ints, host, base + room);
-        words.fill(0, FIRST_SLAB, FIRST_SLAB + CLASSES.length);
+        views.ints.fill(0, HEAD + FIRST_SLAB, HEAD + FIRST_SLAB + CLASSES.length);
         /** @type {number[]} */
         const slabs = [];
-        for (let g = 0; g < lenders.length; g++)
+        for (let g = 0; g < grains; g++)
         {
-            if (lenders[g] === SLAB)
+            if (views.ints[LENDERS + g] === SLAB)
             {
                 if (buddy.holds(g * GRAIN))
                 {
@@ -441,7 +435,7 @@ export function spansOver({ memory, head, base: said, identity }){
                 }
                 else
                 {
-                    lenders[g] = 0;
+                    views.ints[LENDERS + g] = 0;
                 }
             }
         }
@@ -449,21 +443,21 @@ export function spansOver({ memory, head, base: said, identity }){
         let packedBytes = 0;
         for (const g of slabs)
         {
-            const k = ints[slabWord(g, S_CLASS)];
+            const k = views.ints[slabWord(g, S_CLASS)];
             let held = 0;
-            for (let bits = ints[slabWord(g, S_BITS)]; bits !== 0; bits &= bits - 1)
+            for (let bits = views.ints[slabWord(g, S_BITS)]; bits !== 0; bits &= bits - 1)
             {
                 held++;
             }
-            for (let bits = ints[slabWord(g, S_BITS + 1)]; bits !== 0; bits &= bits - 1)
+            for (let bits = views.ints[slabWord(g, S_BITS + 1)]; bits !== 0; bits &= bits - 1)
             {
                 held++;
             }
-            ints[slabWord(g, S_HELD)] = held;
+            views.ints[slabWord(g, S_HELD)] = held;
             if (held === 0)
             {
                 buddy.give(g * GRAIN, GRAIN);
-                lenders[g] = 0;
+                views.ints[LENDERS + g] = 0;
                 continue;
             }
             packed += held;
@@ -473,20 +467,19 @@ export function spansOver({ memory, head, base: said, identity }){
                 listSlab(g, k);
             }
         }
-        words[PACKED] = packed;
-        words[PACKED_BYTES] = packedBytes;
+        views.ints[HEAD + PACKED] = packed;
+        views.ints[HEAD + PACKED_BYTES] = packedBytes;
     };
     /** The largest class this opening has a slab of with a slot free, 0 for none. */
     const largestSlot = ()=>{
         lock();
         try
         {
-            ints = viewReaching(ints, host, base + room);
             for (let k = CLASSES.length - 1; k >= 0; k--)
             {
-                for (let next = words[FIRST_SLAB + k], seen = 0;
-                    next !== 0 && seen < lenders.length;
-                    next = ints[slabWord(next - 1, S_NEXT)], seen++)
+                for (let next = views.ints[HEAD + FIRST_SLAB + k], seen = 0;
+                    next !== 0 && seen < grains;
+                    next = views.ints[slabWord(next - 1, S_NEXT)], seen++)
                 {
                     if (buddy.ownerOf((next - 1) * GRAIN) === identity.id)
                     {
@@ -503,15 +496,15 @@ export function spansOver({ memory, head, base: said, identity }){
     };
     /** The span at `offset` given back, its lender's word cleared. Under the lock. @param {number} offset */
     const giveLocked = offset=>{
-        if (lenders[offset / GRAIN] === SLAB)
+        if (views.ints[LENDERS + offset / GRAIN] === SLAB)
         {
             giveSlabLocked(offset / GRAIN);
             return;
         }
-        if (lenders[offset / GRAIN] !== 0)
+        if (views.ints[LENDERS + offset / GRAIN] !== 0)
         {
-            lenders[offset / GRAIN] = 0;
-            words[LENT]--;
+            views.ints[LENDERS + offset / GRAIN] = 0;
+            views.ints[HEAD + LENT]--;
         }
         buddy.give(offset, buddy.lengthOf(offset));
     };
@@ -536,7 +529,7 @@ export function spansOver({ memory, head, base: said, identity }){
             const at = self.placeIfRoom(bytes);
             if (at < 0)
             {
-                Atomics.add(words, REFUSED, 1);
+                Atomics.add(views.ints, HEAD + REFUSED, 1);
                 throw new NoRoom('a span', bytes, 'pieces', { what: 'spans',
                     detail: `the largest free block is ${buddy.largest(room)}`
                         + ` bytes, ${room - buddy.used()} of ${room} free` });
@@ -577,15 +570,13 @@ export function spansOver({ memory, head, base: said, identity }){
             const at = base + offset;
             if (k >= 0)
             {
-                // A slot is whole words at a multiple of 8, in the view a place just made
-                // reach the spans' end: zeroed by words, with none of zero's checks, which
-                // cost a small value more than its stores.
-                ints.fill(0, at / 4, (at + CLASSES[k]) / 4);
+                // A slot is whole words at a multiple of 8: zeroed by words, with none of
+                // zero's checks, which cost a small value more than its stores.
+                views.ints.fill(0, at / 4, (at + CLASSES[k]) / 4);
                 return at;
             }
             const length = buddy.lengthOf(offset);
-            view = viewReaching(view, host, at + length);
-            zero(view, at, length);
+            zero(views.ints.buffer, at, length);
             return at;
         },
         /**
@@ -612,7 +603,7 @@ export function spansOver({ memory, head, base: said, identity }){
             try
             {
                 const offset = at - base;
-                if (!buddy.holds(offset) || lenders[offset / GRAIN] === SLAB)
+                if (!buddy.holds(offset) || views.ints[LENDERS + offset / GRAIN] === SLAB)
                 {
                     const value = packedAt(at);
                     if (value !== null)
@@ -687,8 +678,7 @@ export function spansOver({ memory, head, base: said, identity }){
             const length = buddy.lengthOf(at - base);
             if (length > was)
             {
-                view = viewReaching(view, host, at + length);
-                zero(view, at + was, length - was);
+                zero(views.ints.buffer, at + was, length - was);
             }
             return at;
         },
@@ -720,13 +710,13 @@ export function spansOver({ memory, head, base: said, identity }){
                 }
                 const offset = spanOf(at);
                 const owner = self.ownerOf(at);
-                if (owner !== identity.id || lenders[offset / GRAIN] !== 0)
+                if (owner !== identity.id || views.ints[LENDERS + offset / GRAIN] !== 0)
                 {
                     throw new Error(`spans: the span at ${at} is ${owner === identity.id
                         ? 'lent already' : `identity ${owner}'s`}, not this thread's to lend`);
                 }
-                lenders[offset / GRAIN] = identity.id;
-                words[LENT]++;
+                views.ints[LENDERS + offset / GRAIN] = identity.id;
+                views.ints[HEAD + LENT]++;
                 buddy.own(offset, to);
             }
             finally
@@ -746,12 +736,12 @@ export function spansOver({ memory, head, base: said, identity }){
             try
             {
                 const offset = spanOf(at);
-                if (lenders[offset / GRAIN] !== identity.id)
+                if (views.ints[LENDERS + offset / GRAIN] !== identity.id)
                 {
                     throw new Error(`spans: the span at ${at} is not lent by this thread`);
                 }
-                lenders[offset / GRAIN] = 0;
-                words[LENT]--;
+                views.ints[LENDERS + offset / GRAIN] = 0;
+                views.ints[HEAD + LENT]--;
                 buddy.own(offset, identity.id);
             }
             finally
@@ -760,15 +750,16 @@ export function spansOver({ memory, head, base: said, identity }){
             }
         },
         /** Whether a span or a packed value starts at `at`. @param {number} at */
-        holds: (/** @type {number} */ at)=>(buddy.holds(at - base) && lenders[(at - base) / GRAIN]
-            !== SLAB) || packedAt(at) !== null,
+        holds: (/** @type {number} */ at)=>(buddy.holds(at - base)
+            && views.ints[LENDERS + (at - base) / GRAIN] !== SLAB) || packedAt(at) !== null,
         /** The owner of the span at `at`: a borrower's id while lent. @param {number} at */
         ownerOf: (/** @type {number} */ at)=>{
             const value = packedAt(at);
             return buddy.ownerOf(value === null ? spanOf(at) : value.g * GRAIN);
         },
         /** The id that lent the span at `at`, 0 where it is not lent (a packed value never is). @param {number} at */
-        lenderOf: (/** @type {number} */ at)=>(packedAt(at) === null ? lenders[spanOf(at) / GRAIN] : 0),
+        lenderOf: (/** @type {number} */ at)=>(packedAt(at) === null
+            ? views.ints[LENDERS + spanOf(at) / GRAIN] : 0),
         /**
          * The bytes the span at `at` takes: its length rounded to a grain, or a packed
          * value's slot. @param {number} at
@@ -800,37 +791,37 @@ export function spansOver({ memory, head, base: said, identity }){
          * @param {number} id
          */
         gone(id){
-            lockForRepair(words, LOCK, identity, id, self.gone, 'spans');
+            lockForRepair(views.ints, HEAD + LOCK, identity, id, self.gone, 'spans');
             try
             {
                 /** @type {number[]} */
                 const found = [];
                 buddy.bodies((offset, owner)=>{
-                    if (owner === id || lenders[offset / GRAIN] === id)
+                    if (owner === id || views.ints[LENDERS + offset / GRAIN] === id)
                     {
                         found.push(offset);
                     }
                 });
                 for (const offset of found)
                 {
-                    const lender = lenders[offset / GRAIN];
+                    const lender = views.ints[LENDERS + offset / GRAIN];
                     // Lent by it: its borrower's alone, where the borrower lives.
                     if (lender === id && identities.live(buddy.ownerOf(offset)))
                     {
-                        lenders[offset / GRAIN] = 0;
-                        words[LENT]--;
+                        views.ints[LENDERS + offset / GRAIN] = 0;
+                        views.ints[HEAD + LENT]--;
                     }
                     else if (lender > 0 && lender !== id && identities.live(lender))
                     {
-                        lenders[offset / GRAIN] = 0;
-                        words[LENT]--;
+                        views.ints[LENDERS + offset / GRAIN] = 0;
+                        views.ints[HEAD + LENT]--;
                         buddy.own(offset, lender);
                     }
-                    else if (lenders[offset / GRAIN] === SLAB)
+                    else if (views.ints[LENDERS + offset / GRAIN] === SLAB)
                     {
                         // Its slab, whatever its head says: the lists are made again below.
                         buddy.give(offset, GRAIN);
-                        lenders[offset / GRAIN] = 0;
+                        views.ints[LENDERS + offset / GRAIN] = 0;
                     }
                     else
                     {
@@ -854,9 +845,10 @@ export function spansOver({ memory, head, base: said, identity }){
             // One step, as spans that grow have several.
             return { steps: 1, bytes: room, usedBytes: buddy.used(),
                 largestBytes: buddy.largest(room), largestSlotBytes: largestSlot(),
-                lent: Atomics.load(words, LENT),
-                refused: Atomics.load(words, REFUSED), packed: Atomics.load(words, PACKED),
-                packedBytes: Atomics.load(words, PACKED_BYTES) };
+                lent: Atomics.load(views.ints, HEAD + LENT),
+                refused: Atomics.load(views.ints, HEAD + REFUSED),
+                packed: Atomics.load(views.ints, HEAD + PACKED),
+                packedBytes: Atomics.load(views.ints, HEAD + PACKED_BYTES) };
         },
     };
     return self;

@@ -98,7 +98,7 @@
  */
 
 import { CannotWait, deadlineOf, mayBlock, waitFor, wake, whole } from './bell.js';
-import { WrongLayout, alignUp, bufferReaching, bufferTo,
+import { WrongLayout, alignUp, bufferReaching, bufferTo, bytesKept,
     isBufferOf, joinWords, placeIn, viewReaching }
     from './bytes.js';
 import { GRAIN, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
@@ -2274,7 +2274,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             const slot = lend & (slots - 1);
             const at = atOf(words[slotOf(slot) + ROOM] - 1);
-            const view = bytesNow(at + length).subarray(at, at + length);
+            const view = bytesKept(holderOf(lending.memory), at, length);
             rooms.set(at, { slot, number: numberOf(lend), length, lent: false,
                 buffer: view.buffer });
             return view;

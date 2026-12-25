@@ -31,42 +31,79 @@ const reports = async(/** @type {string} */ code)=>(await eslint.lintText(code,
     { filePath: 'src/kept-buffers.js' })).flatMap(result=>result.messages)
     .filter(message=>message.ruleId === 'style/no-kept-view').length;
 
-test('a cache whose memory grows in many steps holds no buffer a step, only one a doubling',
-    async()=>{
-        const count = 256 * MIB / PAGE_BYTES;
-        const memory = new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
-        /** @type {Map<number, WeakRef<object>>} */
-        const buffers = new Map();
-        const { get } = /** @type {{ get: () => ArrayBufferLike }} */ (
-            Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, 'buffer'));
-        Object.defineProperty(memory, 'buffer', { get(){
-            const buffer = get.call(memory);
-            buffers.has(buffer.byteLength)
-                || buffers.set(buffer.byteLength, new WeakRef(buffer));
-            return buffer;
-        } });
-        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
-        const { keeper, reader } = await cacheOf({ segmentBytes: MIB, disk: null,
-            account: createAccountMemory({ limit: 256 * MIB,
-                kinds: { cache: Infinity, control: Infinity } }),
-            memory: pageArena(memory, pages) });
-        for (let i = 0; i < 1200; i++)
-        {
-            assert.equal(reader.put(`b/${i}`, new Uint8Array(100_000).fill(i)), true);
-        }
-        assert.ok(buffers.size > 40, `grown in ${buffers.size} steps`);
+/** A cache whose memory grows from a page, and the buffers of it held after a collection. */
+const growing = async()=>{
+    const count = 256 * MIB / PAGE_BYTES;
+    const memory = new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
+    /** @type {Map<number, WeakRef<object>>} */
+    const buffers = new Map();
+    const { get } = /** @type {{ get: () => ArrayBufferLike }} */ (
+        Object.getOwnPropertyDescriptor(WebAssembly.Memory.prototype, 'buffer'));
+    Object.defineProperty(memory, 'buffer', { get(){
+        const buffer = get.call(memory);
+        buffers.has(buffer.byteLength) || buffers.set(buffer.byteLength, new WeakRef(buffer));
+        return buffer;
+    } });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count });
+    const { keeper, reader } = await cacheOf({ segmentBytes: MIB, disk: null,
+        account: createAccountMemory({ limit: 256 * MIB,
+            kinds: { cache: Infinity, control: Infinity } }),
+        memory: pageArena(memory, pages) });
+    return { memory, keeper, reader, buffers, held: async()=>{
         for (let turn = 0; turn < 3; turn++)
         {
             await new Promise(resolve=>setTimeout(resolve, 5));
             collect();
         }
-        const held = [...buffers].filter(([, one])=>one.deref() !== undefined)
+        return [...buffers].filter(([, one])=>one.deref() !== undefined)
             .map(([length])=>length / MIB);
-        // One a doubling of the length, and the memory's own now.
-        assert.ok(held.length <= Math.log2(count) + 2, `${held.length} held: ${held}`);
+    } };
+};
+/** One a doubling of the length, and the memory's own now. */
+const DOUBLINGS = Math.log2(256 * MIB / PAGE_BYTES) + 2;
+
+test('a cache whose memory grows in many steps holds no buffer a step, only one a doubling',
+    async()=>{
+        const { keeper, reader, buffers, held } = await growing();
+        for (let i = 0; i < 1200; i++)
+        {
+            assert.equal(reader.put(`b/${i}`, new Uint8Array(100_000).fill(i)), true);
+        }
+        assert.ok(buffers.size > 40, `grown in ${buffers.size} steps`);
+        const now = await held();
+        assert.ok(now.length <= DOUBLINGS, `${now.length} held: ${now}`);
         assert.equal(reader.with('b/7', body=>body[5]), 7);
         keeper.close();
     });
+
+test('rooms held for long, low in a memory that other bodies made longer, hold the buffers that'
+    + ' reach them, not the longest of each one\'s moment', async()=>{
+    const { keeper, reader, buffers, held } = await growing();
+    // The segments of held memory, made while the memory is short: one room in four stays.
+    for (let i = 0; i < 80; i++)
+    {
+        assert.ok(reader.hold(`low/${i}`, 256 * 1024));
+    }
+    for (let i = 0; i < 80; i++)
+    {
+        i % 4 === 0 || reader.abandon(`low/${i}`);
+    }
+    const rooms = [];
+    for (let i = 0; i < 40; i++)
+    {
+        for (let k = 0; k < 5; k++)
+        {
+            assert.equal(reader.put(`b/${i}/${k}`, new Uint8Array(MIB * 3 / 4)), true);
+        }
+        rooms.push(reader.hold(`h/${i}`, 256 * 1024));
+    }
+    assert.ok(buffers.size > 40, `grown in ${buffers.size} steps`);
+    const low = rooms.filter(room=>room !== null && room.byteOffset < 32 * MIB).length;
+    assert.ok(low > 30, `${low} of them low`);
+    const now = await held();
+    assert.ok(now.length <= DOUBLINGS, `${now.length} held: ${now}`);
+    keeper.close();
+});
 
 test('a view of the shared words kept in an object, an outer binding or a closure is refused, and'
     + ' one read in its own call passes', async()=>{

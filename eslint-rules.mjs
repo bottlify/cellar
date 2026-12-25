@@ -555,10 +555,14 @@ const noKeptView = context=>{
     return {
         MemberExpression: (/** @type {any} */ node)=>{
             const { parent } = node;
-            if (node.computed || node.property.name !== 'ints'
+            if (node.computed || !(node.property.name === 'ints'
+                || ['signed', 'doubles'].includes(node.property.name)
+                && node.object.name === 'views')
                 || (parent.type === 'MemberExpression' && parent.object === node
                     // A part of it holds the buffer as it does, its buffer all the more.
-                    && !['subarray', 'buffer'].includes(parent.property.name))
+                    && (!['subarray', 'buffer'].includes(parent.property.name)
+                        || parent.parent.type === 'CallExpression'
+                        && parent.parent.arguments.includes(parent)))
                 || (parent.type === 'AssignmentExpression' && parent.left === node)
                 || parent.type === 'CallExpression' || parent.type === 'BinaryExpression'
                 || (parent.type === 'VariableDeclarator' && parent.parent.kind === 'const'
