@@ -165,6 +165,12 @@ test('a lend claimed, read, copied to a thread\'s own bytes: nothing once the sa
             borrower.finish();
         },
     });
+    const held = [lender.lend(data, 4096), lender.lend(data + PAGE, 4096)];
+    assert.equal(lender.outstanding(), 2);
+    assert.equal(lender.outstanding(), lender.figures().outstanding);
+    await makeNothing({ 'how many are out': ()=>lender.outstanding() });
+    held.forEach(lend=>borrower.borrow(lend, ()=>{}));
+    assert.equal(lender.outstanding(), 0);
     await makeNothing({ 'a room': ()=>lender.dropRoom(
         /** @type {Uint8Array} */ (lender.takeRoom(4096))) }, 112);
     run.close();

@@ -77,7 +77,19 @@ const S_BITS = 2;
 const S_NEXT = 4;
 const S_PREVIOUS = 5;
 /** @param {number} bytes */
-const classOf = bytes=>(bytes > PACKED_MOST ? -1 : CLASSES.findIndex(size=>size >= bytes));
+const classOf = bytes=>{
+    if (bytes > PACKED_MOST)
+    {
+        return -1;
+    }
+    // No `findIndex`: its function holds `bytes`, 96 bytes a place where it is not inlined.
+    let k = 0;
+    while (CLASSES[k] < bytes)
+    {
+        k++;
+    }
+    return k;
+};
 /** The slots of a slab of class `k`. @param {number} k */
 const slotsOf = k=>Math.floor((GRAIN - SLAB_HEAD) / CLASSES[k]);
 

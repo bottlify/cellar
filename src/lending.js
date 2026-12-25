@@ -1198,6 +1198,25 @@ function openSides(lending, source, identity, side){
             finish(borrower ? OUT : NOT_READ);
             return true;
         },
+        /** How many lends are out: neither done nor taken back. */
+        outstanding(){
+            if (last !== null)
+            {
+                return last.outstanding;
+            }
+            let out = 0;
+            for (let w = 0; w < bitCount; w++)
+            {
+                for (let bits = Atomics.load(words, BITS + w); bits !== 0; bits &= bits - 1)
+                {
+                    const slot = w * 32 + 31 - Math.clz32(bits & -bits);
+                    const state = slot < slots ? Atomics.load(words, slotOf(slot) + STATE)
+                        & STATE_BITS : FREE;
+                    out += state !== FREE && state !== DONE ? 1 : 0;
+                }
+            }
+            return out;
+        },
         /**
          * The lends out, and what was lent, refused, stashed, waited for, lost,
          * withdrawn and dropped, the claims whose copy found no room; the waits by what
@@ -2553,6 +2572,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             sides.end();
         },
         gone: sides.gone,
+        /** `figures().outstanding` alone, with no report made: why a lend was refused, say. */
+        outstanding: sides.outstanding,
         figures: ()=>sides.figures(walked()),
     };
     return self;
