@@ -2317,6 +2317,8 @@ async function keeperOf(options, taking){
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
     let avoidFrom = 0;
     let avoidEnd = 0;
+    /** Whether the segment begun last lies there. */
+    let madeAvoided = false;
     /** Whether segment `at` reaches into them. @param {number} at */
     const avoided = at=>avoidEnd > 0 && segmentAt(at).base < avoidEnd
         && segmentAt(at).base + segmentAt(at).size > avoidFrom;
@@ -2399,11 +2401,22 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
+        if (avoidEnd > 0 && madeAvoided)
+        {
+            return -1;
+        }
         const made = newShared(list, need);
         if (made < 0)
         {
             noneOver = need;
             noneAt = tick();
+            return -1;
+        }
+        // Begun where bodies are not moved to, as nothing was free elsewhere: it goes back empty,
+        // and no other is begun for what `clearPlace` moves now.
+        madeAvoided = avoided(made);
+        if (madeAvoided)
+        {
             return -1;
         }
         const offset = placeCovered(made, length);
@@ -2471,6 +2484,7 @@ async function keeperOf(options, taking){
         {
             avoidFrom = arena.homesFrom ?? 0;
             avoidEnd = program;
+            madeAvoided = false;
             const beside = placeIn(list, length);
             avoidEnd = 0;
             if (beside >= 0)
@@ -3684,13 +3698,18 @@ async function keeperOf(options, taking){
         return true;
     };
     /**
-     * Shared segment `at`'s room lists out of `[from, end)`, to a range of their length elsewhere.
+     * Whether a segment's lists reach into `[from, end)`.
      *
-     * @param {number} at @param {number} from @param {number} end
+     * @param {NonNullable<typeof segments[number]>} one @param {number} from @param {number} end
      */
-    const moveLists = (at, from, end)=>{
-        const one = segmentAt(at);
-        const bytes = buddyBytes(one.cover);
+    const listsIn = (one, from, end)=>one.lists >= 0 && one.lists < end
+        && one.lists + buddyBytes(one.cover) > from;
+    /**
+     * A range of `bytes` for a segment's lists out of `[from, end)`, -1 where there is none.
+     *
+     * @param {number} bytes @param {number} from @param {number} end
+     */
+    const listsOutside = (bytes, from, end)=>{
         /** @type {number[]} */
         const inside = [];
         let lists = takeSegment(bytes, RANGE_UNIT);
@@ -3703,6 +3722,34 @@ async function keeperOf(options, taking){
         {
             arena.give(range, bytes);
             sayTaken(-bytes);
+        }
+        return lists;
+    };
+    /**
+     * Shared segment `at`'s room lists out of `[from, end)`, to a range of their length elsewhere.
+     *
+     * @param {number} at @param {number} from @param {number} end
+     * @param {boolean} must  bodies cooled for their room where there is none
+     */
+    const moveLists = (at, from, end, must)=>{
+        const one = segmentAt(at);
+        const bytes = buddyBytes(one.cover);
+        let lists = listsOutside(bytes, from, end);
+        if (lists < 0 && must)
+        {
+            // None free that is not the program's: pages of other bodies are, once they leave.
+            heldAt = segmentStorage();
+            const need = heldOf(bytes);
+            giveFree(gaveBack, need);
+            gaveBack(need, 0) || coolFor(gaveBack, need);
+            lists = listsOutside(bytes, from, end);
+        }
+        // Its last body gone with those, it holds no lists.
+        if (lists >= 0 && segments[at] !== one)
+        {
+            arena.give(lists, bytes);
+            sayTaken(-bytes);
+            return;
         }
         // Nor where bodies are not moved to now (`avoided`): a page just emptied for the frame that
         // waits for it was the first free, and the frame lay astray for it.
@@ -3738,6 +3785,7 @@ async function keeperOf(options, taking){
         const end = from + bytes;
         avoidFrom = beside > 0 ? Math.min(from, arena.homesFrom ?? from) : from;
         avoidEnd = Math.max(end, beside);
+        madeAvoided = false;
         try
         {
             moveOutOf(from, end, must && avoidEnd === end);
@@ -3745,6 +3793,7 @@ async function keeperOf(options, taking){
             {
                 avoidFrom = from;
                 avoidEnd = end;
+                madeAvoided = false;
                 moveOutOf(from, end, true);
             }
         }
@@ -3771,9 +3820,10 @@ async function keeperOf(options, taking){
             {
                 continue;
             }
-            if (one.lists >= 0 && one.lists < end && one.lists + buddyBytes(one.cover) > from)
+            listsIn(one, from, end) && moveLists(at, from, end, must);
+            if (segments[at] !== one)
             {
-                moveLists(at, from, end);
+                continue;
             }
             if (one.base >= end || one.base + one.reach <= from)
             {
@@ -3810,7 +3860,9 @@ async function keeperOf(options, taking){
         for (let at = 0; at < segments.length; at++)
         {
             const one = segments[at];
-            if (!one || one.buddy === null || one.base >= end)
+            // A segment begun for them on the way may have put its lists there.
+            one && listsIn(one, from, end) && moveLists(at, from, end, must);
+            if (!one || one !== segments[at] || one.buddy === null || one.base >= end)
             {
                 continue;
             }

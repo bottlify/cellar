@@ -2729,7 +2729,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         let best = -1;
         let least = length + 1;
         const now = stayed.size > 0 ? performance.now() : 0;
-        for (let start = aligned(0, unit, first); start + length <= homesLo; start += unit)
+        // From the top down: the keeper's own index, which cannot move, was taken first and lies
+        // lowest, and a look at it page by page was all the tries there are.
+        for (let start = Math.floor((first + homesLo - length) / unit) * unit - first; start >= 0;
+            start -= unit)
         {
             let held = 0;
             for (let index = start; index < start + length && held < least; index++)
