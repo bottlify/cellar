@@ -64,6 +64,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
 - A claim that finds the stash full takes the rooms held for lends made ahead before it waits (`figures().roomsGivenUp`).
+- **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
 - **`LendTimedOut` says what the claim waited for**: a borrower's read, or room for a copy, with what the stash had free.
 - **A memory is no longer than what is in use and a step.** A range that grows lay past the memory's end, and frames without a window 16 MiB apart: a small process had 109 MiB of length for 25 in use, and has 27. JavaScriptCore writes every page a memory grows by. A memory grows by 1 to 4 MiB at a time now.
 - **A miss in a full RAM with no disk costs the same whatever the RAM's size.** The frames' clock went over every frame that has nowhere to go, up to four times a miss; it looks at those that can leave.

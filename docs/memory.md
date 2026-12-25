@@ -166,6 +166,8 @@ thread wait for it.
   is wanted past that. Nobody holds a lock between the look and the put-out: threads that look in
   the same instant may each put out for the same wants, so the most past them is the wants once
   more for each such thread; a keeper gives page by page, by whole segments for a run.
+- **A caller's own time comes first**: `withRoom(..., until)` answers by it, for one page or many,
+  whoever is at it. An urgent reserve's second is such a time.
 - **The clock runs from a giver's last step**, not from the ask: a page given back, a frame or, by
   a keeper that may give, a body written. With no giver known to be at it the taker waits a second
   past the last step (a thread's end is one, as it gives back what it held), 30 s where one is: a

@@ -1744,6 +1744,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     };
     /** Whether the claim under way waits for the reads it meets (`claim`'s `wait`). */
     let waiting = true;
+    /** When that claim ends its waits, one time for all the lends it meets; 0 before the first. */
+    let claimUntil = 0;
     /** The lends the claim under way leaves reading its range in place. */
     let left = 0;
     /**
@@ -1883,7 +1885,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             const started = clock.now();
             try
             {
-                const deadline = deadlineOf(waitLimitMs);
+                const deadline = claimUntil ||= deadlineOf(waitLimitMs);
                 if (state === LENT)
                 {
                     state = waitForRoom(slot, from, lent, lendNumber, deadline);
@@ -2301,6 +2303,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
             waiting = wait;
             left = 0;
+            const outer = claimUntil;
+            claimUntil = 0;
             try
             {
                 claimIn(address, length);
@@ -2309,6 +2313,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             finally
             {
                 waiting = true;
+                claimUntil = outer;
                 walkEnds();
             }
         },

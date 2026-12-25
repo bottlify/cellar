@@ -854,10 +854,11 @@ export function createReader({ shared, keeper, identity, pages }){
      * reserve is (`askedAgain`): a body that cannot come back throws `NoRoom`,
      * counted under `count`, never a miss that looks like no body.
      *
-     * @param {string} name @param {'misses' | 'keepFailed'} count
+     * @param {string} name @param {'misses' | 'keepFailed'} count @param {number} [deadline]
      */
-    const raised = (name, count)=>askRaise(name) || (granted[P_ID] < 0
-        && askedAgain(name, lengthOf(name), ()=>askRaise(name) || granted[P_ID] === 0, count));
+    const raised = (name, count, deadline)=>askRaise(name) || (granted[P_ID] < 0
+        && askedAgain(name, lengthOf(name), ()=>askRaise(name) || granted[P_ID] === 0, count,
+            deadline));
     /** @param {string} name */
     const askRaise = name=>{
         granted[P_ID] = 0;
@@ -907,10 +908,10 @@ export function createReader({ shared, keeper, identity, pages }){
      *
      * @param {string} name @param {number} length @param {() => boolean} again
      * @param {'refused' | 'misses' | 'keepFailed'} count
+     * @param {number} [deadline]  one for all the tries of a call
      * @returns {true}
      */
-    const askedAgain = (name, length, again, count)=>{
-        const deadline = deadlineOf(URGENT_MS);
+    const askedAgain = (name, length, again, count, deadline = deadlineOf(URGENT_MS))=>{
         for (;;)
         {
             saidGoneHere();
@@ -920,7 +921,7 @@ export function createReader({ shared, keeper, identity, pages }){
             // the wait's bound, past which a held refusal is said as below.
             if (why === 'held' && pages !== undefined && performance.now() < deadline)
             {
-                if (fromSpaces(name, length, again, count))
+                if (fromSpaces(name, length, again, count, deadline))
                 {
                     return true;
                 }
@@ -960,14 +961,14 @@ export function createReader({ shared, keeper, identity, pages }){
      * NoRoom's words and withRoom's in its detail, counted under `count`.
      *
      * @param {string} name @param {number} length @param {() => boolean} again
-     * @param {'refused' | 'misses' | 'keepFailed'} count
+     * @param {'refused' | 'misses' | 'keepFailed'} count @param {number} deadline
      */
-    const fromSpaces = (name, length, again, count)=>{
+    const fromSpaces = (name, length, again, count, deadline)=>{
         const wanted = Math.max(1, Math.ceil(Math.abs(granted[P_SEGMENT]) / PAGE_BYTES));
         try
         {
             return /** @type {import('./pages.js').Pages} */ (pages).withRoom(wanted, askHeld,
-                heldRefused, again, wanted);
+                heldRefused, again, wanted, deadline);
         }
         catch (e){
             if (!(e instanceof RoomRefused))
@@ -1360,6 +1361,8 @@ export function createReader({ shared, keeper, identity, pages }){
             {
                 return remembered;
             }
+            // One time for all its tries.
+            let until = 0;
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
                 const found = lookUp(name);
@@ -1372,7 +1375,8 @@ export function createReader({ shared, keeper, identity, pages }){
                 {
                     return found;
                 }
-                if (!((state === COLD || state === MOVING) && raised(name, 'misses')))
+                if (!((state === COLD || state === MOVING)
+                    && raised(name, 'misses', until ||= deadlineOf(URGENT_MS))))
                 {
                     break;
                 }
@@ -1909,10 +1913,13 @@ export function createReader({ shared, keeper, identity, pages }){
         keep(name){
             usable();
             checkName(name);
+            // One time for all its tries.
+            let until = 0;
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
                 const got = enterKept(name);
-                if (got !== COLD || !raised(name, 'keepFailed'))
+                if (got !== COLD
+                    || !raised(name, 'keepFailed', until ||= deadlineOf(URGENT_MS)))
                 {
                     return keptAs(got);
                 }
@@ -2002,6 +2009,8 @@ export function createReader({ shared, keeper, identity, pages }){
         lend(name){
             usable();
             checkName(name);
+            // One time for all its tries.
+            let until = 0;
             for (let tries = 0; tries < KEEP_TRIES; tries++)
             {
                 forget(name);
@@ -2039,7 +2048,7 @@ export function createReader({ shared, keeper, identity, pages }){
                 }
                 try
                 {
-                    if (!raised(name, 'misses'))
+                    if (!raised(name, 'misses', until ||= deadlineOf(URGENT_MS)))
                     {
                         return null;
                     }

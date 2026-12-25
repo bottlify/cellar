@@ -643,7 +643,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => number} takersDemand  {@internal} of the demand, what takers that are no space
  *     want (`withRoom`), which a space gives for past its share
  * @property {<T>(wanted: number, take: (a: any, b: any) => (T | null),
- *     refused: (a: any, b: any) => string, a?: any, b?: any) => T} withRoom  `take(a, b)`'s
+ *     refused: (a: any, b: any) => string, a?: any, b?: any, until?: number) => T} withRoom
+ *     `take(a, b)`'s
  *     answer, the one way a taker that is no space takes pages (a place, a reach): where
  *     it answers null and a space's frames hold pages, on a thread that may wait, the page
  *     it lacks stands in the demand until it has it, and `take` is made again each time the
@@ -2517,9 +2518,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @template T
      * @param {number} wanted @param {(a: any, b: any) => (T | null)} take
      * @param {(a: any, b: any) => string} refused @param {any} a @param {any} b
-     * @returns {T}
+     * @param {number} until @returns {T}
      */
-    const waitRoomFor = (wanted, take, refused, a, b)=>{
+    const waitRoomFor = (wanted, take, refused, a, b, until)=>{
         // Asked only where a space or the keeper could give and this thread waits for
         // it: a demand nobody takes would have the spaces evict for nothing. The keeper's
         // pages (`spare`) count as the frames do: its bodies leave for the want too.
@@ -2676,11 +2677,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // Only pins in the way: held for a copy or a draw, they end by themselves, and
                 // a taker refused asks no more. Waited for the time a silent giver is.
                 const pinned = coming === ROOM_PINNED || ((none | stays) & RUN_PINNED) !== 0;
-                if (pinned && performance.now() - asked < ROOM_MS)
+                if (pinned && performance.now() < Math.min(asked + ROOM_MS, until))
                 {
                     wantStill();
                     askKeeperHere();
-                    pause = Math.min(2 * pause, LOOK_MS);
+                    pause = Math.min(2 * pause, LOOK_MS, Math.max(0, until - performance.now()));
                     waitForPin(generation, seen, pause);
                     generation = row ? 0 : generation;
                     continue;
@@ -2703,7 +2704,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 if (stays !== 0 || pinned)
                 {
                     throw new RoomRefused(`${refused(a, b)}; no frame of any space can go (${
-                        pinned ? `pinned, none let go of in ${ROOM_MS} ms`
+                        pinned ? `pinned, none let go of in ${
+                            Math.min(ROOM_MS, Math.round(performance.now() - asked))} ms`
                             : 'every one written, with no page file in the run'}) and the keeper`
                         + ' has none to give', 'pinned');
                 }
@@ -2721,6 +2723,13 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // raised before a take that finds its page has a giver give twice.
                 wantStill();
                 const now = performance.now();
+                // The caller's own time, whoever is at it.
+                if (now >= until)
+                {
+                    throw new RoomRefused(`${refused(a, b)}; ${wanted} page${wanted > 1 ? 's' : ''}`
+                        + ` asked of the spaces of frames, not had in its caller's time (waited ${
+                            Math.round(now - asked)} ms)`, 'timed-out');
+                }
                 // What was on its way failed, went elsewhere or did not come by a look's
                 // time: the keeper, which left the want to it, is asked.
                 const late = (!row || lack > 0) && now - asked >= LOOK_MS;
@@ -2764,7 +2773,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 askKeeperHere();
                 // Its own put-outs are settled by no other thread, and a giver gone or
                 // stopped rings nothing: looked at again in a while whatever rings.
-                waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, Math.min(since + bound,
+                waitFor(head, H_ROOM, seen, H_ROOM_SLEEPS, Math.min(since + bound, until,
                     now + (coming === ROOM_ASKED && place >= 0 ? LOOK_MS : SETTLE_MS)));
             }
         }
@@ -3591,7 +3600,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return taken;
         },
         takersDemand: ()=>Atomics.load(head, H_TAKERS),
-        withRoom(wanted, take, refused, a, b){
+        withRoom(wanted, take, refused, a, b, until = Infinity){
             check();
             takesApart = false;
             const got = take(a, b);
@@ -3601,7 +3610,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             try
             {
-                return waitRoomFor(wanted, take, refused, a, b);
+                return waitRoomFor(wanted, take, refused, a, b, until);
             }
             catch (e){
                 e instanceof RoomRefused && noteRefused(2, wanted);
