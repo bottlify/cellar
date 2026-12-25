@@ -19,8 +19,8 @@ const F = 65536;
 /** The answer that says yes, its words whole. */
 const said = ()=>new Uint8Array(32);
 
-test('a page put out that is not answered in its time stays, those after it are refused at once, and'
-    + ' the first word of the keeper ends that', async()=>{
+test('a page put out that is not answered in its time stays, those after it are refused at once,'
+    + ' and the first word of the keeper ends that', async()=>{
     let answers = true;
     /** @type {{ op: number, timeoutMs: number | undefined }[]} */
     const asked = [];

@@ -623,6 +623,8 @@ const NOT_RUN = 'the other side opened anew before the call was taken; it was no
 const NOT_RUN_ANSWER = 3;
 /** A slot's failed word of a call in place not run: no failure is sent before it. */
 const NOT_RUN_IN_PLACE = 2;
+/** One whose failure lies in the slot itself, as text: no record of it is on its way. */
+const FAILED_HERE = 3;
 /** What `answerWords` is handed for a call in place not run. */
 const NOT_RUN_FAILURE = Symbol('not run');
 
@@ -714,6 +716,36 @@ const FAILURE_CUT = 4;
 /** The failure a cut that crossed stands for. @param {Cut} cut */
 const failureCut = cut=>(typeof cut === 'number' ? new LinkFailureCut(cut, '', null, '')
     : new LinkFailureCut(cut[0], cut[1], cut[2], cut[3]));
+/**
+ * What of `failure` fits in a slot's `answer`, as text, written there: its bytes.
+ *
+ * @param {Int32Array} answer @param {unknown} failure
+ */
+const writeFailure = (answer, failure)=>{
+    const { name, message } = failure instanceof Error ? failure
+        : { name: 'Error', message: String(failure) };
+    const text = new TextEncoder().encode(JSON.stringify([name, message]));
+    const length = Math.min(text.length, answer.byteLength);
+    new Uint8Array(answer.buffer, answer.byteOffset, length).set(text.subarray(0, length));
+    return length;
+};
+/**
+ * The failure `writeFailure` wrote in `length` bytes of `bytes`.
+ *
+ * @param {Uint8Array} bytes @param {number} length @returns {Error}
+ */
+const readFailure = (bytes, length)=>{
+    const text = new TextDecoder().decode(bytes.slice(0, length));
+    try
+    {
+        const [name, message] = JSON.parse(text);
+        return Object.assign(new Error(message), { name });
+    }
+    catch {
+        // Cut: as much of it as came.
+        return new LinkFailureCut(length, '', null, text);
+    }
+};
 /**
  * `text` cut to half, never inside a pair of UTF-16 units.
  *
@@ -2165,7 +2197,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      *
      * @param {((error?: unknown) => void) | null} settle
      */
-    const sendBlocks = settle=>settle === null && unsent.length === 0 && mayBlock();
+    const sendBlocks = settle=>settle === null && unsent.length === 0 && !wording && mayBlock();
     /** The room a record is tried in, in place: as long as the longest sent since, rounded up. */
     let guess = FIRST_GUESS;
     /**
@@ -3077,9 +3109,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             throw new Error('link: an answer with no call taken');
         }
         const notRunHere = failure === NOT_RUN_FAILURE;
+        const inWords = words[theirSlots[slotOf(callsTaken)].at + METHOD] === 0;
+        // A record of it would go after those that have no room, which may be the asker's to give.
+        const here = failure !== undefined && !notRunHere && inWords && unsent.length > 0;
         try
         {
-            if (failure !== undefined && !notRunHere)
+            if (here)
+            {
+                length = writeFailure(theirSlots[slotOf(callsTaken)].answer, failure);
+            }
+            else if (failure !== undefined && !notRunHere)
             {
                 sendWordsFailure(failure);
             }
@@ -3090,8 +3129,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             // call failed, never the slot held and every call after it unanswered.
             const at = theirSlots[slotOf(callsTaken)].at;
             holding = false;
-            words[at + FAILED] = failure === undefined ? 0 : notRunHere ? NOT_RUN_IN_PLACE : 1;
-            words[at + ANSWER_BYTES] = failure === undefined ? length : 0;
+            words[at + FAILED] = failure === undefined ? 0 : notRunHere ? NOT_RUN_IN_PLACE
+                : here ? FAILED_HERE : 1;
+            words[at + ANSWER_BYTES] = failure === undefined || here ? length : 0;
+            ordered ||= !inWords || (failure !== undefined && !here && !notRunHere);
             callsTaken = (callsTaken + 1) | 0;
             // Within a pass over the calls waiting, the count goes out once, at its end.
             if (passing)
@@ -3114,20 +3155,27 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     let passing = false;
     /** Whether answers in place are given and their count not published yet. */
     let answersOwed = false;
+    /** Whether one of those comes after the records sent before it (`publishAnswers`). */
+    let ordered = false;
+    /** Whether a call of words is being run: what it sends waits for no room (`sendBlocks`). */
+    let wording = false;
     /**
      * Publishes the count of the other side's calls answered, once what this
      * side sent before them is all in the ring: a failure goes as a record
      * before its answer, and a side that cannot block keeps what has no room
      * yet for its next pump (`unsent`); published sooner, the asker would see
-     * the answer and look for a failure not there.
+     * the answer and look for a failure not there. A method's answer keeps that order too. One
+     * of words waits for no record: what those wait for may be room the asker keeps, asleep
+     * till it is answered (a program that asked its keeper to put out a page).
      */
     const publishAnswers = ()=>{
-        if (unsent.length > 0)
+        if (unsent.length > 0 && ordered)
         {
             answersOwed = true;
             return;
         }
         answersOwed = false;
+        ordered = false;
         Atomics.store(words, theirs + ANSWERED, callsTaken);
         sent(outbound.bell.ring());
     };
@@ -3191,6 +3239,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         holding = true;
         let failure;
         let length = size * 4;
+        wording = true;
         try
         {
             const said = /** @type {WordsHandler} */ (wordsHandler)(slot.request, slot.answer,
@@ -3207,7 +3256,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             failure = e ?? new Error('link: a call in place failed');
         }
-        answerWords(failure, length);
+        try
+        {
+            answerWords(failure, length);
+        }
+        finally
+        {
+            wording = false;
+        }
     };
     /**
      * Runs the call of method `number` in `slot`, its arguments read where they lie; its
@@ -3265,7 +3321,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         finally
         {
             passing = false;
-            if (answersOwed && unsent.length === 0)
+            if (answersOwed)
             {
                 publishAnswers();
             }
@@ -3402,6 +3458,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (words[mySlots[slot].at + FAILED] === NOT_RUN_IN_PLACE)
         {
             throw new LinkNotSent(saidOf(what, method), NOT_RUN);
+        }
+        if (words[mySlots[slot].at + FAILED] === FAILED_HERE)
+        {
+            throw readFailure(mySlots[slot].answerBytes, words[mySlots[slot].at + ANSWER_BYTES]);
         }
         // Its failure was sent before its answer: with the answer seen, it is in.
         if (!failures.has(n))
