@@ -92,9 +92,14 @@ test('threads that read a window by plain accesses, then by its flags, while its
         {
             await new Promise(resolve=>setTimeout(resolve, 5));
         }
-        const until = performance.now() + 4000;
-        for (let next = FRAMES; performance.now() < until;
-            next = next === LAST ? FRAMES : next + 1)
+        // For 4 s, and on until enough went out and came back, on a machine busy with others.
+        const from = performance.now();
+        const enough = ()=>{
+            const { pagesOut, pagesIn } = space.figures();
+            const ms = performance.now() - from;
+            return ms > 30_000 || (ms > 4000 && pagesOut > 500 && pagesIn > 100);
+        };
+        for (let next = FRAMES; !enough(); next = next === LAST ? FRAMES : next + 1)
         {
             space.unmap(next * F, F);
             await mapped(next);
