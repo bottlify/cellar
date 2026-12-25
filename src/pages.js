@@ -51,7 +51,8 @@ import { TURNS, deadlineOf, hold, letGo, mayBlock, nextTurn, publish, sharedOnly
     whole }
     from './bell.js';
 import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PINNED,
-    RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
+    RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homeWanted, lookAtHomes, runFor,
+    runKinds }
     from './frame-words.js';
 import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
     reaches, viewReaching, viewsTo, zeroPages }
@@ -730,9 +731,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     refused, once every space that holds a page refused it (`refuseRun`'s causes,
  *     or-ed); 0 while one has not
  * @property {() => void} dropRun  the run this opening asked let go of; nothing where none is
- * @property {() => ({ length: number, page: number, generation: number, floor: number,
- *     toKeeper: boolean } | null)} run  the run asked, for a space to answer: its length, its
- *     first page where
+ * @property {() => number} runLength  {@internal} the length of the run asked, 0 for none
+ * @property {(into?: { length: number, page: number, generation: number, floor: number,
+ *     toKeeper: boolean }) => ({ length: number, page: number, generation: number,
+ *     floor: number, toKeeper: boolean } | null)} run  the run asked, for a space to answer, in
+ *     `into` where the caller has a record of its own: its length, its first page where
  *     a space chose it (-1 while none did), its generation, and the page below which none
  *     is chosen any more (`unchooseRun`), and whether it is the keeper's alone to make for now;
  *     null where none is
@@ -883,8 +886,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the account's
  *     maker: what its keeper lacks of it is no other take's, and counts as the run's own for the
  *     commit limit
- * @property {(by: number) => void} cached  {@internal} `by` pages more are the keeper's (before it
- *     takes them), or fewer (before it gives them)
+ * @property {(by: number) => void} cached  {@internal} `by` pages more are the keeper's, or
+ *     fewer, before it gives them; those it takes are counted by the take (`TakenRun.cached`)
  * @property {() => void} cachedNone  {@internal} the keeper ended: none are
  * @property {() => number} overFloor  {@internal} the pages the keeper holds past its floor, all it
  *     gives for a demand: Infinity with no floor
@@ -3618,8 +3621,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         reach: end=>holding(end - first),
         movesAside(){
-            const run = self.run();
-            let lack = run === null ? Infinity : run.length - (count - takenNow());
+            const length = Atomics.load(head, H_RUN);
+            let lack = length <= 0 ? Infinity : length - (count - takenNow());
             // Those given back that wait for the readers inside are as good as free.
             for (let place = 0; lack > 0 && lack <= count && place < spaces; place++)
             {
@@ -4304,18 +4307,22 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 letGoRun(Atomics.load(head, H_RUN_GEN));
             }
         },
-        run(){
+        runLength: ()=>Math.max(0, Atomics.load(head, H_RUN)),
+        run(into){
             // The length first: published last by `askRun`, it comes with its generation.
             const length = Atomics.load(head, H_RUN);
             if (length <= 0)
             {
                 return null;
             }
-            const generation = Atomics.load(head, H_RUN_GEN);
+            const run = into ?? { length: 0, page: 0, generation: 0, toKeeper: false, floor: 0 };
+            run.length = length;
+            run.generation = Atomics.load(head, H_RUN_GEN);
             const chosen = Atomics.load(head, H_RUN_AT);
-            return { length, page: chosen === 0 ? -1 : first + chosen - 1, generation,
-                toKeeper: (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0,
-                floor: first + (Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1) };
+            run.page = chosen === 0 ? -1 : first + chosen - 1;
+            run.toKeeper = (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0;
+            run.floor = first + (Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1);
+            return run;
         },
         chooseRun(generation, page, keepers = false){
             const index = whole('pages', 'a page', page) - first;
@@ -4934,9 +4941,9 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             weighs[ranges[i + 2]] += Math.ceil(ranges[i + 1] / PAGE_BYTES);
         }
         // A run on the homes of mapped frames keeps those away: dearer than a page that leaves.
-        const wanted = homesWanted(pages);
-        const costOf = (/** @type {number} */ index)=>(wanted?.(pages.first + index)
-            ? HOME_COST : 0);
+        const wanted = lookAtHomes(pages);
+        const costOf = (/** @type {number} */ index)=>(wanted !== null
+            && homeWanted(wanted, pages.first + index) ? HOME_COST : 0);
         let best = -1;
         let least = Infinity;
         let goes = 0;
@@ -5032,17 +5039,25 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         // Indexed: an iterator of the array is an object a take makes where the
         // engine does not elide it (Node 26).
         const { given, count } = taken;
-        for (let i = 0; i < count; i++)
+        // Given back where it cannot be placed, as an extension is.
+        try
         {
-            const page = given[i];
-            if (page >= start && page < start + length)
+            for (let i = 0; i < count; i++)
             {
-                zeroPages(memory, page, 1);
+                const page = given[i];
+                if (page >= start && page < start + length)
+                {
+                    zeroPages(memory, page, 1);
+                }
             }
+            // The keeper records the range as this answers, on the thread that took it:
+            // a thread gone there is the keeper gone, and its cache with it.
+            pages.placed(start, length, mark);
         }
-        // The keeper records the range as this answers, on the thread that took it:
-        // a thread gone there is the keeper gone, and its cache with it.
-        pages.placed(start, length, mark);
+        catch (e){
+            self.give(start * PAGE_BYTES, length * PAGE_BYTES);
+            throw e;
+        }
         // A range taken: the run asked for one is no longer waited for (taken as it,
         // or the memory had room elsewhere), so no pages stay kept for nothing.
         if (asked !== 0)

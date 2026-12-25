@@ -2068,6 +2068,8 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
         pages.give(was);
         return true;
     };
+    /** The run `moveAside` looks at, read and done with before anything else is asked. */
+    const asideRun = { length: 0, page: 0, generation: 0, toKeeper: false, floor: 0 };
     /**
      * Frame `frame`, put out of the way of the run chosen and read by nobody, moved to a page
      * free elsewhere: whether it is off this page or need not be, false where it is in no run's
@@ -2076,7 +2078,8 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
      * @param {number} frame
      */
     const moveAside = frame=>{
-        const run = pages.run();
+        // Asked at each page that goes out, with no run in most: its record is this opening's own.
+        const run = pages.runLength() > 0 ? pages.run(asideRun) : null;
         const page = pageOf(frame);
         if (run === null || run.page < 0 || page < run.page || page >= run.page + run.length
             || !pages.movesAside())
@@ -2718,6 +2721,8 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
 
     /** Set while this thread answers the demand: what it calls does not answer it again. */
     let answering = false;
+    /** The run `answerDemand` answers, one at a time (`answering`). */
+    const demandRun = { length: 0, page: 0, generation: 0, toKeeper: false, floor: 0 };
     /**
      * The account's demand answered from this space, where any is and its frames
      * hold more than its share, or a taker that is no space waits: its own coldest
@@ -2732,7 +2737,7 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
         {
             return;
         }
-        const run = pages.run();
+        const run = pages.run(demandRun);
         if (run === null && pages.demand() === 0)
         {
             return;
@@ -3081,7 +3086,7 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
             if (gave > 0)
             {
                 pages.step();
-                if (pages.demand() > 0 || pages.run() !== null)
+                if (pages.demand() > 0 || pages.runLength() > 0)
                 {
                     pages.met(gave);
                     pages.ringRoom();
@@ -3940,6 +3945,11 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
         && inState(EVICTING) === 0 && inState(WRITING) === 0
         && Atomics.load(words, H_GIVING) === 0;
 
+    /** The account's pages free, as far as this space's ceiling: room to `makeRoom`. */
+    const roomNow = ()=>{
+        const ceiling = Atomics.load(words, H_MOST);
+        return ceiling === 0 ? pages.free() : Math.min(pages.free(), ceiling - pages.heldBy(space));
+    };
     /**
      * Room for `wanted` pages more: evictions begun and the work quiet allows done.
      * `ok` where the pages may be there now, `later` where room is on its way and this
@@ -3954,12 +3964,6 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
         const refusedWas = Atomics.load(words, C('evictFailed'));
         // Evictions begun before, quiet now, are room already: none more for it.
         settle();
-        // Room is the account's pages free, as far as this space's ceiling.
-        const roomNow = ()=>{
-            const ceiling = Atomics.load(words, H_MOST);
-            return ceiling === 0 ? pages.free()
-                : Math.min(pages.free(), ceiling - pages.heldBy(space));
-        };
         let free = roomNow();
         let begun = 0;
         /** The readers of its window told only now that its frames go: they do once those inside left. */

@@ -14,7 +14,7 @@
  */
 
 import { FRAMES_MOST } from './frame-table.js';
-import { WrongLayout } from './bytes.js';
+import { WrongLayout, viewsTo } from './bytes.js';
 
 /** The bytes of a page, as every module of the memory counts them. */
 const PAGE_BYTES = 65536;
@@ -115,9 +115,9 @@ export const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
 // mistake the negative tagged value for a count, even by account place.
 export const FRAME_LAYOUT = -0x4d000000;
-/** @param {Int32Array} words */
-export function frameCount(words){
-    const tag = Atomics.load(words, H_COUNT);
+/** @param {Int32Array} words @param {number} [from]  the space's first word in them */
+export function frameCount(words, from = 0){
+    const tag = Atomics.load(words, from + H_COUNT);
     if (tag === 0)
     {
         return 0;
@@ -125,7 +125,7 @@ export function frameCount(words){
     const count = tag - FRAME_LAYOUT;
     if (count < 1 || count > FRAMES_MOST)
     {
-        throw new WrongLayout('frames', { at: words.byteOffset });
+        throw new WrongLayout('frames', { at: words.byteOffset + 4 * from });
     }
     return count;
 }
@@ -136,33 +136,50 @@ export const RUNS_WEIGHED = 8;
 export const HOME_COST = 4;
 
 /**
- * Whether page `page` is the home of a frame its program has mapped (`Pages.homes`): what is laid
- * there for long keeps that frame away for as long. As any thread reads it; null where no space
- * has the homes.
- *
- * @param {import('./pages.js').Pages} pages @returns {((page: number) => boolean) | null}
+ * The homes of the space that has them, as `lookAtHomes` found them for the look under way: how
+ * many it uses, the first one's page, and the word its chunks' list begins at. One record for all,
+ * as no look is made inside another; the views are the looker's own, as
+ * kept here they would hold an ended run's memory.
  */
-export const homesWanted = pages=>{
+const homesSeen = { count: 0, from: 0, chunksAt: 0 };
+/**
+ * Looks which space has the homes (`Pages.homes`), for `homeWanted` to tell its pages: the views
+ * it reads them in, null where none has them. As any thread reads it.
+ *
+ * @param {import('./pages.js').Pages} pages
+ */
+export const lookAtHomes = pages=>{
     const place = pages.homes === 0 ? -1 : pages.windowPlace();
     const space = place < 0 ? null : pages.spaceAt(place);
+    homesSeen.count = 0;
     if (space === null)
     {
         return null;
     }
-    const { buffer } = pages.memory;
-    const count = Math.min(pages.homes, frameCount(new Int32Array(buffer, space.at, 1)));
-    const chunks = new Int32Array(buffer, space.at + D_AT * 4, chunksOf(Math.max(1, count)));
-    const all = new Int32Array(buffer);
-    return page=>{
-        const frame = page - pages.homesAt;
-        if (frame < 0 || frame >= count)
-        {
-            return false;
-        }
-        const states = Atomics.load(chunks, frame >>> CHUNK_SHIFT);
-        return states !== 0 && (Atomics.load(all, states * (PAGE_BYTES / 4)
-            + (frame & CHUNK_FRAMES - 1) * FRAME_WORDS + F_STATE) & KIND) !== 0;
-    };
+    // Any frame's state page may lie anywhere in it: seen as far as the thread sees it.
+    const views = viewsTo(pages.memory, pages.memory.buffer.byteLength);
+    homesSeen.count = Math.min(pages.homes, frameCount(views.ints, space.at / 4));
+    homesSeen.from = pages.homesAt;
+    homesSeen.chunksAt = space.at / 4 + D_AT;
+    return views;
+};
+/**
+ * Whether page `page` is the home of a frame its program has mapped, as `lookAtHomes` saw them:
+ * what is laid there for long keeps that frame away for as long.
+ *
+ * @param {import('./bytes.js').Views} views  that look's @param {number} page
+ */
+export const homeWanted = (views, page)=>{
+    const { count, from, chunksAt } = homesSeen;
+    const frame = page - from;
+    if (frame < 0 || frame >= count)
+    {
+        return false;
+    }
+    const { ints } = views;
+    const states = Atomics.load(ints, chunksAt + (frame >>> CHUNK_SHIFT));
+    return states !== 0 && (Atomics.load(ints, states * (PAGE_BYTES / 4)
+        + (frame & CHUNK_FRAMES - 1) * FRAME_WORDS + F_STATE) & KIND) !== 0;
 };
 
 /**
@@ -180,7 +197,7 @@ export const homesWanted = pages=>{
  *     or one that reads every space's words
  */
 export const runFor = (pages, length, floor, kindOf)=>{
-    const wanted = floor - pages.first < RUNS_WEIGHED ? homesWanted(pages) : null;
+    const wanted = floor - pages.first < RUNS_WEIGHED ? lookAtHomes(pages) : null;
     const from = wanted === null ? floor : pages.first;
     let best = -1;
     let least = Infinity;
@@ -194,7 +211,7 @@ export const runFor = (pages, length, floor, kindOf)=>{
     for (let k = 0; k < pages.count; k++)
     {
         const kind = kindOf(pages.first + k);
-        homes += wanted?.(pages.first + k) ? 1 : 0;
+        homes += wanted !== null && homeWanted(wanted, pages.first + k) ? 1 : 0;
         if (kind === RUN_PINNED)
         {
             lastPinned = k;
@@ -208,7 +225,8 @@ export const runFor = (pages, length, floor, kindOf)=>{
             lastWaited = k;
         }
         const first = k - length + 1;
-        homes -= first > 0 && wanted?.(pages.first + first - 1) ? 1 : 0;
+        homes -= first > 0 && wanted !== null
+            && homeWanted(wanted, pages.first + first - 1) ? 1 : 0;
         if (first >= 0 && lastHeld < first)
         {
             const start = pages.first + first;

@@ -13,7 +13,8 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS } from './frame-words.js';
+import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS, lookAtHomes }
+    from './frame-words.js';
 import { zeroPages } from './bytes.js';
 import { createAccountMemory, openAccount, openCharge } from './account.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
@@ -276,5 +277,22 @@ test('pages zeroed by their numbers are zeros, and those beside them as they wer
     zeroPages(run.memory, page, 1);
     assert.ok(new Uint8Array(run.memory.buffer, page * PAGE, PAGE).every(byte=>byte === 0));
     run.pages.give(page);
+    run.close();
+});
+
+test('the run asked, answered in a record of the caller\'s own or as its length, and the look at'
+    + ' the homes a run lies on, make nothing', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB, window: 16 * MIB }, threads: 4 });
+    const { pages } = run;
+    const into = { length: 0, page: 0, generation: 0, toKeeper: false, floor: 0 };
+    assert.deepEqual([pages.runLength(), pages.run(into), pages.run()], [0, null, null]);
+    const ask = pages.askRun(16);
+    pages.chooseRun(ask, pages.homesAt);
+    assert.equal(pages.run(into), into);
+    assert.deepEqual(into, pages.run());
+    assert.deepEqual([pages.runLength(), into.length, into.page], [16, 16, pages.homesAt]);
+    await makeNothing({ 'run': ()=>pages.run(into), 'runLength': ()=>pages.runLength(),
+        'movesAside': ()=>pages.movesAside(), 'lookAtHomes': ()=>lookAtHomes(pages) });
+    pages.dropRun();
     run.close();
 });
