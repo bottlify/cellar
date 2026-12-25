@@ -4232,9 +4232,9 @@ async function keeperOf(options, taking){
      * once they went. Said none where there is no such run: pages given apart would empty the
      * cache and make none.
      *
-     * @param {{ length: number, generation: number }} run
+     * @param {{ length: number, generation: number, toKeeper?: boolean }} run
      */
-    const answerRun = ({ length, generation })=>{
+    const answerRun = ({ length, generation, toKeeper = false })=>{
         // Its pages under its floor go for no run either: the frames make it, or none.
         if ((arena.overFloor?.() ?? Infinity) < length)
         {
@@ -4247,7 +4247,8 @@ async function keeperOf(options, taking){
             return;
         }
         // Whole segments go with every page they hold: not where the floor needs some of those.
-        const chosen = chooseSegments(length, true);
+        // Left to it alone, frames in the way stay: they were chosen, and did not go.
+        const chosen = chooseSegments(length, !toKeeper);
         const offset = chosen >= 0 && chosenPages() <= (arena.overFloor?.() ?? Infinity) ? chosen
             : -1;
         if (offset < 0)
@@ -6817,6 +6818,8 @@ async function keeperOf(options, taking){
     };
     const answerInWait = ()=>{
         answerWant();
+        // The frames of a run chosen, too: their space's thread may be this one, asleep.
+        arena.putOutChosen?.();
         // This thread waits, so its event loop opens no pack: nothing to wait for here.
         if (wantWaitsForPack && spareSaid > 0)
         {

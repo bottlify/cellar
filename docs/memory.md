@@ -168,13 +168,21 @@ thread wait for it.
   more for each such thread; a keeper gives page by page, by whole segments for a run.
 - **A caller's own time comes first**: `withRoom(..., until)` answers by it, for one page or many,
   whoever is at it. An urgent reserve's second is such a time.
+- **The thread that sleeps with the keeper puts out frames for a run too.** A keeper may choose a run
+  of bodies and frames together; where its thread sleeps in some other wait, outside every section,
+  nobody else may come to put those frames out, so it does as it answers for the keeper.
+- **A run whose frames do not come is the keeper's.** Chosen of frames that make no step for 50 ms
+  - their space's thread inside its section, or waiting for the asker - it is left to the keeper, to
+  make of its bodies alone. It says none, or half a second goes by: the spaces choose again. Not
+  while a frame is being written, which a slow disk may take long over.
 - **The clock runs from a giver's last step**, not from the ask: a page given back, a frame or, by
   a keeper that may give, a body written. With no giver known to be at it the taker waits a second
   past the last step (a thread's end is one, as it gives back what it held), 30 s where one is: a
   page on its way in any space, a keeper that says it may give (`pages.spare()`) and whose thread
   lives. One long write makes no step it could write down, so it cannot be told
   from a hung one: 30 s, as long as a fault waits for another thread's write of a frame, is its
-  bound. So the clock finds a giver that stopped. One said gone (`gone`) counts for
+  bound. Steps that help others only, the taker's own put-outs among them, do not keep it waiting:
+  30 s after its ask a page is refused all the same. So the clock finds a giver that stopped. One said gone (`gone`) counts for
   nothing from then on. The refusal is `'timed-out'`, and its words
   say how long it waited, when a giver last made a step, and the pages wanted, on their way and that
   the keeper may give at that moment.

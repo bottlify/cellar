@@ -1122,7 +1122,8 @@ test('a run asked and chosen is kept for it: its pages given back are free, take
     const generation = asker.askRun(2);
     assert.ok(generation !== 0);
     assert.equal(other.askRun(3), 0, 'one run asked at a time');
-    assert.deepEqual(other.run(), { length: 2, page: -1, generation, floor: 1 });
+    assert.deepEqual(other.run(), { length: 2, page: -1, generation, floor: 1,
+        toKeeper: false });
     assert.equal(other.chooseRun(generation, 4), 4);
     assert.equal(other.chooseRun(generation, 6), 4, 'chosen once: the first choice stands');
     for (const page of [2, 4, 5])

@@ -294,6 +294,8 @@ export const bindingJournal = spaces=>H_SPACE_AT + 4 * spaces;
 /** Beside the spaces' causes, the keeper's: it can make no such run, and it is making it now. */
 const RUN_NOT_KEPT = 4;
 const RUN_KEEPING = 8;
+/** It is the keeper's to make, of its bodies alone: no space chooses it till it said none. */
+const RUN_TO_KEEPER = 32;
 /**
  * The words that answer an ask - why it was refused, by how many, its floor - hold the ask's
  * generation above these bits: an answer that comes late changes no ask after it (`sayRun`).
@@ -425,6 +427,8 @@ const STEP_MS = 30_000;
 const RUN_MS = 5000;
 /** How long a taker sleeps at most before it looks again, and where its own put-outs wait. */
 const LOOK_MS = 50;
+/** How long a run left to the keeper alone waits for its word. */
+const KEEPER_MS = 500;
 export const SETTLE_MS = 5;
 export { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
     SPACE_KINDS };
@@ -671,10 +675,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     refused, once every space that holds a page refused it (`refuseRun`'s causes,
  *     or-ed); 0 while one has not
  * @property {() => void} dropRun  the run this opening asked let go of; nothing where none is
- * @property {() => ({ length: number, page: number, generation: number, floor: number }
- *     | null)} run  the run asked, for a space to answer: its length, its first page where
+ * @property {() => ({ length: number, page: number, generation: number, floor: number,
+ *     toKeeper: boolean } | null)} run  the run asked, for a space to answer: its length, its
+ *     first page where
  *     a space chose it (-1 while none did), its generation, and the page below which none
- *     is chosen any more (`unchooseRun`); null where none is
+ *     is chosen any more (`unchooseRun`), and whether it is the keeper's alone to make for now;
+ *     null where none is
  * @property {(generation: number, page: number) => number} chooseRun  {@internal} the run of
  *     `generation` made at `page`, where no space chose it yet: the first page it is made
  *     at, this space's choice or one before it; -1 where that ask was let go of
@@ -739,6 +745,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     what is on its way for: it did not come by their first look
  * @property {() => ReturnType<Pages['run']>} wantedRun  {@internal} the run asked where nobody
  *     chose its pages and the keeper has not said it can make none
+ * @property {() => void} putOutChosen  {@internal} the frames of a run chosen put out by this
+ *     thread, where it has a way to and is inside no section: what a thread that sleeps in some
+ *     other wait does for a taker of another's
  * @property {(generation: number, says: 'making' | 'none' | 'done', free?: number,
  *     most?: number) => void} keeperRun
  *     {@internal} the keeper's answer to it
@@ -2572,7 +2581,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 place = -1;
             }
             if (Atomics.compareExchange(head, H_REFUSALS, refusals, (refusals + 1) | 0)
-                === refusals)
+                === refusals || performance.now() - asked >= wholeMs)
             {
                 return true;
             }
@@ -2584,9 +2593,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             generation = 0;
             return false;
         };
+        /** When the run was made the keeper's alone, 0 before. */
+        let handed = 0;
         // The clock runs from the last step of a giver, never from the ask alone: a
         // giver is slow for as long as its disk is, and gives all the same.
         const asked = performance.now();
+        const wholeMs = row ? RUN_MS : STEP_MS;
         let since = asked;
         let steps = row ? 0 : Atomics.load(head, H_STEPS);
         let stepped = false;
@@ -2749,14 +2761,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     since = now;
                     stepped = now !== asked;
                 }
+                if (row && lack === 0)
+                {
+                    if (handed === 0 && now - since >= LOOK_MS && toKeeper(generation))
+                    {
+                        handed = now;
+                    }
+                    else if (handed > 0 && now - handed >= KEEPER_MS)
+                    {
+                        // Its thread does not answer: the spaces' again.
+                        handed = Infinity;
+                        leaveKeeper(generation);
+                    }
+                }
                 const bound = !atIt ? ROOM_MS : wanted > 1 ? RUN_MS : STEP_MS;
                 // The clock read as well as the bell: a take that rings it as it fails
                 // (a range of it given back) would wake every wait, and none would end.
-                // A run is made of a bounded work: its whole wait is bounded.
-                const over = now - since >= bound || (row && now - asked >= RUN_MS);
+                // The whole wait is bounded too: steps for others, this thread's own put-outs
+                // among them, may go on for ever and never help this taker.
+                const over = now - since >= bound || now - asked >= wholeMs;
                 if (over)
                 {
-                    const bounded = row && now - asked >= RUN_MS ? RUN_MS : bound;
+                    const bounded = now - asked >= wholeMs ? wholeMs : bound;
                     // The numbers of that moment, so a run in the field says what was short.
                     const numbers = ` (waited ${Math.round(now - asked)} ms, ${
                         stepped ? `a giver's last step ${Math.round(now - since)} ms ago`
@@ -2900,6 +2926,48 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         {
             began && self.lookOut();
         }
+    };
+    /**
+     * The run asked at `generation`, chosen of frames that make no step - they wait for a section,
+     * or for a thread that waits itself - made the keeper's, to make of its bodies alone: whether
+     * it was. Not where it said none already, nor while a frame is being written.
+     *
+     * @param {number} generation
+     */
+    const toKeeper = generation=>{
+        const run = self.run();
+        if (run === null || run.page < 0 || !self.runAsks(generation) || self.spare() === 0
+            || (Atomics.load(head, H_RUN_WHY) & RUN_NOT_KEPT) !== 0 || beingWritten())
+        {
+            return false;
+        }
+        // Said before the choice is taken back, so no space chooses it again first.
+        sayRun(H_RUN_WHY, WHY_BITS, generation, either, RUN_TO_KEEPER);
+        self.unchooseRun(generation, run.page, first);
+        wanting();
+        return true;
+    };
+    /** The run asked at `generation` any space's to choose again. @param {number} generation */
+    const leaveKeeper = generation=>{
+        if ((Atomics.load(head, H_RUN_WHY) & (RUN_TO_KEEPER | RUN_KEEPING)) === RUN_TO_KEEPER)
+        {
+            sayRun(H_RUN_WHY, WHY_BITS, generation, without, RUN_TO_KEEPER);
+            self.ringRoom();
+        }
+    };
+    /** Whether a frame of any space is being written now, which a slow disk may take long over. */
+    const beingWritten = ()=>{
+        for (let place = 0; place < spaces; place++)
+        {
+            const there = self.spaceAt(place);
+            if (there !== null && Atomics.load(new Int32Array(bufferTo(memory, there.at
+                + (SPACE_KINDS + KIND_WRITING + 1) * 4), there.at,
+            SPACE_KINDS + KIND_WRITING + 1), SPACE_KINDS + KIND_WRITING) > 0)
+            {
+                return true;
+            }
+        }
+        return false;
     };
     /**
      * Whether somebody is making the run of `generation`: its pages chosen and some of them
@@ -3689,6 +3757,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             const generation = Atomics.load(head, H_RUN_GEN);
             const chosen = Atomics.load(head, H_RUN_AT);
             return { length, page: chosen === 0 ? -1 : first + chosen - 1, generation,
+                toKeeper: (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0,
                 floor: first + (Atomics.load(head, H_RUN_FLOOR) & (1 << floorBits) - 1) };
         },
         chooseRun(generation, page){
@@ -4177,14 +4246,33 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return run !== null && run.page < 0
                 && (Atomics.load(head, H_RUN_WHY) & RUN_NOT_KEPT) === 0 ? run : null;
         },
+        putOutChosen(){
+            // Inside a section its put-outs would wait for that section's own end.
+            if (giver === null || insideAny())
+            {
+                return;
+            }
+            // Once to put out, once to settle what no reader keeps.
+            for (let look = 0, run = self.run(); look < 2 && run !== null && run.page >= 0; look++)
+            {
+                giver(run.length, run);
+                run = self.run();
+            }
+        },
         keeperRun(generation, says, free = 0, most = 0){
             if (says === 'making')
             {
                 sayRun(H_RUN_WHY, WHY_BITS, generation, either, RUN_KEEPING);
                 return;
             }
-            sayRun(H_RUN_WHY, WHY_BITS, generation, without, RUN_KEEPING);
-            if (says === 'none')
+            const alone = (Atomics.load(head, H_RUN_WHY) & RUN_TO_KEEPER) !== 0;
+            sayRun(H_RUN_WHY, WHY_BITS, generation, without, RUN_KEEPING | RUN_TO_KEEPER);
+            // None of its bodies alone: with frames beside them it may be, looked for again.
+            if (says === 'none' && alone)
+            {
+                wanting();
+            }
+            else if (says === 'none')
             {
                 Atomics.store(head, H_FOUND_FREE, free);
                 Atomics.store(head, H_FOUND_MOST, most);
@@ -4508,6 +4596,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         wanted: ()=>Math.max(0, pages.demand() - pages.coming(), pages.late()),
         // And a run asked that nobody chose yet, which pages apart do not make.
         wantedRun: ()=>pages.wantedRun(),
+        putOutChosen: ()=>pages.putOutChosen(),
         // Places wanted by their address: the homes a program grew over, moved out of as far as
         // there is room elsewhere, and those a frame waits for, which must go.
         homesAhead(){
