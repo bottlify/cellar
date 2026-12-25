@@ -6178,7 +6178,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * A page for a chunk's states, taken as what never moves is: one that lay in the home of a
      * frame to come kept that frame astray for the space's life, and every one after it.
      */
-    const takeForState = ()=>pages.takeRun(1, 1, 'stays', runTaken);
+    const takeForState = ()=>pages.takeRun(1, 1, 'stays');
     /**
      * The state pages of the chunks of frames `[first, end)` there: a page taken
      * from the account, zeroed and recorded where a chunk has none - its page word,

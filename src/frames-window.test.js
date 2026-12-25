@@ -1123,7 +1123,7 @@ test('a frame one thread laid astray goes home by another\'s settle, once its ho
     });
 
 test('what a run holds for good, lends and keeps in its cache lies in no home of a program that'
-    + ' grows to half the RAM: no map waits, nothing moves', async()=>{
+    + ' grows to half the RAM: no map waits, no body moves as it comes', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
     const { run, space } = s;
     const keeper = await run.openKeeper({ disk: null });
@@ -1135,16 +1135,24 @@ test('what a run holds for good, lends and keeps in its cache lies in no home of
         n % 3 === 0 && run.place(MIB);
     }
     let put = 0;
+    /** @type {number[]} */
+    const lends = [];
     for (let frame = 0; frame < 4096; frame += 32)
     {
         reader.put(`b/${put++}`, new Uint8Array(300_000));
         reader.put(`b/${put++}`, new Uint8Array(20_000));
-        assert.notEqual(reader.lend(`b/${put - 1}`), null);
+        lends.push(/** @type {{ hold: number }} */ (reader.lend(`b/${put - 1}`)).hold);
+        // Read some turns on, as a page's upload is.
+        lends.length > 6 && reader.unlend(/** @type {number} */ (lends.shift()));
+        const { moved } = keeper.figures();
         assert.equal(space.map(frame * F, 32 * F), 'ok', `frame ${frame}`);
+        assert.equal(keeper.figures().moved, moved, `none moved as frame ${frame} came`);
+        // The homes ahead are emptied by the keeper's own looks.
+        keeper.sweep();
     }
     const { away, homeWaits } = space.figures();
     assert.deepEqual(away, { frames: 0, cache: 0, placed: 0, taken: 0, free: 0, names: {} });
-    assert.deepEqual([homeWaits, keeper.figures().moved, s.state()], [0, 0, 0]);
+    assert.deepEqual([homeWaits, s.state()], [0, 0]);
     run.close();
 });
 
@@ -1558,8 +1566,8 @@ test('a turn that empties a page for the frame that waits for it puts none of th
     let ahead = 0;
     const arena = pageArena(run.memory, pages);
     const keeper = await openKeeper({ budget: 64 * MIB, segmentBytes: MIB, disk: memoryDisk(),
-        memory: { ...arena, forCache: undefined, placeWanted: ()=>asked, placeAt: ()=>homesAt * F,
-            placeBytes: ()=>asked * F, placeCleared: ()=>{
+        memory: { ...arena, forCache: undefined, placeWanted: ()=>(asked === 0 ? null
+            : { at: homesAt * F, bytes: asked * F }), placeCleared: ()=>{
                 asked = 0;
             }, homesAhead: ()=>{
                 const found = ahead === 0 ? null : { at: (homesAt + 16) * F, bytes: ahead * F };
@@ -1625,3 +1633,29 @@ test('the page of a chunk\'s states lies in no home, the room below the homes fu
         assert.deepEqual(states.filter(page=>page >= pages.homesAt), []);
         run.close();
     });
+
+test('the memory grows with what the program and the cache hold, not to the end of the RAM as a'
+    + ' segment is begun', async()=>{
+    const s = await windowed({ hot: 1024 * MIB, window: 2 ** 31, count: 14336, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    const length = ()=>run.memory.buffer.byteLength / MIB;
+    const body = new Uint8Array(120_000);
+    let put = 0;
+    for (let mib = 0; mib < 300; mib += 4)
+    {
+        for (let n = 0; n < 28; n++)
+        {
+            const was = length();
+            assert.ok(reader.put(`b/${put++}`, body));
+            assert.ok(length() - was <= 80, `${was} to ${length()} MiB by a body, at ${mib}`);
+        }
+        assert.equal(space.map(mib * MIB, 4 * MIB), 'ok');
+        keeper.sweep();
+        const held = (run.pages.count - run.pages.free()) / 16;
+        assert.ok(length() <= held + 160, `${length()} MiB for ${held} held, at ${mib}`);
+    }
+    assert.equal(space.figures().homeWaits, 0);
+    run.close();
+});
