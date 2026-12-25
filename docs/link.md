@@ -143,6 +143,8 @@ Each side has `slots` calls in place: the request's bytes are written into the l
 
 `askBytes(request, read)` copies the request into the next slot and blocks for the answer, handling everything the other side sends meanwhile; `callBytes(request, read)` hands back a promise that `pump` or `serve` settles. They go out in the order they were made and are answered in that order. A call made inside the wait for another takes the next slot, the slot of its own number however many calls were made while it waited for one; with every slot out and its answer a promise's, a thread that may block waits for one, and otherwise, or where a wait is to take it, the call is refused with an error that says so. An answer lies in its slot until `read` returns: a call made inside `read` that would take that slot is refused the same way, never written over the answer being read.
 
+**An answer of words may come before a record sent before it.** A method's answer comes after the records its side sent earlier, as a value call's does. An answer of words waits for none: a record may wait for room in the stash that the asker itself keeps, asleep till it is answered. So an asker that needs what was sent before looks for that itself. What the handler of a call of words sends waits for no room either: it goes on a later pump.
+
 A word call is a call in place of the slot's whole size, its request and answer read as 32-bit words, one out at a time:
 
 ```js
