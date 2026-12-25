@@ -47,7 +47,8 @@
  * the hints and counts made again from the words.
  */
 
-import { deadlineOf, mayBlock, publish, sharedOnly, waitFor, wake, whole } from './bell.js';
+import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
+    from './bell.js';
 import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
     SPACE_KINDS, runFor, runKinds } from './frame-words.js';
 import { WrongLayout, bytesOptions, lengthOf, reaches, viewReaching, zero } from './bytes.js';
@@ -3345,6 +3346,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     const waited = waitAsync(head, H_WANTS, seen);
                     if (waited.async)
                     {
+                        // Nothing here keeps a thread of Node's: a wait counted is for the turns.
+                        TURNS !== null && hold();
                         waited.value.then(woken);
                         return;
                     }
@@ -3355,6 +3358,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             };
             // Read before the answer: a want risen while it answers is answered next.
             const woken = ()=>{
+                TURNS !== null && letGo();
                 if (!live)
                 {
                     return;
