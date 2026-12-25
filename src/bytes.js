@@ -97,10 +97,12 @@ export function reaches(memory, end){
  * and an engine counts each at its whole length while a view lives on it: 34 of one memory of
  * 512 MiB read as 10 GiB held, and JavaScriptCore put its collections off by as much. The first
  * of each doubling is kept (`buffers`); the others are here for as long as a view of somebody's
- * holds them (`others`), as a list that held each would be the ill itself.
+ * holds them (`others`), as a list that held each would be the ill itself, but the one answered
+ * last (`last`, `lastOf` its entry), as a look at a weak one makes garbage.
  *
  * @typedef {{ buffers: (SharedArrayBuffer | null)[], others: (WeakRef<SharedArrayBuffer> | null)[],
- *     lengths: number[], known: WeakSet<object> }} Reached
+ *     lengths: number[], known: WeakSet<object>, last: SharedArrayBuffer | null,
+ *     lastOf: WeakRef<SharedArrayBuffer> | null }} Reached
  */
 /** @type {WeakMap<object, Reached>} */
 const reached = new WeakMap();
@@ -130,13 +132,48 @@ const reaching = (known, end)=>{
     }
     for (let i = 0; i < lengths.length; i++)
     {
-        const buffer = lengths[i] < end ? undefined : others[i]?.deref();
-        if (buffer !== undefined)
+        const other = others[i];
+        if (other === null || lengths[i] < end)
         {
+            continue;
+        }
+        const buffer = other === known.lastOf ? known.last : other.deref() ?? null;
+        if (buffer !== null)
+        {
+            known.last = buffer;
+            known.lastOf = other;
             return buffer;
         }
     }
     return null;
+};
+
+/**
+ * `buffer`, longer than each of `known`, one of them from now on; those let go of left out, so
+ * the list is no longer than what is held. Apart from `bufferTo`: a closure there took a context
+ * off the heap at every call.
+ *
+ * @param {Reached} known @param {SharedArrayBuffer} buffer
+ */
+const addBuffer = (known, buffer)=>{
+    const { buffers, others, lengths } = known;
+    const doublingOf = (/** @type {number} */ length)=>31 - Math.clz32(length / 65536);
+    let first = true;
+    for (let i = lengths.length - 1; i >= 0; i--)
+    {
+        if (buffers[i] === null)
+        {
+            others[i]?.deref() === undefined && leaveOut(known, i);
+            continue;
+        }
+        first &&= doublingOf(lengths[i]) !== doublingOf(buffer.byteLength);
+    }
+    const other = first ? null : new WeakRef(buffer);
+    lengths.push(buffer.byteLength);
+    buffers.push(first ? buffer : null);
+    others.push(other);
+    known.last = first ? null : buffer;
+    known.lastOf = other;
 };
 
 /**
@@ -167,28 +204,10 @@ export function bufferTo(memory, end){
     {
         return buffer;
     }
-    const those = known ?? { buffers: [], others: [], lengths: [], known: new WeakSet() };
+    const those = known ?? { buffers: [], others: [], lengths: [], known: new WeakSet(),
+        last: null, lastOf: null };
     known ?? reached.set(memory, those);
-    const { buffers, others, lengths } = those;
-    const length = /** @type {ArrayBufferLike} */ (buffer).byteLength;
-    if (long || lengths.length === 0)
-    {
-        // Those let go of left out, so the list is no longer than what is held.
-        for (let i = lengths.length - 1; i >= 0; i--)
-        {
-            if (buffers[i] === null && others[i]?.deref() === undefined)
-            {
-                leaveOut(those, i);
-            }
-        }
-        // Longer than each there, or it would have been found.
-        const doubling = 31 - Math.clz32(length / 65536);
-        const first = !lengths.some((one, i)=>buffers[i] !== null
-            && 31 - Math.clz32(one / 65536) === doubling);
-        lengths.push(length);
-        buffers.push(first ? buffer : null);
-        others.push(first ? null : new WeakRef(buffer));
-    }
+    (long || those.lengths.length === 0) && addBuffer(those, buffer);
     those.known.add(buffer);
     return buffer;
 }
