@@ -1278,8 +1278,8 @@ test('a home that is free and kept for another\'s run is a busy one: a fault, a 
             const ask = run.pages.askRun(16);
             assert.ok(ask !== 0);
             run.pages.chooseRun(ask, home / F);
-            const act = ()=>(what === 'fault' ? space.fault(0)
-                : what === 'pin' ? space.pin(0, 4 * F) : what === 'map' ? space.map(0, 4 * F) : space.fault(1));
+            const act = { fault: ()=>space.fault(0), pin: ()=>space.pin(0, 4 * F),
+                map: ()=>space.map(0, 4 * F), fill: ()=>space.fault(1) }[what];
             const began = performance.now();
             const answer = act();
             assert.ok(performance.now() - began < 1000, `${what}, ${table}: ${answer}`);
