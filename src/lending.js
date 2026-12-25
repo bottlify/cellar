@@ -208,8 +208,23 @@ const W_LONGEST_BYTES = 3;
  */
 const ROOM_BELL = 32;
 const ROOM_SLEEPS = 33;
-const HEAD_WORDS = 34;
-const LENDING_LAYOUT = 0x4c454e4a;
+/** A step's bytes, the stash's own where it does not grow. */
+const STEP_BYTES = 34;
+/**
+ * Where each step lies, in units of 64 bytes of the memory, 0 for one not there; then the first of
+ * the steps it was taken with, one more: a copy longer than a step has several in one range, which
+ * goes back whole. A room is named by its offset in a stash with every step there, and never
+ * crosses two steps but of one range.
+ */
+const STEPS_MOST = 64;
+const STEP_AT = 35;
+const STEP_WITH = STEP_AT + STEPS_MOST;
+const STEP_UNIT = 64;
+const HEAD_WORDS = STEP_WITH + STEPS_MOST;
+const LENDING_LAYOUT = 0x4c454e4b;
+/** How long a step is empty before it is given back, and how often a lend looks. */
+const EMPTY_MS = 3000;
+const LOOK_MS = 500;
 const clock = globalThis.performance ?? Date;
 
 /**
@@ -358,12 +373,24 @@ const checkStash = stash=>{
  * a host takes from its arena (or a keeper's reservation) for it. A stash as
  * long as the most bytes outstanding at once that should be claimable without
  * a copy at the lend, a power of two: a lend that finds no room is refused and
- * copied. Its rooms are taken in grains of 512 bytes.
+ * copied. Its rooms are taken in grains of 512 bytes. With `step`, a power of two, only a step
+ * of it lies there: the lender takes the others as it needs them (`openLender`'s `steps`).
  *
- * @param {{ slots?: number, stash?: number }} [sizes]
+ * @param {{ slots?: number, stash?: number, step?: number }} [sizes]
  */
-export const lendingBytes = ({ slots = 4096, stash = 1 << 24 } = {})=>
-    controlBytes(checkSlots(slots)) + alignUp(buddyBytes(checkStash(stash)), 64) + stash;
+export const lendingBytes = ({ slots = 4096, stash = 1 << 24, step = stash } = {})=>
+    controlBytes(checkSlots(slots)) + alignUp(buddyBytes(checkStash(stash)), 64)
+        + checkStep(step, stash);
+/** @param {number} step @param {number} stash */
+const checkStep = (step, stash)=>{
+    if (!(step === stash || (Number.isInteger(Math.log2(step)) && step >= 65536 && step < stash
+        && stash / step <= STEPS_MOST)))
+    {
+        throw new RangeError(`lending: a step of ${step} bytes of a stash of ${stash}: a power of`
+            + ` two from 64 KiB, at most ${STEPS_MOST} of them`);
+    }
+    return step;
+};
 
 /**
  * What a side says of the lending (`figures`), its waits by what they were for.
@@ -394,20 +421,38 @@ const holderOf = memory=>(isShared(memory) ? { buffer: memory }
     : /** @type {WebAssembly.Memory} */ (memory));
 
 /**
+ * The room of a stash's fresh lists out of them where no step is, but for the first.
+ *
+ * @param {import('./buddy.js').Buddy} buddy @param {number} stash @param {number} step
+ * @param {(k: number) => boolean} there
+ */
+const freshLists = (buddy, stash, step, there)=>{
+    for (let k = 1; k < stash / step; k++)
+    {
+        there(k) || buddy.withdrawAt(k * step, step);
+    }
+    return buddy;
+};
+
+/**
  * Makes a lending in a range the host took from the one memory.
  *
  * @param {{ memory: WebAssembly.Memory | SharedArrayBuffer, at: number, slots?: number,
- *     stash?: number }} where
+ *     stash?: number, step?: number }} where
  * @returns {LendingMemory}
  */
-export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24 }){
+export function createLendingMemory({ memory, at, slots = 4096, stash = 1 << 24, step = stash }){
     // Placed as every primitive is (`placeIn`), its range zeroed; always in a
     // memory, as what it lends lies there.
-    const bytes = lendingBytes({ slots, stash });
+    const bytes = lendingBytes({ slots, stash, step });
     // The stash is not: a room of it is written before anyone reads it, whatever lay there.
-    const { buffer } = placeIn('lending', { memory, at }, bytes, bytes - stash);
+    const { buffer } = placeIn('lending', { memory, at }, bytes, bytes - step);
     const words = new Int32Array(buffer, at, controlBytes(slots) / 4);
-    createBuddy(stash, { buffer, at: at + controlBytes(slots), fresh: true });
+    freshLists(createBuddy(stash, { buffer, at: at + controlBytes(slots), fresh: true }), stash,
+        step, ()=>false);
+    words[STEP_BYTES] = step;
+    words[STEP_AT] = (at + bytes - step) / STEP_UNIT;
+    words[STEP_WITH] = 1;
     // The bits past the last slot taken for good: no look finds a slot there.
     if (slots % 32 !== 0)
     {
@@ -747,9 +792,20 @@ function openSides(lending, source, identity, side){
     const stash = lending.stash;
     const buddy = createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
         fresh: false });
-    const stashAt = at + controlBytes(slots) + alignUp(buddyBytes(stash), 64);
-    /** The stash as words: where the lists of pieces are read. */
-    const stashWords = new Int32Array(memory.buffer, stashAt, stash / 4);
+    const step = words[STEP_BYTES];
+    const stepBits = 31 - Math.clz32(step);
+    /** Where offset `offset` of the stash lies in the memory. @param {number} offset */
+    const atOf = offset=>(words[STEP_AT + (offset >>> stepBits)] >>> 0) * STEP_UNIT
+        + offset % step;
+    /** The memory as words, as far as a list of pieces last needed it. */
+    let listed = new Int32Array(memory.buffer, 0, Math.floor(memory.buffer.byteLength / 4));
+    /** The list of pieces at `room` of the stash: its words' first in `listWords()`. @param {number} room */
+    const listAt = room=>{
+        const lies = atOf(room);
+        listed = viewReaching(listed, memory, lies + GRAIN);
+        return lies / 4;
+    };
+    const listWords = ()=>listed;
     /**
      * Slot `s`'s room as its pieces: `visit(offset, length, at)` for each, its offset
      * in the stash, the bytes of the lend it holds and where in the lend they begin;
@@ -765,11 +821,11 @@ function openSides(lending, source, identity, side){
             visit(words[s + ROOM] - 1, words[s + LENGTH], 0);
             return;
         }
-        const list = (words[s + ROOM] - 1) / 4;
+        const list = listAt(words[s + ROOM] - 1);
         for (let k = 0, done = 0; k < count; k++)
         {
-            const length = stashWords[list + 2 * k + 1];
-            visit(stashWords[list + 2 * k], length, done);
+            const length = listed[list + 2 * k + 1];
+            visit(listed[list + 2 * k], length, done);
             done += length;
         }
     };
@@ -778,10 +834,16 @@ function openSides(lending, source, identity, side){
         // Bounded: read with no lock, so of a lending let go of it may be any number.
         const count = Math.min(words[s + PIECES] >>> 0, MOST_PIECES);
         let held = words[s + ROOM_BYTES];
-        const list = (words[s + ROOM] - 1) / 4;
+        // Read with no lock, as the count: a room no more there has no list to read.
+        const room = words[s + ROOM] - 1;
+        if (count === 0 || room < 0 || room >= stash || words[STEP_AT + (room >>> stepBits)] === 0)
+        {
+            return held;
+        }
+        const list = listAt(room);
         for (let k = 0; k < count; k++)
         {
-            held += grainsOf(stashWords[list + 2 * k + 1]);
+            held += grainsOf(listed[list + 2 * k + 1]);
         }
         return held;
     };
@@ -1073,13 +1135,14 @@ function openSides(lending, source, identity, side){
     let last = null;
     const sides = {
         /** The stash's lists made anew, every room free (`remakeStash`). */
-        freshStash: ()=>createBuddy(stash, { buffer: memory.buffer, at: at + controlBytes(slots),
-            fresh: true }),
-        took: guard.took, enter, leave: guard.leave, words, stash, stashAt, buddy, space,
+        freshStash: ()=>freshLists(createBuddy(stash, { buffer: memory.buffer,
+            at: at + controlBytes(slots), fresh: true }), stash, step,
+        k=>words[STEP_AT + k] !== 0),
+        took: guard.took, enter, leave: guard.leave, words, stash, step, atOf, buddy, space,
         slots, BITS, bitCount, windowed, besideWindow, slotOf, slotOfLend, numberOf, moveFrom,
         finish, bytesNow, copyOut, copyFrom, pieceOf, check, live,
         eachPiece,
-        stashWords, roomInUse, lastPiece,
+        listAt, listWords, roomInUse, lastPiece,
         /** @type {() => void} */
         end: ()=>{},
         /**
@@ -1183,17 +1246,21 @@ function openSides(lending, source, identity, side){
  *
  * @param {LendingMemory} lending @param {LendSource} source
  * @param {{ identity: import('./identity.js').Identity | undefined, waitLimitMs?: number,
- *     beforeWait?: () => void }} options  `identity`: this thread's, whose fence every call
- *     checks; `beforeWait`: called before a claim waits for a lend with no room still lent,
- *     so the caller sends what it has not sent yet - that lend among it
+ *     beforeWait?: () => void, steps?: { take: (bytes: number) => number,
+ *     give: (at: number) => void } | null }} options  `steps`: how the stash of a lending made with
+ *     a `step` grows: a range of `bytes` for it, at a multiple of 512, that outlives this thread
+ *     (`Memory.step`), -1 for none now, answered at once; and one of them back. `identity`:
+ *     this thread's, whose fence every call checks; `beforeWait`: called before a claim waits for
+ *     a lend with no room still lent, so the caller sends what it has not sent yet - that lend
+ *     among it
  */
 export function openLender(lending, source, { identity, waitLimitMs = 10_000,
-    beforeWait = ()=>{} })
+    beforeWait = ()=>{}, steps = null })
 {
     const sides = openSides(lending, source, identity, LENDER);
-    const { words, stash, stashAt, buddy, space, slots, BITS, bitCount, slotOf,
+    const { words, stash, step, atOf, buddy, space, slots, BITS, bitCount, slotOf,
         slotOfLend, numberOf, moveFrom, pieceOf, bytesNow, check, enter, leave, eachPiece,
-        stashWords, roomInUse, lastPiece, windowed, besideWindow, copyFrom } = sides;
+        listAt, listWords, roomInUse, lastPiece, windowed, besideWindow, copyFrom } = sides;
     // Taken from a lender said gone: what it lent and no one is reading is done,
     // as its gone makes it where an opening of the lending runs that; then the
     // stash's lists made again from the slots (`remakeStash`, below).
@@ -1286,6 +1353,120 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         unindex(slot);
     };
     /**
+     * `visit` of each part of `[offset, offset + bytes)` of the stash that lies in one step: a room
+     * is a body of the lists a step, one longer than a step several.
+     *
+     * @param {number} offset @param {number} bytes
+     * @param {(offset: number, bytes: number) => void} visit
+     */
+    const eachStep = (offset, bytes, visit)=>{
+        for (let from = offset; from < offset + bytes;)
+        {
+            const part = Math.min(offset + bytes - from, step - from % step);
+            visit(from, part);
+            from += part;
+        }
+    };
+    const giveIn = (/** @type {number} */ offset, /** @type {number} */ bytes)=>
+        buddy.give(offset, bytes);
+    const stepsMost = stash / step;
+    /** Whether step `k` is there. @param {number} k */
+    const there = k=>words[STEP_AT + k] !== 0;
+    /**
+     * `count` steps more, one after another in the stash and in the memory: the first, or -1 where
+     * the stash has no such place or the host no room now.
+     *
+     * @param {number} count
+     */
+    const addSteps = count=>{
+        let first = -1;
+        for (let k = 0, run = 0; k < stepsMost && first < 0; k++)
+        {
+            run = there(k) ? 0 : run + 1;
+            first = run === count ? k + 1 - count : -1;
+        }
+        const lies = first < 0 || steps === null ? -1 : steps.take(count * step);
+        if (lies < 0)
+        {
+            return -1;
+        }
+        for (let k = first + count - 1; k >= first; k--)
+        {
+            words[STEP_WITH + k] = first + 1;
+            Atomics.store(words, STEP_AT + k, (lies + (k - first) * step) / STEP_UNIT);
+            buddy.restore(k * step);
+            emptySince[k] = 0;
+        }
+        return first;
+    };
+    /** When each step was seen empty, by its first; 0 where it was not. */
+    const emptySince = new Int32Array(stepsMost);
+    let looked = Date.now() | 0;
+    /** The steps empty a while given back, but the stash's own first. */
+    const dropEmpty = ()=>{
+        const now = Date.now() | 0 || 1;
+        if (steps === null || (now - looked | 0) < LOOK_MS)
+        {
+            return;
+        }
+        looked = now;
+        giveIdleRooms();
+        for (let first = 1; first < stepsMost; first++)
+        {
+            // The first of those taken together speaks for them.
+            if (!there(first) || words[STEP_WITH + first] !== first + 1)
+            {
+                continue;
+            }
+            let end = first + 1;
+            let bare = buddy.bare(first * step, step);
+            for (; end < stepsMost && words[STEP_WITH + end] === first + 1 && there(end); end++)
+            {
+                bare &&= buddy.bare(end * step, step);
+            }
+            const since = emptySince[first];
+            emptySince[first] = !bare ? 0 : since || now;
+            if (bare && since !== 0 && (now - since | 0) >= EMPTY_MS)
+            {
+                const lies = atOf(first * step);
+                for (let k = first; k < end; k++)
+                {
+                    buddy.withdrawAt(k * step, step);
+                    Atomics.store(words, STEP_AT + k, 0);
+                    words[STEP_WITH + k] = 0;
+                }
+                emptySince[first] = 0;
+                steps.give(lies);
+            }
+        }
+    };
+    /**
+     * A room of `grains` bytes in the steps there, in more where it is longer than one; -1 where
+     * there is none.
+     *
+     * @param {number} grains
+     */
+    const placeRoom = grains=>{
+        if (grains <= step)
+        {
+            return buddy.place(grains, stash, 1);
+        }
+        const first = grains > stash ? -1 : addSteps(Math.ceil(grains / step));
+        first >= 0 && eachStep(first * step, grains, (offset, bytes)=>{
+            buddy.placeAt(offset, bytes, 1);
+        });
+        return first < 0 ? -1 : first * step;
+    };
+    /** A step more had ahead, once under a quarter of one is left in all those there. */
+    const stepAhead = ()=>{
+        let held = 0;
+        for (let k = 0; k < stepsMost; k++)
+        {
+            held += there(k) ? step : 0;
+        }
+        held < stash && held - buddy.used() < step / 4 && addSteps(1);
+    };
+    /**
      * Slot `s`'s room given back to the stash's lists: its word cleared first,
      * so a lender that dies between leaves a room recorded nowhere, never one given
      * twice - which the next lender's `remakeStash` finds free.
@@ -1300,11 +1481,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         if (room > 0)
         {
             // Read from its list, which goes back last.
-            for (let k = 0, list = (room - 1) / 4; k < count; k++)
+            for (let k = 0, list = count > 0 ? listAt(room - 1) : 0; k < count; k++)
             {
-                buddy.give(stashWords[list + 2 * k], grainsOf(stashWords[list + 2 * k + 1]));
+                buddy.give(listWords()[list + 2 * k], grainsOf(listWords()[list + 2 * k + 1]));
             }
-            buddy.give(room - 1, words[s + ROOM_BYTES]);
+            eachStep(room - 1, words[s + ROOM_BYTES], giveIn);
         }
     };
     /**
@@ -1401,7 +1582,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             return words[s + ROOM] - 1;
         }
         giveRoom(s);
-        const room = length > stash ? -1 : buddy.place(grains, stash, 1);
+        const room = placeRoom(grains);
         if (room >= 0)
         {
             Atomics.store(words, s + ROOM_BYTES, grains);
@@ -1420,12 +1601,20 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
      * @param {number} slot @param {number} length @param {boolean} pieced
      */
     const roomOrIdle = (slot, length, pieced)=>{
+        dropEmpty();
         const room = roomFor(slot, length, false);
         if (room >= 0)
         {
+            steps !== null && stepAhead();
             return room;
         }
         giveIdleRooms();
+        const idle = roomFor(slot, length, false);
+        // Another step before pieces: a lend in one room is read in place.
+        if (idle >= 0 || steps === null || length > step || addSteps(1) < 0)
+        {
+            return idle >= 0 || !pieced ? idle : roomFor(slot, length, true);
+        }
         return roomFor(slot, length, pieced);
     };
     /**
@@ -1444,24 +1633,25 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         {
             return -1;
         }
+        const lies = listAt(list);
         let count = 0;
         for (let done = 0; done < length; count++)
         {
-            const piece = Math.min(buddy.largest(), length - done);
+            const piece = Math.min(buddy.largest(), step, length - done);
             const offset = count < MOST_PIECES && piece > 0
                 ? buddy.place(grainsOf(piece), stash, 1) : -1;
             if (offset < 0)
             {
                 for (let k = 0; k < count; k++)
                 {
-                    buddy.give(stashWords[list / 4 + 2 * k],
-                        grainsOf(stashWords[list / 4 + 2 * k + 1]));
+                    buddy.give(listWords()[lies + 2 * k],
+                        grainsOf(listWords()[lies + 2 * k + 1]));
                 }
                 buddy.give(list, GRAIN);
                 return -1;
             }
-            stashWords[list / 4 + 2 * count] = offset;
-            stashWords[list / 4 + 2 * count + 1] = piece;
+            listWords()[lies + 2 * count] = offset;
+            listWords()[lies + 2 * count + 1] = piece;
             done += piece;
         }
         Atomics.store(words, s + ROOM_BYTES, GRAIN);
@@ -1499,7 +1689,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         sides.freshStash();
         /** @param {number} offset @param {number} length */
         const keep = (offset, length)=>{
-            if (!buddy.placeAt(offset, length, 1))
+            let kept = true;
+            eachStep(offset, length, (from, bytes)=>{
+                kept &&= buddy.placeAt(from, bytes, 1);
+            });
+            if (!kept)
             {
                 throw new Error(`lending: a copy being read at ${offset} of the stash, ${length}`
                     + ' bytes, crosses another: the slots\' records are broken');
@@ -1511,9 +1705,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             const room = words[s + ROOM];
             if ((Atomics.load(words, s + STATE) & STATE_BITS) === READING_STASHED && room > 0)
             {
-                for (let k = 0, list = (room - 1) / 4; k < words[s + PIECES]; k++)
+                for (let k = 0, list = listAt(room - 1); k < words[s + PIECES]; k++)
                 {
-                    keep(stashWords[list + 2 * k], grainsOf(stashWords[list + 2 * k + 1]));
+                    keep(listWords()[list + 2 * k], grainsOf(listWords()[list + 2 * k + 1]));
                 }
                 keep(room - 1, words[s + ROOM_BYTES]);
                 continue;
@@ -1808,7 +2002,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         },
         /** @param {number} offset @param {number} length @param {number} at */
         copy: (offset, length, at)=>{
-            const into = stashAt + offset;
+            const into = atOf(offset);
             const from = stashPiece.from + at;
             for (let done = 0; done < length;)
             {
@@ -1820,14 +2014,17 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 }
                 else
                 {
-                    lastPiece.bytes.copyWithin(into + done, where, where + run);
+                    // The one memory, seen as far as the room: a step may lie past the bytes, and
+                    // a copy past a view's end is cut short without a word.
+                    bytesNow(Math.max(into + length, where + run))
+                        .copyWithin(into + done, where, where + run);
                 }
                 done += run;
             }
         },
     };
     /**
-     * The rooms `takeRoom` handed out, by their offset in the stash: the slot of the
+     * The rooms `takeRoom` handed out, by where they lie in the memory: the slot of the
      * lend each one is (stashed from its taking, its number known to no one until it is
      * lent), and whether it was lent. One lent stays until another room is taken there,
      * so a second lend of it is refused, and a lend of it taken back finds it.
@@ -1842,7 +2039,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         {
             return undefined;
         }
-        const room = rooms.get(view.byteOffset - stashAt);
+        const room = rooms.get(view.byteOffset);
         // The memory's buffer, or one of it from before it grew.
         return room !== undefined && (view.buffer === room.buffer
             || view.buffer === bytesNow(view.byteOffset + view.byteLength).buffer) ? room
@@ -1979,8 +2176,13 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     giveIdleRooms();
                     slot = freeSlot();
                     fresh = true;
-                    room = slot < 0 ? -1 : roomy ? roomFor(slot, length, held
-                        && options?.pieces === true) : 0;
+                    room = slot < 0 ? -1 : roomy ? roomFor(slot, length, false) : 0;
+                    if (room < 0 && slot >= 0)
+                    {
+                        // A step more before pieces: a lend in one room is read in place.
+                        steps !== null && length <= step && addSteps(1);
+                        room = roomFor(slot, length, held && options?.pieces === true);
+                    }
                     if (room < 0)
                     {
                         return refuse();
@@ -2004,7 +2206,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 else
                 {
                     unindex(slot);
-                    bytesNow(stashAt + room + length).set(own, stashAt + room);
+                    bytesNow(atOf(room) + length).set(own, atOf(room));
                 }
                 words[s + LENGTH] = length;
                 words[s + ADDRESS] = address;
@@ -2055,9 +2257,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                 return null;
             }
             const slot = lend & (slots - 1);
-            const at = stashAt + words[slotOf(slot) + ROOM] - 1;
+            const at = atOf(words[slotOf(slot) + ROOM] - 1);
             const view = bytesNow(at + length).subarray(at, at + length);
-            rooms.set(at - stashAt, { slot, number: numberOf(lend), length, lent: false,
+            rooms.set(at, { slot, number: numberOf(lend), length, lent: false,
                 buffer: view.buffer });
             return view;
         },
@@ -2073,7 +2275,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 return false;
             }
-            rooms.delete(view.byteOffset - stashAt);
+            rooms.delete(view.byteOffset);
             enter();
             try
             {
@@ -2217,7 +2419,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             enter();
             try
             {
-                const room = rooms.size === 0 ? undefined : rooms.get(words[s + ROOM] - 1);
+                const room = rooms.size === 0 || words[s + ROOM] === 0 ? undefined
+                    : rooms.get(atOf(words[s + ROOM] - 1));
                 if (room !== undefined && room.lent && room.slot === (lend & (slots - 1))
                     && room.number === numberOf(lend))
                 {
@@ -2350,7 +2553,7 @@ export function openBorrower(lending, source, { identity }){
     // Its every change is one compareExchange from a word of the lend's own
     // number: a zombie's after a repair changes nothing, so it says
     // itself inside nowhere (`enter`) - a fence a call less than the lender's.
-    const { words, stashAt, space, slotOf, slotOfLend, numberOf, moveFrom, pieceOf,
+    const { words, atOf, space, slotOf, slotOfLend, numberOf, moveFrom, pieceOf,
         bytesNow, copyOut, copyFrom, check, eachPiece, lastPiece } = sides;
     /**
      * A borrow's pieces of the stash handed on: `use` set before each walk, so a
@@ -2362,7 +2565,8 @@ export function openBorrower(lending, source, { identity }){
         use: ()=>{},
         /** @param {number} offset @param {number} length @param {number} at */
         piece: (offset, length, at)=>{
-            walk.use(bytesNow(stashAt + offset + length), stashAt + offset, length, at);
+            const lies = atOf(offset);
+            walk.use(bytesNow(lies + length), lies, length, at);
         },
         target: NO_BYTES,
         to: 0,
@@ -2543,7 +2747,7 @@ export function openBorrower(lending, source, { identity }){
     const pieceRun = (offset, length, at)=>{
         if (at <= part.from && part.from + part.length <= at + length)
         {
-            const start = stashAt + offset + part.from - at;
+            const start = atOf(offset) + part.from - at;
             part.view = bytesNow(start + part.length).subarray(start, start + part.length);
         }
     };
@@ -2553,7 +2757,7 @@ export function openBorrower(lending, source, { identity }){
         const to = Math.min(at + length, part.from + part.length);
         if (from < to)
         {
-            const start = stashAt + offset + from - at;
+            const start = atOf(offset) + from - at;
             copyOut(start, to - from, part.target, part.to + from - part.from);
         }
     };
@@ -2703,7 +2907,7 @@ export function openBorrower(lending, source, { identity }){
         }
         if (was === STASHED)
         {
-            return words[s + PIECES] > 0 ? IN_PIECES : stashAt + words[s + ROOM] - 1;
+            return words[s + PIECES] > 0 ? IN_PIECES : atOf(words[s + ROOM] - 1);
         }
         Atomics.add(words, LOST_BEGINS, 1);
         return -1;
