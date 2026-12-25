@@ -99,8 +99,10 @@ export const RANGE_UNIT = 4096;
  * @property {number} [homesFrom]  {@internal}
  * @property {(bytes: number) => boolean} [beside]  {@internal}
  * @property {() => number} [homesEnd]  {@internal}
- * @property {() => ({ at: number, bytes: number } | null)} [placeWanted]  {@internal}
- * @property {(place: { at: number, bytes: number }) => void} [placeCleared]  {@internal}
+ * @property {() => number} [placeWanted]  {@internal}
+ * @property {(word: number) => number} [placeAt]  {@internal}
+ * @property {(word: number) => number} [placeBytes]  {@internal}
+ * @property {(word: number) => void} [placeCleared]  {@internal}
  * @property {(generation: number, says: 'making' | 'none' | 'done', free?: number,
  *     most?: number) => void} [keeperRun]  {@internal}
  * @property {(generation: number, offset: number) => boolean} [chooseRun]  {@internal}

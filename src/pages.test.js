@@ -1712,17 +1712,18 @@ test('homes wanted that the cache has a page of: asked of the keeper, a word for
     pages.clearHomes(30, 4, 5);
     const waited = performance.now() - started;
     assert.ok(waited >= 4 && waited < 200, `${waited} ms with no keeper`);
-    assert.equal(pages.placeWanted(), null, 'taken back');
+    assert.equal(pages.placeWanted(), 0, 'taken back');
     /** @type {any[]} */
     const asked = [];
     pages.onWanted(()=>{}, ()=>{
         const place = pages.placeWanted();
-        asked.push(place);
-        place !== null && pages.placeCleared(place);
+        asked.push(place === 0 ? null : { page: pages.placePage(place),
+            length: pages.placeLength(place) });
+        place !== 0 && pages.placeCleared(place);
     });
     pages.clearHomes(40, 7, 1000);
     assert.deepEqual(asked.filter(one=>one !== null), [{ page: 40, length: 7 }]);
-    assert.equal(pages.placeWanted(), null);
+    assert.equal(pages.placeWanted(), 0);
     // Not waited for, and nobody answers yet: each stands in a word of its own, one asked twice in
     // one, and one more than there are words is not asked.
     pages.onWanted(()=>{}, ()=>{})();
@@ -1731,9 +1732,9 @@ test('homes wanted that the cache has a page of: asked of the keeper, a word for
         pages.clearHomes(page, 1, 0);
     }
     const stood = [];
-    for (let place = pages.placeWanted(); place !== null; place = pages.placeWanted())
+    for (let place = pages.placeWanted(); place !== 0; place = pages.placeWanted())
     {
-        stood.push(place.page);
+        stood.push(pages.placePage(place));
         pages.placeCleared(place);
     }
     assert.deepEqual(stood, [30, 31, 32, 33, 34, 35, 36, 37]);
