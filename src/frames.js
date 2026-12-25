@@ -840,11 +840,15 @@ export function giveOver(pages, pageFile){
  *
  * @param {FramesWhere} options @param {import('./quiet.js').Quiet | null} opened
  */
-function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
+function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quiet,
     pageFile = null, cache = null, prefix = 'frames/', debug = false, most = Infinity,
     window = false }, opened)
 {
     sharedOnly(memory.buffer, 'frames');
+    // Its words signed: an entry past 2^31 read as it lies in a `Uint32Array` is a number V8
+    // makes on the heap at each look.
+    const table = entries instanceof Uint32Array
+        ? new Int32Array(entries.buffer, entries.byteOffset, entries.length) : entries;
     const count = table.length;
     const ram = pages.count;
     if (!(count > 0 && count <= FRAMES_MOST && Number.isInteger(at) && at >= 0 && at % 4 === 0
@@ -2176,136 +2180,128 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return !pages.taken(page);
     };
     /**
-     * The homes of the `length` frames from `first`, taken: as many from the first on as are to
-     * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
-     * `homeLost` where that one is another's now, a page shared and still held there.
+     * Pages taken for frames (`takeFor`), `count` of them in `list`: each its page twice and,
+     * where it was given before, one more. A record of the opening's, used again once its taker
+     * lets go of it (`letGoTaken`): a list of an object a page was most of what a frame that comes
+     * or goes made.
      *
-     * @param {number} first @param {number} length
-     * @returns {{ page: number, given: boolean }[]}
+     * @typedef {{ list: number[], count: number }} Taken
      */
-    const takeHomes = (first, length)=>{
-        const start = homeOf(first);
-        const run = pages.takeHome(start, length);
-        if (run !== null)
+    /** @type {Taken[]} */
+    const takenSpare = [];
+    /** No pages: where a reader starts. @type {Taken} */
+    const NONE_TAKEN = { list: [], count: 0 };
+    /** @param {Taken} got @param {number} k */
+    const pageOfTaken = (got, k)=>got.list[k] >>> 1;
+    /** @param {Taken} got @param {number} k */
+    const givenOfTaken = (got, k)=>(got.list[k] & 1) !== 0;
+    /** `got` read no more: its pages placed, or given back. @param {Taken} got */
+    const letGoTaken = got=>{
+        if (got !== NONE_TAKEN)
         {
-            return Array.from({ length }, (_, k)=>({ page: start + k,
-                given: run.given.includes(start + k) }));
+            got.count = 0;
+            takenSpare.push(got);
+        }
+    };
+    /** @param {Taken} got @param {number} page @param {boolean} given */
+    const addPage = (got, page, given)=>{
+        got.list[got.count++] = page * 2 + (given ? 1 : 0);
+    };
+    /**
+     * The `length` pages of `run` added to `got`.
+     *
+     * @param {Taken} got @param {import('./pages.js').TakenRun} run @param {number} length
+     */
+    const addRun = (got, run, length)=>{
+        const { page, given } = run;
+        for (let k = 0, met = 0; k < length; k++)
+        {
+            const was = met < run.count && given[met] === page + k;
+            met += was ? 1 : 0;
+            addPage(got, page + k, was);
+        }
+    };
+    /** What the account's takes fill for this opening, read before the next one. */
+    const runTaken = { page: 0, given: /** @type {number[]} */ ([]), count: 0 };
+    const pageTaken = { page: 0, given: false };
+    /** @type {{ page: number, given: number[], count: number, length: number }[]} */
+    const runsTaken = [];
+
+    /**
+     * The homes of the `length` frames from `first`, in `got`: as many from the first on as are
+     * to be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page
+     * more. `homeLost` where that one is another's now, a page shared and still held there.
+     *
+     * @param {Taken} got @param {number} first @param {number} length
+     */
+    const takeHomes = (got, first, length)=>{
+        const start = homeOf(first);
+        if (pages.takeHome(start, length, runTaken) !== null)
+        {
+            addRun(got, runTaken, length);
+            return;
         }
         clearHomes(start, length);
-        /** @type {{ page: number, given: boolean }[]} */
-        const got = [];
-        try
+        for (let page = start; page < start + length; page++)
         {
-            for (let page = start; page < start + length; page++)
+            if (pages.takeHome(page, 1, runTaken) !== null)
             {
-                const one = pages.takeHome(page);
-                if (one !== null)
+                addPage(got, page, runTaken.count > 0);
+            }
+            else if (locked(takeHomeBack, page))
+            {
+                addPage(got, page, true);
+            }
+            else
+            {
+                homeBusy = pages.withheld(page);
+                // A frame of this space astray there goes to the disk where no page is free:
+                // one must go for this one, and it is the one in the way.
+                if (got.count === 0 && pages.free() <= 0 && locked(evictStray, page))
                 {
-                    got.push({ page, given: one.given.length > 0 });
-                }
-                else if (locked(takeHomeBack, page))
-                {
-                    got.push({ page, given: true });
-                }
-                else
-                {
-                    homeBusy = pages.withheld(page);
-                    // A frame of this space astray there goes to the disk where no page is free:
-                    // one must go for this one, and it is the one in the way.
-                    if (got.length === 0 && pages.free() <= 0 && locked(evictStray, page))
-                    {
-                        break;
-                    }
-                    // Held by a frame astray, by its taker, by one that ended, or free in a run
-                    // kept for another's ask: only this space's own page on its way back is
-                    // waited for past `HOME_MS`.
-                    homeLost = homeBusy && got.length === 0 && !comesBack(page)
-                        && !takenNow(page);
                     break;
                 }
+                // Held by a frame astray, by its taker, by one that ended, or free in a run
+                // kept for another's ask: only this space's own page on its way back is
+                // waited for past `HOME_MS`.
+                homeLost = homeBusy && got.count === 0 && !comesBack(page) && !takenNow(page);
+                break;
             }
         }
-        catch (e){
-            giveUnplaced(got);
-            throw e;
-        }
-        return got;
     };
 
     /**
      * Pages for the `length` frames from `first` where they lie best in a RAM without a window
-     * (`oneHome`): as many from the first on as are free there, none where the first is not.
+     * (`oneHome`), in `got`: as many from the first on as are free there, none where the first
+     * is not.
      *
-     * @param {number} first @param {number} length
-     * @returns {{ page: number, given: boolean }[]}
+     * @param {Taken} got @param {number} first @param {number} length
      */
-    const takeAtOne = (first, length)=>{
+    const takeAtOne = (got, first, length)=>{
         const start = oneHome + first;
-        const run = length > 1 ? pages.takeAt(start, length) : null;
-        if (run !== null)
+        if (length > 1 && pages.takeAt(start, length, runTaken) !== null)
         {
-            return Array.from({ length }, (_, k)=>({ page: start + k,
-                given: run.given.includes(start + k) }));
+            addRun(got, runTaken, length);
+            return;
         }
-        /** @type {{ page: number, given: boolean }[]} */
-        const got = [];
-        try
+        for (let k = 0; k < length && pages.takeAt(start + k, 1, runTaken) !== null; k++)
         {
-            for (let k = 0; k < length; k++)
-            {
-                const one = pages.takeAt(start + k, 1);
-                if (one === null)
-                {
-                    break;
-                }
-                got.push({ page: start + k, given: one.given.length > 0 });
-            }
+            addPage(got, start + k, runTaken.count > 0);
         }
-        catch (e){
-            giveUnplaced(got);
-            throw e;
-        }
-        return got;
     };
 
-    /** Pages wherever they lie, `length` or as many as there are. @param {number} length */
-    const takeSingles = length=>{
-        /** @type {{ page: number, given: boolean }[]} */
-        const got = [];
-        try
+    /**
+     * Pages wherever they lie, `length` or as many as there are, into `got`.
+     *
+     * @param {Taken} got @param {number} length
+     */
+    const takeSingles = (got, length)=>{
+        let taken = 0;
+        for (; taken < length && pages.take(pageTaken) !== null; taken++)
         {
-            for (let k = 0; k < length; k++)
-            {
-                const one = pages.take();
-                if (one === null)
-                {
-                    break;
-                }
-                got.push(one);
-            }
+            addPage(got, pageTaken.page, pageTaken.given);
         }
-        catch (e){
-            // A take that throws (a grow lock held): those taken before it go back.
-            giveUnplaced(got);
-            throw e;
-        }
-        count1('fallbackPages', got.length);
-        return got;
-    };
-    /** The pages of `runs`, one by one.
-     * @param {{ page: number, given: number[], length: number }[]} runs */
-    const pagesOf = runs=>{
-        const got = [];
-        for (const { page, given, length } of runs)
-        {
-            for (let k = 0, met = 0; k < length; k++)
-            {
-                const was = given[met] === page + k;
-                met += was ? 1 : 0;
-                got.push({ page: page + k, given: was });
-            }
-        }
-        return got;
+        count1('fallbackPages', taken);
     };
     /** A map under way asks for its pages in a row (`map`'s `row`). */
     let rowWanted = false;
@@ -2315,43 +2311,62 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * there and the space's ceiling lets it hold, with whether each was given before.
      *
      * @param {number} first @param {number} wanted
-     * @returns {{ page: number, given: boolean }[]}
+     * @returns {Taken}  let go of by its taker once read (`letGoTaken`)
      */
     const takeFor = (first, wanted)=>{
+        const got = takenSpare.pop() ?? { list: [], count: 0 };
+        try
+        {
+            takePages(got, first, wanted);
+        }
+        catch (e){
+            // A take that throws (a grow lock held): those taken before it go back.
+            giveUnplaced(got);
+            letGoTaken(got);
+            throw e;
+        }
+        return got;
+    };
+    /**
+     * `takeFor`'s work: the pages into `got`.
+     *
+     * @param {Taken} got @param {number} first @param {number} wanted
+     */
+    const takePages = (got, first, wanted)=>{
         // No more than this space's ceiling lets it hold: the rest is room to make.
         const ceiling = Atomics.load(words, H_MOST);
         const length = ceiling === 0 ? wanted
             : Math.max(0, Math.min(wanted, ceiling - pages.heldBy(space)));
         if (length === 0)
         {
-            return [];
+            return;
         }
         homeBusy = false;
         homeLost = false;
         if (first < homes())
         {
-            const got = takeHomes(first, length);
+            takeHomes(got, first, length);
             // Its home another's: anywhere, that frame alone, once its readers know. And anywhere
             // at once for readers of the table, where the home is not to be had now.
-            if (got.length > 0 || !homeLost || (!byTable && !mayStray()))
+            if (got.count > 0 || !homeLost || (!byTable && !mayStray()))
             {
-                return got;
+                return;
             }
             homeBusy = false;
             // Where any take that names no place goes: beside the program's homes while it can.
-            const one = pages.take();
-            if (one !== null)
+            if (pages.take(pageTaken) !== null)
             {
+                addPage(got, pageTaken.page, pageTaken.given);
                 Atomics.add(words, WINDOW_AT + W_STRAYED, 1);
             }
-            return one === null ? [] : [one];
+            return;
         }
         if (oneHome >= 0)
         {
-            const got = takeAtOne(first, length);
-            if (got.length > 0)
+            takeAtOne(got, first, length);
+            if (got.count > 0)
             {
-                return got;
+                return;
             }
         }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
@@ -2368,51 +2383,52 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // that parts: a touched one is the machine's for good.
         if (pages.homes === 0 && rowWanted && length > 1)
         {
-            const row = pages.takeRow(length);
-            if (row !== null)
+            if (pages.takeRow(length, runTaken) !== null)
             {
-                return pagesOf([{ ...row, length }]);
+                addRun(got, runTaken, length);
+                return;
             }
         }
         if (pages.homes === 0)
         {
-            /** @type {Parameters<typeof pages.takeGiven>[3]} */
-            const runs = [];
-            const found = pages.takeGiven(length, before >= 0 ? before + 1 : last || preferred,
-                before >= 0 ? ROW : length, runs);
-            if (found > 0)
+            const runs = pages.takeGiven(length, before >= 0 ? before + 1 : last || preferred,
+                before >= 0 ? ROW : length, runsTaken);
+            if (runs > 0)
             {
-                runs.length = found;
-                const got = pagesOf(runs);
+                for (let k = 0; k < runs; k++)
+                {
+                    addRun(got, runsTaken[k], runsTaken[k].length);
+                }
                 // One taken by another meanwhile parted them: the rest where any is.
-                return got.length === length ? got : got.concat(takeSingles(length - got.length));
+                got.count < length && takeSingles(got, length - got.count);
+                return;
             }
         }
-        let run = last ? pages.takeAt(last, length) : null;
+        let run = last ? pages.takeAt(last, length, runTaken) : null;
         // Without a window a stretch's place is worth no longer memory; the page after a
         // neighbour is, as a row grows by it, and comes first: the row may have moved.
         const rows = pages.homes === 0;
         const beside = before >= 0 && before + 1 !== preferred;
         if (!run && rows && beside)
         {
-            run = pages.takeAt(before + 1, length);
+            run = pages.takeAt(before + 1, length, runTaken);
         }
         if (!run && home && preferred >= pages.first
             && (!rows || before >= 0 && !beside
                 || (preferred + length) * PAGE_BYTES <= lengthOf(memory)))
         {
-            run = pages.takeAt(preferred, length);
+            run = pages.takeAt(preferred, length, runTaken);
         }
         if (!run && !rows && beside)
         {
-            run = pages.takeAt(before + 1, length);
+            run = pages.takeAt(before + 1, length, runTaken);
         }
         // Leave the bottom for the keeper. Bound the initial growth on large accounts.
         if (!run && !home && pages.homes > 0 && pages.count >= 2 * EXTENT)
         {
             // Beside the homes, where another space has them.
             const next = pages.roomToGrow(EXTENT);
-            run = next === null ? null : pages.takeAt(next, length);
+            run = next === null ? null : pages.takeAt(next, length, runTaken);
         }
         // A peer can occupy the old extent while scattered faults bring it back.
         if (!run && length === 1 && pages.homes > 0 && pages.count >= 2 * EXTENT)
@@ -2420,12 +2436,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const slot = ALTERNATES + Math.floor(first / 32);
             const saved = Atomics.load(words, slot);
             const offset = first % 32;
-            run = saved ? pages.takeAt(saved - 1 + offset, 1) : null;
+            run = saved ? pages.takeAt(saved - 1 + offset, 1, runTaken) : null;
             if (!run)
             {
                 // Filling holes in our own extent can displace the next fault.
                 const avoid = home ? preferred - first % EXTENT : -EXTENT;
-                run = pages.takeInWord(offset, avoid, EXTENT);
+                run = pages.takeInWord(offset, avoid, EXTENT, runTaken);
                 if (run)
                 {
                     Atomics.compareExchange(words, slot, saved, run.page - offset + 1);
@@ -2441,9 +2457,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (!run && before >= 0 && rows && pages.count >= 2 * EXTENT)
         {
             const next = pages.rowRoom(Math.max(ROW, length));
-            run = next === null ? null : pages.takeAt(next, length);
+            run = next === null ? null : pages.takeAt(next, length, runTaken);
         }
-        run ??= length > 1 ? pages.takeRun(length, 1, 'moves') : null;
+        run ??= length > 1 ? pages.takeRun(length, 1, 'moves', runTaken) : null;
         if (run && pages.count >= 2 * EXTENT)
         {
             const span = Math.ceil((first % EXTENT + length) / EXTENT);
@@ -2455,23 +2471,24 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (run !== null)
         {
-            return Array.from({ length }, (_, k)=>({ page: run.page + k,
-                given: run.given.includes(run.page + k) }));
+            addRun(got, runTaken, length);
+            return;
         }
-        return takeSingles(length);
+        takeSingles(got, length);
     };
     /**
      * Each page of `got` still taken by this opening and not placed, given back: what a
      * map that throws took and handed to no frame.
      *
-     * @param {{ page: number }[]} got
+     * @param {Taken} got
      */
     const giveUnplaced = got=>{
-        for (let k = 0; k < got.length; k++)
+        for (let k = 0; k < got.count; k++)
         {
-            if (pages.takerOf(got[k].page) === id)
+            const page = pageOfTaken(got, k);
+            if (pages.takerOf(page) === id)
             {
-                pages.give(got[k].page);
+                pages.give(page);
             }
         }
     };
@@ -4551,8 +4568,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const readBack = (frame, generation, budget)=>{
         const filling = clean(stateOf(frame));
-        /** @type {{ page: number, given: boolean }[]} */
-        let got = [];
+        /** @type {Taken} */
+        let got = NONE_TAKEN;
         /** @type {unknown} */
         let threw = NOT_THROWN;
         try
@@ -4562,13 +4579,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         catch (e){
             threw = e;
         }
-        if (got.length === 0)
+        if (got.count === 0)
         {
             return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
                 countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got,
                 how: 0 });
         }
-        const page = got[0].page;
+        const page = pageOfTaken(got, 0);
         const how = readInto(frame, generation, page);
         const done = rollback !== null ? 0
             : locked(publishRead, frame, generation, page, how, 0);
@@ -4577,6 +4594,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return restoreRun(frame, { expected: [generation], budget: budget ?? { waited: 0 },
                 countedRefusal: false }, { candidate: null, error: NOT_THROWN, threw, got, how });
         }
+        letGoTaken(got);
         if (done === READ_THREW)
         {
             throw chargeThrew;
@@ -4697,7 +4715,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {{ expected: number[], budget: { waited: number }, countedRefusal: boolean,
      *     said?: FrameAnswer }} run
      * @param {{ candidate: ReturnType<typeof prepareOne>, error: unknown,
-     *     threw: unknown, got: { page: number, given: boolean }[] | null, how: number }} [resume]
+     *     threw: unknown, got: Taken | null, how: number }} [resume]
      *     a frame claimed already: what a lookup found for it, or what taking its page `threw`,
      *     or the page taken for it (`got`, empty where none was at hand) and `how` it was read
      * @returns {FrameAnswer} */
@@ -4772,8 +4790,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             answer = combine(answer, 'failed');
         }
-        /** @type {{ page: number, given: boolean }[]} */
-        let got = [];
+        /** @type {Taken} */
+        let got = NONE_TAKEN;
         let next = 0;
         // Only the unread suffix is private. A published or returned page
         // may already have been taken again, even by this opening.
@@ -4781,9 +4799,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // first, as one left being read is waited for by every thread that wants it.
         const undo = ()=>{
             unreadAll(first, generations);
-            for (; next < got.length; next++)
+            for (; next < got.count; next++)
             {
-                pages.takerOf(got[next].page) === id && pages.give(got[next].page);
+                const page = pageOfTaken(got, next);
+                pages.takerOf(page) === id && pages.give(page);
             }
             return false;
         };
@@ -4923,7 +4942,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             throw e;
         }
-        if (got.length < wanted)
+        if (got.count < wanted)
         {
             if (finish(undo) === null)
             {
@@ -4948,7 +4967,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             const frame = first + k;
             const generation = generations[k];
-            const page = got[next].page;
+            const page = pageOfTaken(got, next);
             const filling = clean(stateOf(frame));
             const how = resume?.got ? resume.how : readInto(frame, generation, page);
             let done = 0;
@@ -4986,7 +5005,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     dropFromFile(frame, generation);
                 }
                 catch (e){
-                    if (next < got.length)
+                    if (next < got.count)
                     {
                         finish(undo);
                     }
@@ -6292,26 +6311,27 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * from `mapRange`'s walk: a closure there would make each frame's bindings a
      * context of their own, a cost every frame it passes would pay.
      *
-     * @param {number} frame @param {{ page: number, given: boolean }[]} got
+     * @param {number} frame @param {Taken} got
      * @param {number} first @param {number} end @returns {FrameAnswer}
      */
     const placeTaken = (frame, got, first, end)=>{
-        if (got.length && !fits(got.length))
+        if (got.count && !fits(got.count))
         {
             return 'later';
         }
         if (first >= 0)
         {
-            const answer = backFrames(first, end, ZERO, got.length);
+            const answer = backFrames(first, end, ZERO, got.count);
             if (answer !== 'ok')
             {
                 return answer;
             }
         }
-        for (let k = 0; k < got.length; k++)
+        for (let k = 0; k < got.count; k++)
         {
             const placed = frame + k;
-            const { page, given } = got[k];
+            const page = pageOfTaken(got, k);
+            const given = givenOfTaken(got, k);
             // Another thread mapped it meanwhile: the page is not needed.
             if (!backable(placed))
             {
@@ -6383,6 +6403,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 last++;
             }
             const got = takeFor(frame, last - frame);
+            const had = got.count;
             const busy = homeBusy;
             /** @type {FrameAnswer} */
             let backed;
@@ -6396,18 +6417,19 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             finally
             {
                 giveUnplaced(got);
+                letGoTaken(got);
             }
             if (backed !== 'ok')
             {
                 return backed;
             }
-            if (got.length > 0 && busy)
+            if (had > 0 && busy)
             {
                 // As far as homes were to be had: the one that was not is looked at for itself.
-                frame += got.length;
+                frame += had;
                 continue;
             }
-            if (got.length < last - frame && busy)
+            if (had < last - frame && busy)
             {
                 // Homes, each its own: no run is to be asked for whoever waits.
                 pages.apart();
@@ -6415,22 +6437,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 count1('later');
                 return 'later';
             }
-            if (got.length < last - frame)
+            if (had < last - frame)
             {
-                const room = makeRoom(last - frame - got.length);
+                const room = makeRoom(last - frame - had);
                 if (room !== 'ok')
                 {
                     return room;
                 }
                 // Room made and had by others each time: waited for in turn, not run round for.
-                turns = got.length > 0 ? 0 : turns + 1;
+                turns = had > 0 ? 0 : turns + 1;
                 if (turns > ROOM_TURNS)
                 {
                     count1('later');
                     return 'later';
                 }
             }
-            frame += got.length;
+            frame += had;
         }
         return 'ok';
     };
@@ -6839,7 +6861,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /**
      * @param {BoundRange} range
-     * @param {{page: number}[] | null} copy @param {number} offset
+     * @param {Taken | null} copy @param {number} offset
      */
     const separate = (range, copy, offset)=>{
         // Acquiring this frame lock can itself finish a stopped takeBack.
@@ -6858,7 +6880,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             advanceGeneration(frame);
             if (copy)
             {
-                const page = copy[offset + i].page;
+                const page = pageOfTaken(copy, offset + i);
                 own(page, frame);
                 pages.placed(page, 1, framed);
                 setPage(frame, page);
@@ -6931,12 +6953,17 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         try
         {
             // Homes and other pages in turn, where some are another's.
-            for (let more = got; homes() > 0 && more.length > 0 && got.length < total;)
+            for (let more = got.count; homes() > 0 && more > 0 && got.count < total;)
             {
-                more = takeFor(first + got.length, total - got.length);
-                got.push(...more);
+                const next = takeFor(first + got.count, total - got.count);
+                more = next.count;
+                for (let k = 0; k < more; k++)
+                {
+                    addPage(got, pageOfTaken(next, k), givenOfTaken(next, k));
+                }
+                letGoTaken(next);
             }
-            if (got.length !== total)
+            if (got.count !== total)
             {
                 return false;
             }
@@ -6946,7 +6973,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 for (let i = 0; i < range.size; i++)
                 {
                     const page = range.page(i);
-                    bytesOfPage(got[nextPage++].page).set(bytesOfPage(page));
+                    bytesOfPage(pageOfTaken(got, nextPage++)).set(bytesOfPage(page));
                 }
             }
             return coordinated(()=>locked(()=>{
@@ -6966,6 +6993,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         finally
         {
             giveUnplaced(got);
+            letGoTaken(got);
         }
     };
 

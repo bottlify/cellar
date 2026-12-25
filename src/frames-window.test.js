@@ -1353,7 +1353,7 @@ test('a roll-back that throws midway is made whole by the next call: no frame is
             .reduce((/** @type {() => unknown} */ within, name)=>()=>replacing(run.pages, name,
                 ()=>null, within), act)();
         assert.throws(()=>short(()=>replacing(run.pages, 'take',
-            ()=>(takes++ === 0 ? take() : null), ()=>replacing(run.pages, at, broken,
+            (/** @type {any} */ into)=>(takes++ === 0 ? take(into) : null), ()=>replacing(run.pages, at, broken,
                 ()=>space.pin(0, 4 * F)))), /out of stack/);
         assert.equal(thrown, 1);
         space.settle();
