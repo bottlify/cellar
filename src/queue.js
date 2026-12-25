@@ -108,6 +108,18 @@ export function createQueue(){
         },
         /** The item at the head, `undefined` where none waits. */
         peek: ()=>(count > 0 ? items[head] : undefined),
+        /** Whether `test` holds of any that waits: one walk. @param {(item: T) => boolean} test */
+        some(test){
+            for (let at = head; at < tail; at++)
+            {
+                const item = items[at];
+                if (item !== undefined && test(item))
+                {
+                    return true;
+                }
+            }
+            return false;
+        },
         /** The ticket of the item at the head, -1 where none waits. */
         headTicket: ()=>(count > 0 ? tickets[head] : -1),
         /** The item at the head taken: `undefined` where none waits. */
