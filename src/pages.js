@@ -71,7 +71,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b00000;
+const PAGES_LAYOUT = -0x50a00000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -253,7 +253,16 @@ const WORDS_SAID = ['not asked', 'no answer', 'answered'];
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 64;
+const H_SPACE_AT = 67;
+/**
+ * The floor of the cache, in pages (`setFloor`), and how many pages its keeper holds: while it
+ * holds fewer, the pages it lacks are counted with those charged (`H_CHARGED`), so no take but
+ * its own has them. Both changed under the account's lock.
+ */
+const H_FLOOR = 64;
+const H_CACHED = 65;
+/** The takes there were pages for but for the floor, and which had none. */
+const H_FLOOR_STOPS = 66;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -795,6 +804,15 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     and the page file's room, in pages; 0 for none
  * @property {(limit: number) => void} setLimit  the commit limit set, in pages (its maker's,
  *     `createMemory`); 0 for none
+ * @property {number} floor  the pages of the cache's floor (`setFloor`), 0 for none
+ * @property {(pages: number) => void} setFloor  the cache's floor set, in pages, by the account's
+ *     maker: what its keeper lacks of it is no other take's, and counts as the run's own for the
+ *     commit limit
+ * @property {(by: number) => void} cached  {@internal} `by` pages more are the keeper's (before it
+ *     takes them), or fewer (before it gives them)
+ * @property {() => void} cachedNone  {@internal} the keeper ended: none are
+ * @property {() => number} overFloor  {@internal} the pages the keeper holds past its floor, all it
+ *     gives for a demand: Infinity with no floor
  * @property {(space: number) => number} heldBy  the pages space `space`'s frames hold
  * @property {(space: number) => number} heldByOthers  {@internal} the pages every other space's
  *     frames hold: a walk of the spaces' words, on a slow path only
@@ -812,7 +830,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => { touched: number, touchedFree: number, roomTouched: number,
  *     lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
- *     limit: number, runsGaveWay: number, runsOverdue: number,
+ *     limit: number, floor: number, cached: number,
+ *     floorLacks: number, floorStops: number, runsGaveWay: number, runsOverdue: number,
  *     refused: { times: number, by: string, wanted: number, committed: number, limit: number,
  *     taken: number, frames: number, others: number, spare: number, free: number,
  *     demand: number, word: string, cache: number, storage: number, memoryHeld: number,
@@ -862,7 +881,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *
  * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number,
  *     identity: import('./identity.js').Identity, spaces?: number, room?: number,
- *     homes?: { at: number, count: number }, watchLeft?: number }} where
+ *     homes?: { at: number, count: number }, watchLeft?: number, floored?: boolean }} where
  *     `identity`: this thread's, whose fence every change checks; `spaces`: the spaces of
  *     frames (a process each) it keeps a word for, 64 by default, `room`: the pages of
  *     address room after its pages (0 by default), `homes`: which of
@@ -872,7 +891,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @returns {Pages}
  */
 export function openPages({ memory, at, first = 0, count, identity, spaces = SPACES, room = 0,
-    homes = NO_HOMES, watchLeft = 0 })
+    homes = NO_HOMES, watchLeft = 0, floored = false })
 {
     if (typeof identity?.check !== 'function')
     {
@@ -1041,7 +1060,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         room);
     const id = identity.id;
     /** Whether pages free by their words may be owed to charges. */
-    const owing = room > 0;
+    const owing = room > 0 || floored;
     let closed = false;
     /**
      * This opening's way to put out frames of any space for a take refused (`giveBy`):
@@ -1579,6 +1598,32 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** The pages the cache lacks of its floor. */
+    const lackNow = ()=>Math.max(0, Atomics.load(head, H_FLOOR) - Atomics.load(head, H_CACHED));
+    /**
+     * `H_FLOOR` or `H_CACHED` changed by `by`, and what is charged for the pages the cache lacks
+     * with it.
+     *
+     * @param {number} word @param {number} by
+     */
+    const refloor = (word, by)=>{
+        lockAccount();
+        try
+        {
+            const was = lackNow();
+            Atomics.add(head, word, by);
+            const lacks = lackNow() - was;
+            if (lacks !== 0)
+            {
+                Atomics.add(head, H_CHARGED, lacks);
+                countLeft();
+            }
+        }
+        finally
+        {
+            unlockOwned(head, H_LOCK, identity);
+        }
+    };
     /**
      * Whether the `length` pages just claimed may be kept: no charge needs one. Where the word
      * says no, by a count: one made since by another serves.
@@ -1606,9 +1651,20 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      *
      * @param {number} length
      */
-    const chargesNeed = length=>head[H_CHARGED] !== 0
-        && (keptTo > keptFrom || leftOf(Atomics.load(head, H_LEFT)) < length)
-        && freeNow() < length;
+    const chargesNeed = length=>{
+        if (head[H_CHARGED] === 0
+            || (keptTo <= keptFrom && leftOf(Atomics.load(head, H_LEFT)) >= length))
+        {
+            return false;
+        }
+        const free = freeNow();
+        if (free >= length)
+        {
+            return false;
+        }
+        floored && free + lackNow() >= length && Atomics.add(head, H_FLOOR_STOPS, 1);
+        return true;
+    };
     /** The pages somebody took, and those a charge needs: counted by the word, 32 pages each. */
     const takenNow = ()=>{
         let taken = Atomics.load(head, H_CHARGED);
@@ -2048,6 +2104,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 charged += Atomics.load(charges, slot) & CHARGED;
             }
+            charged += lackNow();
             Atomics.store(head, H_CHARGED, charged);
             charged > 0 && countLeft();
             unlockOwned(head, H_LOCK, identity);
@@ -3821,6 +3878,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         get limit(){
             return Atomics.load(head, H_COMMIT_LIMIT);
         },
+        get floor(){
+            return Atomics.load(head, H_FLOOR);
+        },
+        setFloor(pagesKept){
+            whole('pages', 'a floor of the cache', pagesKept, 0, count);
+            if (!floored && pagesKept > 0)
+            {
+                throw new Error('pages: an account opened with no floor is given none');
+            }
+            refloor(H_FLOOR, pagesKept - Atomics.load(head, H_FLOOR));
+        },
+        cached(by){
+            floored && refloor(H_CACHED, by);
+        },
+        cachedNone(){
+            floored && refloor(H_CACHED, -Atomics.load(head, H_CACHED));
+        },
+        overFloor: ()=>(floored ? Math.max(0, Atomics.load(head, H_CACHED)
+            - Atomics.load(head, H_FLOOR)) : Infinity),
         setLimit: limitNow=>{
             whole('pages', 'a commit limit', limitNow, 0, 2 ** 31 - 1);
             Atomics.store(head, H_COMMIT_LIMIT, limitNow);
@@ -3901,6 +3977,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 unplaced: unplacedNow, demand: Atomics.load(head, H_DEMAND),
                 spaces: open, held, committed: committed(),
                 limit: Atomics.load(head, H_COMMIT_LIMIT),
+                floor: Atomics.load(head, H_FLOOR), cached: Atomics.load(head, H_CACHED),
+                floorLacks: lackNow(), floorStops: Atomics.load(head, H_FLOOR_STOPS),
                 runsGaveWay: Atomics.load(head, H_GAVE_WAY),
                 runsOverdue: Atomics.load(head, H_OVERDUE) };
         },
@@ -4164,7 +4242,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
  */
 // ponytail: a range smaller than a page takes a whole one; a placer inside pages if a
 // keeper's small ranges are found to weigh.
-export function pageArena(memory, pages, mark = PLACED){
+export function pageArena(memory, pages, mark = PLACED, cache = false){
     // Checked here, not at the first take: a take refused after its pages were taken
     // would hold them.
     if (mark !== PLACED)
@@ -4240,83 +4318,105 @@ export function pageArena(memory, pages, mark = PLACED){
         }
         return best < 0 ? -1 : (pages.first + best) * PAGE_BYTES;
     };
+    /** Whether it is the cache's in an account with a floor for it: its pages are counted. */
+    const floored = cache && pages.floor > 0;
+    /** `take`'s. @param {number} bytes @param {number} align @param {number} room @param {boolean} stays */
+    const takeRange = (bytes, align, room, stays)=>{
+        if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
+        {
+            return -1;
+        }
+        const length = Math.ceil(bytes / PAGE_BYTES);
+        // A coarser alignment than a page: a run that starts on one.
+        const unit = Math.max(align, PAGE_BYTES) / PAGE_BYTES;
+        // A range that will grow: at the bottom of a free run of its room, or of half of it and
+        // so on, above the lowest pages frames take first.
+        let run = null;
+        let longest = Infinity;
+        const beside = pages.homes > 0;
+        // What never moves is given no room to grow beside homes: it lies closest there.
+        let free = stays && beside ? length : Math.ceil(room / PAGE_BYTES);
+        let among = false;
+        while (run === null && free > length)
+        {
+            const page = pages.roomToGrow(free, unit, among);
+            run = page === null ? null : pages.takeAt(page, length);
+            // One walk of all says how long a run there is: none is made for a longer.
+            const most = page === null && !beside ? pages.longestSeen() : free;
+            longest = page === null && !beside ? most : longest;
+            free = Math.floor(free / 2);
+            while (free > most)
+            {
+                free = Math.floor(free / 2);
+            }
+            // Beside a program's homes while there is room worth it, then among them.
+            if (beside && !among && free < Math.max(length, GROW_LEAST))
+            {
+                among = true;
+                free = Math.ceil(room / PAGE_BYTES);
+            }
+        }
+        // None as long in the whole account, nor one kept for who asked: no second walk.
+        if (run === null && longest < length && pages.run() === null)
+        {
+            return -1;
+        }
+        run ??= pages.takeRun(length, unit, stays ? 'stays-here' : 'moves');
+        if (run === null)
+        {
+            return -1;
+        }
+        const start = run.page;
+        // Indexed: an iterator of the array is an object a take makes where the
+        // engine does not elide it (Node 26).
+        const given = run.given;
+        for (let i = 0; i < given.length; i++)
+        {
+            const page = given[i];
+            if (page >= start && page < start + length)
+            {
+                memoryBytes = viewReaching(memoryBytes, memory, (page + 1) * PAGE_BYTES);
+                zero(memoryBytes, page * PAGE_BYTES, PAGE_BYTES);
+            }
+        }
+        // The keeper records the range as this answers, on the thread that took it:
+        // a thread gone there is the keeper gone, and its cache with it.
+        pages.placed(start, length, mark);
+        // A range taken: the run asked for one is no longer waited for (taken as it,
+        // or the memory had room elsewhere), so no pages stay kept for nothing.
+        if (asked !== 0)
+        {
+            if (pages.runAsks(asked))
+            {
+                pages.dropRun();
+            }
+            asked = 0;
+        }
+        return start * PAGE_BYTES;
+    };
     return {
         memory,
         // Its pages are the account's from the take: a range holds them all.
         holds: PAGE_BYTES,
         takesZero: true,
         take(bytes, align = PAGE_BYTES, room = bytes, stays = false){
-            if (!(Number.isInteger(bytes) && bytes > 0 && Number.isInteger(Math.log2(align))))
+            if (!floored)
             {
-                return -1;
+                return takeRange(bytes, align, room, stays);
             }
-            const length = Math.ceil(bytes / PAGE_BYTES);
-            // A coarser alignment than a page: a run that starts on one.
-            const unit = Math.max(align, PAGE_BYTES) / PAGE_BYTES;
-            // A range that will grow: at the bottom of a free run of its room, or of half of it and
-            // so on, above the lowest pages frames take first.
-            let run = null;
-            let longest = Infinity;
-            const beside = pages.homes > 0;
-            // What never moves is given no room to grow beside homes: it lies closest there.
-            let free = stays && beside ? length : Math.ceil(room / PAGE_BYTES);
-            let among = false;
-            while (run === null && free > length)
+            // Its own before they are taken: what it lacks of its floor is kept from every take.
+            const length = Number.isInteger(bytes) && bytes > 0 ? Math.ceil(bytes / PAGE_BYTES) : 0;
+            pages.cached(length);
+            let at = -1;
+            try
             {
-                const page = pages.roomToGrow(free, unit, among);
-                run = page === null ? null : pages.takeAt(page, length);
-                // One walk of all says how long a run there is: none is made for a longer.
-                const most = page === null && !beside ? pages.longestSeen() : free;
-                longest = page === null && !beside ? most : longest;
-                free = Math.floor(free / 2);
-                while (free > most)
-                {
-                    free = Math.floor(free / 2);
-                }
-                // Beside a program's homes while there is room worth it, then among them.
-                if (beside && !among && free < Math.max(length, GROW_LEAST))
-                {
-                    among = true;
-                    free = Math.ceil(room / PAGE_BYTES);
-                }
+                at = takeRange(bytes, align, room, stays);
+                return at;
             }
-            // None as long in the whole account, nor one kept for who asked: no second walk.
-            if (run === null && longest < length && pages.run() === null)
+            finally
             {
-                return -1;
+                at < 0 && pages.cached(-length);
             }
-            run ??= pages.takeRun(length, unit, stays ? 'stays-here' : 'moves');
-            if (run === null)
-            {
-                return -1;
-            }
-            const start = run.page;
-            // Indexed: an iterator of the array is an object a take makes where the
-            // engine does not elide it (Node 26).
-            const given = run.given;
-            for (let i = 0; i < given.length; i++)
-            {
-                const page = given[i];
-                if (page >= start && page < start + length)
-                {
-                    memoryBytes = viewReaching(memoryBytes, memory, (page + 1) * PAGE_BYTES);
-                    zero(memoryBytes, page * PAGE_BYTES, PAGE_BYTES);
-                }
-            }
-            // The keeper records the range as this answers, on the thread that took it:
-            // a thread gone there is the keeper gone, and its cache with it.
-            pages.placed(start, length, mark);
-            // A range taken: the run asked for one is no longer waited for (taken as it,
-            // or the memory had room elsewhere), so no pages stay kept for nothing.
-            if (asked !== 0)
-            {
-                if (pages.runAsks(asked))
-                {
-                    pages.dropRun();
-                }
-                asked = 0;
-            }
-            return start * PAGE_BYTES;
         },
         extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
@@ -4326,9 +4426,11 @@ export function pageArena(memory, pages, mark = PLACED){
                 throw new RangeError(`pages: an arena's range extended from ${from} to ${to}`
                     + ` bytes of ${offset}: whole pages`);
             }
+            floored && pages.cached(length);
             const run = pages.takeAt(page, length);
             if (run === null)
             {
+                floored && pages.cached(-length);
                 return false;
             }
             // Given back where it cannot be placed: a page taken here is no one's else.
@@ -4350,6 +4452,7 @@ export function pageArena(memory, pages, mark = PLACED){
                 pages.placed(page, length, mark);
             }
             catch (e){
+                floored && pages.cached(-length);
                 for (let k = 0; k < length; k++)
                 {
                     pages.give(page + k);
@@ -4376,11 +4479,14 @@ export function pageArena(memory, pages, mark = PLACED){
             return null;
         },
         give(offset, bytes){
+            // Kept from the others first, where the cache falls below its floor by them.
+            floored && pages.cached(-Math.ceil(bytes / PAGE_BYTES));
             for (let page = offset / PAGE_BYTES; page < (offset + bytes) / PAGE_BYTES; page++)
             {
                 pages.give(page);
             }
         },
+        overFloor: ()=>(cache ? pages.overFloor() : Infinity),
         // The run's memory's one want, which the keeper answers as a giver beside the
         // spaces: the demand. What the spaces have on its way already is not given twice,
         // but for takers it did not come to by their first look.
@@ -4507,7 +4613,9 @@ export function pageArena(memory, pages, mark = PLACED){
             pages.ringRoom();
         },
         spare(spareNow, storage, memoryHeld, stays){
-            pages.setSpare(spareNow, storage, memoryHeld, stays);
+            // Never what its floor keeps: a program would be promised it.
+            pages.setSpare(cache ? Math.min(spareNow, pages.overFloor()) : spareNow, storage,
+                memoryHeld, stays);
         },
         step(){
             pages.step();
@@ -4536,6 +4644,8 @@ export function pageArena(memory, pages, mark = PLACED){
                 throw new RangeError('pages: an arena with no mark of its own has no pages'
                     + ' to find at its end');
             }
+            // None of them its any more, those a thread gone counted before it had them too.
+            cache && pages.cachedNone();
             for (const page of pages.marked(mark))
             {
                 if (pages.retake(page, mark))

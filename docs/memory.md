@@ -35,6 +35,13 @@ Four sizes, each saying one thing:
   default. JavaScriptCore writes every page a shared memory grows by, and none of one made at its length: in
   Safari 1,024 MiB grown to took 984 MB and made whole 22. The pages the run writes are as many either way.
   Where the engine refuses the length the memory grows as any, said on the console.
+- **`cacheFloor`** - the bytes of the hot RAM that are the cache's whatever a program wants, 0 by default, in
+  whole pages, half the RAM at the most. While the cache holds fewer, no other take has the pages it lacks: a
+  program that keeps the RAM full goes over its own frames that much sooner, and a body that comes later has its
+  room at once, waiting for nobody. The cache gives a demand only what it holds past the floor. The commit limit
+  is less by it from the start. Without a page file a program has that much less for good, and nothing it holds
+  can go to the disk for it, so a host gives a floor where there is a disk. `pages.figures()` says the `floor`,
+  the pages `cached`, those it lacks (`floorLacks`), and how many takes had none for it (`floorStops`).
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every

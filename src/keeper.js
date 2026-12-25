@@ -4045,6 +4045,17 @@ async function keeperOf(options, taking){
     };
     /** Whether a page of what `chooseSegments` read could go, now or once a body is in use no more. */
     let runMay = false;
+    /** The pages the segments chosen hold, their room lists with them. */
+    const chosenPages = ()=>{
+        let bytes = 0;
+        for (const at of runSegments)
+        {
+            const one = segmentAt(at);
+            bytes += (one.buddy === null ? one.size : heldIn(at))
+                + (one.lists >= 0 ? listsOf(one.cover) : 0);
+        }
+        return bytes / holdUnit;
+    };
     /** The segments chosen let go of with their bodies: whether every one went. */
     const emptyChosen = ()=>{
         let made = true;
@@ -4212,12 +4223,21 @@ async function keeperOf(options, taking){
      * @param {{ length: number, generation: number }} run
      */
     const answerRun = ({ length, generation })=>{
+        // Its pages under its floor go for no run either: the frames make it, or none.
+        if ((arena.overFloor?.() ?? Infinity) < length)
+        {
+            arena.keeperRun?.(generation, 'none', 0, 0);
+            return;
+        }
         // Free as it lies: nothing leaves and nothing is moved for it.
         if (runInside(length, generation, 0))
         {
             return;
         }
-        const offset = chooseSegments(length, true);
+        // Whole segments go with every page they hold: not where the floor needs some of those.
+        const chosen = chooseSegments(length, true);
+        const offset = chosen >= 0 && chosenPages() <= (arena.overFloor?.() ?? Infinity) ? chosen
+            : -1;
         if (offset < 0)
         {
             if (runInside(length, generation, PACK_STEP))
@@ -4290,7 +4310,9 @@ async function keeperOf(options, taking){
             clearPlace(ahead.at, ahead.bytes, false, arena.homesEnd?.());
         }
         const unit = arena.holds ?? 0;
-        const wanted = unit > 0 ? arena.wanted?.() ?? 0 : 0;
+        // Its floor is not given, whoever wants it.
+        const over = arena.overFloor?.() ?? Infinity;
+        const wanted = unit > 0 ? Math.min(arena.wanted?.() ?? 0, over) : 0;
         if (wanted > 0)
         {
             heldAt = segmentStorage();

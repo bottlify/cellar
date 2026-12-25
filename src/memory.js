@@ -145,8 +145,8 @@ const SMALL_LOOKS = 16;
  * What `createMemory` is asked for.
  *
  * @typedef {Object} MemoryOptions
- * @property {{ hot: number, limit?: number, reserve?: number, window?: number, whole?: boolean }}
- *     memory  hot: the
+ * @property {{ hot: number, limit?: number, reserve?: number, window?: number, whole?: boolean,
+ *     cacheFloor?: number }} memory  hot: the
  *     RAM, the shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
  *     the page file's room on the disk, `hot` to `hot + min(2 * hot, half the disk's room)`, that
  *     most by default; one out of it is switched to the nearest allowed, said on the console;
@@ -158,7 +158,10 @@ const SMALL_LOOKS = 16;
  *     as asked for or as the RAM has past the first 128 MiB (past a quarter of a smaller one);
  *     whole: the memory made as long as it may ever be, and never grown, for an engine that writes
  *     every page a memory grows by and none of one made so (JavaScriptCore). Refused by the engine
- *     it grows as any, said on the console. The pages written are as many either way
+ *     it grows as any, said on the console. The pages written are as many either way;
+ *     cacheFloor: the bytes of the RAM that are the cache's whatever a program wants, 0 by default
+ *     and rounded up to whole pages: no program has them while the cache holds fewer, and the
+ *     commit limit is less by them from the start
  * @property {number} [threads]  the identities, a thread each (64)
  * @property {number} [spaces]  the spaces of frames the pages' account has words for (64)
  * @property {{ slots?: number }} [readers]  each thread's long holds of the keeper's
@@ -337,6 +340,13 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const bellsAt = part(threads * doorbellBytes());
     const watchAt = options.watchLeft ? part(WATCH_BYTES) : 0;
     const headPages = Math.ceil(at / PAGE_BYTES);
+    const floor = Math.ceil(whole('memory', 'a cache\'s floor of bytes',
+        options.memory.cacheFloor ?? 0, 0) / PAGE_BYTES);
+    if (floor > hotPages / 2)
+    {
+        throw new RangeError(`memory: a cache's floor of ${floor * PAGE_BYTES} bytes, more than`
+            + ` half of the hot RAM of ${hot}`);
+    }
     if (headPages + small / PAGE_BYTES >= hotPages)
     {
         throw new RangeError(`memory: hot RAM of ${hot} bytes leaves no pages past its head`
@@ -356,7 +366,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     }
     const directory = { identities: { at: identitiesAt, count: threads },
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
-            room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {} },
+            room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {},
+            ...floor > 0 ? { floored: true } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
@@ -365,7 +376,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages - headPages,
-        identity, spaces, room: roomPages, homes, watchLeft: watchAt });
+        identity, spaces, room: roomPages, homes, watchLeft: watchAt, floored: floor > 0 });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -376,6 +387,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     pages.placed(run.page, small / PAGE_BYTES, namedMark('small'));
     // The commit limit the frames charge against, in pages: no frame lies in the head's.
     pages.setLimit(limit / PAGE_BYTES - headPages);
+    floor > 0 && pages.setFloor(floor);
     directory.small.page = run.page;
     const text = JSON.stringify(directory);
     const written = writeText(new Uint8Array(memory.buffer), DIRECTORY_AT, text, PARTS_AT,
@@ -442,7 +454,8 @@ export function openMemory(memory, { id } = {}){
         pages = openPages({ memory, at: directory.pages.at, first: directory.pages.first,
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
             room: directory.pages.room, homes: directory.pages.homes,
-            watchLeft: directory.pages.watchLeft ?? 0 });
+            watchLeft: directory.pages.watchLeft ?? 0,
+            floored: directory.pages.floored ?? false });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){
@@ -957,7 +970,7 @@ function handleOf(memory, directory, identities, identity, pages){
         // No mark: an opener stopped before it chose one took no page.
         if (mark !== 0)
         {
-            pageArena(memory, pages, mark).end();
+            pageArena(memory, pages, mark, true).end();
         }
         Atomics.store(head, H_KEEPER_ROOT, 0);
         return true;
@@ -2038,7 +2051,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     throw new Error('memory: closed while its keeper was being opened');
                 }
                 identity.check();
-                const own = pageArena(memory, pages, mark);
+                const own = pageArena(memory, pages, mark, true);
                 keeper = await openKeeper({ budget: self.hot, diskBytes: self.limit - self.hot,
                     diskCharged: ()=>pages.committedNow() * PAGE_BYTES,
                     // A bound the host gives is the whole of the disk it may have.
