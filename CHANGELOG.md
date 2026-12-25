@@ -69,6 +69,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the
+  engine loses a wake that comes as the worker's loop turns. While such a wait sleeps a timer now
+  turns the loop, 1 ms after it began and then ever further apart, 64 ms at the most.
 - Memory of a run that ended was kept: by a ring closed between two waits, and by the last buffers `copyWithinRun` had seen.
 - A thread that ended holding a lock made every other wait a second for it, and could have a third give up on a live holder (`LockHeld`).
 - Two threads that ended one space at once, or a thread that looked at a space as it ended, could write into pages that were another's by then.
