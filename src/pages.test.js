@@ -1772,3 +1772,41 @@ test('a range that grows is laid over pages given before, those the fewest of wh
         assert.ok(more <= 1, `${more} new pages`);
     }
 });
+
+test('a take the keeper of its own thread makes room for, taking pages meanwhile, is answered in'
+    + ' the record it was given, with every page given before', ()=>{
+    const memory = memoryOf(101);
+    const pages = openPages({ memory, at: 0, first: 1, count: 100, homes: { at: 41, count: 60 },
+        identity: identity() });
+    // The keeper's, in all but one page below the homes: each written once, so given before.
+    const mark = -7;
+    pages.movedBy(mark);
+    for (let page = 1; page < 40; page++)
+    {
+        assert.ok(pages.takeAt(page, 1));
+        pages.placed(page, 1, mark);
+    }
+    /** @type {import('./pages.js').TakenRun} */
+    const keepers = { page: 0, given: [], count: 0 };
+    pages.onWanted(()=>{}, ()=>{
+        for (let ask = pages.placeWanted(); ask !== 0; ask = pages.placeWanted())
+        {
+            const from = pages.placePage(ask);
+            for (let page = from; page < from + pages.placeLength(ask); page++)
+            {
+                // Its body moved past the homes, and the page given.
+                const to = pages.takeAt(100 - (page - from), 1, keepers);
+                to !== null && pages.placed(to.page, 1, mark);
+                pages.retake(page, mark) && pages.give(page);
+            }
+            pages.placeCleared(ask);
+        }
+    });
+    /** @type {import('./pages.js').TakenRun} */
+    const into = { page: 0, given: [], count: 0 };
+    const got = pages.takeRun(4, 1, 'stays', into);
+    assert.ok(got !== null && got.page < 41, `at ${got?.page}`);
+    assert.equal(got, into, 'its own record, not the keeper\'s');
+    // Page 40 alone was never given before.
+    assert.deepEqual([into.page, into.given.slice(0, into.count)], [37, [37, 38, 39]]);
+});

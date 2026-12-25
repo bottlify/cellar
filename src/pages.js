@@ -2658,7 +2658,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return null;
             }
+            // The keeper of this very thread may answer in there, and take pages for what it moves:
+            // the record is this take's own again after it.
+            const into = lentRun;
             self.clearHomes(first + best, length, CLEAR_MS);
+            lentRun = into;
             const got = claimRun(best, length);
             if (got)
             {
