@@ -109,8 +109,8 @@ test('a segment stopped at a page of another\'s takes a body whose block lies pa
         assert.ok(run.pages.takeAt(its + 2, 1));
         reader.put('stopped', bodyOf(2 * PAGE, 2));
         assert.equal(keeper.figures().segments, 2);
-        reader.put('past', bodyOf(MIB, 3));
-        assert.equal(reader.with('past', view=>view.byteOffset), base + MIB);
+        reader.put('past', bodyOf(4 * PAGE, 3));
+        assert.equal(reader.with('past', view=>view.byteOffset), base + 4 * PAGE);
         run.close();
     });
 

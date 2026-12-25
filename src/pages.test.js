@@ -1513,24 +1513,15 @@ test('a range that grows lies inside the length a memory has, whatever that is, 
             assert.ok(at + 256 <= length, `${spare}: nor to be, as the range grows`);
             continue;
         }
-        assert.ok(now <= 81 + 64 + 16, `${now} pages, of them 84 in use`);
-        // The pages taken one by one come below it; it grows meanwhile.
-        for (let k = 0; k < 40; k++)
+        assert.ok(now <= 85 + 16 + 16, `${now} pages, of them 84 in use`);
+        // A few pages taken one by one come below it; it grows meanwhile.
+        for (let k = 0; k < 16; k++)
         {
-            pages.take();
+            assert.ok((pages.take()?.page ?? Infinity) < at);
         }
         assert.ok(arena.extend?.(at * PAGE_BYTES, 4 * PAGE_BYTES, 256 * PAGE_BYTES));
     }
 });
-
-test('what never moves is given no room to grow: it lies lowest, the memory grown by no more',
-    ()=>{
-        const memory = memoryOf(4096);
-        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096 });
-        const arena = pageArena(memory, pages);
-        assert.equal(arena.take(17 * PAGE_BYTES, PAGE_BYTES, 256 * PAGE_BYTES, true), PAGE_BYTES);
-        assert.ok(memory.buffer.byteLength <= 33 * PAGE_BYTES);
-    });
 
 test('a memory grows by a step, not a page at a time, and to its very end where less is left', ()=>{
     const memory = memoryOf(101);

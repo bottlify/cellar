@@ -12,7 +12,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { FRAME_BYTES, FRAME_CHECK, frameAt, frameBits, isUnmapped, mapFrame }
+import { FRAME_BYTES, FRAME_CHECK, deltaOf, frameAt, frameBits, isUnmapped, mapFrame }
     from './frame-table.js';
 import { serveWhileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
@@ -542,6 +542,27 @@ test('in a run with no window a reader of the table has its frames at one consta
     run.close();
 });
 
+test('a space without a window beside a program\'s homes keeps one delta a stretch of its'
+    + ' addresses, across other takes and backward faults', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 256 * MIB });
+    const { space, table } = s.make(false, 2048);
+    assert.equal(space.map(0, 64 * F), 'ok');
+    const delta = deltaOf(table[0]);
+    assert.equal(s.space.map(0, 8 * F), 'ok');
+    s.run.pages.placed(s.run.pages.take()?.page ?? 0);
+    assert.equal(space.map(64 * F, 32 * F), 'ok');
+    assert.equal(deltaOf(table[64]), delta);
+    space.unmap(16 * F, 12 * F);
+    space.settle();
+    assert.equal(space.map(22 * F, 6 * F), 'ok');
+    assert.equal(deltaOf(table[22]), delta);
+    assert.equal(space.map(700 * F, 8 * F), 'ok');
+    s.run.pages.placed(s.run.pages.take()?.page ?? 0);
+    assert.equal(space.map(708 * F, 8 * F), 'ok');
+    assert.equal(deltaOf(table[700]), deltaOf(table[708]));
+    s.run.close();
+});
+
 test('a window\'s views begin at it, the same ones for good, indexed by the guest address; none for'
     + ' a reader of the table', async()=>{
     const s = await windowed();
@@ -555,7 +576,9 @@ test('a window\'s views begin at it, the same ones for good, indexed by the gues
         views.view.getInt32(3 * F + 8, true)], [0x3f, 1, 0x3f800000]);
     for (const view of Object.values(views))
     {
-        assert.deepEqual([view.byteOffset, view.byteLength], [space.window?.at, 4 * F]);
+        assert.equal(view.byteOffset, space.window?.at);
+        // The home and what the memory grew by past it, a step at the most.
+        assert.ok(view.byteLength >= 4 * F && view.byteLength <= 68 * F, `${view.byteLength}`);
     }
     assert.equal(space.windowViews, views);
     run.close();

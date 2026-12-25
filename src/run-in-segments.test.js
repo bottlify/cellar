@@ -200,13 +200,10 @@ test('of two stretches the one with less to move is taken', async()=>{
 test('a stretch free as it lies serves before any body leaves for it', async()=>{
     const b = await bottle();
     let n = 0;
-    while (b.reader.put(`goes/${n}`, new Uint8Array(16000)))
+    // Full as the first is let go of: a page may be left free, apart from every segment.
+    while (b.keeper.figures().gone === 0 && b.reader.put(`goes/${n}`, new Uint8Array(16000)))
     {
         n++;
-        if (b.run.pages.free() === 0)
-        {
-            break;
-        }
     }
     for (let one = b.run.pages.take(); one !== null; one = b.run.pages.take())
     {

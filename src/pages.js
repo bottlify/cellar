@@ -2175,21 +2175,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** A step past the memory's end, in pages (`STEP_LEAST`). */
     const stepNow = ()=>Math.max(STEP_LEAST, Math.min(STEP_MOST, reachedNow() >>> 4));
     /**
-     * Where a range that grows to `length` pages is laid within `[lo, hi)`: inside the memory's
-     * length, over the fewest pages never given; else just past those in use there, a step left
-     * below it; -1 where it has no such room.
+     * Where a range that grows to `length` pages is laid in an account without homes: inside the
+     * memory's length, over the fewest pages never given; else just past those in use, a step left
+     * below it; -1 where there is no such room.
      *
-     * @param {number} lo @param {number} hi @param {number} length @param {number} unit
+     * @param {number} length @param {number} unit
      */
-    const roomIn = (lo, hi, length, unit)=>{
-        const held = Math.min(hi, reachedNow());
+    const roomFor = (length, unit)=>{
+        const held = reachedNow();
         let best = -1;
         let least = length + 1;
         longestSeen = 0;
-        // Each free run its places from the top down, by the length, and its lowest.
-        for (let end = held; end > lo && least > 0;)
+        // Of each free run its places from the top down, and its lowest.
+        for (let end = held; end > 0 && least > 0;)
         {
-            const from = Math.max(lo, pastRun(end, 0));
+            const from = pastRun(end, 0);
             longestSeen = Math.max(longestSeen, end - from);
             const low = aligned(from, unit, first);
             const top = Math.floor((first + end - length) / unit) * unit - first;
@@ -2206,27 +2206,45 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         {
             return best;
         }
-        const tail = Math.max(lo, pastRun(Math.max(lo, held), 0));
-        longestSeen = Math.max(longestSeen, hi - tail);
-        const lies = aligned(Math.min(tail + Math.min(length, stepNow()), hi - length), unit,
+        const tail = pastRun(held, 0);
+        longestSeen = Math.max(longestSeen, count - tail);
+        const lies = aligned(Math.min(tail + Math.min(length, stepNow()), count - length), unit,
             first);
-        return lies >= tail && lies + length <= hi && freeAll(lies, length) ? lies
-            : highestIn(lo, hi, length, unit);
+        return lies >= tail && lies + length <= count && freeAll(lies, length) ? lies : -1;
     };
     /**
      * Where `length` pages lie free for a range that grows and can move: below the homes while
-     * enough is left there for what never moves, else past the program's homes, else below all
-     * the same (`roomIn`). -1 where there are none.
+     * enough is left there for what never moves, else at the far end, else below all the
+     * same. -1 where there are none.
      *
      * @param {number} length @param {number} unit
      */
     const besideRun = (length, unit)=>{
-        const low = roomIn(0, homesLo, length, unit);
+        const low = highestIn(0, homesLo, length, unit);
         if (low >= 0 && freeBelow() - length >= keptBelow())
         {
             return low;
         }
-        const past = roomIn(edgeNow(), count, length, unit);
+        // By places of that length, each to grow in its own: the one with the fewest pages never
+        // given, the highest of those (`besideHomes`).
+        let best = -1;
+        let least = length + 1;
+        for (let start = Math.floor(count / length - 1) * length; start >= edgeNow()
+            && least > 0; start -= length)
+        {
+            const lies = aligned(start, unit, first);
+            if (lies + length <= count && freeAll(lies, length))
+            {
+                const never = untouched(lies, length);
+                best = never < least ? lies : best;
+                least = Math.min(least, never);
+            }
+        }
+        if (best >= 0)
+        {
+            return best;
+        }
+        const past = highestIn(edgeNow(), count, length, unit);
         return past >= 0 ? past : low;
     };
     /**
@@ -2299,8 +2317,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /**
      * A run for a take that says no place, in an account with homes. What never moves goes below
      * them, the keeper's bodies leaving for it; what can move only while enough is left there.
-     * Else past the program's homes, as high as the memory's length has room, and as near past it
-     * as there is where it has none.
+     * Else at the far end of the RAM: a program grows up from its lowest homes, and even a body
+     * that could move may be lent as its home is wanted. Laid nearer, to keep the memory short,
+     * up to 1,000 frames of a program of 600 MiB lay away and maps waited 15 to 40 ms.
      *
      * @param {number} length @param {number} unit @param {TakeKind} kind
      */
@@ -2325,8 +2344,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return made;
         }
         return (kind === 'stays' ? clearedBelow(length, unit) : null)
-            ?? highestTaken(edge, Math.max(edge, reachedNow()), length, unit)
-            ?? lowestRun(edge, count, length, unit)
+            ?? highestTaken(edge, count, length, unit) ?? lowestRun(edge, count, length, unit)
             ?? (moves ? lowestRun(0, homesLo, length, unit) : null)
             ?? highestTaken(0, edge, length, unit);
     };
@@ -3074,7 +3092,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         besideHomes: length=>homes.count === 0 || besideRun(length, 1) >= 0,
         roomToGrow(length, unit = 1, among = false){
             readKept();
-            const start = homes.count === 0 ? roomIn(0, count, length, unit)
+            const start = homes.count === 0 ? roomFor(length, unit)
                 : among ? highestIn(homesLo, edgeNow(), length, unit) : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },

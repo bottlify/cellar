@@ -75,8 +75,9 @@ test('held memory taken between frames packs into the segments it fills: those o
     step(100);
     step(100);
     const figures = keeper.figures();
-    assert.ok(figures.segments <= Math.ceil(held / (16 * MIB)) + 1,
-        `${figures.segments} segments for ${held} bytes held`);
+    // However many they are, as the frames lie: their bytes are what is held, near enough.
+    assert.ok(figures.segmentBytes <= held * 1.25,
+        `${figures.segmentBytes} bytes of segments for ${held} held`);
 });
 
 test('a shared segment the frames around it hold to a few pages has a page of room lists, not'

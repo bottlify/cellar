@@ -112,7 +112,7 @@ export const END_STEP = 3;
 export const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
 // mistake the negative tagged value for a count, even by account place.
-export const FRAME_LAYOUT = -0x4f000000;
+export const FRAME_LAYOUT = -0x4e000000;
 /** @param {Int32Array} words */
 export function frameCount(words){
     const tag = Atomics.load(words, H_COUNT);
