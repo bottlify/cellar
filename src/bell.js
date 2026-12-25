@@ -1359,17 +1359,10 @@ export function openDoorbell(memory){
          * @returns {Promise<unknown>}
          */
         turn: ()=>{
-            if (IMMEDIATE)
+            const next = nextTurn();
+            if (next !== null)
             {
-                return new Promise(immediate);
-            }
-            const word = ownWord();
-            const waited = isShared(word.buffer)
-                ? /** @type {any} */ (Atomics).waitAsync?.(word, 0, word[0]) : undefined;
-            if (waited?.async)
-            {
-                Atomics.notify(word, 0);
-                return waited.value;
+                return next;
             }
             // No waitAsync here: a turn by a timer, as such a wait's.
             const woken = waitForAsync(words, at, Atomics.load(words, at), sleeps);
@@ -1384,6 +1377,23 @@ const IMMEDIATE = typeof setImmediate === 'function';
 /** @param {(value?: any) => void} resolve */
 const immediate = resolve=>{
     setImmediate(setImmediate, resolve);
+};
+/**
+ * A promise settled after a turn of this thread's event loop (`Doorbell.turn`), null where the
+ * platform has no way to one but a timer.
+ *
+ * @returns {Promise<unknown> | null}
+ */
+export const nextTurn = ()=>{
+    if (IMMEDIATE)
+    {
+        return new Promise(immediate);
+    }
+    const word = ownWord();
+    const waited = isShared(word.buffer)
+        ? /** @type {any} */ (Atomics).waitAsync?.(word, 0, word[0]) : undefined;
+    waited?.async && Atomics.notify(word, 0);
+    return waited?.async ? waited.value : null;
 };
 
 /** @typedef {ReturnType<typeof openDoorbell>} Doorbell */
