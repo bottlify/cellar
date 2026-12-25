@@ -1568,12 +1568,12 @@ test('a turn that empties a page for the frame that waits for it puts none of th
     const keeper = await openKeeper({ budget: 64 * MIB, segmentBytes: MIB, disk: memoryDisk(),
         memory: { ...arena, forCache: undefined, placeWanted: ()=>(asked === 0 ? null
             : { at: homesAt * F, bytes: asked * F }), placeCleared: ()=>{
-                asked = 0;
-            }, homesAhead: ()=>{
-                const found = ahead === 0 ? null : { at: (homesAt + 16) * F, bytes: ahead * F };
-                ahead = 0;
-                return found;
-            } } });
+            asked = 0;
+        }, homesAhead: ()=>{
+            const found = ahead === 0 ? null : { at: (homesAt + 16) * F, bytes: ahead * F };
+            ahead = 0;
+            return found;
+        } } });
     await keeper.ready();
     const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
     // Free are the first homes alone, so the bodies lie there and have nowhere else to go.
@@ -1600,6 +1600,29 @@ test('a turn that empties a page for the frame that waits for it puts none of th
     // And the homes ahead at the next turn, their word not lost.
     keeper.sweep();
     assert.equal(ahead, 0);
+    keeper.close();
+    run.close();
+});
+
+test('homes ahead asked for at every turn leave the room below its turns', async()=>{
+    const { run } = await windowed({ flagged: true });
+    const { pages } = run;
+    let ahead = 0;
+    let low = 0;
+    const keeper = await openKeeper({ budget: 64 * MIB, segmentBytes: MIB, disk: memoryDisk(),
+        memory: { ...pageArena(run.memory, pages), forCache: undefined, homesAhead: ()=>{
+            ahead++;
+            return { at: (pages.homesAt + 16) * F, bytes: F };
+        }, lowShort: ()=>{
+            low++;
+            return { at: (pages.homesAt - 8) * F, bytes: F };
+        } } });
+    await keeper.ready();
+    for (let turn = 0; turn < 8; turn++)
+    {
+        keeper.sweep();
+    }
+    assert.ok(low >= 4 && ahead >= 4, `${low} turns below, ${ahead} ahead`);
     keeper.close();
     run.close();
 });
