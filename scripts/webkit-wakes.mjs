@@ -145,8 +145,8 @@ const server = createServer((request, response)=>{
             const guarded = what.endsWith('guarded');
             const bad = rounds === 0 || (guarded && stood > STANDS_MS);
             failed ||= bad;
-            console.log(`  ${what.padEnd(20)} ${String(rounds).padStart(9)} rounds, stood ${stood} ms`
-                + ` at the most${bad ? '  FAILED' : guarded || stood < STANDS_MS ? ''
+            console.log(`  ${what.padEnd(20)} ${String(rounds).padStart(9)} rounds, stood ${stood}`
+                + ` ms at the most${bad ? '  FAILED' : guarded || stood < STANDS_MS ? ''
                     : ': a wake lost'}`);
         });
         return;
