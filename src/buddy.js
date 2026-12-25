@@ -272,9 +272,23 @@ export function createBuddy(bytes, store){
     }
 
     /**
+     * The lists read at `at` are not whole: said with what lies there. Its own function, as one
+     * made inside `stepAt` took a context off the heap at every step.
+     *
+     * @param {number} at @returns {never}
+     */
+    const notWhole = at=>{
+        const near = (/** @type {Int32Array | Int8Array} */ list)=>
+            Array.from(list.subarray(Math.max(0, at - 4), at + 5)).join(' ');
+        throw new Error(`cache: a segment's room lists are not whole at ${at * GRAIN} of ${bytes}`
+            + ` bytes: mark ${orders[at]}, length ${lengths[at]}, owner ${owners[at]}; about it`
+            + ` marks ${near(orders)}, lengths ${near(lengths)}, owners ${near(owners)}; ${
+                counts[GIVEN]} bodies of ${counts[USED]} bytes counted`);
+    };
+    /**
      * The grains to where the next body or free block starts from `at`, where one starts. Lists
-     * another wrote over have a length or a mark no list has: said here with what lies there, as
-     * a walk that went on by them would stand still or go back, and never end.
+     * another wrote over have a length or a mark no list has: a walk that went on by them would
+     * stand still or go back, and never end.
      *
      * @param {number} at
      */
@@ -282,16 +296,7 @@ export function createBuddy(bytes, store){
         const mark = orders[at];
         const step = mark === BODY ? lengths[at] : (mark & FREE) !== 0 && mark > 0
             ? 1 << (mark & ORDER) : 0;
-        if (step > 0 && step <= grains - at)
-        {
-            return step;
-        }
-        const near = (/** @type {Int32Array | Int8Array} */ list)=>
-            Array.from(list.subarray(Math.max(0, at - 4), at + 5)).join(' ');
-        throw new Error(`cache: a segment's room lists are not whole at ${at * GRAIN} of ${bytes}`
-            + ` bytes: mark ${mark}, length ${lengths[at]}, owner ${owners[at]}; about it marks`
-            + ` ${near(orders)}, lengths ${near(lengths)}, owners ${near(owners)}; ${
-                counts[GIVEN]} bodies of ${counts[USED]} bytes counted`);
+        return step > 0 && step <= grains - at ? step : notWhole(at);
     };
 
     const self = {
