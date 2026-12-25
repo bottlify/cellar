@@ -137,6 +137,24 @@ const lendsOver = (borrower, address, length)=>lendsInto(into=>borrower.over(add
 /** @param {number} length @param {number} seed */
 const expected = (length, seed)=>Uint8Array.from({ length }, (_, k)=>(seed + k * 7) & 255);
 
+/**
+ * `[address, address + length)` as `readRuns` hands it, its runs one after another.
+ *
+ * @param {ReturnType<typeof lendingOf>['borrower']} borrower @param {number} address
+ * @param {number} length
+ */
+const byRuns = (borrower, address, length)=>{
+    const got = new Uint8Array(length);
+    let next = 0;
+    borrower.readRuns(address, length, (bytes, from, run, at)=>{
+        assert.equal(at, next, 'in order, with no gap');
+        got.set(bytes.subarray(from, from + run), at);
+        next += run;
+    });
+    assert.equal(next, length);
+    return got;
+};
+
 test('a claim before the read stashes: the borrower reads the bytes as lent, the lender writes'
     + ' at once', ()=>{
     const { from, bytes, lender, borrower } = lendingOf(8, 4096);
@@ -507,6 +525,18 @@ test('lend, claim, begin and done make nothing; nor a claim past 64 lends out, n
     }, { calls: 4000, empty });
     assert.ok(outs < 16, `${outs.toFixed(1)} bytes an outOver of 64 lends or none:`
         + ` ${allocatedWhere()}`);
+    // A range read run by run: no view of a run, though long.
+    let sum = 0;
+    const add = (/** @type {Uint8Array} */ all, /** @type {number} */ at)=>{
+        sum += all[at];
+    };
+    const runs = await bytesPerCall(()=>{
+        borrower.readRuns(from, 4096, add);
+        borrower.finish();
+        return undefined;
+    }, { calls: 4000, empty });
+    assert.ok(runs < 1, `${runs.toFixed(1)} bytes a read by runs: ${allocatedWhere()}`);
+    assert.ok(sum >= 0);
     // The lends over a range with their ranges, into the caller's array.
     for (const slot of held)
     {
@@ -1952,6 +1982,8 @@ test('lends over a range, read at page edges, partly and wholly covered, several
             borrower.readInto(from + at, length, target, 3);
             const said = `seed ${seed}: [${at}, +${length})`;
             assert.deepEqual(target.subarray(3), model(at, length), said);
+            assert.deepEqual(byRuns(borrower, from + at, length), model(at, length),
+                `${said}, by runs`);
             const view = borrower.viewOf(from + at, length);
             if (view !== null)
             {
@@ -2093,6 +2125,8 @@ test('lends laid over each other at random, each claimed and its range written a
             borrower.readInto(from + at, length, target, 5);
             assert.deepEqual(target.subarray(5), model.subarray(at, at + length),
                 `seed ${seed}: [${at}, +${length})`);
+            assert.deepEqual(byRuns(borrower, from + at, length), model.slice(at, at + length),
+                `seed ${seed}: [${at}, +${length}), by runs`);
         }
         borrower.finish();
     }
@@ -2341,7 +2375,11 @@ test('a view where one source holds the whole range: the memory with no lend ove
         const read = new Uint8Array(length);
         borrower.readInto(from + 1000 + at, length, read);
         assert.deepEqual(read, lent.subarray(at, at + length), `[${at}, +${length})`);
+        assert.deepEqual(byRuns(borrower, from + 1000 + at, length), read, 'by runs');
     }
+    assert.throws(()=>borrower.readRuns(from, 8, ()=>borrower.readRuns(from, 8, ()=>{})),
+        /inside the runs of another/);
+    assert.equal(byRuns(borrower, from, 8).length, 8, 'and the next one reads');
     assert.equal(lender.figures().pieced, 1, 'in pieces');
     borrower.finish();
 });

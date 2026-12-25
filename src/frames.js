@@ -5531,6 +5531,38 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         return PIN_DONE;
     };
+    /** Throws where `[first, first + length)` are no frames. @param {number} first @param {number} length */
+    const inSpace = (first, length)=>{
+        live();
+        if (!(Number.isInteger(first) && Number.isInteger(length) && first >= 0 && length > 0
+            && first + length <= count))
+        {
+            throw new RangeError(`frames: ${length} frames from ${first} in a space of ${count}`);
+        }
+    };
+    /**
+     * `release` of the `length` frames from `first`.
+     *
+     * @param {number} first @param {number} length @param {number} [epoch]
+     */
+    const releaseFrames = (first, length, epoch)=>{
+        const end = first + length;
+        movedFreed = 0;
+        const released = epoch === undefined || epoch === Atomics.load(words, EPOCH_AT)
+            ? locked(unpin, first, end) : locked(unpinSince, first, end, epoch);
+        if (movedFreed > 0)
+        {
+            count1('freed', movedFreed);
+            settle();
+        }
+        if (!released)
+        {
+            count1('badReleases');
+            return false;
+        }
+        count1('releases', length);
+        return true;
+    };
     /**
      * Pins the frames of `[first, first + length)`, each read back first where it is
      * on the disk: `ok` with every one pinned and resident, else none pinned. A
@@ -7583,26 +7615,36 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          */
         release(from, length, epoch){
             rangeOf(from, length);
-            const end = rangeFirst + rangeCount;
-            movedFreed = 0;
-            const released = epoch === undefined || epoch === Atomics.load(words, EPOCH_AT)
-                ? locked(unpin, rangeFirst, end) : locked(unpinSince, rangeFirst, end, epoch);
-            if (movedFreed > 0)
+            const released = releaseFrames(rangeFirst, rangeCount, epoch);
+            released && debug && revokeOldest(from, length);
+            return released;
+        },
+
+        /**
+         * `pin` of `length` frames from frame `first`: by number, as an address past 2^30 is no
+         * small integer to V8, and each call that is handed one makes it a number on the heap.
+         *
+         * @param {number} first @param {number} length @returns {FrameAnswer}
+         */
+        pinFrames(first, length){
+            if (stillBusy())
             {
-                count1('freed', movedFreed);
-                settle();
+                return 'later';
             }
-            if (!released)
-            {
-                count1('badReleases');
-                return false;
-            }
-            count1('releases', rangeCount);
-            if (debug)
-            {
-                revokeOldest(from, length);
-            }
-            return true;
+            inSpace(first, length);
+            return pinFrames(first, length);
+        },
+
+        /**
+         * `release` of `length` frames from frame `first`, by number as `pinFrames`.
+         *
+         * @param {number} first @param {number} length @param {number} [epoch]
+         */
+        releaseFrames(first, length, epoch){
+            inSpace(first, length);
+            const released = releaseFrames(first, length, epoch);
+            released && debug && revokeOldest(first * FRAME_BYTES, length * FRAME_BYTES);
+            return released;
         },
 
         /**

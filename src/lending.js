@@ -1353,12 +1353,27 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
         }
         return -1;
     };
+    /** The frame slot `s`'s lend begins in, by its words. @param {number} s */
+    const firstFrame = s=>words[s + ADDRESS_HIGH] * 65536 + (words[s + ADDRESS] >>> 16);
+    /** The frame its last byte lies in. @param {number} s */
+    const lastFrame = s=>firstFrame(s)
+        + (((words[s + ADDRESS] & 0xffff) + words[s + LENGTH] - 1) >>> 16);
+    /** The frames of `[address, address + length)` pinned. @param {number} address @param {number} length */
+    const pinned = (address, length)=>{
+        const last = address + length - 1;
+        // No division below 4 GiB: its quotient, not whole, is a number made.
+        const first = address <= 0xffffffff ? address >>> 16 : Math.floor(address / 65536);
+        return /** @type {NonNullable<typeof space>} */ (space).pinFrames(first,
+            (last <= 0xffffffff ? last >>> 16 : Math.floor(last / 65536)) - first + 1);
+    };
     /** Lets go of slot `s`'s pin where it holds one. @param {number} s */
     const letGo = s=>{
         if ((words[s + FLAGS] & PINNED) !== 0)
         {
             words[s + FLAGS] &= ~PINNED;
-            space?.release(addressOf(words, s), words[s + LENGTH], words[s + EPOCH]);
+            // By number of frame: an address past 2^30 is a number V8 makes on the heap a call.
+            const first = firstFrame(s);
+            space?.releaseFrames(first, lastFrame(s) - first + 1, words[s + EPOCH]);
         }
     };
     /**
@@ -2191,7 +2206,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     }
                 }
                 const s = slotOf(slot);
-                if (own === undefined && space !== null && space.pin(address, length) !== 'ok')
+                if (own === undefined && space !== null && pinned(address, length) !== 'ok')
                 {
                     // A room taken for it idle in the slot: the next walk gives it back.
                     idleSince ||= held;
@@ -2759,6 +2774,29 @@ export function openBorrower(lending, source, { identity }){
         metCount = kept;
     };
     /**
+     * What the runs of a read are handed to (`readRuns`), or null where they are copied into a
+     * target.
+     *
+     * @type {((bytes: Uint8Array, from: number, length: number, at: number) => void) | null}
+     */
+    let handing = null;
+    /**
+     * A run of a read, `length` bytes of `all` from `from`, copied into `target` or handed on.
+     *
+     * @param {Uint8Array} all @param {number} from @param {number} length
+     * @param {Uint8Array} target @param {number} to
+     */
+    const runOut = (all, from, length, target, to)=>{
+        if (handing === null)
+        {
+            copyFrom(all, from, length, target, to);
+        }
+        else
+        {
+            handing(all, from, length, to);
+        }
+    };
+    /**
      * `length` bytes of the memory from `address` copied into `target` from `to`,
      * however they lie (`pieceOf`): of a lend pinned at `epoch`, where they lay then.
      *
@@ -2770,7 +2808,7 @@ export function openBorrower(lending, source, { identity }){
         {
             const from = pieceOf(address + at, address + length, epoch);
             const run = lastPiece.length;
-            copyFrom(lastPiece.bytes, from, run, target, to + at);
+            runOut(lastPiece.bytes, from, run, target, to + at);
             at += run;
         }
     };
@@ -2792,7 +2830,8 @@ export function openBorrower(lending, source, { identity }){
         if (from < to)
         {
             const start = atOf(offset) + from - at;
-            copyOut(start, to - from, part.target, part.to + from - part.from);
+            runOut(bytesNow(start + to - from), start, to - from, part.target,
+                part.to + from - part.from);
         }
     };
     /**
@@ -2806,7 +2845,7 @@ export function openBorrower(lending, source, { identity }){
         if (entry.where >= 0)
         {
             const start = entry.where + from;
-            copyOut(start, length, target, to);
+            runOut(bytesNow(start + length), start, length, target, to);
         }
         else if (entry.where === IN_PLACE)
         {
@@ -3214,6 +3253,33 @@ export function openBorrower(lending, source, { identity }){
             check();
             meet(address, length, true, byAddress);
             fill(address, address + length, target, offset - address);
+        },
+        /**
+         * `[address, address + length)` as `readInto` would copy it, each run of it handed to
+         * `use` where it lies: the bytes it lies in, where in them it begins, its length, and
+         * where in the range it is; in order. No view is made of a run, and with `use` made once
+         * nothing at all. `use` keeps nothing past its call and reads nothing through this side.
+         * The lends reached are begun, as by `readInto`.
+         *
+         * @param {number} address @param {number} length
+         * @param {(bytes: Uint8Array, from: number, length: number, at: number) => void} use
+         */
+        readRuns(address, length, use){
+            check();
+            if (handing !== null)
+            {
+                throw new Error('lending: a read inside the runs of another');
+            }
+            meet(address, length, true, byAddress);
+            handing = use;
+            try
+            {
+                fill(address, address + length, NO_BYTES, -address);
+            }
+            finally
+            {
+                handing = null;
+            }
         },
         /**
          * `[address, address + length)` read where it lies, as `readInto` would copy it:
