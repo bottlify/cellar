@@ -597,7 +597,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     them lie. How many runs, put first in `into`, the caller's own list; fewer pages where they
  *     ran out or the memory would not have it; -1 where none given before is free
  * @property {(length: number, into?: TakenRun) =>
- *     ({ page: number, given: number[] } | null)} takeRow  {@internal} `length` pages in a row, taken: of those given before where so many free lie so, else the
+ *     ({ page: number, given: number[] } | null)} takeRow  {@internal}
+ *     `length` pages in a row, taken: of those given before where so many free lie so, else the
  *     lowest row; null where there is none
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
