@@ -3060,6 +3060,10 @@ async function keeperOf(options, taking){
             believes = false;
             roomBegan = 0;
         }
+        // For real, before it is refused: with the pages no body lies in given back too, which
+        // was passed over where the memory was believed to have no range.
+        const need = freshNeed(length);
+        reaching && !account.fits(need, kind) && giveFree(budgetFits, need);
         return placeNow(length, flags);
     };
     /**
