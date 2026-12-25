@@ -320,3 +320,16 @@ test('no page to be had and none to come: each ask is refused alike, on another 
     other.close();
     run.close();
 });
+
+test('the pages of a space\'s frame states are named, and go back as the space ends', async()=>{
+    const { run, spaces: [s] } = await full(32 * MIB);
+    assert.equal(s.space.map(0, F), 'ok');
+    assert.equal(s.space.map(5000 * F, F), 'ok');
+    const states = ()=>Array.from({ length: run.pages.count },
+        (_, k)=>run.pages.holderOf(run.pages.first + k)).filter(({ name })=>name === 'states');
+    assert.equal(states().length, 2, 'a page for each 4,096 frames');
+    assert.equal(s.space.figures().statePages, 2);
+    s.space.close({ end: true });
+    assert.equal(states().length, 0);
+    run.close();
+});

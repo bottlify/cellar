@@ -26,7 +26,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Who holds a page.** `run.pages.holderOf(page)` says whether it is free, a space's, the cache's, or placed by the host; `run.pages.named(name)` gives the host's pages a name for that report.
 - **Places by name.** `run.place(bytes, { name })` and `run.spans(bytes, { name })` name the pages they take, which `pages.holderOf` answers on any thread.
 - **A memory made whole.** `createMemory({ memory: { whole: true } })` makes it as long as it may ever be, and it never grows. `run.growIfRoom(at, bytes)` is `grow` that answers -1 where there is no room after the range.
-- **Cellar's own pages have names too:** `small` for small ranges, `link` for a worker's link.
+- **Cellar's own pages have names too:** `small` for small ranges, `link` for a worker's link, `states` for the words of a space's frames.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
