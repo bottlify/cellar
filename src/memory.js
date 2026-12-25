@@ -56,7 +56,7 @@ import { spansBytes, spansHeadBytes, spansOver, writeSpansHead } from './spans.j
 import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
-import { doorbellBytes, openDoorbell, whole } from './bell.js';
+import { doorbellBytes, mayBlock, openDoorbell, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { WATCH_BYTES } from './left-pages.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
@@ -695,11 +695,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 + ' give it back');
         }
         // The steps first: the last found by the first's list, whatever stops this between.
-        for (let one = runs[n + 2] === KIND_SPANS ? runs[n + 4] - 1 : -1; one >= 0;
-            one = runs[n + 4] - 1)
-        {
-            dropStep(n, one);
-        }
+        dropSteps(n);
         if (giveRun(n, identity.id) > 0)
         {
             throw new RunBroken(at);
@@ -714,6 +710,13 @@ function handleOf(memory, directory, identities, identity, pages){
             all.push(one);
         }
         return all;
+    };
+    /** Every step of the range of record `n` given back. Under the lock. @param {number} n */
+    const dropSteps = n=>{
+        while (runs[n + 4] > 0)
+        {
+            dropStep(n, runs[n + 4] - 1);
+        }
     };
     /**
      * Step `n`, the one after `before`, out of the list and given back. Under the lock.
@@ -768,14 +771,52 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
             }
         }
-        while (runs[n + 4] > 0)
-        {
-            dropStep(n, runs[n + 4] - 1);
-        }
         return false;
     };
     /** The run this thread asked last for a step, 0 for none (`Pages.askRun`). */
     let stepAsked = 0;
+    /** The record of the plain range at `at`, which may have steps. @param {number} at */
+    const steppedAt = at=>{
+        const n = recordAt(at);
+        if (n < 0 || runs[n + 2] !== 0 || pageOf(n) >= roomFirst)
+        {
+            throw new RangeError(`memory: no range of whole pages placed at ${at}`);
+        }
+        return n;
+    };
+    /**
+     * A run of `length` bytes for a step of the range of record `n`, under its name and in no list
+     * yet; -1 where there is no room for it now.
+     *
+     * @param {number} n @param {number} length @param {boolean} wait
+     */
+    const takeStep = (n, length, wait)=>{
+        let at = placeRun(length, false, false, runs[n + 3]);
+        if (at < 0)
+        {
+            // Asked of who may give it, and not waited for: a later take finds it made and
+            // kept for this thread. One that needs it now waits a moment, as a sound plays on.
+            // Once an ask: a place while it stands unanswered does not wait again.
+            const standing = stepAsked !== 0 && pages.runAsks(stepAsked);
+            const until = performance.now() + (wait && !standing ? STEP_WAIT_MS : 0);
+            let seen = pages.roomSeen();
+            stepAsked = standing ? stepAsked : pages.askRun(Math.ceil(length / PAGE_BYTES));
+            for (let left = until - performance.now(); at < 0 && left > 0;
+                left = until - performance.now())
+            {
+                const heard = pages.waitRoom(seen, left);
+                seen = pages.roomSeen();
+                at = heard ? placeRun(length, false, false, runs[n + 3]) : -1;
+            }
+        }
+        return at;
+    };
+    /** Step `one` in the list of the range of record `n`. Under the lock. @param {number} n @param {number} one */
+    const linkStep = (n, one)=>{
+        runs[one + 4] = runs[n + 4];
+        Atomics.store(runs, one + 2, KIND_STEP);
+        Atomics.store(runs, n + 4, one + 1);
+    };
     /** The spans that grow of record `n`, this thread's opening. @param {number} n */
     const grownOf = n=>growSpans({ first: n, most: runs[n + 5],
         locked: work=>{
@@ -793,25 +834,7 @@ function handleOf(memory, directory, identities, identity, pages){
         next: one=>runs[one + 4] - 1,
         spans: stepSpans,
         take: (bytes, wait)=>{
-            const length = spansBytes({ bytes });
-            let at = placeRun(length, false, false, runs[n + 3]);
-            if (at < 0)
-            {
-                // Asked of who may give it, and not waited for: a later take finds it made and
-                // kept for this thread. One that needs it now waits a moment, as a sound plays on.
-                // Once an ask: a place while it stands unanswered does not wait again.
-                const standing = stepAsked !== 0 && pages.runAsks(stepAsked);
-                const until = performance.now() + (wait && !standing ? STEP_WAIT_MS : 0);
-                let seen = pages.roomSeen();
-                stepAsked = standing ? stepAsked : pages.askRun(Math.ceil(length / PAGE_BYTES));
-                for (let left = until - performance.now(); at < 0 && left > 0;
-                    left = until - performance.now())
-                {
-                    const heard = pages.waitRoom(seen, left);
-                    seen = pages.roomSeen();
-                    at = heard ? placeRun(length, false, false, runs[n + 3]) : -1;
-                }
-            }
+            const at = takeStep(n, spansBytes({ bytes }), wait);
             if (at < 0)
             {
                 return -1;
@@ -819,11 +842,7 @@ function handleOf(memory, directory, identities, identity, pages){
             writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
             return recordAt(at);
         },
-        link: one=>{
-            runs[one + 4] = runs[n + 4];
-            Atomics.store(runs, one + 2, KIND_STEP);
-            Atomics.store(runs, n + 4, one + 1);
-        },
+        link: one=>linkStep(n, one),
         drop: dropStep,
         emptySince: one=>runs[one + 5],
         setEmpty: (one, at)=>{
@@ -1155,6 +1174,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 }
                 if (holder === id)
                 {
+                    dropSteps(n);
                     giveRun(n, id);
                 }
                 // Another's run it was giving back, its last page taken again by
@@ -1798,6 +1818,63 @@ function handleOf(memory, directory, identities, identity, pages){
                 unlockOwned(head, H_LOCK, identity);
             }
             return self.spansAt(at);
+        },
+
+        /**
+         * A step of the range placed at `at`: whole pages of its own, `bytes` at the least, that go
+         * with that range whoever took them, given back alone by `giveStep`. For a holder that
+         * grows by more ranges than one. Any thread takes one. It lies where it answers; -1 where
+         * there is no room: asked for then and left to be made, so a later call may have it.
+         * `wait`: this one waits a millisecond for it at most, on a thread that may.
+         *
+         * @param {number} at @param {number} bytes @param {{ wait?: boolean }} [options]
+         */
+        step(at, bytes, options){
+            open();
+            whole('memory', 'the bytes of a step', bytes, 1);
+            const n = steppedAt(at);
+            const step = takeStep(n, bytes, options?.wait === true && mayBlock());
+            if (step >= 0)
+            {
+                lock();
+                try
+                {
+                    linkStep(n, recordAt(step));
+                }
+                finally
+                {
+                    unlockOwned(head, H_LOCK, identity);
+                }
+            }
+            return step;
+        },
+        /**
+         * Step `step` of the range placed at `at` given back, whoever took it.
+         *
+         * @param {number} at @param {number} step
+         */
+        giveStep(at, step){
+            open();
+            identity.check();
+            const n = steppedAt(at);
+            const one = recordAt(step);
+            lock();
+            try
+            {
+                for (let before = n; before >= 0; before = runs[before + 4] - 1)
+                {
+                    if (one >= 0 && runs[before + 4] === one + 1)
+                    {
+                        dropStep(before, one);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                unlockOwned(head, H_LOCK, identity);
+            }
+            throw new RangeError(`memory: no step at ${step} of the range at ${at}`);
         },
 
         /**

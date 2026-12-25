@@ -271,3 +271,27 @@ test('a full run, a thread that may not wait: a place that needs a step is refus
     }
     run.close();
 });
+
+test('steps of a plain range: they go with it whoever took them, one alone by its own give, and'
+    + ' outlive the thread that took them', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
+    const free = run.pages.free();
+    const at = run.place(MIB, { name: 'stash' });
+    const other = openMemory(run.memory);
+    const theirs = other.step(at, MIB);
+    const mine = run.step(at, 300_000);
+    assert.ok(theirs > 0 && mine > 0 && theirs !== mine);
+    assert.equal(run.pages.holderOf(Math.floor(theirs / F)).name, 'stash');
+    new Uint8Array(run.memory.buffer, theirs, MIB).fill(7);
+    assert.throws(()=>run.give(theirs), /a step of/);
+    run.identities.gone(other.identity.id);
+    assert.ok(new Uint8Array(run.memory.buffer, theirs, MIB).every(byte=>byte === 7));
+    assert.equal(run.pages.free(), free - 16 - 16 - 5);
+    run.giveStep(at, mine);
+    assert.throws(()=>run.giveStep(at, mine), RangeError);
+    assert.throws(()=>run.step(at + F, MIB), RangeError);
+    assert.equal(run.pages.free(), free - 32);
+    run.give(at);
+    assert.equal(run.pages.free(), free);
+    run.close();
+});
