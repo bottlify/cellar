@@ -557,7 +557,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * record handed to a take (`into`) is filled anew by each; past `count` its list keeps what
  * another take left.
  *
- * @typedef {{ page: number, given: number[], count: number }} TakenRun
+ * `cached` where the take is the cache's own: of its floor's pages, kept from every other.
+ *
+ * @typedef {{ page: number, given: number[], count: number, cached?: boolean }} TakenRun
  */
 
 /**
@@ -1625,7 +1627,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return -1;
     };
     /** Whether `length` pages may be taken past those owed to the takers before this one. @param {number} length */
-    const spared = length=>freeNow() - before(false) >= length;
+    const spared = length=>{
+        const others = length - ofFloor(length);
+        return (others === 0 && length > 0) || freeNow() - before(false) >= others;
+    };
     /**
      * The run just claimed, or null, given back, where another took pages meanwhile and
      * one owed to a taker that waits is among these.
@@ -1634,10 +1639,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {T} run @param {number} length @returns {T | null}
      */
     const pastWaiters = (run, length)=>{
-        if (run === null || spared(0))
+        if (run === null || spared(0) || (ofCache() && ownTaken === length))
         {
             return run;
         }
+        ofCache() && refloor(H_CACHED, -length);
         for (let index = run.page - first; index < run.page - first + length; index++)
         {
             unclaim(index, true);
@@ -1806,6 +1812,34 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             unlockOwned(head, H_LOCK, identity);
         }
     };
+    /** Whether the take under way is the cache's, in an account with a floor for it. */
+    const ofCache = ()=>floored && lentRun !== null && lentRun.cached === true;
+    /** How many of the `length` pages this take asks are the floor's, its own. @param {number} length */
+    const ofFloor = length=>(ofCache() ? Math.min(length, lackNow()) : 0);
+    /** Of the pages the cache claimed last, those that were its floor's: owed to no one. */
+    let ownTaken = 0;
+    /**
+     * `mayKeep` of the cache's: its `length` pages claimed are off what is kept of its floor only
+     * now, under the lock. Taken off before the claim, they were for a moment anyone's: a program
+     * had one, and the account was one below nothing from then on.
+     *
+     * @param {number} length
+     */
+    const keepOfFloor = length=>{
+        ownTaken = ofFloor(length);
+        if (ownTaken === 0 && !mayKeep(length))
+        {
+            return false;
+        }
+        // Counted again there with any of them the floor's.
+        refloor(H_CACHED, length);
+        if (ownTaken === 0 || ownTaken === length || leftOf(Atomics.load(head, H_LEFT)) >= 0)
+        {
+            return true;
+        }
+        refloor(H_CACHED, -length);
+        return false;
+    };
     /**
      * Whether charges leave fewer than `length` pages, asked before any is claimed: only where
      * the word says so, or a run is kept, whose pages it counts too.
@@ -1813,17 +1847,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} length
      */
     const chargesNeed = length=>{
-        if (head[H_CHARGED] === 0
-            || (keptTo <= keptFrom && leftOf(Atomics.load(head, H_LEFT)) >= length))
+        const others = length - ofFloor(length);
+        if (others === 0 || head[H_CHARGED] === 0
+            || (keptTo <= keptFrom && leftOf(Atomics.load(head, H_LEFT)) >= others))
         {
             return false;
         }
         const free = freeNow();
-        if (free >= length)
+        if (free >= others)
         {
             return false;
         }
-        floored && free + lackNow() >= length && Atomics.add(head, H_FLOOR_STOPS, 1);
+        floored && free + lackNow() >= others && Atomics.add(head, H_FLOOR_STOPS, 1);
         return true;
     };
     /** The pages somebody took, and those a charge needs: counted by the word, 32 pages each. */
@@ -2169,7 +2204,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return claimed === length ? false : null;
             }
             counted = start < count;
-            if (counted && !mayKeep(length))
+            if (ofCache() ? !keepOfFloor(length) : counted && !mayKeep(length))
             {
                 return false;
             }
@@ -3618,6 +3653,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         take(into){
             check();
+            lentRun = null;
             const waited = anyWaits();
             if (waited && !spared(1))
             {
@@ -4870,7 +4906,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         whole('pages', 'an arena\'s mark\'s size', -mark, 2, MARK_MOST);
     }
     /** What a take or an extend took, filled by each. @type {TakenRun} */
-    const taken = { page: 0, given: [], count: 0 };
+    const taken = { page: 0, given: [], count: 0, cached: cache };
     /** The generation of the run this arena asked (`ask`), 0 for none. */
     let asked = 0;
     /** `runOver`'s work: the words of the spaces' frames are read in it. @type {NonNullable<import('./arena.js').Arena['runOver']>} */
@@ -5026,23 +5062,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         holds: PAGE_BYTES,
         takesZero: true,
         take(bytes, align = PAGE_BYTES, room = bytes, stays = false){
-            if (!floored)
-            {
-                return takeRange(bytes, align, room, stays);
-            }
-            // Its own before they are taken: what it lacks of its floor is kept from every take.
-            const length = Number.isInteger(bytes) && bytes > 0 ? Math.ceil(bytes / PAGE_BYTES) : 0;
-            pages.cached(length);
-            let at = -1;
-            try
-            {
-                at = takeRange(bytes, align, room, stays);
-                return at;
-            }
-            finally
-            {
-                at < 0 && pages.cached(-length);
-            }
+            return takeRange(bytes, align, room, stays);
         },
         extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
@@ -5052,11 +5072,9 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 throw new RangeError(`pages: an arena's range extended from ${from} to ${to}`
                     + ` bytes of ${offset}: whole pages`);
             }
-            floored && pages.cached(length);
             const run = pages.takeAt(page, length, taken);
             if (run === null)
             {
-                floored && pages.cached(-length);
                 return false;
             }
             // Given back where it cannot be placed: a page taken here is no one's else.
