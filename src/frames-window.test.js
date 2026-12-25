@@ -17,6 +17,7 @@ import { FRAME_BYTES, FRAME_CHECK, deltaOf, frameAt, frameBits, isUnmapped, mapF
 import { serveWhileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
+import { memoryDisk } from './disk.fixture.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
 import { openPages } from './pages.js';
@@ -1482,5 +1483,32 @@ test('a page of a space\'s frame words says so by its name', async()=>{
     const names = Array.from({ length: pages.count }, (_, k)=>pages.holderOf(pages.first + k))
         .filter(one=>one.by === 'placed').map(one=>one.name);
     assert.equal(names.filter(name=>name === 'states').length, 1, names.join(' '));
+    run.close();
+});
+
+test('what never moves goes below the homes for as long as the cache has bodies there, though the'
+    + ' lowest of its pages is one it cannot move', async()=>{
+    const { run } = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 4096 });
+    const keeper = await run.openKeeper({ disk: memoryDisk(), diskBytes: 1024 * MIB });
+    await keeper.ready();
+    const reader = run.reader(keeper.calls);
+    let bodies = 0;
+    const put = (/** @type {number} */ count)=>{
+        for (const end = bodies + count; bodies < end; bodies++)
+        {
+            assert.equal(reader.put(`b/${bodies}`, new Uint8Array(64_000)), true);
+        }
+    };
+    put(1300);
+    let homes = 0;
+    for (let n = 0; n < 900; n++)
+    {
+        homes += run.place(F) < run.pages.homesAt * F ? 0 : 1;
+        n % 20 === 0 && put(20);
+    }
+    const cache = Array.from({ length: run.pages.homesAt - run.pages.first }, (_, k)=>
+        run.pages.holderOf(run.pages.first + k).by).filter(by=>by === 'cache').length;
+    assert.ok(cache > 200, `${cache} pages of the cache below still`);
+    assert.ok(homes < 20, `${homes} of 900 in homes`);
     run.close();
 });

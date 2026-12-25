@@ -333,6 +333,9 @@ const NO_HOMES = Object.freeze({ at: 0, count: 0 });
 const HOMES_LEAST = 2048;
 /** How long a take that never moves waits for the keeper to leave a run below the homes. */
 const CLEAR_MS = 8;
+/** The places tried in one take, in that time together, and how long one not cleared is passed. */
+const CLEAR_TRIES = 4;
+const STAYS_MS = 1000;
 /** The program's part of the homes grows by this many pages at a time. */
 const EDGE_STEP = 64;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
@@ -2539,25 +2542,59 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} length @param {number} unit
      */
     const clearedBelow = (length, unit)=>{
+        const began = performance.now();
+        for (let tries = 0; tries < CLEAR_TRIES && (tries === 0
+            || performance.now() - began < CLEAR_MS); tries++)
+        {
+            const best = clearableBelow(length, unit);
+            if (best < 0)
+            {
+                return null;
+            }
+            self.clearHomes(first + best, length, CLEAR_MS);
+            const got = claimRun(best, length);
+            if (got)
+            {
+                return got;
+            }
+            // What the keeper could not move - its index, a body being read - is passed over a
+            // while: the run chosen would be the same each time, and none ever had.
+            const until = performance.now() + STAYS_MS;
+            for (let index = best; index < best + length; index++)
+            {
+                self.movable(first + index) && stayed.set(index, until);
+            }
+        }
+        return null;
+    };
+    /**
+     * The pages below the homes the keeper did not move out of, by index, each till when.
+     *
+     * @type {Map<number, number>}
+     */
+    const stayed = new Map();
+    /**
+     * Where the `length` pages below the homes lie whose every page is free or the keeper's, the
+     * fewest of them its: -1 where there are none.
+     *
+     * @param {number} length @param {number} unit
+     */
+    const clearableBelow = (length, unit)=>{
         let best = -1;
         let least = length + 1;
+        const now = stayed.size > 0 ? performance.now() : 0;
         for (let start = aligned(0, unit, first); start + length <= homesLo; start += unit)
         {
             let held = 0;
             for (let index = start; index < start + length && held < least; index++)
             {
                 held += (Atomics.load(used, index >>> 5) & 1 << (index & 31)) === 0 ? 0
-                    : self.movable(first + index) ? 1 : least;
+                    : self.movable(first + index) && !((stayed.get(index) ?? 0) > now) ? 1 : least;
             }
             best = held < least ? start : best;
             least = Math.min(least, held);
         }
-        if (best < 0)
-        {
-            return null;
-        }
-        self.clearHomes(first + best, length, CLEAR_MS);
-        return claimRun(best, length) || null;
+        return best;
     };
     /**
      * The highest run within `[lo, top)`, claimed; null where there is none, or the memory would

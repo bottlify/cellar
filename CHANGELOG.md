@@ -110,6 +110,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   say in words who waits, the oldest first, whose the pages are, and each space's pins and put-outs.
 - A taker refused room that asks again within a second keeps its place among those that wait: it
   went behind all that came after its first ask.
+- What never moves goes below the homes for as long as the cache has bodies there: a page the keeper
+  cannot move, its index, was chosen again at each take, and from then on all went into homes.
 - A run of pages made in a full RAM lies where it keeps the fewest of a program's frames from their
   homes: it lay on the first of them, for as long as it was held. `figures().away.names` says whose
   the placed pages are that hold homes.
