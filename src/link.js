@@ -50,7 +50,7 @@
 
 import { listen, observe, stopListening } from './wake.js';
 import { SERVE_MS, SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes,
-    mayBlock, nextTurn, serveHere, servedHere, serverLook } from './bell.js';
+    mayBlock, serveHere, servedHere, serverLook, turnThen } from './bell.js';
 import { WrongLayout, alignUp, bufferReaching, bytesOf, drawNumber, isBufferOf, numberOf, placeIn,
     reaches } from './bytes.js';
 import { createLendingMemory, lendingBytes, lendingMemoryAt, openBorrower, openLender }
@@ -4070,6 +4070,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     bell.quit(quit);
                 }
+                bell.quit(serveSleep);
                 // Neither side waits for the other while still owning its reader.
                 releaseEnd();
                 finishRelease();
@@ -4204,6 +4205,13 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const sleepers = [];
     /** @type {SideWait[]} */
     const spareSleepers = [];
+    /**
+     * The serve's own wait, which its loop goes on from.
+     *
+     * @type {import('./bell.js').WaitQuit}
+     */
+    const serveSleep = { asleep: false, ended: false, over: undefined,
+        fail: undefined };
     /** @returns {SideWait} */
     const newSleeper = ()=>{
         /** @type {SideWait} */
@@ -4747,49 +4755,71 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     };
 
     /** `serve`'s turns, until the side is closed, then the other side's last word. */
-    const serveLoop = async()=>{
+    const serveLoop = ()=>new Promise((resolve, reject)=>{
         /** When the event loop last had a turn for sure (`SERVE_MS`). */
         let turned = performance.now();
-        while (state.serving)
-        {
-            // Read before the pump looks: whatever comes after it is a change past this.
-            const seen = bell.seen();
-            const handled = pump();
-            // Closed here, or by the other side: it writes nothing more.
-            if (!state.serving || inbound.closed())
+        // One function goes on after every wait and turn: an `await` makes two of its own and a
+        // context at each, beside the promise it waits for.
+        const goOn = ()=>{
+            try
             {
-                break;
+                while (state.serving)
+                {
+                    // Read before the pump looks: whatever comes after it is a change past this.
+                    const seen = bell.seen();
+                    const handled = pump();
+                    // Closed here, or by the other side: it writes nothing more.
+                    if (!state.serving || inbound.closed())
+                    {
+                        break;
+                    }
+                    if (handled > 0 && performance.now() - turned >= SERVE_MS)
+                    {
+                        turnThen(afterTurn);
+                        return;
+                    }
+                    // A side that asked one thing asks the next straight after; the page's own
+                    // thread does not look for it. As long as this side's waits learnt to (or its
+                    // `spinMs`): calls spaced past the look teach it to look less, and a side idle
+                    // most of the time spends no core on looks that find nothing.
+                    if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, look()) !== 'timed-out')
+                    {
+                        continue;
+                    }
+                    if (askRoom())
+                    {
+                        continue;
+                    }
+                    // One wait on one word: what the other side sends, room it frees
+                    // for records still to send, and a record a call left unsent here
+                    // all ring this side's bell, so no wait is left behind for another.
+                    // A close ends it at once.
+                    serveSleep.ended = false;
+                    if (bell.waitOver(seen, undefined, serveSleep) === null)
+                    {
+                        return;
+                    }
+                }
+                // Closed here: the close read the last word and let go of the memory.
+                if (!state.let)
+                {
+                    lastRead();
+                }
             }
-            if (handled > 0 && performance.now() - turned >= SERVE_MS)
-            {
-                await nextTurn();
-                turned = performance.now();
-                continue;
+            catch (e){
+                reject(e);
+                return;
             }
-            // A side that asked one thing asks the next straight after; the page's own
-            // thread does not look for it. As long as this side's waits learnt to (or its
-            // `spinMs`): calls spaced past the look teach it to look less, and a side idle
-            // most of the time spends no core on looks that find nothing.
-            if (handled > 0 && mayBlock() && sleep(seen, SPIN_MS, look()) !== 'timed-out')
-            {
-                continue;
-            }
-            if (askRoom())
-            {
-                continue;
-            }
-            // One wait on one word: what the other side sends, room it frees
-            // for records still to send, and a record a call left unsent here
-            // all ring this side's bell, so no wait is left behind for another.
-            // A close ends it at once.
-            await sleepAsync(seen);
-        }
-        // Closed here: the close read the last word and let go of the memory.
-        if (!state.let)
-        {
-            lastRead();
-        }
-    };
+            resolve(undefined);
+        };
+        const afterTurn = ()=>{
+            turned = performance.now();
+            goOn();
+        };
+        serveSleep.over = goOn;
+        serveSleep.fail = reject;
+        goOn();
+    });
     /**
      * What the other side wrote before it was closed is still its word - for an
      * opening that may still read it: a thread that closed its side and then parted,

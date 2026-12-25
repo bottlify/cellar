@@ -1527,10 +1527,29 @@ export function openRing(memory, opening){
      */
     let watchedWriter = 0;
     let unwatch = ()=>{};
-    /** The waits made, each used again once it ended. @type {import('./bell.js').WaitQuit[]} */
+    /**
+     * @typedef {import('./bell.js').WaitQuit & { then: ((end: import('./bell.js').WaitEnd) => void)
+     *     | null }} BellWait  `then`: what goes on after it (`waitBellThen`)
+     */
+    /** The waits made, each used again once it ended. @type {BellWait[]} */
     const waits = [];
-    /** @type {import('./bell.js').WaitQuit[]} */
+    /** @type {BellWait[]} */
     const spareWaits = [];
+    /**
+     * `wait` over: how, as its reader is told.
+     *
+     * @param {BellWait} wait @param {import('./bell.js').WaitEnd} end
+     */
+    const waitEnded = (wait, end)=>{
+        spareWaits.push(wait);
+        if (sides.otherGone() || sides.closed())
+        {
+            stopWatching();
+            return 'closed';
+        }
+        // Ended by the watch, the ring another writer's by now: the reader looks again.
+        return end === 'closed' ? 'woke' : end;
+    };
     const stopWatching = ()=>{
         watchedWriter = 0;
         unwatch();
@@ -1561,17 +1580,15 @@ export function openRing(memory, opening){
         return watchedWriter === writer;
     };
     const newWait = ()=>{
-        /** @type {import('./bell.js').WaitQuit} */
+        /** @type {BellWait} */
         const wait = { asleep: false, ended: false, over: end=>{
-            spareWaits.push(wait);
-            if (sides.otherGone() || sides.closed())
-            {
-                stopWatching();
-                return 'closed';
-            }
-            // Ended by the watch, the ring another writer's by now: the reader looks again.
-            return end === 'closed' ? 'woke' : end;
-        } };
+            const { then } = wait;
+            wait.then = null;
+            wait.fail = undefined;
+            const how = waitEnded(wait, end);
+            then !== null && then(how);
+            return how;
+        }, then: null, fail: undefined };
         waits.push(wait);
         return wait;
     };
@@ -1640,6 +1657,36 @@ export function openRing(memory, opening){
             }
             endedWatch();
             return waitUnwatched(seen, timeoutMs);
+        },
+        /**
+         * `waitBellAsync` for a loop that a kept function goes on with: how the wait ended where
+         * it did without sleeping, or null, and `then` is called with it as it ends. No promise
+         * is made for it but the platform's own. `fail` is told what the wait failed with; what
+         * `then` throws nothing catches.
+         *
+         * @param {number} seen @param {number | undefined} timeoutMs
+         * @param {(end: import('./bell.js').WaitEnd) => void} then
+         * @param {(error: unknown) => void} fail
+         * @returns {import('./bell.js').WaitEnd | null}
+         */
+        waitBellThen(seen, timeoutMs, then, fail){
+            const writer = opening?.side === 'reader' ? sides.writer() : 0;
+            if (writer > 0 && !sides.closed() && !sides.otherGone() && watchWriter(writer))
+            {
+                const wait = spareWaits.pop() ?? newWait();
+                wait.ended = false;
+                const end = bell.waitOver(seen, timeoutMs, wait);
+                if (end !== null)
+                {
+                    return waitEnded(wait, end);
+                }
+                wait.then = then;
+                wait.fail = fail;
+                return null;
+            }
+            endedWatch();
+            void waitUnwatched(seen, timeoutMs).then(then, fail);
+            return null;
         },
         /** What the writer's waits for room learnt of their spin, for diagnostics. */
         roomSpin,

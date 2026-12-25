@@ -471,6 +471,87 @@ test('a wait of a ring\'s reader that watches its writer, and one of a link\'s s
     run.close();
 });
 
+test('a loop that a kept function goes on with makes at each wait what the engine makes for it and'
+    + ' no more: over a ring\'s bell, and a link\'s own serve', async()=>{
+    const WAITS = 50;
+    /**
+     * The bytes a wait of a loop of `WAITS`: `wait` waits once, `go` going on, and answers
+     * whether it does; `ring` wakes it.
+     *
+     * @param {(go: () => void) => boolean} wait @param {() => void} ring
+     * @param {number} [calls]
+     */
+    const perWait = async(wait, ring, calls = 400)=>{
+        let left = 0;
+        /** @type {(value?: unknown) => void} */
+        let done = ()=>{};
+        const go = ()=>{
+            while (left-- > 0)
+            {
+                const slept = wait(go);
+                ring();
+                if (slept)
+                {
+                    return;
+                }
+            }
+            done();
+        };
+        return await bytesPerCall(()=>new Promise(resolve=>{
+            left = WAITS;
+            done = resolve;
+            go();
+        }), { calls }) / WAITS;
+    };
+    const words = new Int32Array(new SharedArrayBuffer(8));
+    const engine = await perWait(go=>{
+        void /** @type {any} */ (Atomics).waitAsync(words, 0, words[0]).value.then(go);
+        return true;
+    }, ()=>{
+        Atomics.add(words, 0, 1);
+        Atomics.notify(words, 0);
+    });
+    const run = await createMemory({ memory: { hot: 8 << 20 }, threads: 4 });
+    const memory = createRingMemory({ capacity: 4096 });
+    const reader = openRing(memory, { side: 'reader', identity: run.identity });
+    const writer = openRing(memory, { side: 'writer', identity: run.identities.join() });
+    /** @param {unknown} error */
+    const failed = error=>assert.fail(String(error));
+    const own = await perWait(go=>
+        reader.waitBellThen(reader.bell.seen(), undefined, go, failed) === null,
+    ()=>writer.bell.ring());
+    assert.ok(own - engine < 20, `${own.toFixed(1)} bytes a wait of a ring's loop, the engine's`
+        + ` ${engine.toFixed(1)}: ${allocatedWhere(8)}`);
+    // It ends at once where the bell moved already, `then` not called.
+    const seen = reader.bell.seen();
+    writer.bell.ring();
+    assert.equal(reader.waitBellThen(seen, undefined, ()=>assert.fail('called'),
+        failed), 'moved');
+    const { a, b } = createLinkMemory({ words: 4 });
+    const serving = openLink(b, {}, { words: ()=>4 });
+    const asking = openLink(a, {});
+    const served = serving.serve();
+    let calls = 0;
+    await perWait(go=>{
+        asking.sendWords();
+        const look = ()=>(asking.answered() ? go() : setImmediate(look));
+        setImmediate(look);
+        calls++;
+        return true;
+    }, ()=>{}, 40);
+    const sites = allocatedWhere(Infinity);
+    serving.close();
+    asking.close();
+    await served;
+    // The clock's numbers alone: an async loop's own at each wait were 200.
+    const loops = [...sites.matchAll(/(?:serveLoop|goOn) \S+ ([\d.]+) B/g)]
+        .reduce((sum, [, bytes])=>sum + Number(bytes), 0) / WAITS;
+    assert.ok(calls > 1000 && loops < 100, `${loops.toFixed(1)} bytes of the serve's own a wait: ${
+        sites.slice(0, 600)}`);
+    reader.close();
+    run.close();
+});
+
 test('what the bodies take in memory, and what of it they do not fill, asked as numbers: as the'
     + ' report has them, over shared segments, their own and held memory, nothing made', async()=>{
     // A memory of one thread's too, whose growth detaches the views of its segments' lists.
