@@ -808,12 +808,18 @@ test('a run asked by a thread that does not wait for it, as a keeper\'s of its a
 test('a page whose every put-out goes to another is refused in a few seconds from its ask, not'
     + ' waited for anew at each', async()=>{
     const { run, space, frames } = await fullOfFrames();
+    assert.equal(space.pin(5 * 65536, 2 * 65536), 'ok');
     let asks = 0;
+    let stands = '';
     const began = performance.now();
     assert.throws(()=>run.pages.withRoom(1, ()=>{
         assert.ok(performance.now() - began < 20_000, `no refusal in ${asks} asks`);
         // Another thread's faults, which take each page as it comes free.
-        asks++;
+        if (++asks === 3)
+        {
+            // Told while it waits still, to any thread that asks.
+            stands = run.pages.stands();
+        }
         space.settle();
         for (let frame = 0; frame < frames && run.pages.free() > 0; frame++)
         {
@@ -823,8 +829,14 @@ test('a page whose every put-out goes to another is refused in a few seconds fro
     }, ()=>'no page'), e=>{
         assert.ok(e instanceof RoomRefused);
         assert.equal(e.why, 'timed-out', e.message);
+        assert.match(e.message, /asked \d+ times; 1 wait: thread \d+ for 1; of \d+ pages/);
         return true;
     });
+    assert.match(stands, /^1 wait: thread \d+ for 1; of \d+ pages \d+ free, \d+ on their way back,/);
+    assert.match(stands, /\d+ the frames', \d+ the cache's \(\d+ it may give\), \d+ placed, 0 taken/);
+    assert.match(stands, /space 0: \d+ frames, 2 pins, \d+ going out, \d+ being written, \d+ waiting/);
+    assert.ok(stands.includes(`thread ${run.identity.id} for 1`), stands);
+    assert.match(run.pages.stands(), /^0 wait; /);
     const took = performance.now() - began;
     assert.ok(took > 4000 && took < 8000, `${Math.round(took)} ms, ${asks} asks`);
 });

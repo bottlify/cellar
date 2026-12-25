@@ -31,6 +31,9 @@ import { identity, idsWhere, tableOf } from './identity.fixture.js';
  */
 const memoryOf = count=>new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
 
+/** A wait's refusal, its time left out, and how things stood, which its end says. @param {unknown} e */
+const saidOf = e=>String(e).replace(/waited 1\d\d\d ms/, 'waited N ms').split('; asked ')[0];
+
 test('pages from the bottom, single or in runs; the memory grows a step at a time', ()=>{
     const memory = memoryOf(64);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
@@ -1030,7 +1033,7 @@ test('a taker that is no space asks the demand once, its own part of it off afte
     const started = performance.now();
     assert.throws(()=>pages.withRoom(1, ()=>pages.take(), refused),
         (/** @type {any} */ e)=>e.why === 'timed-out' && e instanceof RangeError
-            && String(e).replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no page;'
+            && saidOf(e) === 'RoomRefused: no page;'
                 + ' 1 page asked of the spaces of frames, none given in 1000 ms (waited N ms,'
                 + ' no step of a giver; 6 wanted, 0 on the way, 0 the keeper may give)');
     assert.ok(performance.now() - started >= 990, 'waited its second');
@@ -1089,8 +1092,7 @@ test('a run not found among the pages free is asked of the spaces as a run, not 
     assert.throws(()=>pages.withRoom(3, ()=>{
         seen.push([pages.demand(), pages.run()?.length ?? 0]);
         return pages.takeRun(3);
-    }, ()=>'no run'), (/** @type {any} */ e)=>e.why === 'timed-out' && String(e)
-        .replace(/waited 1\d\d\d ms/, 'waited N ms') === 'RoomRefused: no run; a run of 3 pages'
+    }, ()=>'no run'), (/** @type {any} */ e)=>e.why === 'timed-out' && saidOf(e) === 'RoomRefused: no run; a run of 3 pages'
             + ' asked of the spaces of frames, not made in 1000 ms (waited N ms, no step of a'
             + ' giver; 0 wanted, 0 on the way, 0 the keeper may give)');
     assert.deepEqual(seen[0], [0, 0], 'nothing asked before the first take');

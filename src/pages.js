@@ -50,7 +50,7 @@
 import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
     from './bell.js';
 import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
-    SPACE_KINDS, runFor, runKinds } from './frame-words.js';
+    SPACE_KINDS, SPACE_PINS, runFor, runKinds } from './frame-words.js';
 import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
     reaches, viewReaching, zero }
     from './bytes.js';
@@ -819,6 +819,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(page: number) => boolean} taken
  * @property {() => number} free  how many pages are free to this thread, the room's not counted,
  *     nor those owed to takers that wait before it (`withRoom`)
+ * @property {() => string} stands  in words, who waits for pages now, the oldest first, whose the
+ *     pages are, and each space's pins and put-outs: for a report, of any thread's. A walk of the
+ *     pages, so not for a timer
  * @property {() => { touched: number, touchedFree: number, roomTouched: number,
  *     lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
@@ -2485,6 +2488,71 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         return `; the cache has ${Atomics.load(head, H_FOUND_FREE)} pages free in a row, and could`
             + ` make ${Atomics.load(head, H_FOUND_MOST)}`;
     };
+    /**
+     * How things stand for those that wait for pages, in words, read by any thread and changing
+     * nothing: who waits, the oldest first, for how many, inside the sections of which spaces;
+     * whose the pages are; and of each space its frames, its pins and what is on its way back.
+     */
+    const standSaid = ()=>{
+        /** @type {{ ticket: number, words: string }[]} */
+        const waiting = [];
+        for (let place = 0; place < HERE; place++)
+        {
+            const entry = hereAt(place);
+            const who = Atomics.load(head, entry);
+            const ticket = Atomics.load(head, entry + 1);
+            if (who === 0 || ticket === 0)
+            {
+                continue;
+            }
+            const wants = Atomics.load(head, entry + 2);
+            const inside = [];
+            for (let k = 0; k < INSIDE_MOST; k++)
+            {
+                const space = Atomics.load(head, entry + H_INSIDE + k);
+                space !== 0 && inside.push(space < 0 ? 'many' : `space ${space - 1}`);
+            }
+            const gone = identity.identities.live(who) ? '' : ' gone';
+            const within = inside.length > 0 ? ` inside ${inside.join(', ')}` : '';
+            const heldUp = Atomics.load(head, entry + H_HELD) !== 0 ? ' held up' : '';
+            waiting.push({ ticket,
+                words: `thread ${who}${gone} for ${wants || 'some'}${within}${heldUp}` });
+        }
+        waiting.sort((one, other)=>one.ticket - other.ticket | 0);
+        const moves = Atomics.load(head, H_MOVES);
+        const of = { free: 0, back: 0, frames: 0, cache: 0, taken: 0, placed: 0 };
+        for (let index = 0; index < count; index++)
+        {
+            const word = Atomics.load(takers, index);
+            of[word === 0 ? 'free' : word === RETURNING ? 'back' : isFramed(word) ? 'frames'
+                : moves !== 0 && word === moves ? 'cache' : word > 0 ? 'taken' : 'placed']++;
+        }
+        const held = [];
+        for (let place = 0; place < spaces; place++)
+        {
+            const there = self.spaceAt(place);
+            if (there === null)
+            {
+                continue;
+            }
+            const end = there.at + (SPACE_KINDS + KIND_WRITING + 1) * 4;
+            const its = new Int32Array(bufferReaching(memory, end), there.at,
+                SPACE_KINDS + KIND_WRITING + 1);
+            held.push(`space ${place}: ${self.heldBy(there.space)} frames,`
+                + ` ${Atomics.load(its, SPACE_PINS)} pins,`
+                + ` ${Atomics.load(its, SPACE_KINDS + KIND_EVICTING)} going out,`
+                + ` ${Atomics.load(its, SPACE_KINDS + KIND_WRITING)} being written,`
+                + ` ${Atomics.load(its, SPACE_GIVING)} waiting for quiet`);
+        }
+        const run = self.run();
+        return `${waiting.length} wait${waiting.length === 0 ? '' : `: ${
+            waiting.map(one=>one.words).join(', ')}`}; of ${count} pages ${of.free} free, ${
+            of.back} on their way back, ${of.frames} the frames', ${of.cache} the cache's (${
+            self.spare()} it may give), ${of.placed} placed, ${of.taken} taken and not placed${
+            run === null ? '' : `; a run of ${run.length} asked${
+                run.page < 0 ? '' : ` at page ${run.page}`}`}${
+            held.length === 0 ? '' : `; ${held.join('; ')}`}`;
+    };
     /** Whether the giver was asked anew since a refusal was last noted (`WORDS_SAID`). */
     let askedAnew = 0;
     /**
@@ -2643,6 +2711,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         let stepped = false;
         let had = false;
         let ticketed = 0;
+        let looks = 0;
         let pause = 1;
         waits++;
         try
@@ -2709,6 +2778,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     heldNow ||= row && generation === 0;
                     held = heldNow;
                     sayHeld(held ? 1 : 0);
+                    looks++;
                     again = take(a, b);
                 }
                 finally
@@ -2821,7 +2891,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                                 + ' of frames'
                             : `asked of the spaces of frames, not made in ${bounded} ms`}`
                         : `${wanted} page${wanted > 1 ? 's' : ''} asked of the spaces of frames,`
-                            + ` none given in ${bounded} ms`}${numbers}`, 'timed-out');
+                            + ` none given in ${bounded} ms`}${numbers}; asked ${looks} times;`
+                        + ` ${standSaid()}`, 'timed-out');
                 }
                 askKeeperHere();
                 // Its own put-outs are settled by no other thread, and a giver gone or
@@ -4026,6 +4097,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             Atomics.add(head, H_ROOM, 1);
             wake(head, H_ROOM, H_ROOM_SLEEPS);
         },
+        stands: standSaid,
         figures: ()=>{
             // The words are the truth of it: a count beside them would be another
             // record a repair makes again, over what other threads did meanwhile.

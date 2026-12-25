@@ -280,7 +280,8 @@ test('a page file that refuses a put-out for now is asked again; one that refuse
             ()=>never.run.pages.take(), ()=>'no page'));
         assert.equal(refused?.why, 'timed-out');
         assert.match(refused?.message ?? '', new RegExp('none given in 1000 ms \\(waited 1\\d+ ms,'
-            + ' no step of a giver; 1 wanted, 0 on the way, 0 the keeper may give\\)$'));
+            + ' no step of a giver; 1 wanted, 0 on the way,'
+            + ' 0 the keeper may give\\); asked \\d+ times; '));
         assert.ok(ms < 1500, `${ms} ms`);
     }
     finally
@@ -511,7 +512,7 @@ test('a giver whose put-out fails after a while and is then said gone is waited 
         assert.equal(refused?.why, 'timed-out');
         assert.match(refused?.message ?? '', new RegExp('^no page; 1 page asked of the spaces of'
             + ' frames, none given in 1000 ms \\(waited 2\\d\\d\\d ms, .*; 1 wanted,'
-            + ' 0 on the way, 0 the keeper may give\\)$'));
+            + ' 0 on the way, 0 the keeper may give\\); asked \\d+ times; '));
         assert.ok(ms > 900 && ms < 1500, `${ms} ms after its end`);
     }
     finally

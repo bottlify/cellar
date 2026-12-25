@@ -25,6 +25,8 @@ const PAGE_BYTES = 65536;
  * (`KIND_EVICTING`, `KIND_WRITING`). Named here for `Pages.coming`, which reads them.
  */
 export const SPACE_GIVING = 5;
+/** The pins on its frames now. */
+export const SPACE_PINS = 7;
 export const SPACE_KINDS = 63;
 export const KIND_EVICTING = 2;
 export const KIND_WRITING = 3;
