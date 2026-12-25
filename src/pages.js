@@ -611,8 +611,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     (an urgent reserve's `'held'`): the pages free; those every space's frames hold; those
  *     placed with no mark (the frames' among them); by mark, those placed with one (a
  *     memory's run, an arena of its own mark); by opening, those taken and not placed yet
- * @property {(page: number) => string} nameOn  the name `holderOf` says page `page` is placed
- *     with, '' for none: no object made for it
+ * @property {(page: number) => string} nameOn  {@internal} the name `holderOf` says page `page` is
+ *     placed with, '' for none: no object made for it
  * @property {(page: number) => { by: 'free' | 'taken' | 'frames' | 'cache' | 'placed',
  *     id: number, name?: string }} holderOf  who holds one page now, for a report: nobody
  *     (`free`, as a page outside the account); an opening that took it and has not placed it yet
@@ -850,7 +850,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(limit: number) => void} setLimit  the commit limit set, in pages (its maker's,
  *     `createMemory`); 0 for none
  * @property {number} floor  the pages of the cache's floor (`setFloor`), 0 for none
- * @property {(pages: number) => void} setFloor  the cache's floor set, in pages, by the account's
+ * @property {(pages: number) => void} setFloor  {@internal} the cache's floor set, in pages, by
+ *     the account's
  *     maker: what its keeper lacks of it is no other take's, and counts as the run's own for the
  *     commit limit
  * @property {(by: number) => void} cached  {@internal} `by` pages more are the keeper's (before it
@@ -907,22 +908,25 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     number further, and `homes` how many: pages others take too, but where the space's program
  *     lies (`homesFor`) only as no other is free. None: `homes` 0
  * @property {number} homes
- * @property {(space: number) => boolean} holdHomes  the homes space `space`'s from now until it
- *     ends: false where another open space has them or there are none
- * @property {(space: number) => boolean} holdHome  in an account without homes: space `space`
+ * @property {(space: number) => boolean} holdHomes  {@internal} the homes space `space`'s from now
+ *     until it ends: false where another open space has them or there are none
+ * @property {(space: number) => boolean} holdHome  {@internal} in an account without homes: space
+ *     `space`
  *     the one whose frames have the places best for them, until it ends; false where another open
  *     space is, or the account has homes
- * @property {(space: number) => boolean} homesHeld  whether space `space` has the homes
+ * @property {(space: number) => boolean} homesHeld  {@internal} whether space `space` has the homes
  * @property {() => number} windowPlace  {@internal} the place of the space whose frames have the
  *     homes, -1 for none
- * @property {(frames: number) => void} homesFor  the first `frames` homes are the program's from
+ * @property {(frames: number) => void} homesFor  {@internal} the first `frames` homes are the
+ *     program's from
  *     now on: others take them last, and the cache moves its bodies out as far as others are free
- * @property {(end: number) => boolean} reach  the memory grown to page `end`, not taken: whether it
- *     reaches there now
+ * @property {(end: number) => boolean} reach  {@internal} the memory grown to page `end`, not
+ *     taken: whether it reaches there now
  * @property {(page: number, length?: number) => ({ page: number, given: number[] } | null)}
  *     takeHome  homes, by the space that has them alone: as `takeAt`, null where one is taken
  *     still or the RAM has no page more
- * @property {(page: number, length: number, ms: number) => void} clearHomes  the cache's bodies
+ * @property {(page: number, length: number, ms: number) => void} clearHomes  {@internal} the
+ *     cache's bodies
  *     moved out of the `length` pages from `page`, by the keeper, waited for up to `ms`: 0, asked
  *     for alone
  */

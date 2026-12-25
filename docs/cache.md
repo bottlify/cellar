@@ -222,6 +222,8 @@ When the disk refuses a write, or one would pass `diskBytes`, that sweep gives u
 
 `figures().goneWhy` counts the bodies of `gone` by reason: `asked` (dropped by name or prefix), `old` (cold and unread for `goneAfterMs`), `noDisk` (no disk, or kept off it by its flags), `diskFull` (past the bound), `refused` (a write failed), `notOpen` (no pack opens), `evicted` (its pack given up) and `lost` (its copy lost, or not its bytes). `diskFull`, `refused` and `notOpen` are bodies the disk was to have and has not.
 
+`figures().needed` says of the bodies held by `need`: how many `names`, how many of them have no body now (`missing`), and the bytes in memory and on the disk (`hotBytes`, `coldBytes`). `sumsChecked` counts the saved bodies looked at for the first time, `sumsWrong` those cut short, which were let go of. `spareSaid` is how many pages the keeper last said it could give, and `spareRefused` whether it had just given fewer than were wanted. A reader's `figures().lookedUp` counts the names it had to find in the index, as it did not remember them.
+
 ## Closing and failure contracts
 
 `close()` saves and releases the files, and answers whether that save was whole (false where a body is lost, `lostAtClose`); a close after it answers the same. The Keeper can continue in memory-only mode; `close` lets go of the files, not of memory: its segments are let go with the keeper and its readers. Hot bodies remain; cold persistent bodies belong to the next run. A cold only copy not named by a complete save is first raised to memory if possible, evicting recreatable data as needed; failures to fit are counted as `lostAtClose`.
