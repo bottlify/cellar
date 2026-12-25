@@ -21,6 +21,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 ### New
 
 - **Frames at one constant.** `createMemory({ memory: { window } })` with `openFrames({ window: true })` puts each frame at its address plus `space.window.at`, so generated code looks nothing up ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)).
+- **Frames in a row.** `space.map(from, length, { row: true })` takes pages one after another, and `space.inRow(from, length)` says whether a range lies so, for a thread's stack read across its frames' edges.
 - **A page file of its own** that uses its room again: `keeper.openPageFile()`, and `client.pageFile` on another thread ([Cache](docs/cache.md#the-runs-page-file)).
 - **Leaving and ending.** `run.leave(worker)` keeps the thread for another run; `run.endSpace(run.spaceOf(at), ...)` ends the frames of a process that was killed ([Memory](docs/memory.md)).
 - **Places.** Names for a report (`run.place(bytes, { name })`, `pages.holderOf(page)`), spans that grow (`run.spans(bytes, { most })`), `run.growIfRoom`, `run.givesRoom(pageFile)` for a thread with no frames, a memory made at its full length (`memory: { whole: true }`).
@@ -37,7 +38,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 - **Room costs the cache less.** The keeper gives as it is asked, not at its next sweep; empty pages go first, then bodies are moved together, and only then does the least recently read body leave.
 - **Fewer old buffers held.** Views of a memory that grew in 73 steps held 73 buffers of it, now one a doubling.
 - **Small places are quick in a full run.** Past the first segment they take 0.14 to 0.6 of the time, a page reached for the first time half. Slower by 4 to 10 in a hundred are a fault and a map of frames that lie there already, and by 1.2 times a 300 KB put into a full cache that no frames cut up and a small place in a run with few: [every row](docs/benchmarks.md#against-200).
-- **Less garbage.** A wait on the event loop makes 392 bytes where it made 1,217.
+- **Less garbage.** A wait on the event loop makes 392 bytes where it made 1,217. A place, a span, a lend copied out and a charge make nothing where they made 48 to 352, and a take of pages fills a record of its caller's (`pages.takeAt(page, length, into)`).
 
 ### Fixed
 

@@ -2307,6 +2307,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         return got;
     };
+    /** A map under way asks for its pages in a row (`map`'s `row`). */
+    let rowWanted = false;
     /**
      * Pages for the `wanted` frames from `first`, one run where possible:
      * its last page, saved delta, neighbour, any run or single pages. As many as were
@@ -2364,6 +2366,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const last = kept === NO_PAGE || kept === preferred ? 0 : kept;
         // Without a window pages the program gave back come before any never touched, whatever row
         // that parts: a touched one is the machine's for good.
+        if (pages.homes === 0 && rowWanted && length > 1)
+        {
+            const row = pages.takeRow(length);
+            if (row !== null)
+            {
+                return pagesOf([{ ...row, length }]);
+            }
+        }
         if (pages.homes === 0)
         {
             /** @type {Parameters<typeof pages.takeGiven>[3]} */
@@ -7217,9 +7227,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * leaves one - as a system commits a reserve and gives its pages as they are
          * touched: a thread's stack whose reserve is mostly never touched holds the
          * pages it touched.
+         * `row`: its pages in a row come before pages given back in pieces, as they are taken
+         * first where the RAM has no window: for what is read across its frames' edges. Where
+         * there was none it is `ok` all the same, and `inRow` says which.
          *
          * @param {number} from @param {number} length
-         * @param {{ deferred?: boolean }} [options]
+         * @param {{ deferred?: boolean, row?: boolean }} [options]
          * @returns {FrameAnswer}
          */
         map(from, length, options){
@@ -7245,13 +7258,44 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     ? locked(backFrames, first, end, ZERO) : backed;
             }
             pastLimit = 0;
-            let mapped = mapRange(first, end);
-            mapped = chargedAnew(mapped === 'failed') ? mapRange(first, end) : mapped;
+            rowWanted = options?.row === true;
+            let mapped;
+            try
+            {
+                mapped = mapRange(first, end);
+                mapped = chargedAnew(mapped === 'failed') ? mapRange(first, end) : mapped;
+            }
+            finally
+            {
+                rowWanted = false;
+            }
             if (mapped === 'failed' && windowWhole())
             {
                 locked(unbackEmpty, first, Math.min(end, homes()));
             }
             return mapped;
+        },
+
+        /**
+         * Whether the frames of `[from, from + bytes)` lie in the memory in a row as they do in
+         * the space, each with its page now: a view over them all is theirs, for as long as
+         * they are pinned.
+         *
+         * @param {number} from @param {number} bytes
+         */
+        inRow(from, bytes){
+            rangeOf(from, bytes);
+            const first = rangeFirst;
+            const length = rangeCount;
+            for (let k = 0; k < length; k++)
+            {
+                if ((stateOf(first + k) & KIND) !== RESIDENT
+                    || pageOf(first + k) !== pageOf(first) + k)
+                {
+                    return false;
+                }
+            }
+            return true;
         },
 
         /**

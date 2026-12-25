@@ -230,6 +230,36 @@ test('an audit reads no page owner for a frame with no page', async()=>{
     Atomics.store(table, 1, kept);
 });
 
+test('a range asked in a row lies in one before pages given back in pieces, and in given ones where'
+    + ' they lie so; whether it does is said', async()=>{
+    const r = await lentRun({ frames: 512, ram: 256 });
+    const [{ space, read, write }] = r.spaces;
+    assert.equal(space.map(0, 64 * F), 'ok');
+    const free = ()=>r.pages.figures().touchedFree;
+    for (let frame = 0; frame < 64; frame += 2)
+    {
+        space.unmap(frame * F, F);
+    }
+    space.settle();
+    assert.ok(free() >= 32);
+    assert.equal(space.map(100 * F, 16 * F), 'ok');
+    assert.equal(space.inRow(100 * F, 16 * F), false, 'of the pieces, as any range is');
+    const { touched } = r.pages.figures();
+    assert.equal(space.map(200 * F, 16 * F, { row: true }), 'ok');
+    assert.equal(space.inRow(200 * F, 16 * F), true);
+    assert.equal(r.pages.figures().touched, touched + 16);
+    write(215 * F + 9, 5);
+    assert.equal(read(215 * F + 9), 5);
+    // Given back whole, the next one lies there.
+    space.unmap(200 * F, 16 * F);
+    space.settle();
+    assert.equal(space.map(300 * F, 16 * F, { row: true }), 'ok');
+    assert.equal(space.inRow(300 * F, 16 * F), true);
+    assert.equal(r.pages.figures().touched, touched + 16, 'none never touched taken again');
+    assert.equal(space.inRow(299 * F, 2 * F), false, 'a frame with no page is in no row');
+    assert.equal(space.audit().wrong, 0);
+});
+
 /**
  * A program that holds up to `cap` frames of 192 MiB: ranges of 1 to 255 at the lowest addresses
  * free, taken and given back at random past seven tenths of it, and now and then a small place
