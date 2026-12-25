@@ -73,7 +73,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
   first: a page never touched is taken only where those run out.
 - In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the
   engine loses a wake that comes as the worker's loop turns. While such a wait sleeps one timer now
-  turns the loop every 8 to 16 ms.
+  turns the loop every 8 to 16 ms. `turning(promise)` guards a `WebAssembly.compile` in such a
+  worker, which is lost the same way.
 - Memory of a run that ended was kept: by a ring closed between two waits, and by the last buffers `copyWithinRun` had seen.
 - A thread that ended holding a lock made every other wait a second for it, and could have a third give up on a live holder (`LockHeld`).
 - Two threads that ended one space at once, or a thread that looked at a space as it ended, could write into pages that were another's by then.

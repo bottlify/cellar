@@ -1117,6 +1117,22 @@ export const letGo = ()=>{
 };
 
 /**
+ * `promise`, the thread's loop turned while it is awaited: for one the engine itself settles from
+ * another thread as it settles `Atomics.waitAsync` (`WebAssembly.compile` and `instantiate`),
+ * whose wake a worker of WebKit's loses the same way (`lost-turns.js`). Itself elsewhere.
+ *
+ * @template T @param {Promise<T>} promise @returns {Promise<T>}
+ */
+export const turning = promise=>{
+    if (TURNS === null)
+    {
+        return promise;
+    }
+    hold();
+    return promise.finally(letGo);
+};
+
+/**
  * Wakes the waits asleep on `words[index]`, which the caller has just stored,
  * when the count `words[sleeps]` says one sleeps: through their bell, moved
  * first, where they sleep on one (`bell`).

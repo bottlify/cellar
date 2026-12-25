@@ -6,6 +6,7 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
+import { turning } from './bell.js';
 import { createTurns, losesWakes } from './lost-turns.js';
 
 /** Timers on a clock moved by hand, one at a time. */
@@ -88,4 +89,9 @@ test('a worker of WebKit\'s alone loses wakes', ()=>{
     assert.equal(losesWakes(scopeOf(safari, { process: {} })), false);
     assert.equal(losesWakes({ navigator: { userAgent: safari } }), false, 'a page\'s own thread');
     assert.equal(losesWakes(globalThis), false);
+});
+
+test('where no wake is lost a promise is handed on as it is', ()=>{
+    const promise = Promise.resolve(1);
+    assert.equal(turning(promise), promise);
 });

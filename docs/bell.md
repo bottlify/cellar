@@ -62,4 +62,6 @@ turns, and then misses every one after it until something else turns the loop. E
 Cellar's on the event loop (`waitAsync`, and all that sleep by it) is guarded: while one sleeps
 in such a worker, one timer turns the loop every 8 to 16 ms, however many waits begin, and stops
 about a second after the last. A blocking wait (`wait`) and a page's own thread lose none, and
-other engines pay nothing. A worker's own `Atomics.waitAsync` has no such guard.
+other engines pay nothing. `WebAssembly.compile` and `instantiate` are
+answered the same way and lost the same way: `turning(promise)` (`@bottlify/cellar/advanced`)
+guards one. A worker's own `Atomics.waitAsync` has no such guard.
