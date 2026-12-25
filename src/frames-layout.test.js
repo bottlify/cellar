@@ -6,8 +6,11 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { FRAME_BYTES as F, deltaOf, frameAt } from './frame-table.js';
+import { FRAME_BYTES as F, deltaOf, frameAt, mapFrame } from './frame-table.js';
 import { lentRun } from './frames-lent.fixture.js';
+import { createMemory } from './memory.js';
+import { framesBytes, openFrames } from './frames.js';
+import { openQuiet, quietBytes } from './quiet.js';
 
 test('without a window frames far apart in their addresses lie side by side: the memory is as long'
     + ' as what is taken and a step', async()=>{
@@ -225,4 +228,95 @@ test('an audit reads no page owner for a frame with no page', async()=>{
     const [wrong] = space.audit().first;
     assert.deepEqual([wrong.frame, wrong.owner], [1, -1]);
     Atomics.store(table, 1, kept);
+});
+
+/**
+ * A program that holds up to `cap` frames of 192 MiB: ranges of 1 to 255 at the lowest addresses
+ * free, taken and given back at random past seven tenths of it, and now and then a small place
+ * that stays. What it held at the most, its places with it, and the pages ever touched after each
+ * quarter; all in pages.
+ *
+ * @param {number} seed @param {number} steps @param {boolean} [gives]
+ */
+const breathes = async(seed, steps, gives = true)=>{
+    const count = 16384;
+    const cap = 1536;
+    const run = await createMemory({ memory: { hot: 192 << 20 }, threads: 4 });
+    const nullFrame = run.place(F);
+    const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
+    for (let frame = 0; frame < count; frame++)
+    {
+        mapFrame(table, nullFrame, frame, -1);
+    }
+    const quiet = openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 4 })),
+        slots: 4, identity: run.identity });
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, quiet,
+        at: run.place(framesBytes({ count, pageCount: run.pages.count })), pageFile: null });
+    let state = seed;
+    const next = (/** @type {number} */ n)=>{
+        state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+        return (state >>> 8) % n;
+    };
+    const before = run.pages.figures().touched;
+    const busy = new Uint8Array(count);
+    /** @type {[number, number][]} */
+    const live = [];
+    /** @type {number[]} */
+    const touched = [];
+    let held = 0;
+    let most = 0;
+    let places = 0;
+    for (let n = 1; n <= steps; n++)
+    {
+        if (held < (gives ? 0.7 : 1) * cap || (held < cap && next(2) === 0))
+        {
+            const length = next(10) === 0 ? 16 + next(240) : 1 + next(16);
+            let at = 0x800;
+            for (let k = 0; k < length; k++)
+            {
+                if (busy[at + k] !== 0)
+                {
+                    at += k + 1;
+                    k = -1;
+                }
+            }
+            assert.equal(space.map(at * F, length * F), 'ok');
+            busy.fill(1, at, at + length);
+            live.push([at, length]);
+            held += length;
+            most = Math.max(most, held + places);
+        }
+        else if (gives)
+        {
+            const [[at, length]] = live.splice(next(live.length), 1);
+            assert.equal(space.unmap(at * F, length * F), true);
+            busy.fill(0, at, at + length);
+            held -= length;
+        }
+        n % 50 === 0 && space.settle();
+        if (n % 300 === 0)
+        {
+            const pages = 1 + next(4);
+            assert.ok(run.place(pages * F) > 0);
+            places += pages;
+        }
+        n % (steps / 4) === 0 && touched.push(run.pages.figures().touched - before);
+    }
+    return { most, places, touched, length: run.memory.buffer.byteLength / F - before };
+};
+
+test('without a window a program that gives memory back and takes it again touches no page anew'
+    + ' while those given back lie free', async()=>{
+    for (const seed of [1, 2, 3])
+    {
+        const { most, places, touched } = await breathes(seed, 4000);
+        // The rest: pages waiting for quiet as others are taken, and the states'.
+        assert.ok(touched[3] <= most * 1.05 + 16, `seed ${seed}: ${touched} pages touched for`
+            + ` ${most} held at the most, ${places} of them places`);
+        assert.ok(touched[3] - touched[1] <= places + 0.03 * most, `seed ${seed}: ${touched}, it`
+            + ' grows on');
+    }
+    const { most, touched, length } = await breathes(1, 400, false);
+    assert.ok(touched[3] <= most + 16, `${touched[3]} touched of ${most} by one that only takes`);
+    assert.ok(length <= most + 128, `${length} pages long for ${most}`);
 });
