@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { ESLint } from 'eslint';
+import { bufferReaching, bytesKept } from './bytes.js';
 import { cacheOf } from './cache.fixture.js';
 import { createAccountMemory } from './account.js';
 import { identity } from './identity.fixture.js';
@@ -68,6 +69,8 @@ test('a cache whose memory grows in many steps holds no buffer a step, only one 
         for (let i = 0; i < 1200; i++)
         {
             assert.equal(reader.put(`b/${i}`, new Uint8Array(100_000).fill(i)), true);
+            // Its view is remembered with its name.
+            assert.equal(reader.with(`b/${i}`, body=>body[5]), i & 255);
         }
         assert.ok(buffers.size > 40, `grown in ${buffers.size} steps`);
         const now = await held();
@@ -103,6 +106,35 @@ test('rooms held for long, low in a memory that other bodies made longer, hold t
     const now = await held();
     assert.ok(now.length <= DOUBLINGS, `${now.length} held: ${now}`);
     keeper.close();
+});
+
+test('bodies that lie low share the first buffer that reached them, however long the memory grew in'
+    + ' the same doubling', async()=>{
+    const memory = new WebAssembly.Memory({ initial: 256, maximum: 512, shared: true });
+    /** @type {WeakRef<object>[]} */
+    const buffers = [];
+    /** @type {Uint8Array[]} */
+    const low = [];
+    /** @type {Uint8Array[]} */
+    const high = [];
+    for (let step = 0; step < 20; step++)
+    {
+        // Somebody asks for the memory's end each time, and lets go of it.
+        buffers.push(new WeakRef(bufferReaching(memory, memory.buffer.byteLength)));
+        low.push(bytesKept(memory, 255 * 65536, 100));
+        step === 9 && high.push(bytesKept(memory, memory.buffer.byteLength - 100, 100));
+        step > 9 && high.push(bytesKept(memory, 265 * 65536 - 100, 100));
+        memory.grow(1);
+    }
+    for (let turn = 0; turn < 3; turn++)
+    {
+        await new Promise(resolve=>setTimeout(resolve, 5));
+        collect();
+    }
+    assert.ok(low.every(view=>view.buffer === low[0].buffer));
+    assert.ok(high.every(view=>view.buffer === high[0].buffer));
+    assert.equal(buffers.filter(one=>one.deref() !== undefined).length, 2);
+    assert.equal(low[0].buffer.byteLength, 256 * 65536);
 });
 
 test('a view of the shared words kept in an object, an outer binding or a closure is refused, and'

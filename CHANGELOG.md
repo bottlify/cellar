@@ -59,8 +59,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart. What a dropped body leaves is had at once too.
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.
 - **A run of pages is made inside the cache's segments.** Pages one after another - a large `place`, a frame space's tables - came of whole segments only. A stretch free inside one serves now, and where there is none, one whose bodies are moved elsewhere, 1 MiB of them at most.
-- **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the shortest buffer already in use that reaches, one kept for each doubling of the length. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
-- **A room held for long holds the shortest buffer that reaches it.** `hold`, `reserve` and a body read again answered a part of the reader's longest view: 60 rooms low in a memory kept 52 buffers of it, 4 now.
+- **Views share a few buffers of a memory that grows.** A shared memory answers another buffer object after each growth, and an engine counts each at its whole length while a view of it lives: 34 of one memory of 512 MiB put off JavaScriptCore's collections by gigabytes. `viewReaching`, `bufferReaching` and everything Cellar places take the first buffer of a doubling of the length that reaches, and past the last of those one somebody holds. So the buffer they answer need not be `memory.buffer`: tell a memory by the memory, not by comparing buffers.
+- **A room held for long holds the shortest buffer that reaches it.** `hold`, `reserve` and a body read again answered a part of the reader's longest view: 60 rooms low in a memory kept 52 buffers of it, 4 now. The views a reader remembers with the names it read are let go of as the memory grows past them: 73 buffers held after 73 steps, one a doubling now.
 - **Room lists keep their place, not a view.** Each segment of the cache, each spans and each lending held the buffer its lists were made over: 65 buffers of a memory grown in 73 steps, 10 now. `viewsTo(memory, end)` of `@bottlify/cellar/advanced` is the same for a host's own tables.
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
@@ -80,6 +80,12 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- A keeper asked for pages again while it answers gives its thread's event loop a turn between: with
+  threads that waited and asked at each look it answered for ever, and a program that had asked it to
+  write a frame, which held the pages wanted, was never answered.
+- `pages.settledBy(fn)`: what a thread lets go of for others at each look of any wait for pages in
+  Cellar. A program's thread slept for a page that only its own next step would have freed.
+  `figures().longWaits` counts the waits of a second and more, and names the thread that held the longest.
 - Threads that wait for homes the cache has a page of ask each in a word of its own, eight at once: a
   second one's wait ran out while the first was answered. `figures().slowDiskCalls` counts the calls
   of the disk that took 8, 50 and 200 ms.

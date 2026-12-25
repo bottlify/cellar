@@ -47,7 +47,8 @@
  * the hints and counts made again from the words.
  */
 
-import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
+import { TURNS, deadlineOf, hold, letGo, mayBlock, nextTurn, publish, sharedOnly, waitFor, wake,
+    whole }
     from './bell.js';
 import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PINNED,
     RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
@@ -73,7 +74,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b30000;
+const PAGES_LAYOUT = -0x50b40000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -222,6 +223,13 @@ const H_CLEARED = 39;
  * word each: a page, 1 more, and a length above it. One more thread waits for a word.
  */
 const PLACES = 8;
+/**
+ * The waits for pages that took `LONG_MS` and more, on any thread: how many, the ms of all, and
+ * of the longest its ms, its pages wanted, its thread and the one whose section held it, 0 for
+ * none, each by its identity's place.
+ */
+const LONG_WORDS = 6;
+const LONG_MS = 1000;
 /** The mark the keeper's pages are placed with, 0 while there is no keeper to move out of one. */
 const H_MOVES = 41;
 /**
@@ -462,7 +470,7 @@ export const ROOM_PINNED = 3;
 export const pagesAccountBytes = options=>{
     const { count, spaces = SPACES, room = 0 } = bytesOptions('pagesAccountBytes',
         '{ count, spaces, room }', options);
-    return (bindingJournal(spaces) + 3 + PLACES + HERE * HERE_WORDS
+    return (bindingJournal(spaces) + 3 + PLACES + LONG_WORDS + HERE * HERE_WORDS
         + 2 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
 };
@@ -739,9 +747,17 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(place: number) => ({ space: number, at: number } | null)} spaceAt  {@internal} the
  *     space at place `place` and where its head lies, for any thread to open it by its place
  *     (`openFrames({ pages, space })`); null where none is joined there
- * @property {(opening: object, place: number, inside: (() => boolean) | null) => void} insideBy
+ * @property {(opening: object, place: number, inside: (() => boolean) | null,
+ *     heldBy?: () => number[]) => void} insideBy
  *     {@internal} `opening` of the space at `place` on this thread says whether the thread is
- *     inside a section of it; null as it closes
+ *     inside a section of it, and the threads whose sections hold back what waits there for
+ *     quiet; null as it closes
+ * @property {(settle: (() => boolean) | null) => void} settledBy  what this thread does for others
+ *     while it waits for pages, wherever in Cellar it waits (`withRoom`, a memory's `place`, a
+ *     reader's room): called at each look, before the pages are asked for again, to let go of
+ *     pages this thread keeps from them (lends told, answers read). It answers whether a reader
+ *     has pages of this thread's still, which are then waited for as a slow giver is, not as a
+ *     pin. It takes no pages itself; null for none
  * @property {(place: number) => boolean} heldHere  {@internal} whether this thread is
  *     inside a section of the space at `place`, by what its openings said (`insideBy`)
  * @property {() => void} seeWaited  {@internal} looks at who waits inside a section of what
@@ -863,6 +879,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
  *     limit: number, floor: number, cached: number,
  *     floorLacks: number, floorStops: number, runsGaveWay: number, runsOverdue: number,
+ *     longWaits: { times: number, ms: number, longest: { ms: number, wanted: number,
+ *     thread: number, heldBy: number } | null },
  *     refused: { times: number, by: string, wanted: number, committed: number, limit: number,
  *     taken: number, frames: number, others: number, spare: number, free: number,
  *     demand: number, word: string, cache: number, storage: number, memoryHeld: number,
@@ -961,7 +979,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** 1 while no page given before is free, or one looks: a page given back clears it. */
     const H_NONE_GIVEN = H_HERE + HERE * HERE_WORDS;
     const H_PLACES = H_NONE_GIVEN + 1;
-    const HEAD_WORDS = H_PLACES + PLACES;
+    const H_LONG = H_PLACES + PLACES;
+    const HEAD_WORDS = H_LONG + LONG_WORDS;
     /**
      * The epochs a word of a space goes by before they come round: a space is its word's
      * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
@@ -1106,6 +1125,26 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @type {Giver}
      */
     let giver = null;
+    /** What this thread does for others at each look of a wait (`settledBy`). @type {(() => boolean) | null} */
+    let settles = null;
+    /** It is at it: a wait it comes to asks it nothing. */
+    let settling = false;
+    /** Whether a reader has pages of this thread's still, by its word. */
+    const outStill = ()=>{
+        if (settles === null || settling)
+        {
+            return false;
+        }
+        settling = true;
+        try
+        {
+            return settles();
+        }
+        finally
+        {
+            settling = false;
+        }
+    };
     /** The one of a space of this thread's, and the one it has without any (`giveOver`). */
     let ownGiver = /** @type {Giver} */ (null);
     let spacelessGiver = /** @type {Giver} */ (null);
@@ -1143,7 +1182,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * Whether this thread is inside a section of a space, by the space's opening here
      * (`insideBy`): what waits for that section to end cannot come while this thread waits.
      *
-     * @type {Map<object, { place: number, inside: () => boolean }>}
+     * @type {Map<object, { place: number, inside: () => boolean, heldBy: () => number[] }>}
      */
     const sections = new Map();
     /**
@@ -2684,6 +2723,47 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         Atomics.add(head, H_REFUSED, 1);
     };
+    /** The thread whose section holds back what waits for quiet in a space open here, 0 for none. */
+    const holdsBack = ()=>{
+        for (const one of sections.values())
+        {
+            const [who = 0] = one.heldBy();
+            if (who !== 0)
+            {
+                return who;
+            }
+        }
+        return 0;
+    };
+    /**
+     * A wait that took `ms` counted (`LONG_WORDS`).
+     *
+     * @param {number} ms @param {number} wanted @param {number} holder
+     */
+    const noteLong = (ms, wanted, holder)=>{
+        const took = Math.round(ms);
+        Atomics.add(head, H_LONG, 1);
+        Atomics.add(head, H_LONG + 1, took);
+        for (let most = Atomics.load(head, H_LONG + 2); took > most;)
+        {
+            const was = Atomics.compareExchange(head, H_LONG + 2, most, took);
+            if (was === most)
+            {
+                // Another as long at once may mix its words with these: a report's.
+                Atomics.store(head, H_LONG + 3, wanted);
+                Atomics.store(head, H_LONG + 4, identity.place);
+                Atomics.store(head, H_LONG + 5, holder);
+                return;
+            }
+            most = was;
+        }
+    };
+    const longNow = ()=>{
+        const [times, ms, longest, wanted, thread, by] = Array.from({ length: LONG_WORDS },
+            (_, i)=>Atomics.load(head, H_LONG + i));
+        return { times, ms, longest: times === 0 ? null
+            : { ms: longest, wanted, thread, heldBy: by } };
+    };
     const refusedNow = ()=>{
         const times = Atomics.load(head, H_REFUSED);
         if (times === 0)
@@ -2817,6 +2897,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         let had = false;
         let ticketed = 0;
         let looks = 0;
+        /** The thread whose section held this wait as it became a long one, 0 for none. */
+        let holder = -1;
         let pause = 1;
         waits++;
         try
@@ -2838,6 +2920,11 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 const ticket = place < 0 ? 0 : Atomics.load(head, hereAt(place) + 1);
                 ticketed ||= ticket;
+                const out = outStill();
+                if (holder < 0 && performance.now() - asked >= LONG_MS)
+                {
+                    holder = holdsBack();
+                }
                 /** @type {string | number} */
                 let coming = ROOM_ASKED;
                 let again = null;
@@ -2910,7 +2997,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // Only pins in the way: held for a copy or a draw, they end by themselves, and
                 // a taker refused asks no more. Waited for the time a silent giver is.
                 const pinned = coming === ROOM_PINNED || ((none | stays) & RUN_PINNED) !== 0;
-                if (pinned && performance.now() < Math.min(asked + ROOM_MS, until))
+                if (pinned && performance.now() < Math.min(asked + (out ? RUN_MS : ROOM_MS), until))
                 {
                     wantStill();
                     askKeeperHere();
@@ -2938,7 +3025,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 {
                     throw new RoomRefused(`${refused(a, b)}; no frame of any space can go (${
                         pinned ? `pinned, none let go of in ${
-                            Math.min(ROOM_MS, Math.round(performance.now() - asked))} ms`
+                            Math.min(out ? RUN_MS : ROOM_MS,
+                                Math.round(performance.now() - asked))} ms`
                             : 'every one written, with no page file in the run'}) and the keeper`
                         + ' has none to give', 'pinned');
                 }
@@ -3030,6 +3118,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         finally
         {
             waits--;
+            holder >= 0 && noteLong(performance.now() - asked, wanted, holder);
             if (!had)
             {
                 refusedTicket = ticketed;
@@ -3891,24 +3980,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             let seen = Atomics.load(head, H_WANTS);
             const sleep = ()=>{
-                for (;;)
+                if (!live)
                 {
-                    if (!live)
-                    {
-                        return;
-                    }
-                    const waited = waitAsync(head, H_WANTS, seen);
-                    if (waited.async)
-                    {
-                        // Nothing here keeps a thread of Node's: a wait counted is for the turns.
-                        TURNS !== null && hold();
-                        waited.value.then(woken);
-                        return;
-                    }
-                    // Moved before the sleep: answered now.
-                    seen = Atomics.load(head, H_WANTS);
-                    answer();
+                    return;
                 }
+                const waited = waitAsync(head, H_WANTS, seen);
+                // Moved while it answered: answered after a turn of the loop, never at once. Those
+                // that wait want again at each look, an answer itself wakes them, and what they
+                // wait for may be a call of another thread's that only this loop serves.
+                const wakes = waited.async ? waited.value : nextTurn() ?? Promise.resolve();
+                // Nothing here keeps a thread of Node's: a wait counted is for the turns.
+                TURNS !== null && hold();
+                wakes.then(woken);
             };
             // Read before the answer: a want risen while it answers is answered next.
             const woken = ()=>{
@@ -4341,7 +4424,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 floor: Atomics.load(head, H_FLOOR), cached: Atomics.load(head, H_CACHED),
                 floorLacks: lackNow(), floorStops: Atomics.load(head, H_FLOOR_STOPS),
                 runsGaveWay: Atomics.load(head, H_GAVE_WAY),
-                runsOverdue: Atomics.load(head, H_OVERDUE) };
+                runsOverdue: Atomics.load(head, H_OVERDUE), longWaits: longNow() };
         },
         taken: page=>page >= first && page < first + total
             && Atomics.load(takers, page - first) !== 0,
@@ -4454,13 +4537,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return pagesComing;
         },
-        insideBy(opening, place, inside){
+        settledBy(settle){
+            settles = settle;
+        },
+        insideBy(opening, place, inside, heldBy = ()=>[]){
             if (inside === null)
             {
                 sections.delete(opening);
                 return;
             }
-            sections.set(opening, { place, inside });
+            sections.set(opening, { place, inside, heldBy });
         },
         heldHere(place){
             for (const one of sections.values())

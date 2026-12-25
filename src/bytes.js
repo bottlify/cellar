@@ -95,19 +95,94 @@ export function reaches(memory, end){
  * The buffers each shared memory is reached through on this thread, shortest first with their
  * lengths, and every one handed out. A shared memory answers another object each time it grows,
  * and an engine counts each at its whole length while a view lives on it: 34 of one memory of
- * 512 MiB read as 10 GiB held, and JavaScriptCore put its collections off by as much.
+ * 512 MiB read as 10 GiB held, and JavaScriptCore put its collections off by as much. The first
+ * of each doubling is kept (`buffers`); the others are here for as long as a view of somebody's
+ * holds them (`others`), as a list that held each would be the ill itself, but the one answered
+ * last (`last`, `lastOf` its entry), as a look at a weak one makes garbage.
  *
- * @typedef {{ buffers: SharedArrayBuffer[], lengths: number[], known: WeakSet<object> }} Reached
+ * @typedef {{ buffers: (SharedArrayBuffer | null)[], others: (WeakRef<SharedArrayBuffer> | null)[],
+ *     lengths: number[], count: number, known: WeakSet<object>, last: SharedArrayBuffer | null,
+ *     lastOf: WeakRef<SharedArrayBuffer> | null }} Reached
  */
 /** @type {WeakMap<object, Reached>} */
 const reached = new WeakMap();
 
+/** @param {Reached} known @param {number} i  one let go of, left out from now on */
+const leaveOut = ({ buffers, others, lengths }, i)=>{
+    buffers.splice(i, 1);
+    others.splice(i, 1);
+    lengths.splice(i, 1);
+};
+
 /**
- * `memory`'s buffer as far as `end`, or as far as the memory goes where that is less: the
- * shortest of those already in use that reaches `end`, so views made as a memory grows share a
- * few buffers rather than have one each. One is kept for each doubling of the length, no more
- * than two lengths of it together; every one of them stays whole and is the same memory, waits
- * and wakes too. Not for a memory of one thread, whose growth detaches its buffer.
+ * The one of `known` that reaches `end`, null where none does: the shortest kept, which all that
+ * lies in a doubling shares, and past the last of those the shortest somebody holds.
+ *
+ * @param {Reached} known @param {number} end
+ */
+const reaching = (known, end)=>{
+    const { buffers, others, lengths } = known;
+    for (let i = 0; i < lengths.length; i++)
+    {
+        const buffer = buffers[i];
+        if (buffer !== null && lengths[i] >= end)
+        {
+            return buffer;
+        }
+    }
+    for (let i = 0; i < lengths.length; i++)
+    {
+        const other = others[i];
+        if (other === null || lengths[i] < end)
+        {
+            continue;
+        }
+        const buffer = other === known.lastOf ? known.last : other.deref() ?? null;
+        if (buffer !== null)
+        {
+            known.last = buffer;
+            known.lastOf = other;
+            return buffer;
+        }
+    }
+    return null;
+};
+
+/**
+ * `buffer`, longer than each of `known`, one of them from now on; those let go of left out, so
+ * the list is no longer than what is held. Apart from `bufferTo`: a closure there took a context
+ * off the heap at every call.
+ *
+ * @param {Reached} known @param {SharedArrayBuffer} buffer
+ */
+const addBuffer = (known, buffer)=>{
+    const { buffers, others, lengths } = known;
+    const doublingOf = (/** @type {number} */ length)=>31 - Math.clz32(length / 65536);
+    let first = true;
+    for (let i = lengths.length - 1; i >= 0; i--)
+    {
+        if (buffers[i] === null)
+        {
+            others[i]?.deref() === undefined && leaveOut(known, i);
+            continue;
+        }
+        first &&= doublingOf(lengths[i]) !== doublingOf(buffer.byteLength);
+    }
+    const other = first ? null : new WeakRef(buffer);
+    known.count++;
+    lengths.push(buffer.byteLength);
+    buffers.push(first ? buffer : null);
+    others.push(other);
+    known.last = first ? null : buffer;
+    known.lastOf = other;
+};
+
+/**
+ * `memory`'s buffer as far as `end`, or as far as the memory goes where that is less: one of
+ * those in use that reaches `end` (`reaching`), so views made as a memory grows share a few
+ * buffers rather than have one each, and a place low in it never holds a long one. Every one of
+ * them stays whole and is the same memory, waits and wakes too. Not for a memory of one thread,
+ * whose growth detaches its buffer.
  *
  * @param {{ buffer: ArrayBufferLike } | ArrayBufferLike} memory  a buffer is its own
  * @param {number} end
@@ -115,16 +190,10 @@ const reached = new WeakMap();
  */
 export function bufferTo(memory, end){
     const known = reached.get(memory);
-    if (known !== undefined)
+    const found = known === undefined ? null : reaching(known, end);
+    if (found !== null)
     {
-        const { lengths } = known;
-        for (let i = 0; i < lengths.length; i++)
-        {
-            if (lengths[i] >= end)
-            {
-                return known.buffers[i];
-            }
-        }
+        return found;
     }
     if (!(typeof WebAssembly === 'object' && memory instanceof WebAssembly.Memory))
     {
@@ -136,24 +205,11 @@ export function bufferTo(memory, end){
     {
         return buffer;
     }
-    const { buffers, lengths, known: handed } = known ?? { buffers: [], lengths: [],
-        known: new WeakSet() };
-    known ?? reached.set(memory, { buffers, lengths, known: handed });
-    const length = /** @type {ArrayBufferLike} */ (buffer).byteLength;
-    if (long || lengths.length === 0)
-    {
-        // Longer than each kept, or it would have been found: the longest of its doubling now.
-        const doubling = 31 - Math.clz32(length / 65536);
-        while (lengths.length > 0
-            && 31 - Math.clz32(/** @type {number} */ (lengths.at(-1)) / 65536) === doubling)
-        {
-            lengths.pop();
-            buffers.pop();
-        }
-        lengths.push(length);
-        buffers.push(buffer);
-    }
-    handed.add(buffer);
+    const those = known ?? { buffers: [], others: [], lengths: [], count: 0,
+        known: new WeakSet(), last: null, lastOf: null };
+    known ?? reached.set(memory, those);
+    (long || those.lengths.length === 0) && addBuffer(those, buffer);
+    those.known.add(buffer);
     return buffer;
 }
 
@@ -183,6 +239,25 @@ export function bufferReaching(memory, end){
     }
     return buffer;
 }
+
+/**
+ * How far the last buffer kept for a doubling of `memory`'s length goes (`Reached`): a view past
+ * it holds a buffer that is there for its sake alone, so one kept to spare a view a read
+ * is let go of once this moves, or `buffersOf`, how many buffers there were, does.
+ *
+ * @param {object} memory
+ */
+export const keptEnd = memory=>{
+    const known = reached.get(memory);
+    if (known === undefined)
+    {
+        return Infinity;
+    }
+    const { buffers, lengths } = known;
+    return lengths.reduce((end, length, i)=>(buffers[i] === null ? end : length), 0);
+};
+/** @param {object} memory */
+export const buffersOf = memory=>reached.get(memory)?.count ?? 0;
 
 /**
  * `length` bytes of `memory` at `at`, for one that keeps them for long: over the shortest buffer

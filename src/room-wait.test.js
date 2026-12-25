@@ -1265,3 +1265,107 @@ test('a run whose frames, more than it needs, wait for a reader that never leave
         run.close();
     }
 });
+
+/** @param {Awaited<ReturnType<typeof framesOf>>['run']} run */
+const pageOf = run=>run.pages.withRoom(1, ()=>run.pages.take(), ()=>'no page');
+
+test('a wait of a second and more is counted, with the thread whose section held it', async()=>{
+    const { run, quiet } = await framesOf(()=>true);
+    const other = run.identity.identities.join();
+    const reader = openQuiet({ memory: run.memory, at: quiet.at, slots: 8, identity: other });
+    const slot = reader.join();
+    assert.deepEqual(run.pages.figures().longWaits, { times: 0, ms: 0, longest: null });
+    const began = performance.now();
+    reader.enter(slot);
+    const unserve = serveWhileWaiting(()=>{
+        performance.now() - began > 1300 && reader.inside(slot) && reader.leave(slot);
+    });
+    try
+    {
+        const { got, ms } = ended(()=>pageOf(run));
+        assert.ok(got !== null && ms > 1200, `${ms} ms`);
+        const { times, ms: all, longest } = run.pages.figures().longWaits;
+        assert.equal(times, 1);
+        assert.ok(Math.abs(all - ms) < 100 && longest?.ms === all, `${all} of ${ms}`);
+        assert.deepEqual([longest?.wanted, longest?.thread, longest?.heldBy],
+            [1, run.identity.place, other.place]);
+        // One had at once is none of them.
+        assert.ok(pageOf(run) !== null);
+        assert.equal(run.pages.figures().longWaits.times, 1);
+    }
+    finally
+    {
+        unserve();
+        run.close();
+    }
+});
+
+test('a thread that waits for pages in Cellar lets go of what others wait for at each look,'
+    + ' and waits past a pin\'s second while a reader has pages of it', async()=>{
+    const { run, space } = await framesOf(()=>true);
+    for (let frame = 0; frame < FRAMES; frame++)
+    {
+        space.pin(frame * F, F);
+    }
+    let looks = 0;
+    let inside = 0;
+    const began = performance.now();
+    run.pages.settledBy(()=>{
+        looks++;
+        // A wait it came to itself would ask it nothing.
+        inside += run.pages.withRoom(0, ()=>1, ()=>'') === 1 ? 1 : 0;
+        if (performance.now() - began > 1500)
+        {
+            space.release(0, F);
+            return false;
+        }
+        return true;
+    });
+    try
+    {
+        const { got, refused, ms } = ended(()=>pageOf(run));
+        assert.equal(refused, undefined, refused?.message);
+        assert.ok(got !== null && ms >= 1400 && ms < 2500, `${ms} ms`);
+        assert.ok(looks > 5 && inside === looks);
+        // With none, a pin is waited for a second.
+        run.pages.settledBy(null);
+        const plain = ended(()=>pageOf(run));
+        assert.equal(plain.refused?.why, 'pinned');
+        assert.ok(plain.ms > 900 && plain.ms < 1500, `${plain.ms} ms`);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a want that rises again while it is answered is answered after a turn of the loop: the calls'
+    + ' that only the loop serves are served between', async()=>{
+    const { mine, other } = account();
+    let answers = 0;
+    let served = 0;
+    /** How many answers there had been as each turn of the loop came. @type {number[]} */
+    const turns = [];
+    const end = mine.onWanted(()=>{
+        // Whoever waits wants again before the answer is done.
+        if (++answers < 300)
+        {
+            other.askRun(2);
+            other.dropRun();
+        }
+    });
+    const call = setInterval(()=>{
+        served++;
+        turns.push(answers);
+    }, 1);
+    other.askRun(2);
+    other.dropRun();
+    await new Promise(resolve=>{
+        const look = ()=>(answers < 300 ? setTimeout(look, 1) : resolve(undefined));
+        look();
+    });
+    clearInterval(call);
+    end();
+    assert.equal(answers, 300);
+    assert.ok(served > 3 && turns[0] < 200, `${served} served, the first after ${turns[0]}`);
+});

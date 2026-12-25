@@ -258,35 +258,37 @@ export function spansOver({ memory, head, base: said, identity }){
     const slabWord = (g, w)=>(base + g * GRAIN) / 4 + w;
     /** The slab at grain `g` put first on its class's list. Under the lock. @param {number} g @param {number} k */
     const listSlab = (g, k)=>{
-        const first = views.ints[HEAD + FIRST_SLAB + k];
-        views.ints[slabWord(g, S_NEXT)] = first;
+        const all = views.ints;
+        const first = all[HEAD + FIRST_SLAB + k];
+        all[slabWord(g, S_NEXT)] = first;
         step();
-        views.ints[slabWord(g, S_PREVIOUS)] = 0;
+        all[slabWord(g, S_PREVIOUS)] = 0;
         step();
         if (first !== 0)
         {
-            views.ints[slabWord(first - 1, S_PREVIOUS)] = g + 1;
+            all[slabWord(first - 1, S_PREVIOUS)] = g + 1;
             step();
         }
-        views.ints[HEAD + FIRST_SLAB + k] = g + 1;
+        all[HEAD + FIRST_SLAB + k] = g + 1;
         step();
     };
     /** The slab at grain `g` taken off its class's list. Under the lock. @param {number} g @param {number} k */
     const unlistSlab = (g, k)=>{
-        const next = views.ints[slabWord(g, S_NEXT)];
-        const previous = views.ints[slabWord(g, S_PREVIOUS)];
+        const all = views.ints;
+        const next = all[slabWord(g, S_NEXT)];
+        const previous = all[slabWord(g, S_PREVIOUS)];
         if (previous !== 0)
         {
-            views.ints[slabWord(previous - 1, S_NEXT)] = next;
+            all[slabWord(previous - 1, S_NEXT)] = next;
         }
         else
         {
-            views.ints[HEAD + FIRST_SLAB + k] = next;
+            all[HEAD + FIRST_SLAB + k] = next;
         }
         step();
         if (next !== 0)
         {
-            views.ints[slabWord(next - 1, S_PREVIOUS)] = previous;
+            all[slabWord(next - 1, S_PREVIOUS)] = previous;
             step();
         }
     };
@@ -297,17 +299,18 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} at
      */
     const packedAt = at=>{
+        const all = views.ints;
         const offset = at - base;
         const into = offset % GRAIN;
         const g = (offset - into) / GRAIN;
-        if (!(into >= SLAB_HEAD && offset < room && views.ints[LENDERS + g] === SLAB))
+        if (!(into >= SLAB_HEAD && offset < room && all[LENDERS + g] === SLAB))
         {
             return null;
         }
-        const k = views.ints[slabWord(g, S_CLASS)];
+        const k = all[slabWord(g, S_CLASS)];
         const slot = (into - SLAB_HEAD) / CLASSES[k];
         return Number.isInteger(slot) && slot < slotsOf(k)
-            && (views.ints[slabWord(g, S_BITS + (slot >>> 5))] & 1 << (slot & 31)) !== 0
+            && (all[slabWord(g, S_BITS + (slot >>> 5))] & 1 << (slot & 31)) !== 0
             ? { g, slot, k } : null;
     };
     /**
@@ -318,9 +321,10 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} k
      */
     const packLocked = k=>{
+        const all = views.ints;
         let g = -1;
-        for (let next = views.ints[HEAD + FIRST_SLAB + k], seen = 0; next !== 0;
-            next = views.ints[slabWord(next - 1, S_NEXT)])
+        for (let next = all[HEAD + FIRST_SLAB + k], seen = 0; next !== 0;
+            next = all[slabWord(next - 1, S_NEXT)])
         {
             // A list longer than the grains is no list: said, never walked for ever.
             if (++seen > grains)
@@ -342,29 +346,29 @@ export function spansOver({ memory, head, base: said, identity }){
             }
             g = offset / GRAIN;
             step();
-            views.ints[LENDERS + g] = SLAB;
+            all[LENDERS + g] = SLAB;
             step();
-            views.ints.fill(0, slabWord(g, 0), slabWord(g, SLAB_HEAD / 4));
+            all.fill(0, slabWord(g, 0), slabWord(g, SLAB_HEAD / 4));
             step();
-            views.ints[slabWord(g, S_CLASS)] = k;
+            all[slabWord(g, S_CLASS)] = k;
             step();
             listSlab(g, k);
         }
-        const low = views.ints[slabWord(g, S_BITS)];
+        const low = all[slabWord(g, S_BITS)];
         const slot = ~low !== 0 ? 31 - Math.clz32(~low & low + 1)
-            : 63 - Math.clz32(~views.ints[slabWord(g, S_BITS + 1)]
-                & views.ints[slabWord(g, S_BITS + 1)] + 1);
-        views.ints[slabWord(g, S_BITS + (slot >>> 5))] |= 1 << (slot & 31);
+            : 63 - Math.clz32(~all[slabWord(g, S_BITS + 1)]
+                & all[slabWord(g, S_BITS + 1)] + 1);
+        all[slabWord(g, S_BITS + (slot >>> 5))] |= 1 << (slot & 31);
         step();
-        const held = ++views.ints[slabWord(g, S_HELD)];
+        const held = ++all[slabWord(g, S_HELD)];
         step();
         if (held === slotsOf(k))
         {
             unlistSlab(g, k);
         }
-        views.ints[HEAD + PACKED]++;
+        all[HEAD + PACKED]++;
         step();
-        views.ints[HEAD + PACKED_BYTES] += CLASSES[k];
+        all[HEAD + PACKED_BYTES] += CLASSES[k];
         step();
         return g * GRAIN + SLAB_HEAD + slot * CLASSES[k];
     };
@@ -374,21 +378,22 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {number} g
      */
     const giveSlabLocked = g=>{
-        const k = views.ints[slabWord(g, S_CLASS)];
-        const held = views.ints[slabWord(g, S_HELD)];
+        const all = views.ints;
+        const k = all[slabWord(g, S_CLASS)];
+        const held = all[slabWord(g, S_HELD)];
         if (held < slotsOf(k))
         {
             unlistSlab(g, k);
         }
-        views.ints[HEAD + PACKED] -= held;
+        all[HEAD + PACKED] -= held;
         step();
-        views.ints[HEAD + PACKED_BYTES] -= held * CLASSES[k];
+        all[HEAD + PACKED_BYTES] -= held * CLASSES[k];
         step();
         // The grain first, its mark after: a mark left on a grain free is cleared by a
         // repair, where a grain held with no mark would be a span its owner never gives.
         buddy.give(g * GRAIN, GRAIN);
         step();
-        views.ints[LENDERS + g] = 0;
+        all[LENDERS + g] = 0;
         step();
     };
     /**
@@ -398,13 +403,14 @@ export function spansOver({ memory, head, base: said, identity }){
      * @param {{ g: number, slot: number, k: number }} value
      */
     const unpackLocked = ({ g, slot, k })=>{
-        views.ints[slabWord(g, S_BITS + (slot >>> 5))] &= ~(1 << (slot & 31));
+        const all = views.ints;
+        all[slabWord(g, S_BITS + (slot >>> 5))] &= ~(1 << (slot & 31));
         step();
-        views.ints[HEAD + PACKED]--;
+        all[HEAD + PACKED]--;
         step();
-        views.ints[HEAD + PACKED_BYTES] -= CLASSES[k];
+        all[HEAD + PACKED_BYTES] -= CLASSES[k];
         step();
-        const held = --views.ints[slabWord(g, S_HELD)];
+        const held = --all[slabWord(g, S_HELD)];
         step();
         if (held === 0)
         {
