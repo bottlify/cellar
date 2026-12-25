@@ -619,12 +619,10 @@ const notSent = (what, ms)=>new LinkNotSent(what, `no room to send it in ${ms} m
  * that opening's reset, which makes it send its names again. Its caller may make it again.
  */
 const NOT_RUN = 'the other side opened anew before the call was taken; it was not run';
-/**
- * How long a record waits for room to lend its values in before they cross copied through the
- * ring, where they fit: every wait of the other side reads the ring, but the room may be kept by
- * the very call that waits for this side's answer.
- */
+/** How long a record that waits for room to lend in is waited with before it crosses copied. */
 const LEND_WAIT_MS = 50;
+/** What a value copied into its record takes there beside its bytes, at the most. */
+const COPY_ROOM = 32;
 /** An answer's word of a call not run (`NOT_RUN`): no value, the caller says why. */
 const NOT_RUN_ANSWER = 3;
 /** A slot's failed word of a call in place not run: no failure is sent before it. */
@@ -1942,15 +1940,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
         return lends;
     };
-    /** The last to look for room to lend in waited its time for none. */
-    let roomless = false;
-    /** A timer that looks again is on its way (`lookAgain`). */
-    let looksAgain = false;
-    /** A record that waits for room is looked at again: `serve`'s wait, or whoever pumps. */
-    const lookAgain = ()=>{
-        looksAgain = false;
-        state.let || bell.ring();
-    };
     /**
      * The bytes `entry` lends, all lent before any of its record goes; where the thread
      * may block, waited for as room in the ring is (`roomFor`): what this side reads
@@ -1968,20 +1957,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             const seen = bell.seen();
             entry.lends = lendAll(pending, pending.length, entry.body ?? entry.record);
-            if (entry.lends === null && entry.tried === 0)
+            if (entry.lends === null)
             {
-                entry.tried = performance.now();
+                entry.tried ||= performance.now();
             }
-            // Room that did not come may be kept by a thread that waits for this record.
-            roomless &&= entry.lends === null;
-            const overdue = performance.now() - entry.tried >= LEND_WAIT_MS;
+            // No room: copied through the ring where it fits. That room may be kept by a thread
+            // that waits for this very record, or for one behind it, and every wait of its reads
+            // the ring. At once on a side served on its event loop, which has no other look to
+            // come; one that waits here, or pumps itself, looks for the room a while first.
             const copied = entry.lends === null
-                && (roomless || overdue)
-                && (entry.body ?? entry.record).length + entry.held <= longest;
+                && (state.looping || performance.now() - entry.tried >= LEND_WAIT_MS)
+                && (entry.body ?? entry.record).length + entry.held + COPY_ROOM * pending.length
+                    <= longest;
             if (copied || (entry.lends === null && lender.figures().outstanding === 0))
             {
-                // Those after it wait no more, till one finds room.
-                roomless ||= copied;
                 // Not all at once in a stash that holds nothing of this side's - more bytes
                 // than it has, or rooms that do not lie side by side: no wait brings the
                 // room, so they cross copied through the ring, as bytes past the stash do,
@@ -2016,12 +2005,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 if (!block)
                 {
-                    // Nobody rings this side for time that passed: it looks again itself then.
-                    if (!looksAgain && !overdue)
-                    {
-                        looksAgain = true;
-                        setTimeout(lookAgain, LEND_WAIT_MS);
-                    }
                     return false;
                 }
                 roomFrom ||= performance.now();
