@@ -6,7 +6,9 @@
 //   node scripts/release-notes.mjs --list   every version the changelog has
 import { readFileSync } from 'node:fs';
 
-const text = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
+// The versions up to 2.0.0 have a file of their own, which the package does not carry.
+const text = ['../CHANGELOG.md', '../CHANGELOG-2.0.md'].map(name=>readFileSync(new URL(name,
+    import.meta.url), 'utf8')).join('\n');
 const heads = [...text.matchAll(/^## (\d+\.\d+\.\d+)\b.*$/gm)];
 const arg = process.argv[2];
 if (arg === '--list')
@@ -21,5 +23,6 @@ if (at < 0)
     process.exit(1);
 }
 const start = /** @type {number} */ (heads[at].index) + heads[at][0].length;
-const end = at + 1 < heads.length ? heads[at + 1].index : text.length;
+const next = text.slice(start).search(/^## /m);
+const end = next < 0 ? text.length : start + next;
 console.log(text.slice(start, end).trim());

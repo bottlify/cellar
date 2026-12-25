@@ -42,7 +42,7 @@ const ROOT = [
     'pageArena', 'pagesAccountBytes',
     'reserveFlags', 'NoRoom', 'RoomRefused',
     'serveKeeperChannel', 'serveWhileWaiting',
-    'IN_PIECES', 'IN_PLACE', 'LendTimedOut', 'createLendingMemory',
+    'IN_PIECES', 'IN_PLACE', 'MOST_PIECES', 'LendTimedOut', 'createLendingMemory',
     'lendingBytes', 'openBorrower', 'openLender', 'Fenced', 'LockHeld', 'GONE_BOUND_MS',
     'identitiesBytes', 'openIdentities', 'lockOwned', 'unlockOwned', 'breakOwned',
     'reaches', 'viewReaching', 'bufferReaching', 'copyWithinRun', 'sameRun', 'zero',

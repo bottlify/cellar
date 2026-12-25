@@ -131,9 +131,36 @@ export function growSpans(steps){
         }
         return bytes;
     };
+    /** Whether a step but the first is empty, or was as they were looked at last. Under the lock. */
+    const mayGo = ()=>{
+        for (let n = steps.next(first); n >= 0; n = steps.next(n))
+        {
+            if (steps.emptySince(n) !== 0 || spans(n).empty())
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    /** Whether no step has a span. Under the lock. */
+    const allEmpty = ()=>{
+        for (let n = first; n >= 0; n = steps.next(n))
+        {
+            if (!spans(n).empty())
+            {
+                return false;
+            }
+        }
+        return true;
+    };
     let looked = clock() - LOOK_MS | 0;
     /** The steps empty a while given back, but the first. Under the lock. */
     const dropEmpty = ()=>{
+        // The clock's number is made on the heap: read only while a step may have to go.
+        if (!mayGo())
+        {
+            return;
+        }
         const now = clock();
         if ((now - looked | 0) >= LOOK_MS)
         {
@@ -269,6 +296,42 @@ export function growSpans(steps){
         ownerOf: at=>stepOf(at).ownerOf(at),
         /** `Spans.lenderOf`. @param {number} at */
         lenderOf: at=>stepOf(at).lenderOf(at),
+        /** `Spans.reaches`: any step does. @param {number} at */
+        reaches(at){
+            steps.lock();
+            try
+            {
+                return stepAt(at) >= 0;
+            }
+            finally
+            {
+                steps.unlock();
+            }
+        },
+        /** `Spans.spare`, of the steps there are. */
+        spare(){
+            steps.lock();
+            try
+            {
+                return spareInAll();
+            }
+            finally
+            {
+                steps.unlock();
+            }
+        },
+        /** `Spans.lengthOf`. @param {number} at */
+        lengthOf: at=>stepOf(at).lengthOf(at),
+        /** `Spans.empty`: no step has a span. */
+        empty: ()=>locked(allEmpty),
+        /** `Spans.gone`, of every step. @param {number} id */
+        gone(id){
+            let changed = 0;
+            locked(()=>each(of=>{
+                changed += of.gone(id);
+            }));
+            return changed;
+        },
         /** `Spans.owners`, of every step. @returns {Set<number>} */
         owners(){
             /** @type {Set<number>} */
@@ -276,13 +339,19 @@ export function growSpans(steps){
             locked(()=>each(of=>void of.owners().forEach(owner=>found.add(owner))));
             return found;
         },
-        /** How many steps there are, their bytes and those in use. */
+        /** `Spans.figures` of all the steps together, the largest of any: how many there are. */
         figures: ()=>locked(()=>{
-            const all = { steps: 0, bytes: 0, usedBytes: 0 };
+            const all = { steps: 0, bytes: 0, usedBytes: 0, largestBytes: 0, largestSlotBytes: 0,
+                lent: 0, refused: 0, packed: 0, packedBytes: 0 };
             each(of=>{
-                all.steps++;
-                all.bytes += of.bytes;
-                all.usedBytes += of.bytes - of.spare();
+                const one = of.figures();
+                all.largestBytes = Math.max(all.largestBytes, one.largestBytes);
+                all.largestSlotBytes = Math.max(all.largestSlotBytes, one.largestSlotBytes);
+                for (const name of /** @type {const} */ (['steps', 'bytes', 'usedBytes', 'lent',
+                    'refused', 'packed', 'packedBytes']))
+                {
+                    all[name] += one[name];
+                }
             });
             return all;
         }),

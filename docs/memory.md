@@ -341,6 +341,11 @@ given one. It takes no pages itself.
 longest its pages, its thread and the thread whose section held it (0 for none), each by the place of
 its identity.
 
+`run.pages.figures()` says as well what the memory cost: `touched` pages were given at some time, so the
+process holds them for good, `touchedFree` of them are free now and cost nothing to take, `roomTouched` are
+those of the room. Its `refused` is how things stood at the last refusal of any thread; `unmarked` there
+counts the pages placed with no name, which no report can say the owner of.
+
 **No two that wait wait for each other.** A frame leaves once the threads inside a section of its
 space have left it, and one that waits for pages in there does not leave. So a taker that waits says
 which space it is inside a section of, and nothing is put out for another's want there: neither a

@@ -15,6 +15,7 @@ The gates this tree runs, what each answers, and what it does not. A command is 
 | Speed | `npm run test:bench` | no workload is slower than the last release (`bench/reference.json`) by more than 3%, all of the 95% interval of its rounds' ratios past it twice; a workload the release has not or fails on, or that the machine moves, is `not judged`, which is not a pass | on a quiet machine, by itself |
 | Package | `npm run test:package` | the packed tarball's two entries import, answer and typecheck without `skipLibCheck` | changes to exports, types or the build |
 | Text | `npm run test:text` | every tracked text file is UTF-8 without a byte-order mark, and holds no UTF-8 read as Windows-1252 and written again (a middle dot come back as two characters) | every change: an editor or shell writing another encoding |
+| API | `npm run test:api` | nothing the last release (`bench/reference.json`) declares is missing: every name of the two entries and every member of what it takes and answers, from the types of both trees | every change, and before the changelog says what a version removes |
 | Editor benchmark | `npm run bench:editor` | one effect thread against four over the same stripes; a record, not a gate | performance work |
 | Keeper benchmark | `npm run bench:latency -- --against <root> --runs 7` | keeper pressure, time to success, bytes, maintenance and disk pressure; a record, not a gate | performance work |
 

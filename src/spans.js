@@ -292,9 +292,18 @@ export function spansOver({ memory, head, base: said, identity }){
             step();
         }
     };
+    /** What `packedAt` answers, filled by each look: a give makes none. */
+    const packedOne = { g: 0, slot: 0, k: 0 };
+    /** @param {number} g @param {number} slot @param {number} k */
+    const packedHere = (g, slot, k)=>{
+        packedOne.g = g;
+        packedOne.slot = slot;
+        packedOne.k = k;
+        return packedOne;
+    };
     /**
      * The packed value at byte `at`: its slab's grain, its slot and its class, or
-     * null where no value is packed there.
+     * null where no value is packed there. Good until the next look: one record for all.
      *
      * @param {number} at
      */
@@ -311,7 +320,7 @@ export function spansOver({ memory, head, base: said, identity }){
         const slot = (into - SLAB_HEAD) / CLASSES[k];
         return Number.isInteger(slot) && slot < slotsOf(k)
             && (all[slabWord(g, S_BITS + (slot >>> 5))] & 1 << (slot & 31)) !== 0
-            ? { g, slot, k } : null;
+            ? packedHere(g, slot, k) : null;
     };
     /**
      * A slot of class `k` this thread's: in a slab of its with one free, else in a

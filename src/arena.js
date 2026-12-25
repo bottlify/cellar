@@ -68,35 +68,44 @@ export const RANGE_UNIT = 4096;
  * that moves then, for a wait of that thread to watch; `wants()` which want it is by now, and
  * `answered(want)` that all up to it are answered, whether anything was given or not.
  *
- * @typedef {{ memory: WebAssembly.Memory,
- *     take: (bytes: number, align?: number, room?: number, stays?: boolean) => number,
- *     give: (offset: number, bytes: number) => void, holds?: number,
- *     extend?: (offset: number, from: number, to: number, asIs?: boolean,
- *         zeroAt?: number[]) => boolean, takesZero?: boolean,
- *     ask?: (bytes: number) => string | null, wanted?: () => number,
- *     gave?: (pages: number) => void, spare?: (pages: number, storage?: number,
- *         memoryHeld?: number, stays?: number) => void,
- *     step?: () => void, wants?: () => number, answered?: (want: number) => void,
- *     wantedRun?: () => { length: number, generation: number, toKeeper?: boolean } | null,
- *     putOutChosen?: () => void,
- *     runOver?: (length: number, ranges: number[], into: Set<number>,
- *         frames?: boolean) => number,
- *     taken?: (offset: number) => boolean,
- *     stretchOf?: (length: number, pages: number[], most: number,
- *         into: { at: number, free: number, most: number }) => void,
- *     homesAhead?: () => ({ at: number, bytes: number } | null),
- *     clearable?: (length: number) => number,
- *     overFloor?: () => number, forCache?: () => Arena,
- *     homesFrom?: number,
- *     beside?: (bytes: number) => boolean,
- *     homesEnd?: () => number,
- *     placeWanted?: () => ({ at: number, bytes: number } | null),
- *     placeCleared?: (place: { at: number, bytes: number }) => void,
- *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done', free?: number,
- *         most?: number) => void,
- *     chooseRun?: (generation: number, offset: number) => boolean,
- *     onWanted?: (answer: () => void, inWait?: () => void) => () => void,
- *     wantsAt?: () => import('./bell.js').DoorbellMemory }} Arena
+ * @typedef {Object} Arena
+ * @property {WebAssembly.Memory} memory
+ * @property {(bytes: number, align?: number, room?: number, stays?: boolean) => number} take
+ * @property {(offset: number, bytes: number) => void} give
+ * @property {number} [holds]
+ * @property {(offset: number, from: number, to: number, asIs?: boolean,
+ *     zeroAt?: number[]) => boolean} [extend]
+ * @property {(bytes: number) => string | null} [ask]
+ * @property {() => number} [wanted]
+ * @property {(pages: number) => void} [gave]
+ * @property {(pages: number, storage?: number, memoryHeld?: number,
+ *     stays?: number) => void} [spare]
+ * @property {boolean} [takesZero]  {@internal}
+ * @property {() => void} [step]  {@internal}
+ * @property {() => number} [wants]  {@internal}
+ * @property {(want: number) => void} [answered]  {@internal}
+ * @property {() => { length: number, generation: number, toKeeper?: boolean } | null}
+ *     [wantedRun]  {@internal}
+ * @property {() => void} [putOutChosen]  {@internal}
+ * @property {(length: number, ranges: number[], into: Set<number>,
+ *     frames?: boolean) => number} [runOver]  {@internal}
+ * @property {(offset: number) => boolean} [taken]  {@internal}
+ * @property {(length: number, pages: number[], most: number,
+ *     into: { at: number, free: number, most: number }) => void} [stretchOf]  {@internal}
+ * @property {() => ({ at: number, bytes: number } | null)} [homesAhead]  {@internal}
+ * @property {(length: number) => number} [clearable]  {@internal}
+ * @property {() => number} [overFloor]  {@internal}
+ * @property {() => Arena} [forCache]  {@internal}
+ * @property {number} [homesFrom]  {@internal}
+ * @property {(bytes: number) => boolean} [beside]  {@internal}
+ * @property {() => number} [homesEnd]  {@internal}
+ * @property {() => ({ at: number, bytes: number } | null)} [placeWanted]  {@internal}
+ * @property {(place: { at: number, bytes: number }) => void} [placeCleared]  {@internal}
+ * @property {(generation: number, says: 'making' | 'none' | 'done', free?: number,
+ *     most?: number) => void} [keeperRun]  {@internal}
+ * @property {(generation: number, offset: number) => boolean} [chooseRun]  {@internal}
+ * @property {(answer: () => void, inWait?: () => void) => () => void} [onWanted]  {@internal}
+ * @property {() => import('./bell.js').DoorbellMemory} [wantsAt]  {@internal}
  */
 
 /** @param {number} bytes @param {number} unit */

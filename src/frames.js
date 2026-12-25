@@ -2376,10 +2376,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (pages.homes === 0)
         {
-            const runs = pages.takeGiven(length, before >= 0 ? before + 1 : last || preferred,
-                before >= 0 ? ROW : length);
-            if (runs !== null && runs.length > 0)
+            /** @type {Parameters<typeof pages.takeGiven>[3]} */
+            const runs = [];
+            const found = pages.takeGiven(length, before >= 0 ? before + 1 : last || preferred,
+                before >= 0 ? ROW : length, runs);
+            if (found > 0)
             {
+                runs.length = found;
                 const got = pagesOf(runs);
                 // One taken by another meanwhile parted them: the rest where any is.
                 return got.length === length ? got : got.concat(takeSingles(length - got.length));

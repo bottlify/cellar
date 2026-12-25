@@ -1334,8 +1334,14 @@ function handleOf(memory, directory, identities, identity, pages){
     /** `chargeReached`'s refusal. @param {number} at @param {number} page */
     const reachRefused = (at, page)=>`memory: no room to reach byte ${page * PAGE_BYTES - at}`
         + ` of the range at ${at}: ${pages.free()} pages free`;
+    /**
+     * What a place takes, filled by each: nothing waits between a take and the end of its use.
+     *
+     * @type {import('./pages.js').TakenRun}
+     */
+    const placedRun = { page: 0, given: [], count: 0 };
     /** `placeRun`'s take of the account. @param {number} bytes @param {number} length */
-    const takeRun = (bytes, length)=>pages.takeRun(length);
+    const takeRun = (bytes, length)=>pages.takeRun(length, 1, 'stays', placedRun);
     /** `placeRun`'s refusal. @param {number} bytes */
     const runRefused = bytes=>`memory: no room for ${bytes} bytes: ${pages.free()} pages`
         + ' free, none in a run that long';
@@ -1408,9 +1414,10 @@ function handleOf(memory, directory, identities, identity, pages){
                 + ' none free in a run that long');
         }
         // The address room is no frame's to give back: only the RAM's pages wait.
-        const run = reserved !== null ? { page: reserved, given: [] }
+        placedRun.count = 0;
+        const run = reserved !== null ? placedRun
             : waits ? pages.withRoom(length, takeRun, runRefused, bytes, length)
-                : pages.takeRun(length, 1, 'stays-here');
+                : pages.takeRun(length, 1, 'stays-here', placedRun);
         if (run === null)
         {
             return -1;
@@ -1419,13 +1426,14 @@ function handleOf(memory, directory, identities, identity, pages){
         // placed: at every instant either the pages' words (taken by this id:
         // `pages.gone`) or the record (`reclaim`) say whose the run is. Its record
         // is its first page's, which no other run holds while this one takes it.
+        run.page = reserved ?? run.page;
         const n = (run.page - firstPage) * RUN_WORDS;
         naming = mark;
         recordOrGive(run.page, length, writeRun, n, length);
         pages.placed(run.page, length, markOf(n));
         // Pages given before keep what they held; those the memory grew to are zeros.
-        const given = run.given;
-        for (let i = 0; i < given.length; i++)
+        const { given, count } = placedRun;
+        for (let i = 0; i < count; i++)
         {
             fresh(given[i] * PAGE_BYTES, PAGE_BYTES);
         }
@@ -1825,7 +1833,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 return at;
             }
             const from = pageOf(n) + length;
-            const run = pages.takeAt(from, wanted - length);
+            const run = pages.takeAt(from, wanted - length, placedRun);
             if (run === null)
             {
                 return -1;
@@ -1834,9 +1842,9 @@ function handleOf(memory, directory, identities, identity, pages){
             // the pages taken by it, which its gone gives back with the run.
             recordOrGive(from, wanted - length, writeLength, n, wanted);
             pages.placed(from, wanted - length, markOf(n));
-            for (let i = 0; i < run.given.length; i++)
+            for (let i = 0; i < placedRun.count; i++)
             {
-                fresh(run.given[i] * PAGE_BYTES, PAGE_BYTES);
+                fresh(placedRun.given[i] * PAGE_BYTES, PAGE_BYTES);
             }
             return at;
         },

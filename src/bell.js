@@ -772,7 +772,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
     let unread = 0;
     // Whether the sleep before was of all the time left, or there was none: its end is looked at
     // before anything is served again.
-    let whole = true;
+    let atEnd = true;
     // Read again only as the servers change: a field of a fraction or Infinity is a number made
     // at each reading.
     let { servers, sliceMs } = serving;
@@ -793,7 +793,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
         }
         /** @type {number | undefined} undefined for no end; a slice as it is, no number made */
         let sleep;
-        if (deadline !== Infinity && whole)
+        if (deadline !== Infinity && atEnd)
         {
             const left = deadline - clock.now();
             if (left <= 0)
@@ -842,9 +842,9 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
         if (unread > 0 && served)
         {
             unread--;
-            whole = false;
+            atEnd = false;
         }
-        else if (deadline !== Infinity && (serve !== null || served || !whole))
+        else if (deadline !== Infinity && (serve !== null || served || !atEnd))
         {
             const left = deadline - clock.now();
             if (left <= 0)
@@ -855,7 +855,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
             {
                 sleep = left;
             }
-            whole = sleep === left;
+            atEnd = sleep === left;
             // 4, 2, 1 or none of what is left.
             unread = !served ? 0 : left > 8 * sliceMs ? 4 : left > 4 * sliceMs ? 2
                 : left > 2 * sliceMs ? 1 : 0;

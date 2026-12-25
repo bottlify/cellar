@@ -592,26 +592,13 @@ export function openCharge(account, kind, weight = 1){
     let busy = false;
     /** @param {number} bytes */
     const unitsFor = bytes=>Math.ceil(bytes * weight / ACCOUNT_UNIT);
-    /**
-     * Runs `step`, the account call of one change of `held`, refusing one
-     * made from inside it.
-     *
-     * @template T @param {() => T} step @returns {T}
-     */
-    const once = step=>{
+    /** One change of `held` begins, refused from inside another; `busy = false` ends it. */
+    const begin = ()=>{
         if (busy)
         {
             throw new Error('account: a charge changed from inside its own change');
         }
         busy = true;
-        try
-        {
-            return step();
-        }
-        finally
-        {
-            busy = false;
-        }
     };
     /** The account's rule for an amount, before anything is counted. @param {number} bytes */
     const amount = bytes=>{
@@ -623,7 +610,9 @@ export function openCharge(account, kind, weight = 1){
     };
     return {
         take(bytes){
-            return once(()=>{
+            begin();
+            try
+            {
                 const more = unitsFor(held + amount(bytes)) - unitsFor(held);
                 if (more > 0 && !account.take(more * ACCOUNT_UNIT, kind))
                 {
@@ -631,20 +620,32 @@ export function openCharge(account, kind, weight = 1){
                 }
                 held += bytes;
                 return true;
-            });
+            }
+            finally
+            {
+                busy = false;
+            }
         },
         overdraw(bytes){
-            once(()=>{
+            begin();
+            try
+            {
                 const more = unitsFor(held + amount(bytes)) - unitsFor(held);
                 if (more > 0)
                 {
                     account.overdraw(more * ACCOUNT_UNIT, kind);
                 }
                 held += bytes;
-            });
+            }
+            finally
+            {
+                busy = false;
+            }
         },
         give(bytes){
-            once(()=>{
+            begin();
+            try
+            {
                 if (amount(bytes) > held)
                 {
                     throw new RangeError(
@@ -657,7 +658,11 @@ export function openCharge(account, kind, weight = 1){
                     account.give(fewer * ACCOUNT_UNIT, kind);
                 }
                 held -= bytes;
-            });
+            }
+            finally
+            {
+                busy = false;
+            }
         },
         held: ()=>held,
     };

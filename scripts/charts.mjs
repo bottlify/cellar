@@ -93,46 +93,45 @@ ${parts.join('\n')}
 }
 
 await mkdir(DOCS, { recursive: true });
-const VS_JS = 'Cellar 2.0.0, node 24, a 4-vCPU x86 VM, medians of 3 runs';
+const VS_JS = 'Cellar 2.1.0, node 24, a 4-vCPU x86 VM, medians of 3 runs';
 await writeFile(join(DOCS, 'threads.svg'), chartOf({
     title: 'Work handed to another thread',
     note: VS_JS,
     better: 'lower is better',
     unit: 'us',
     pairs: [
-        { what: 'A call of 3 numbers, answered', plain: 33.7, cellar: 1.42,
+        { what: 'A call of 3 numbers, answered', plain: 33, cellar: 1.1,
             plainName: 'postMessage', cellarName: 'link ask' },
-        { what: 'A call with a string, answered', plain: 34.1, cellar: 1.9,
+        { what: 'A call with a string, answered', plain: 34.3, cellar: 1.35,
             plainName: 'postMessage', cellarName: 'link ask' },
-        { what: 'A burst of 32 calls, in order', plain: 130.1, cellar: 3.83,
+        { what: 'A burst of 32 calls, in order', plain: 87.9, cellar: 3.98,
             plainName: '32 postMessage', cellarName: 'link tellEach' },
-        { what: 'A 64 B record, read whole', plain: 5.03, cellar: 0.57,
+        { what: 'A 64 B record, read whole', plain: 3.73, cellar: 0.37,
             plainName: 'postMessage', cellarName: 'ring' },
-        { what: '64 KiB handed over and read', plain: 21.6, cellar: 2.38,
+        { what: '64 KiB handed over and read', plain: 17.4, cellar: 2.59,
             plainName: 'slice + transfer', cellarName: 'lending' },
-        { what: '16 words written and read whole', plain: 1.86, cellar: 0.32,
+        { what: '16 words written and read whole', plain: 1.77, cellar: 0.32,
             plainName: 'snapshot posted', cellarName: 'seqlock' },
     ],
 }));
 await writeFile(join(DOCS, 'latency.svg'), chartOf({
     title: 'A round trip between two threads',
-    note: 'Cellar 1.1.1, node 22, a 4-core x86 VM, medians of 3 runs',
+    note: 'Cellar 2.1.0, node 24, a 4-vCPU x86 VM, medians of 3 runs',
     better: 'lower is better',
     unit: 'us',
     pairs: [
-        { what: 'A small call', plain: 37.6, cellar: 2.0 },
-        { what: 'An event and its answer', plain: 44, cellar: 2.0 },
+        { what: 'A small call', plain: 37.2, cellar: 1.7 },
     ],
 }));
 await writeFile(join(DOCS, 'memory.svg'), chartOf({
     title: 'Summing 8 MiB of samples in a worker, 200 times',
-    note: 'Cellar 2.0.0, node 26, Apple M1, medians of 3 runs',
+    note: 'Cellar 2.1.0, node 24, a 4-vCPU x86 VM, medians of 3 runs',
     better: 'lower is better',
     unit: '',
     pairs: [
-        { what: 'Peak resident (MiB)', plain: 170, cellar: 73, cellarName: 'channel' },
-        { what: 'Worker collections', plain: 50, cellar: 0, cellarName: 'channel' },
-        { what: 'Time a sum (ms)', plain: 1.86, cellar: 1.17, cellarName: 'channel' },
+        { what: 'Peak resident (MiB)', plain: 207, cellar: 94, cellarName: 'channel' },
+        { what: 'Worker collections', plain: 46, cellar: 0, cellarName: 'channel' },
+        { what: 'Time a sum (ms)', plain: 4.38, cellar: 1.06, cellarName: 'channel' },
     ],
 }));
 console.log('charts: docs/threads.svg, docs/latency.svg, docs/memory.svg');
