@@ -31,6 +31,10 @@ Four sizes, each saying one thing:
   (a place in grains of 512 bytes; a page's number, an account's units and a frame's page reach
   further), and up to what the engine makes of a memory64 ([The engine's bound](#the-engines-bound)).
   Room nothing reached costs addresses only: no page of the account and nothing resident.
+- **`whole`** - the memory made as long as it may ever be, hot RAM and reserve, and never grown; false by
+  default. JavaScriptCore writes every page a shared memory grows by, and none of one made at its length: in
+  Safari 1,024 MiB grown to took 984 MB and made whole 22. The pages the run writes are as many either way.
+  Where the engine refuses the length the memory grows as any, said on the console.
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every

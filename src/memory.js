@@ -143,7 +143,8 @@ const SMALL_LOOKS = 16;
  * What `createMemory` is asked for.
  *
  * @typedef {Object} MemoryOptions
- * @property {{ hot: number, limit?: number, reserve?: number, window?: number }} memory  hot: the
+ * @property {{ hot: number, limit?: number, reserve?: number, window?: number, whole?: boolean }}
+ *     memory  hot: the
  *     RAM, the shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
  *     the page file's room on the disk, `hot` to `hot + min(2 * hot, half the disk's room)`, that
  *     most by default; one out of it is switched to the nearest allowed, said on the console;
@@ -152,7 +153,10 @@ const SMALL_LOOKS = 16;
  *     memory's addresses, hot and reserve together, up to 2 TiB (Cellar's words) and what
  *     the engine makes, a memory64 past 4 GiB; window: how many bytes of one space's
  *     frames lie each at its own place in the RAM (`openFrames`' `window`), 0 by default: as many
- *     as asked for or as the RAM has past the first 128 MiB (past a quarter of a smaller one)
+ *     as asked for or as the RAM has past the first 128 MiB (past a quarter of a smaller one);
+ *     whole: the memory made as long as it may ever be, and never grown, for an engine that writes
+ *     every page a memory grows by and none of one made so (JavaScriptCore). Refused by the engine
+ *     it grows as any, said on the console. The pages written are as many either way
  * @property {number} [threads]  the identities, a thread each (64)
  * @property {number} [spaces]  the spaces of frames the pages' account has words for (64)
  * @property {{ slots?: number }} [readers]  each thread's long holds of the keeper's
@@ -277,6 +281,26 @@ export async function createMemory(options){
 }
 
 /**
+ * A memory of `most` bytes at the most, made of that length with `atOnce` where the engine has room
+ * for it, else of `least`.
+ *
+ * @param {number} least @param {number} most @param {boolean} atOnce
+ */
+const memoryOf = (least, most, atOnce)=>{
+    if (atOnce)
+    {
+        try
+        {
+            return newMemory({ bytes: most, most });
+        }
+        catch (e){
+            console.warn(`memory: not made whole, it grows as it is used: ${
+                e instanceof Error ? e.message : e}`);
+        }
+    }
+    return newMemory({ bytes: least, most });
+};
+/**
  * The run's memory made and its head written, of sizes `createMemory` has checked.
  *
  * @param {MemoryOptions} options
@@ -321,8 +345,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const homes = windowPages === 0 || homesAt < headPages ? { at: 0, count: 0 }
         : { at: homesAt, count: Math.min(windowPages, hotPages - homesAt) };
     // The one place the memory's kind is chosen, by its addresses: a 64-bit memory past 4 GiB.
-    const { memory, kind } = newMemory({ bytes: headPages * PAGE_BYTES,
-        most: hotPages * PAGE_BYTES + reserve });
+    const { memory, kind } = memoryOf(headPages * PAGE_BYTES, hotPages * PAGE_BYTES + reserve,
+        options.memory.whole === true);
     for (const [name, shape] of Object.entries(options.accounts ?? {}))
     {
         accounts[name].kinds = createAccountMemory({ ...shape, memory,

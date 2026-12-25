@@ -5,6 +5,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 ## Unreleased
 
 - **A range that grows lies inside the length a memory without homes has.** It lay past its end, whatever that was, and an engine that writes every page a memory grows by (JavaScriptCore) had 34 MiB of them in use for a cache of one body. Where there is no room it lies just past what is in use. Every memory grows by 1 to 4 MiB at a time, not by a page. Frames without a window lie there in rows from the bottom, not 16 MiB apart for each 16 MiB of their addresses: a small process had 109 MiB of length for 25 in use, and has 27.
+- **`createMemory({ memory: { whole: true } })`** makes the memory as long as it may ever be, and it never grows: JavaScriptCore writes every page a memory grows by.
 - **`growIfRoom(at, bytes)`** is `grow` that answers -1 where the room after a range is held: no error is made at each refusal.
 - **Spans that grow make no garbage at a place, a give or a look.** Each made some 500 bytes.
 - **A lending's stash forgets the rooms of a step it gives back.** Another's bytes that lay there later were refused as a room lent again.
