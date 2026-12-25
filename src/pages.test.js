@@ -23,6 +23,7 @@ import { buddyBytes } from './buddy.js';
 import { Fenced, LockHeld, identitiesBytes, openIdentities } from './identity.js';
 import { createReader } from './reader.js';
 import { identity, idsWhere, tableOf } from './identity.fixture.js';
+import { createMemory } from './memory.js';
 
 /**
  * A shared memory holding its first page (the account) and growing to `count` more.
@@ -1770,4 +1771,48 @@ test('a range that grows is laid over pages given before, those the fewest of wh
         const more = pages.figures().touched - touched;
         assert.ok(more <= 1, `${more} new pages`);
     }
+});
+
+test('the cache takes of its floor with no moment in which a program could have the page: neither a'
+    + ' range nor one grown onto', async()=>{
+    const run = await createMemory({ threads: 4, diskRoom: 0,
+        memory: { hot: 256 * PAGE_BYTES, cacheFloor: 32 * PAGE_BYTES } });
+    const { pages } = run;
+    const arena = pageArena(run.memory, pages, undefined, true);
+    const program = openPages({ memory: run.memory, at: pages.at, first: pages.first,
+        count: pages.count, identity: run.identity, floored: true });
+    let had = 0;
+    while (program.take() !== null)
+    {
+        had++;
+    }
+    assert.ok(had > 0);
+    // The program asks at the very moment the cache is about to claim, each time.
+    let asked = 0;
+    for (const name of /** @type {const} */ (['takeAt', 'takeRun']))
+    {
+        const real = /** @type {(...of: any[]) => any} */ (pages[name]);
+        Object.assign(pages, { [name]: (/** @type {any[]} */ ...of)=>{
+            asked++;
+            assert.equal(program.take(), null, `a page of the floor, at ${name}`);
+            return real(...of);
+        } });
+    }
+    const at = arena.take(4 * PAGE_BYTES, PAGE_BYTES, 32 * PAGE_BYTES);
+    assert.ok(at >= 0);
+    for (let grown = 4; grown < 32; grown++)
+    {
+        const from = grown * PAGE_BYTES;
+        assert.ok(arena.extend(at, from, from + PAGE_BYTES), `grown from ${grown}`);
+        assert.equal(program.take(), null);
+    }
+    assert.ok(asked >= 29);
+    const { cached, floorLacks } = pages.figures();
+    assert.deepEqual([cached, floorLacks], [32, 0]);
+    // Its floor whole, it takes no more than a program could: none is left.
+    assert.equal(arena.take(PAGE_BYTES), -1);
+    assert.equal(pages.figures().cached, 32);
+    arena.give(at, 32 * PAGE_BYTES);
+    assert.deepEqual([pages.figures().cached, program.take()], [0, null]);
+    run.close();
 });
