@@ -54,7 +54,7 @@ import { HOME_COST, KIND_EVICTING, KIND_WRITING, RUNS_WEIGHED, RUN_APART, RUN_PI
     RUN_WAITED, SPACE_GIVING, SPACE_KINDS, SPACE_PINS, homesWanted, runFor, runKinds }
     from './frame-words.js';
 import { WrongLayout, bufferReaching, bufferTo, bytesOptions, lengthOf,
-    reaches, viewReaching, viewsTo, zero }
+    reaches, viewReaching, viewsTo, zeroPages }
     from './bytes.js';
 import { growMemory, isShared } from './memory64.js';
 import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
@@ -74,7 +74,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b40000;
+const PAGES_LAYOUT = -0x50b60000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -379,9 +379,10 @@ const PLACED = -1;
  * A page's word once a space of frames placed it for a frame, this plus the space's place
  * (`framedBy`): a page that can leave, by its frame put out - by that space, or by any
  * thread short of pages (`framer` names the space it opens). Below every owner's mark,
- * which is never past `MARK_MOST`.
+ * which is never past `MARK_MOST`. Every word fits 31 bits: one that needs its 32nd is a number
+ * made on the heap by Chrome at each look, and most pages of a game are frames'.
  */
-export const FRAMED = -(2 ** 31);
+export const FRAMED = -(2 ** 30);
 /** The page word of a frame of the space at place `place` (`placed(page, 1, framedBy(place))`). @param {number} place */
 export const framedBy = place=>FRAMED + place;
 /** Whether a page's word is a frame's (`framedBy`). @param {number} word */
@@ -391,12 +392,12 @@ const isFramed = word=>word < FRAMED + SPACES_MOST;
 // Place zero is never issued by identities. Leave all marks available.
 const RETURNING = MOST_PLACES + 1;
 /** The largest owner's mark (its size). Lower words are reserved by frames. */
-const MARK_MOST = 2 ** 31 - SPACES_MOST;
+const MARK_MOST = 2 ** 30 - SPACES_MOST;
 /**
  * The marks of names (`namedMark`), from this size: above every run's and keeper's of a memory. The
  * name is in the mark, so any thread reads it off the page's word, and nothing keeps a list.
  */
-export const NAMED = 2 ** 30;
+export const NAMED = 2 ** 29;
 const LETTERS = 27;
 const NAME_MOST = 6;
 /** The last name asked for and its mark: a host places under one name again and again. */
@@ -662,7 +663,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(page: number, length?: number, mark?: number) => void} placed  the `length`
  *     pages from `page`, taken by this opening, placed where its owner keeps them: no
  *     longer given back if this opening is said gone; throws for one this opening did not
- *     take. `mark` (-2 down to -(2^31 - 1)) names whose placed pages they are, where an
+ *     take. `mark` (-2 down to -(2^30 - 2^16)) names whose placed pages they are, where an
  *     owner gives them back by it (`retake`): a memory's run its slot's; `FRAMED` a
  *     space's frame's; the rest -1, placed
  * @property {(page: number, mark?: number) => boolean} retake  page `page`, placed with
@@ -1332,7 +1333,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     };
     /** Whether `index` was given once (charged, in the room). @param {number} index */
     const wasGiven = index=>(Atomics.load(once, index >>> 5) & 1 << (index & 31)) !== 0;
-    /** The memory's bytes as far as a reservation last zeroed (`viewReaching`). */
+    /** The memory's bytes as far as a page last looked at (`wordsOf`). */
     let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     // The run kept for its asker, read once by a take (`readKept`): indices
     // `[keptFrom, keptTo)`, none where they are equal. No object a take.
@@ -2077,6 +2078,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             unlockOwned(head, H_LOCK, identity);
         }
     };
+    /** The index the memory is known on this thread to reach: it never shrinks. */
+    let reachedTo = 0;
     /**
      * The memory made to hold pages up to index `end` (exclusive), grown under the
      * account's lock so two threads growing at once grow it once: whether it holds them.
@@ -2084,9 +2087,15 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @param {number} end
      */
     const holding = end=>{
+        // Pages told against pages: the memory's length in bytes is a number made at each look.
+        if (end <= reachedTo)
+        {
+            return true;
+        }
         const bytes = (first + end) * PAGE_BYTES;
         if (reaches(memory, bytes))
         {
+            reachedTo = end;
             return true;
         }
         lockAccount();
@@ -2179,9 +2188,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 // cleared, so one this stops between is zeroed by the next.
                 else if (wasGiven(index))
                 {
-                    const byte = (first + index) * PAGE_BYTES;
-                    memoryBytes = viewReaching(memoryBytes, memory, byte + PAGE_BYTES);
-                    zero(memoryBytes, byte, PAGE_BYTES);
+                    zeroPages(memory, first + index, 1);
                     Atomics.and(once, index >>> 5, ~(1 << (index & 31)));
                 }
             }
@@ -4856,8 +4863,6 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
     }
     /** What a take or an extend took, filled by each. @type {TakenRun} */
     const taken = { page: 0, given: [], count: 0 };
-    /** The memory's bytes, as far as a take last needed them (`viewReaching`). */
-    let memoryBytes = new Uint8Array(bufferTo(memory, 0));
     /** The generation of the run this arena asked (`ask`), 0 for none. */
     let asked = 0;
     /** `runOver`'s work: the words of the spaces' frames are read in it. @type {NonNullable<import('./arena.js').Arena['runOver']>} */
@@ -4988,8 +4993,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             const page = given[i];
             if (page >= start && page < start + length)
             {
-                memoryBytes = viewReaching(memoryBytes, memory, (page + 1) * PAGE_BYTES);
-                zero(memoryBytes, page * PAGE_BYTES, PAGE_BYTES);
+                zeroPages(memory, page, 1);
             }
         }
         // The keeper records the range as this answers, on the thread that took it:
@@ -5053,8 +5057,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 const { given, count } = taken;
                 for (let i = asIs ? count : 0; i < count; i++)
                 {
-                    memoryBytes = viewReaching(memoryBytes, memory, (given[i] + 1) * PAGE_BYTES);
-                    zero(memoryBytes, given[i] * PAGE_BYTES, PAGE_BYTES);
+                    zeroPages(memory, given[i], 1);
                 }
                 if (zeroAt !== NOT_ASKED)
                 {

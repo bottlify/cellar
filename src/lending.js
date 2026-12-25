@@ -899,6 +899,8 @@ function openSides(lending, source, identity, side){
     };
     /** The memory as far as it was last needed: the view kept (`viewReaching`). */
     let bytes = new Uint8Array(bufferTo(memory, 0));
+    /** The whole pages `bytes` has. */
+    let bytesPages = 0;
     /**
      * The memory's bytes as far as `end` at least: the view kept, made again
      * only where it falls short (`viewReaching`), never over the buffer this
@@ -906,7 +908,15 @@ function openSides(lending, source, identity, side){
      *
      * @param {number} end
      */
-    const bytesNow = end=>(bytes = viewReaching(bytes, memory, end));
+    const bytesNow = end=>{
+        // Told by pages: a length past 2^30 is a number made on the heap by Chrome at each read.
+        if (end / 65536 > bytesPages)
+        {
+            bytes = viewReaching(bytes, memory, end);
+            bytesPages = Math.floor(bytes.byteLength / 65536);
+        }
+        return bytes;
+    };
     /**
      * Views of runs copied out to a thread's own bytes, by where they begin (`viewOfRun`).
      *

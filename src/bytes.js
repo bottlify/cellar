@@ -477,6 +477,29 @@ export class WrongLayout extends RangeError {
  */
 const views = new WeakMap();
 
+/** Eights in a page of 64 KiB. */
+const PAGE_EIGHTS = 8192;
+/** @type {WeakMap<object, { eights: Float64Array, pages: number }>} */
+const wholePages = new WeakMap();
+/**
+ * Zeroes `count` pages of 64 KiB of `memory` from page `page`. By pages, which are small integers
+ * wherever they lie: Chrome makes a number on the heap of each byte's place, and of each length
+ * read, past 2^30, and a game's memory is longer.
+ *
+ * @param {{ buffer: ArrayBufferLike }} memory @param {number} page @param {number} count
+ */
+export function zeroPages(memory, page, count){
+    let kept = wholePages.get(memory);
+    if (kept === undefined || page + count > kept.pages)
+    {
+        const buffer = bufferReaching(memory, (page + count) * 65536);
+        const pages = Math.floor(buffer.byteLength / 65536);
+        kept = { eights: viewsTo(memory, pages * 65536).doubles, pages };
+        wholePages.set(memory, kept);
+    }
+    kept.eights.fill(0, page * PAGE_EIGHTS, (page + count) * PAGE_EIGHTS);
+}
+
 const FOUR_GIB = 2 ** 32;
 /** The whole eights in `bytes`, by a shift, which makes no number, in any memory32. @param {number} bytes */
 const eightsOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 3 : Math.floor(bytes / 8));

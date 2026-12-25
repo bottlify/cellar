@@ -14,9 +14,11 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { KIND_EVICTING, KIND_WRITING, SPACE_GIVING, SPACE_KINDS } from './frame-words.js';
+import { zeroPages } from './bytes.js';
 import { createAccountMemory, openAccount, openCharge } from './account.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { createMemory } from './memory.js';
+import { framedBy, namedMark } from './pages.js';
 import { createSeqlockMemory, openSeqlock } from './seqlock.js';
 import { createStamps } from './stamps.js';
 import { createTableMemory, openTable } from './table.js';
@@ -254,3 +256,25 @@ test('what is on its way to a taker that waits is counted with nothing made, ove
         await makeNothing({ 'coming': ()=>pages.coming(), 'movesAside': ()=>pages.movesAside() });
         run.close();
     });
+
+test('every word a page can have fits 31 bits: past them Chrome makes a number at each look', ()=>{
+    const words = [framedBy(0), framedBy(2 ** 16 - 1), namedMark('a'), namedMark('zzzzzz')];
+    assert.deepEqual(words.filter(word=>word < -(2 ** 30) || word >= -1), []);
+    assert.ok(namedMark('zzzzzz') > framedBy(2 ** 16 - 1), 'a name is no frame\'s word');
+});
+
+test('pages zeroed by their numbers are zeros, and those beside them as they were', async()=>{
+    const run = await runOf();
+    const at = run.place(4 * PAGE);
+    const bytes = new Uint8Array(run.memory.buffer, at, 4 * PAGE).fill(7);
+    zeroPages(run.memory, at / PAGE + 1, 2);
+    assert.deepEqual([bytes[PAGE - 1], bytes[3 * PAGE]], [7, 7]);
+    assert.ok(bytes.subarray(PAGE, 3 * PAGE).every(byte=>byte === 0));
+    // Past what this thread saw of the memory when it zeroed first.
+    const { page } = /** @type {{ page: number }} */ (run.pages.takeAt(1000, 1));
+    new Uint8Array(run.memory.buffer, page * PAGE, PAGE).fill(7);
+    zeroPages(run.memory, page, 1);
+    assert.ok(new Uint8Array(run.memory.buffer, page * PAGE, PAGE).every(byte=>byte === 0));
+    run.pages.give(page);
+    run.close();
+});

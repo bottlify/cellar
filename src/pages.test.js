@@ -826,13 +826,13 @@ test('an ended space is charged or held by no call: commit, commitNow, hold and 
     assert.deepEqual([pages.heldBy(next), pages.figures().committed], [0, 0], 'with nothing');
 });
 
-test('a mark is an int32 from -2 to -(2^31 - 2^16) in placed and retake: one past it is refused,'
+test('a mark is an integer from -2 to -(2^30 - 2^16) in placed and retake: one past it is refused,'
     + ' nothing changed; below it a frame\'s page, naming its space, no owner\'s mark', ()=>{
     const memory = memoryOf(8);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8 });
     const { page } = /** @type {{ page: number }} */ (pages.take());
     const before = pages.figures().unplaced;
-    for (const mark of [-3e9, -(2 ** 31) - 1, -(2 ** 31 - 2 ** 16) - 1, 0, 1, -1.5, NaN])
+    for (const mark of [-3e9, -(2 ** 31) - 1, -(2 ** 30 - 2 ** 16) - 1, 0, 1, -1.5, NaN])
     {
         assert.throws(()=>pages.placed(page, 1, mark), /pages: a mark's size/);
         assert.throws(()=>pages.retake(page, mark), /pages: a mark's size/);
@@ -842,8 +842,8 @@ test('a mark is an int32 from -2 to -(2^31 - 2^16) in placed and retake: one pas
     assert.equal(pages.figures().unplaced, before, 'nothing changed');
     assert.throws(()=>pages.placed(page, 1, framedBy(64)), /pages: a mark's size/,
         'a frame of a space past the account\'s is no page word');
-    pages.placed(page, 1, -(2 ** 31 - 2 ** 16));
-    assert.equal(pages.retake(page, -(2 ** 31 - 2 ** 16)), true, 'the least mark taken back');
+    pages.placed(page, 1, -(2 ** 30 - 2 ** 16));
+    assert.equal(pages.retake(page, -(2 ** 30 - 2 ** 16)), true, 'the least mark taken back');
     pages.give(page);
     const framed = /** @type {{ page: number }} */ (pages.take()).page;
     pages.placed(framed, 1, framedBy(5));
