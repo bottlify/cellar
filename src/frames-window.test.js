@@ -1363,3 +1363,41 @@ test('a roll-back that throws midway is made whole by the next call: no frame is
         run.close();
     }
 });
+
+test('a file\'s frames whose homes are kept for another\'s run are filled elsewhere: the'
+    + ' cache\'s body named or not, a space with homes is lent none of its pages', async()=>{
+    for (const named of [true, false])
+    {
+        const s = await windowed({ flagged: true });
+        const { run, home } = s;
+        const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
+        const cache = run.reader({ ...keeper.calls });
+        const file = new Uint8Array(4 * F);
+        file.forEach((_, at)=>{
+            file[at] = 1 + (at >>> 16);
+        });
+        assert.equal(cache.put('file', file), true);
+        const space = openFrames({ ...s.options, cache });
+        assert.equal(space.source(0, 4 * F, { writable: ()=>false, fill: (frame, bytes)=>{
+            bytes.set(file.subarray(frame * F, (frame + 1) * F));
+            return true;
+        }, ...named ? { body: (/** @type {number} */ frame)=>({ name: 'file', offset: frame * F }) }
+            : {} }), 'ok');
+        const ask = run.pages.askRun(16);
+        assert.ok(ask !== 0);
+        run.pages.chooseRun(ask, home / F);
+        const began = performance.now();
+        assert.equal(space.pin(0, 4 * F), 'ok');
+        assert.ok(performance.now() - began < 1000, `${named}`);
+        assert.equal(space.figures().lentNow, 0);
+        const bytes = new Uint8Array(run.memory.buffer);
+        for (let frame = 0; frame < 4; frame++)
+        {
+            assert.equal(bytes[frameAt(s.table, frame) + 9], frame + 1, `frame ${frame}, ${named}`);
+        }
+        space.release(0, 4 * F);
+        run.pages.dropRun();
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    }
+});
