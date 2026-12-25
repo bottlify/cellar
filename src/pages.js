@@ -47,6 +47,7 @@
  * the hints and counts made again from the words.
  */
 
+import { HUNT_WORDS, ROOM, WANTS, begins, huntIn, huntPart, ends, wanted } from './hunt.js';
 import { TURNS, deadlineOf, hold, letGo, mayBlock, publish, sharedOnly, waitFor, wake, whole }
     from './bell.js';
 import { KIND_EVICTING, KIND_WRITING, RUN_APART, RUN_PINNED, RUN_WAITED, SPACE_GIVING,
@@ -70,7 +71,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50a00000;
+const PAGES_LAYOUT = -0x5ee10000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -409,7 +410,7 @@ export const ROOM_PINNED = 3;
 export const pagesAccountBytes = options=>{
     const { count, spaces = SPACES, room = 0 } = bytesOptions('pagesAccountBytes',
         '{ count, spaces, room }', options);
-    return (bindingJournal(spaces) + 2 + HERE * HERE_WORDS + 2 * Math.ceil((count + room) / 32)
+    return (bindingJournal(spaces) + 2 + HERE * HERE_WORDS + HUNT_WORDS + 2 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
 };
 
@@ -864,7 +865,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     // The binding guard admits just one journal entry at a time.
     const H_RETURN = bindingJournal(spaces);
     const H_HERE = H_RETURN + 2;
-    const HEAD_WORDS = H_HERE + HERE * HERE_WORDS;
+    const H_HUNT = H_HERE + HERE * HERE_WORDS;
+    const HEAD_WORDS = H_HUNT + HUNT_WORDS;
     /**
      * The epochs a word of a space goes by before they come round: a space is its word's
      * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
@@ -950,6 +952,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         throw new RangeError('pages: the account lies in the pages it hands out');
     }
     const head = new Int32Array(memory.buffer, at, HEAD_WORDS);
+    huntIn(head, H_HUNT);
+    huntPart(()=>`wants ${Atomics.load(head, H_WANTS)}, demand ${self.demand()}, run ${
+                JSON.stringify(self.run())}, who waits (id, wanted): ${Array.from({ length: HERE },
+                (_, n)=>H_HERE + n * HERE_WORDS).filter(n=>Atomics.load(head, n) !== 0).map(n=>`${
+                Atomics.load(head, n)}:${Array.from({ length: HERE_WORDS - 1 }, (_, k)=>Atomics.load(
+                head, n + 1 + k)).join(',')}`).join(' ') || 'nobody'}, lock ${Atomics.load(head, H_LOCK)}`);
     // The account says how many pages it is of: one opened by another thread with
     // another count would read the bits of other pages.
     const tag = Atomics.compareExchange(head, H_SPACES, 0, PAGES_LAYOUT + spaces);
@@ -2290,6 +2298,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** `withRoom`'s work. @type {(wanted: number, take: any, refused: any, a: any, b: any) => any} */
+    const withRoomOf = (wanted, take, refused, a, b)=>{
+        check();
+        takesApart = false;
+        const got = take(a, b);
+        return got !== null ? got : waitRoomFor(wanted, take, refused, a, b);
+    };
+
     /**
      * `withRoom` past a take that found nothing: a function of its own, so a take that finds
      * its page runs none of it.
@@ -3336,6 +3352,19 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return notHere;
             }
             let seen = Atomics.load(head, H_WANTS);
+            let spin = 0;
+            const answered = ()=>{
+                wanted(++spin);
+                const was = begins(WANTS);
+                try
+                {
+                    answer();
+                }
+                finally
+                {
+                    ends(was);
+                }
+            };
             const sleep = ()=>{
                 for (;;)
                 {
@@ -3347,13 +3376,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     if (waited.async)
                     {
                         // Nothing here keeps a thread of Node's: a wait counted is for the turns.
+                        spin = 0;
                         TURNS !== null && hold();
                         waited.value.then(woken);
                         return;
                     }
                     // Moved before the sleep: answered now.
                     seen = Atomics.load(head, H_WANTS);
-                    answer();
+                    answered();
                 }
             };
             // Read before the answer: a want risen while it answers is answered next.
@@ -3366,7 +3396,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 seen = Atomics.load(head, H_WANTS);
                 try
                 {
-                    answer();
+                    answered();
                 }
                 finally
                 {
@@ -3386,11 +3416,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return taken;
         },
         takersDemand: ()=>Atomics.load(head, H_TAKERS),
-        withRoom(wanted, take, refused, a, b){
-            check();
-            takesApart = false;
-            const got = take(a, b);
-            return got !== null ? got : waitRoomFor(wanted, take, refused, a, b);
+        withRoom(needed, take, refused, a, b){
+            const was = begins(ROOM);
+            try
+            {
+                return withRoomOf(needed, take, refused, a, b);
+            }
+            finally
+            {
+                ends(was);
+            }
         },
         askRun(length){
             check();

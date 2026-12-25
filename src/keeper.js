@@ -48,6 +48,8 @@
  * body the disk lacks and the index, and answer once the disk has taken them.
  */
 
+import { DISK_FLUSH, DISK_READ, DISK_TRUNCATE, DISK_WRITE, SWEEPS, begins, huntKeeper, ends, packOpens,
+    say } from './hunt.js';
 import { accountBytes, createAccountMemory, openAccount, openCharge } from './account.js';
 import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf } from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
@@ -886,27 +888,35 @@ async function keeperOf(options, taking){
         return {
             read(view, where){
                 const began = now();
+                const was = begins(DISK_READ);
                 const bytes = file.read(view, where);
+                ends(was);
                 note('read', began, view.length);
                 return bytes;
             },
             write(view, where){
                 const began = now();
+                const was = begins(DISK_WRITE);
                 const bytes = file.write(view, where);
+                ends(was);
                 unflushedBytes += view.length;
                 note('write', began, view.length);
                 return bytes;
             },
             flush(){
                 const began = now();
+                const was = begins(DISK_FLUSH);
                 file.flush();
+                ends(was);
                 note('flush', began, unflushedBytes);
                 unflushedBytes = 0;
             },
             getSize: ()=>file.getSize(),
             truncate(size){
                 const began = now();
+                const was = begins(DISK_TRUNCATE);
                 file.truncate(size);
+                ends(was);
                 note('truncate', began, size);
             },
             close: ()=>file.close(),
@@ -4385,8 +4395,10 @@ async function keeperOf(options, taking){
             packsChanged = true;
             // A disk that throws at once fails the same way as one whose
             // promise does: counted, and the body that wanted it stays.
+            packOpens(true);
             nextPack = Promise.resolve().then(()=>opener.open(packFile(number)))
                 .then(opened=>{
+                    packOpens(false);
                     const file = timedFile(opened, 'pack');
                     nextPack = null;
                     opening = -1;
@@ -4420,6 +4432,8 @@ async function keeperOf(options, taking){
                     }
                     return file;
                 }, e=>{
+                    packOpens(false);
+                    say(`a pack did not open: ${e}`);
                     counts.diskFailures++;
                     nextPack = null;
                     opening = -1;
@@ -6586,6 +6600,7 @@ async function keeperOf(options, taking){
             arena.spare?.(0);
         }
     };
+    huntKeeper();
     const unwanted = arena.onWanted?.(answerWant, answerInWait) ?? (()=>{});
     const wantsAt = arena.wantsAt?.();
     const unserved = wantsAt === undefined ? ()=>{}
@@ -8247,6 +8262,7 @@ async function keeperOf(options, taking){
          */
         sweep(){
             const began = beginHold();
+            const was = begins(SWEEPS);
             sweeping = null;
             sweepRecords(SWEEP_PASS_RECORDS, COOL_PASS_BYTES, false);
             sweepTidy();
@@ -8256,6 +8272,7 @@ async function keeperOf(options, taking){
             }
             sweepDisk(COMPACT_PASS_BYTES);
             noteHold('sweep', began);
+            ends(was);
         },
 
         /**
@@ -8268,8 +8285,10 @@ async function keeperOf(options, taking){
          */
         sweepPart(){
             const began = beginHold();
+            const was = begins(SWEEPS);
             const more = sweepNext();
             noteHold('sweepPart', began);
+            ends(was);
             return more;
         },
 

@@ -48,6 +48,7 @@
  * for room in the stash as a record waits for room in the ring.
  */
 
+import { SERVES, STASH, begins, callDone, callTaken, ends, huntCall, loopSleeps, owes, pumped, say } from './hunt.js';
 import { listen, observe, stopListening } from './wake.js';
 import { SPIN_MS, checkBound, createDoorbell, createTimers, deadlineOf, doorbellBytes, mayBlock,
     serveHere, servedHere, serverLook } from './bell.js';
@@ -2013,7 +2014,15 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     try
                     {
-                        lent = lendRecord(entry, block);
+                        const was = begins(STASH);
+                        try
+                        {
+                            lent = lendRecord(entry, block);
+                        }
+                        finally
+                        {
+                            ends(was);
+                        }
                     }
                     catch (e){
                         if (e === TOLD)
@@ -3125,8 +3134,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         if (unsent.length > 0)
         {
             answersOwed = true;
+            owes(words.byteOffset, unsent.length);
             return;
         }
+        owes(words.byteOffset, 0);
         answersOwed = false;
         Atomics.store(words, theirs + ANSWERED, callsTaken);
         sent(outbound.bell.ring());
@@ -3189,6 +3200,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      */
     const serveWord = slot=>{
         holding = true;
+        const n = callsTaken;
+        callTaken(n);
+        const was = begins(SERVES);
         let failure;
         let length = size * 4;
         try
@@ -3208,6 +3222,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             failure = e ?? new Error('link: a call in place failed');
         }
         answerWords(failure, length);
+        callDone(n);
+        ends(was);
     };
     /**
      * Runs the call of method `number` in `slot`, its arguments read where they lie; its
@@ -3235,7 +3251,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         catch (e){
             args = new Unread(e);
         }
+        callTaken(callsTaken);
+        const was = begins(SERVES);
         dispatch(IN_PLACE, named ?? number, args);
+        ends(was);
     };
     /**
      * Answers the other side's calls in place waiting, in their order: a call of words with
@@ -3955,6 +3974,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {readonly Promise<unknown>[]} [wakes]
      */
     const sleepAsync = (seen, timeoutMs, wakes)=>{
+        loopSleeps();
         const sleeper = spareSleepers.pop() ?? newSleeper();
         sleeper.ended = false;
         sleeper.woke = false;
@@ -4021,17 +4041,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {number} seen @param {number} until @param {string} what
      * @param {string | undefined} method @param {number} timeoutMs @param {boolean} beforeSend
      */
-    const sleepFrom = (seen, until, what, method, timeoutMs, beforeSend)=>{
+    const sleepFrom = (seen, until, what, method, timeoutMs, beforeSend, slice = Infinity)=>{
         const left = until - performance.now();
         if (left <= 0)
         {
             throw waitFailure(TIMED_WAIT, what, method, timeoutMs, beforeSend);
         }
-        if (!askRoom() && bell.wait(seen, left, look()) === 'woke')
+        if (!askRoom() && bell.wait(seen, Math.min(left, slice), look()) === 'woke')
         {
             counts.slept++;
         }
     };
+    /** @param {any} one  a doorbell */
+    const sleepersOf = one=>Atomics.load(new Int32Array(one.memory.buffer, 0, one.memory.index + 2),
+        one.memory.index + 1);
     /**
      * Blocks until the value call `id` is answered, or with `id` 0 this side's
      * call in place `n`, handling everything the other side sends meanwhile;
@@ -4046,6 +4069,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const waitFor = (id, until, what, timeoutMs, n = 0, beforeSend = false, method = undefined)=>{
         // Inside the side for all of it: a close made meanwhile is finished as it leaves.
         inside++;
+        /** @type {ReturnType<typeof huntCall> | null} */
+        let hunted = null;
         try
         {
             for (;;)
@@ -4054,8 +4079,20 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 pump();
                 if (id === 0 ? callIn(n) : !waiting.has(id))
                 {
+                    hunted?.came();
                     break;
                 }
+                hunted ??= huntCall(()=>`call ${id === 0 ? `in place n ${n}` : `id ${id}`} of ${what}${
+                    method === undefined ? '' : `.${method}`} on the link at ${words.byteOffset} side ${
+                    end.side}; asked ${Atomics.load(words, mine + ASKED)} answered ${
+                    Atomics.load(words, mine + ANSWERED)} (${id !== 0 ? 'a record'
+                    : ((Atomics.load(words, mine + ANSWERED) - n) | 0) > 0 ? 'answered'
+                        : 'NOT ANSWERED'}); my bell ${bell.seen()}, asleep on it ${sleepersOf(bell)}; theirs ${
+                    outbound.bell.seen()}, asleep on it ${sleepersOf(outbound.bell)}`,
+                ()=>outbound.bell.ring(), ()=>Atomics.notify(new Int32Array(
+                    outbound.bell.memory.buffer, 0, outbound.bell.memory.index + 1),
+                outbound.bell.memory.index));
+                hunted.look();
                 // Closed while it waited, by a call it answered meanwhile, or by
                 // the other side, which will answer nothing now.
                 if (closed())
@@ -4073,7 +4110,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     throw waitFailure(UNSERVED_WAIT, what, method, timeoutMs, beforeSend);
                 }
-                sleepFrom(seen, until, what, method, timeoutMs, beforeSend);
+                sleepFrom(seen, until, what, method, timeoutMs, beforeSend, hunted.slice());
             }
         }
         catch (e){
@@ -4434,6 +4471,18 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
 
     /** `serve`'s turns, until the side is closed, then the other side's last word. */
     const serveLoop = async()=>{
+        try
+        {
+            await serveLoopIn();
+            say(`the serving of the link at ${words.byteOffset} side ${end.side} ended: closed`);
+        }
+        catch (e){
+            say(`THE SERVING OF THE LINK at ${words.byteOffset} side ${end.side} THREW AND IS OVER:`
+                + ` ${/** @type {any} */ (e)?.stack ?? e}`);
+            throw e;
+        }
+    };
+    const serveLoopIn = async()=>{
         while (state.serving)
         {
             // Read before the pump looks: whatever comes after it is a change past this.
@@ -4550,6 +4599,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {{ only?: Record<string, string[]>, words?: boolean }} [options]
      */
     const pump = options=>{
+        pumped();
         const only = options === undefined ? null : onlyOf(options);
         // A side that let go of the link's memory reads none of it again.
         if (state.let)

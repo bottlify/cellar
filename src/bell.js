@@ -36,6 +36,7 @@
  * hottest paths, and makes no garbage.
  */
 
+import { huntedWait } from './hunt.js';
 import { placeIn } from './bytes.js';
 import { createTurns, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
@@ -774,7 +775,7 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
             if (Atomics.load(words, index) === seen
                 && (closed < 0 || Atomics.load(words, closed) === 0))
             {
-                Atomics.wait(words, bell, rung, left === Infinity ? undefined : left);
+                huntedWait(words, bell, rung, left === Infinity ? undefined : left);
             }
         }
         finally
@@ -817,7 +818,7 @@ const refusalOf = words=>(!isShared(words.buffer)
 function sleepOnce(words, seen, left, bell){
     try
     {
-        return Atomics.wait(words, bell, seen, left === Infinity ? undefined : left)
+        return huntedWait(words, bell, seen, left === Infinity ? undefined : left)
             === 'not-equal' ? 'moved' : 'woke';
     }
     catch (e){
