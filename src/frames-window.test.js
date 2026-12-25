@@ -20,7 +20,9 @@ import { createLendingMemory, lendingBytes, openBorrower, openLender } from './l
 import { memoryDisk } from './disk.fixture.js';
 import { createMemory } from './memory.js';
 import { framesBytes, openFrames } from './frames.js';
-import { openPages } from './pages.js';
+import { openKeeper } from './keeper.js';
+import { openPages, pageArena } from './pages.js';
+import { createReader } from './reader.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { bodyOf } from './cache.fixture.js';
 
@@ -1510,5 +1512,53 @@ test('what never moves goes below the homes for as long as the cache has bodies 
         run.pages.holderOf(run.pages.first + k).by).filter(by=>by === 'cache').length;
     assert.ok(cache > 200, `${cache} pages of the cache below still`);
     assert.ok(homes < 20, `${homes} of 900 in homes`);
+    run.close();
+});
+
+test('a turn that empties a page for the frame that waits for it puts none of the bodies from'
+    + ' further on there', async()=>{
+    const { run } = await windowed({ flagged: true });
+    const { pages } = run;
+    const { homesAt } = pages;
+    /** What the turn is asked: a place, and the homes ahead. */
+    let asked = 0;
+    let ahead = 0;
+    const arena = pageArena(run.memory, pages);
+    const keeper = await openKeeper({ budget: 64 * MIB, segmentBytes: MIB, disk: memoryDisk(),
+        memory: { ...arena, forCache: undefined, placeWanted: ()=>asked, placeAt: ()=>homesAt * F,
+            placeBytes: ()=>asked * F, placeCleared: ()=>{
+                asked = 0;
+            }, homesAhead: ()=>{
+                const found = ahead === 0 ? null : { at: (homesAt + 16) * F, bytes: ahead * F };
+                ahead = 0;
+                return found;
+            } } });
+    await keeper.ready();
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+    // Free are the first homes alone, so the bodies lie there and have nowhere else to go.
+    for (let page = pages.first; page < pages.first + pages.count; page++)
+    {
+        if (page < homesAt || page >= homesAt + 48)
+        {
+            pages.takeAt(page, 1) !== null && pages.placed(page);
+        }
+    }
+    let put = 0;
+    while (put < 200 && pages.free() > 0)
+    {
+        assert.ok(reader.put(`b/${put++}`, new Uint8Array(60_000)));
+    }
+    const held = (/** @type {number} */ from, /** @type {number} */ length)=>Array.from({ length },
+        (_, k)=>pages.taken(from + k)).filter(Boolean).length;
+    assert.equal(held(homesAt, 48), 48);
+    asked = 8;
+    ahead = 16;
+    keeper.sweep();
+    assert.equal(asked, 0, 'answered');
+    assert.equal(held(homesAt, 8), 0, 'empty as the turn ends');
+    // And the homes ahead at the next turn, their word not lost.
+    keeper.sweep();
+    assert.equal(ahead, 0);
+    keeper.close();
     run.close();
 });

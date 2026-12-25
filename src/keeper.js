@@ -3704,6 +3704,14 @@ async function keeperOf(options, taking){
             arena.give(range, bytes);
             sayTaken(-bytes);
         }
+        // Nor where bodies are not moved to now (`avoided`): a page just emptied for the frame that
+        // waits for it was the first free, and the frame lay astray for it.
+        if (lists >= 0 && avoidEnd > 0 && lists < avoidEnd && lists + bytes > avoidFrom)
+        {
+            arena.give(lists, bytes);
+            sayTaken(-bytes);
+            return;
+        }
         if (lists < 0)
         {
             return;
