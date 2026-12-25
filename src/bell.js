@@ -36,6 +36,7 @@
  * hottest paths, and makes no garbage.
  */
 
+import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
 import { createTurns, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
@@ -285,34 +286,136 @@ export function timerAt(deadline, fire){
 }
 
 /**
- * Timers by key - a call's slot or its number - each armed for a deadline
- * (`timerAt`) and cleared when what it watches settles: the one table a
- * Channel and a Link keep their calls' deadlines in. A timer that fires is
- * out of the table before `fire` runs; arming a key clears what it had.
+ * Deadlines by key - a call's slot or its number - each armed with what it `fire`s, handed its key,
+ * and cleared when what it watches settles: the one table a Channel and a Link keep their calls'
+ * deadlines in. One that fires is out of the table before `fire` runs; arming a key clears what it
+ * had. One timer of the platform for them all, set for the earliest and left as they are cleared:
+ * most calls are answered long before their time, and a timer made and cleared a call is several
+ * objects of the engine's. With nothing armed it holds no Node thread.
  */
 export function createTimers(){
-    /** @type {Map<number, { clear: () => void }>} */
-    const timers = new Map();
+    /** @typedef {{ key: number, deadline: number, fire: (key: number) => void }} Armed */
+    /** @type {import('./by-number.js').ByNumber<Armed>} */
+    const armed = byNumber();
+    /** @type {Armed[]} */
+    const spare = [];
+    /** @type {any} */
+    let timer = null;
+    /** What the timer is set for. */
+    let setFor = Infinity;
+    /** The earliest left as a look ends, and what it found passed. */
+    let earliest = Infinity;
+    /** @type {Armed[]} */
+    let passed = [];
+    let now = 0;
+    /** @param {Armed} one */
+    const weigh = one=>{
+        if (one.deadline <= now)
+        {
+            passed.push(one);
+        }
+        else if (one.deadline < earliest)
+        {
+            earliest = one.deadline;
+        }
+        return false;
+    };
+    /** @param {number} deadline */
+    const setTo = deadline=>{
+        setFor = deadline;
+        // A timer past 2^31 - 1 ms fires at once: a longer wait is looked at in steps of that.
+        const left = Math.max(Math.ceil(deadline - clock.now()), 0);
+        timer = setTimeout(look, Math.min(left, 0x7fffffff));
+    };
+    const look = ()=>{
+        timer = null;
+        setFor = Infinity;
+        earliest = Infinity;
+        now = clock.now();
+        armed.count(weigh);
+        if (earliest !== Infinity)
+        {
+            setTo(earliest);
+        }
+        const due = passed;
+        passed = [];
+        /** @type {unknown[]} */
+        const failed = [];
+        for (const one of due)
+        {
+            // Cleared, or armed anew - for another key too - by one that fired before it.
+            if (armed.get(one.key) !== one || one.deadline > now)
+            {
+                continue;
+            }
+            armed.delete(one.key);
+            try
+            {
+                one.fire(one.key);
+            }
+            catch (e){
+                failed.push(e);
+            }
+        }
+        if (failed.length > 0)
+        {
+            throw failed.length === 1 ? failed[0]
+                : new AggregateError(failed, 'bell: deadlines passed together threw');
+        }
+    };
+    const nothing = ()=>{};
     return {
-        /** @param {number} key @param {number} deadline @param {() => void} fire */
+        /** @param {number} key @param {number} deadline @param {(key: number) => void} fire */
         arm(key, deadline, fire){
-            timers.get(key)?.clear();
-            timers.set(key, timerAt(deadline, ()=>{
-                timers.delete(key);
-                fire();
-            }));
+            const one = armed.get(key) ?? spare.pop() ?? { key, deadline, fire };
+            one.key = key;
+            one.deadline = deadline;
+            one.fire = fire;
+            armed.set(key, one);
+            if (timer !== null && deadline < setFor)
+            {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (timer === null)
+            {
+                setTo(deadline);
+            }
+            else if (armed.size === 1)
+            {
+                timer.ref?.();
+            }
         },
         /** @param {number} key */
         clear(key){
-            const timer = timers.get(key);
-            if (timer !== undefined)
+            const one = armed.get(key);
+            if (one === undefined)
             {
-                timer.clear();
-                timers.delete(key);
+                return;
             }
+            armed.delete(key);
+            // Nothing of its call kept.
+            one.fire = nothing;
+            if (spare.length < TIMERS_KEPT)
+            {
+                spare.push(one);
+            }
+            if (armed.size === 0)
+            {
+                timer?.unref?.();
+            }
+        },
+        /** None armed any more, and no timer of the platform left. */
+        end(){
+            armed.clear();
+            timer !== null && clearTimeout(timer);
+            timer = null;
+            setFor = Infinity;
         },
     };
 }
+/** The most records of deadlines cleared kept for the next ones. */
+const TIMERS_KEPT = 64;
 
 /** @param {number} deadline @param {number} spinMs */
 const checkTimes = (deadline, spinMs)=>{

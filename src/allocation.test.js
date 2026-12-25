@@ -191,6 +191,38 @@ test('a link\'s word call makes nothing; a call in place makes its promise; a va
         + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
 });
 
+test('a call with a time makes its promise alone, no timer of its own; bytes lent, the view their'
+    + ' handler is given', async()=>{
+    const { a, b } = createLinkMemory({ words: 4 });
+    let got = 0;
+    const serving = openLink(b, { t: { add: (/** @type {number} */ x)=>x, take: (
+        /** @type {Uint8Array} */ bytes)=>{
+        got += bytes[9];
+    } } });
+    const asking = openLink(a, {});
+    const args = [1];
+    const settled = Promise.resolve();
+    const awaited = await measured(()=>settled);
+    const timed = await measured(()=>{
+        const answered = asking.call('t', 'add', args, 60_000);
+        serving.pump();
+        asking.pump();
+        return answered;
+    });
+    // 216 and the deadline's own number.
+    assert.ok(timed - awaited < 240, `${timed.toFixed(1)} bytes a call with a time:`
+        + ` ${allocatedWhere()}`);
+    const lent = [new Uint8Array(4096).fill(3)];
+    const told = await measured(()=>{
+        asking.tell('t', 'take', lent);
+        serving.pump();
+        return undefined;
+    });
+    assert.ok(told < 112, `${told.toFixed(1)} bytes a tell of 4 KiB lent: ${allocatedWhere()}`);
+    assert.ok(got > 0);
+    asking.close();
+});
+
 test('an ask, a call told and a pump of some of them make nothing of their own', async()=>{
     const { a, b } = createLinkMemory({ words: 4 });
     let got = 0;

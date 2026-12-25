@@ -103,6 +103,14 @@ export function byNumber(){
             values.fill(undefined);
             count = 0;
         },
+        count(test){
+            let met = 0;
+            for (let k = 0; k < values.length; k++)
+            {
+                met += values[k] !== undefined && test(values[k]) ? 1 : 0;
+            }
+            return met;
+        },
         takeAll(){
             const all = values.filter(value=>value !== undefined);
             this.clear();
@@ -120,5 +128,6 @@ export function byNumber(){
  * @property {(key: number, value: T) => void} set  any value but undefined
  * @property {(key: number) => boolean} delete  whether it was there
  * @property {() => void} clear
+ * @property {(test: (value: T) => boolean) => number} count  how many `test` holds of
  * @property {() => T[]} takeAll  every value, the table left empty
  */
