@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **A range that grows lies inside the length a memory has.** It lay past its end, whatever that was, and an engine that writes every page a memory grows by (JavaScriptCore) had 34 MiB of them in use for a cache of one body. The memory grows by 1 MiB at the least, so ten times more seldom, and held memory is given no room to grow.
 - **A lending's stash may grow by steps.** `createLendingMemory({ stash, step })` holds one step of it, and `openLender(..., { steps })` takes the others as copies need them and gives back those empty some seconds. `run.step(at, bytes)` and `run.giveStep(at, step)` are such ranges: they go with the range at `at`, whoever took them. The lending's layout is new.
 - **Spans that grow.** `run.spans(bytes, { most })` takes a step of `bytes` and others as they fill, to `most`, each given back once it was empty some seconds; any thread places in any, and a span outlives the thread that took its step.
 - **A place and spans may have a name.** `run.place(bytes, { name: 'files' })` and `run.spans(bytes, { name })`: `pages.holderOf` answers it of their pages, on any thread. The memory's layout is 7.

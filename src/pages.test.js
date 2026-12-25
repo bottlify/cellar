@@ -31,18 +31,18 @@ import { identity, idsWhere, tableOf } from './identity.fixture.js';
  */
 const memoryOf = count=>new WebAssembly.Memory({ initial: 1, maximum: count + 1, shared: true });
 
-test('pages from the bottom, single or in runs; the memory grows to the highest given', ()=>{
+test('pages from the bottom, single or in runs; the memory grows a step at a time', ()=>{
     const memory = memoryOf(64);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
     assert.equal(memory.buffer.byteLength, PAGE_BYTES, 'the account\'s page alone');
     assert.deepEqual(pages.take(), { page: 1, given: false });
-    assert.equal(memory.buffer.byteLength, 2 * PAGE_BYTES, 'grown to the page given');
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES, 'grown to the page given, by a step');
     assert.deepEqual(pages.takeRun(4), { page: 2, given: [] });
-    assert.equal(memory.buffer.byteLength, 6 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES);
     pages.give(3);
     assert.equal(pages.takeRun(2)?.page, 6, 'a hole of one is no room for two');
     assert.deepEqual(pages.take(), { page: 3, given: true }, 'the hole, given before');
-    assert.equal(memory.buffer.byteLength, 8 * PAGE_BYTES, 'never past what was given');
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES, 'not while there is length');
 });
 
 test('the room after the pages: no take reaches it, a reservation takes a run of it charged'
@@ -260,8 +260,8 @@ test('a gone said again after its place was joined by another leaves the other\'
     pages.close();
 });
 
-test('an opening whose thread sees the memory as it was before another grew it grows it only to'
-    + ' the page it takes, and zeroes a page given before where it lies', ()=>{
+test('an opening whose thread sees the memory as it was before another grew it grows it only by'
+    + ' its own step, and zeroes a page given before where it lies', ()=>{
     const memory = memoryOf(64);
     // As V8 leaves a thread after another grew a shared memory: its old buffer,
     // until it is interrupted or grows it itself (`grow(0)`).
@@ -286,14 +286,16 @@ test('an opening whose thread sees the memory as it was before another grew it g
     const there = openPages({ identity: identity(), memory: stale, at: 0, first: 1, count: 64 });
     assert.deepEqual(here.takeRun(4), { page: 1, given: [] });
     here.give(4);
-    assert.equal(memory.buffer.byteLength, 5 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES);
     assert.equal(seen.byteLength, PAGE_BYTES, 'the other thread sees the memory as it was');
     new Uint8Array(memory.buffer, 4 * PAGE_BYTES, PAGE_BYTES).fill(9);
     const arena = pageArena(stale, there);
     assert.equal(arena.take(PAGE_BYTES), 4 * PAGE_BYTES, 'the page given before');
     assert.ok(new Uint8Array(memory.buffer, 4 * PAGE_BYTES, PAGE_BYTES).every(byte=>byte === 0));
-    assert.equal(arena.take(PAGE_BYTES), 5 * PAGE_BYTES);
-    assert.equal(memory.buffer.byteLength, 6 * PAGE_BYTES, 'grown by the one page taken');
+    assert.equal(arena.take(12 * PAGE_BYTES), 5 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES, 'long enough already');
+    assert.equal(arena.take(PAGE_BYTES), 17 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, 33 * PAGE_BYTES, 'grown by one step');
 });
 
 // A run that goes on where another ends: a machine's range grown keeps its pages one run.
@@ -351,7 +353,7 @@ test('a run taken where it is asked for, when every page of it is free', ()=>{
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 64 });
     assert.equal(pages.takeRun(2)?.page, 1);
     assert.deepEqual(pages.takeAt(3, 2), { page: 3, given: [] }, 'right after it');
-    assert.equal(memory.buffer.byteLength, 5 * PAGE_BYTES, 'grown to it');
+    assert.equal(memory.buffer.byteLength, 17 * PAGE_BYTES, 'grown to it, by a step');
     assert.equal(pages.takeAt(4, 2), null, 'one of them taken: none');
     assert.equal(pages.taken(5), false, 'and nothing claimed for it');
     assert.equal(pages.takeAt(64, 2), null, 'past the account: none');
@@ -508,8 +510,8 @@ test('a keeper on the pages: its cache lies in the memory\'s pages beside a mach
     assert.deepEqual(reader.with('blocks/1', view=>view.slice()), body, 'read where it lies');
     const taken = Array.from({ length: count }, (_, k)=>k + 1).filter(page=>pages.taken(page));
     assert.ok(taken.length > program.length, 'the keeper\'s pages in the same account');
-    assert.equal(memory.buffer.byteLength, (Math.max(...taken) + 1) * PAGE_BYTES,
-        'the memory as long as the highest page either took');
+    const past = memory.buffer.byteLength / PAGE_BYTES - (Math.max(...taken) + 1);
+    assert.ok(past >= 0 && past < 16, `${past} pages past the highest either took`);
     // The machine takes more, below the keeper's segment, which lies high to grow
     // into the pages above it: the body still reads.
     const later = /** @type {any} */ (pages.takeRun(8)).page;
@@ -1492,6 +1494,73 @@ test('room for a growing segment does not grow a sparse memory to its limit', ()
     assert.ok(arena.extend?.(at, PAGE_BYTES, 64 * PAGE_BYTES));
 });
 
+test('a range that grows lies inside the length a memory has, whatever that is, before it lies past'
+    + ' its end; past it only a few pages are left below', ()=>{
+    for (const spare of [100, 400, 700, 1024, 2048])
+    {
+        const memory = memoryOf(4096);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096 });
+        const arena = pageArena(memory, pages);
+        arena.take(80 * PAGE_BYTES);
+        const { byteLength } = memory.buffer;
+        spare * PAGE_BYTES > byteLength && memory.grow(spare - byteLength / PAGE_BYTES);
+        const length = memory.buffer.byteLength / PAGE_BYTES;
+        const at = arena.take(4 * PAGE_BYTES, PAGE_BYTES, 256 * PAGE_BYTES) / PAGE_BYTES;
+        const now = memory.buffer.byteLength / PAGE_BYTES;
+        if (spare >= 400)
+        {
+            assert.equal(now, length, `${spare}: not grown`);
+            assert.ok(at + 256 <= length, `${spare}: nor to be, as the range grows`);
+            continue;
+        }
+        assert.ok(now <= 81 + 64 + 16, `${now} pages, of them 84 in use`);
+        // The pages taken one by one come below it; it grows meanwhile.
+        for (let k = 0; k < 40; k++)
+        {
+            pages.take();
+        }
+        assert.ok(arena.extend?.(at * PAGE_BYTES, 4 * PAGE_BYTES, 256 * PAGE_BYTES));
+    }
+});
+
+test('what never moves is given no room to grow: it lies lowest, the memory grown by no more',
+    ()=>{
+        const memory = memoryOf(4096);
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096 });
+        const arena = pageArena(memory, pages);
+        assert.equal(arena.take(17 * PAGE_BYTES, PAGE_BYTES, 256 * PAGE_BYTES, true), PAGE_BYTES);
+        assert.ok(memory.buffer.byteLength <= 33 * PAGE_BYTES);
+    });
+
+test('a memory grows by a step, not a page at a time, and to its very end where less is left', ()=>{
+    const memory = memoryOf(101);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 100 });
+    const lengths = new Set();
+    for (let k = 0; k < 100; k++)
+    {
+        assert.notEqual(pages.take(), null, `page ${k}`);
+        lengths.add(memory.buffer.byteLength);
+    }
+    assert.ok(lengths.size <= 8, `${lengths.size} lengths`);
+    assert.equal(memory.buffer.byteLength, 101 * PAGE_BYTES);
+});
+
+test('a memory that will not grow by a step grows by what is needed', ()=>{
+    const memory = memoryOf(101);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 100 });
+    const { grow } = memory;
+    // As an engine with no room for more than a page.
+    memory.grow = function(by){
+        if (by > 1)
+        {
+            throw new RangeError('no room');
+        }
+        return grow.call(this, by);
+    };
+    assert.notEqual(pages.take(), null);
+    assert.notEqual(pages.take(), null);
+});
+
 test('the pages given ever are counted, those free again and those charged of the room too: the'
     + ' most the memory has held, which never falls', ()=>{
     const memory = memoryOf(41);
@@ -1686,7 +1755,8 @@ test('a range that grows is laid over pages given before, those the fewest of wh
         arena.give(taken[1] * PAGE_BYTES, 100 * PAGE_BYTES);
         arena.give(taken[2] * PAGE_BYTES, 60 * PAGE_BYTES);
         const again = arena.take(10 * PAGE_BYTES, PAGE_BYTES, 101 * PAGE_BYTES) / PAGE_BYTES;
-        assert.ok(again >= taken[1] - 1 && again <= taken[1] + 1, `${again} of ${taken}`);
+        assert.ok([[taken[1], 100], [taken[2], 60]].some(([at, length])=>again >= at - 1
+            && again + 10 <= at + length + 1), `${again} of ${taken}`);
         const more = pages.figures().touched - touched;
         assert.ok(more <= 1, `${more} new pages`);
     }

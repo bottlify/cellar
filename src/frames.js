@@ -2288,8 +2288,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const gap = Math.min(2 * EXTENT, Math.floor(pages.count / 3));
             const start = pages.first + Math.floor(gap / (place + 1));
             // Beside the homes where another space has them.
-            const beside = pages.roomToGrow(EXTENT);
-            const next = beside === undefined ? Atomics.load(words, NEXT_EXTENT) || start : beside;
+            const next = pages.homes > 0 ? pages.roomToGrow(EXTENT)
+                : Atomics.load(words, NEXT_EXTENT) || start;
             run = next === null ? null : pages.takeAt(next, length);
         }
         // A peer can occupy the old extent while scattered faults bring it back.
