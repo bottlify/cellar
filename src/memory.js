@@ -1410,7 +1410,7 @@ function handleOf(memory, directory, identities, identity, pages){
         // The address room is no frame's to give back: only the RAM's pages wait.
         const run = reserved !== null ? { page: reserved, given: [] }
             : waits ? pages.withRoom(length, takeRun, runRefused, bytes, length)
-                : pages.takeRun(length, 1, 'stays-low');
+                : pages.takeRun(length, 1, 'stays-here');
         if (run === null)
         {
             return -1;
