@@ -1401,3 +1401,38 @@ test('a file\'s frames whose homes are kept for another\'s run are filled elsewh
         run.close();
     }
 });
+
+test('a frame astray goes home though a run is asked of the spaces, but not into that run',
+    async()=>{
+        const s = await windowed({ flagged: true });
+        const { run, space, home } = s;
+        const page = home / F;
+        const held = [3, 40].map(frame=>run.pages.takeHome(page + frame));
+        held.forEach(one=>run.pages.placed(/** @type {{ page: number }} */ (one).page));
+        for (let turn = 0; turn < 50 && space.map(0, 64 * F) !== 'ok'; turn++)
+        {
+            space.settle();
+        }
+        assert.equal(space.figures().away?.placed, 2);
+        // One that nobody waits for stands a while: chosen over the home of the second.
+        const ask = run.pages.askRun(16);
+        assert.ok(ask !== 0);
+        run.pages.chooseRun(ask, page + 32);
+        held.forEach(one=>run.pages.give(/** @type {{ page: number }} */ (one).page));
+        const settled = async()=>{
+            for (const until = performance.now() + 300; performance.now() < until;)
+            {
+                space.settle();
+                await new Promise(resolve=>setTimeout(resolve, 2));
+            }
+        };
+        await settled();
+        assert.ok(run.pages.runAsks(ask), 'the run stands yet');
+        assert.equal(frameAt(s.table, 3), home + 3 * F);
+        assert.notEqual(frameAt(s.table, 40), home + 40 * F);
+        run.pages.dropRun();
+        await settled();
+        assert.equal(frameAt(s.table, 40), home + 40 * F);
+        assert.equal(space.audit().wrong, 0);
+        run.close();
+    });

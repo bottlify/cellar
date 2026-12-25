@@ -1963,12 +1963,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
         }
         const now = performance.now();
-        // Nor while a run is made: one moved out of its way would come back into it.
-        if (homeward.size > 0 || now - strayedAt < STRAY_MS || pages.run() !== null)
+        if (homeward.size > 0 || now - strayedAt < STRAY_MS)
         {
             return;
         }
         strayedAt = now;
+        const run = pages.run();
         Atomics.load(words, WINDOW_AT + W_STRAYED) !== straysSeen && findStrays();
         let looks = strays.size;
         for (const frame of strays)
@@ -1985,6 +1985,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             // Behind the others for the next look.
             strays.add(frame);
+            // One moved out of the way of a run being made would come back into it.
+            if (run !== null && run.page >= 0 && home >= run.page && home < run.page + run.length)
+            {
+                continue;
+            }
             if (!pages.taken(home) && locked(leaveForMove, frame))
             {
                 homeward.add(frame);
