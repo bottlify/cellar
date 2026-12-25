@@ -4436,6 +4436,8 @@ async function keeperOf(options, taking){
      * @type {{ at: number, bytes: number, tries: number }[]}
      */
     const leftAhead = [];
+    /** Whether the turn before emptied room below the homes. */
+    let lowBefore = false;
     /** How often homes ahead are tried. */
     const AHEAD_TRIES = 32;
     /** @param {number} at @param {number} bytes @param {number} tries */
@@ -4470,19 +4472,22 @@ async function keeperOf(options, taking){
         }
         // What is emptied ahead of need, at a turn that emptied nothing asked for: its bodies went
         // to the pages just emptied, and a long place asked for found none twice and lay far off.
-        const ahead = places === 0 ? arena.homesAhead?.() ?? null : null;
+        // Room below in turn with the homes ahead, which a program that grows on and on asks for at
+        // each: left for last there was none, and the index lay at the far end.
+        const low = places === 0 && !lowBefore ? arena.lowShort?.() ?? null : null;
+        lowBefore = low !== null;
+        const ahead = places === 0 && low === null ? arena.homesAhead?.() ?? null : null;
         if (ahead !== null)
         {
             clearAhead(ahead.at, ahead.bytes, AHEAD_TRIES);
         }
-        else if (places === 0 && leftAhead.length > 0)
+        else if (places === 0 && low === null && leftAhead.length > 0)
         {
             const again = /** @type {typeof leftAhead[number]} */ (leftAhead.shift());
             clearAhead(again.at, again.bytes, again.tries);
         }
         // Room below for what never moves, before it is asked for: its own index grows from a call
         // no body can leave in.
-        const low = ahead === null && places === 0 ? arena.lowShort?.() ?? null : null;
         if (low !== null)
         {
             clearPlace(low.at, low.bytes, false, arena.homesEnd?.());

@@ -3625,8 +3625,16 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 return null;
             }
             readKept();
-            const start = clearableBelow(LOW_STEP, 1);
-            return start < 0 ? null : { page: first + start, length: LOW_STEP };
+            // Shorter where what stays has cut it up: every page of it serves some place.
+            for (let length = LOW_STEP; length > 0; length >>>= 1)
+            {
+                const start = clearableBelow(length, 1);
+                if (start >= 0)
+                {
+                    return { page: first + start, length };
+                }
+            }
+            return null;
         },
         placeWanted(){
             for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)

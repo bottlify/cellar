@@ -260,8 +260,13 @@ test('a full run, a thread that may not wait: a place that needs a step is refus
         }
         assert.equal(placed, 16, 'the first step');
         // The keeper's turn of the event loop: it answers the ask left standing.
-        await new Promise(resolve=>setTimeout(resolve, 20));
-        for (let more = 0; more < 12; more++)
+        // Asked again till it has: on a busy machine that is no 20 ms.
+        for (const until = performance.now() + 5000; spans.placeIfRoom(64 * KIB) < 0;)
+        {
+            assert.ok(performance.now() < until, 'no step made in 5 s');
+            await new Promise(resolve=>setTimeout(resolve, 5));
+        }
+        for (let more = 1; more < 12; more++)
         {
             assert.ok(spans.placeIfRoom(64 * KIB) > 0, `${more} in the step made`);
         }
