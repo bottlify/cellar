@@ -34,7 +34,7 @@ import {
     checkName,
     checkReserve, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
-import { bufferTo, bytesKept, bytesOf, viewReaching } from './bytes.js';
+import { bufferTo, buffersOf, bytesKept, bytesOf, keptEnd, viewReaching } from './bytes.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { checkTimeout, deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
@@ -454,8 +454,37 @@ export function createReader({ shared, keeper, identity, pages }){
         }
         const made = written !== undefined && lies(written, offset, length) ? written
             : bytesKept(memory, offset, length);
+        if (buffersOf(memory) !== buffersSeen)
+        {
+            letGoViews();
+        }
         found.view = made;
         return made;
+    };
+    /** The buffers of the memory there had been as the views were last let go of. */
+    let buffersSeen = buffersOf(memory);
+    let endSeen = keptEnd(memory);
+    /**
+     * The views remembered past the last buffer kept for all let go of, the memory having grown:
+     * each made while it grew held the buffer of its moment for as long as its name was known,
+     * and none is read more often than it is worth making again.
+     */
+    const letGoViews = ()=>{
+        buffersSeen = buffersOf(memory);
+        // As far as was kept when those since were made.
+        const end = endSeen;
+        endSeen = keptEnd(memory);
+        for (const names of [younger, older])
+        {
+            for (const found of names.values())
+            {
+                if (found.view !== undefined && found.view.byteOffset + found.view.length > end)
+                {
+                    found.view = undefined;
+                }
+            }
+        }
+        written = undefined;
     };
 
     /**

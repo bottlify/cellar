@@ -69,6 +69,8 @@ test('a cache whose memory grows in many steps holds no buffer a step, only one 
         for (let i = 0; i < 1200; i++)
         {
             assert.equal(reader.put(`b/${i}`, new Uint8Array(100_000).fill(i)), true);
+            // Its view is remembered with its name.
+            assert.equal(reader.with(`b/${i}`, body=>body[5]), i & 255);
         }
         assert.ok(buffers.size > 40, `grown in ${buffers.size} steps`);
         const now = await held();

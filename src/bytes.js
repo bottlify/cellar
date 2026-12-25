@@ -101,7 +101,7 @@ export function reaches(memory, end){
  * last (`last`, `lastOf` its entry), as a look at a weak one makes garbage.
  *
  * @typedef {{ buffers: (SharedArrayBuffer | null)[], others: (WeakRef<SharedArrayBuffer> | null)[],
- *     lengths: number[], known: WeakSet<object>, last: SharedArrayBuffer | null,
+ *     lengths: number[], count: number, known: WeakSet<object>, last: SharedArrayBuffer | null,
  *     lastOf: WeakRef<SharedArrayBuffer> | null }} Reached
  */
 /** @type {WeakMap<object, Reached>} */
@@ -169,6 +169,7 @@ const addBuffer = (known, buffer)=>{
         first &&= doublingOf(lengths[i]) !== doublingOf(buffer.byteLength);
     }
     const other = first ? null : new WeakRef(buffer);
+    known.count++;
     lengths.push(buffer.byteLength);
     buffers.push(first ? buffer : null);
     others.push(other);
@@ -204,8 +205,8 @@ export function bufferTo(memory, end){
     {
         return buffer;
     }
-    const those = known ?? { buffers: [], others: [], lengths: [], known: new WeakSet(),
-        last: null, lastOf: null };
+    const those = known ?? { buffers: [], others: [], lengths: [], count: 0,
+        known: new WeakSet(), last: null, lastOf: null };
     known ?? reached.set(memory, those);
     (long || those.lengths.length === 0) && addBuffer(those, buffer);
     those.known.add(buffer);
@@ -238,6 +239,25 @@ export function bufferReaching(memory, end){
     }
     return buffer;
 }
+
+/**
+ * How far the last buffer kept for a doubling of `memory`'s length goes (`Reached`): a view past
+ * it holds a buffer that is there for its sake alone, so one kept to spare a view a read
+ * is let go of once this moves, or `buffersOf`, how many buffers there were, does.
+ *
+ * @param {object} memory
+ */
+export const keptEnd = memory=>{
+    const known = reached.get(memory);
+    if (known === undefined)
+    {
+        return Infinity;
+    }
+    const { buffers, lengths } = known;
+    return lengths.reduce((end, length, i)=>(buffers[i] === null ? end : length), 0);
+};
+/** @param {object} memory */
+export const buffersOf = memory=>reached.get(memory)?.count ?? 0;
 
 /**
  * `length` bytes of `memory` at `at`, for one that keeps them for long: over the shortest buffer
