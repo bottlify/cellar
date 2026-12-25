@@ -61,6 +61,7 @@ import { sameRun } from './same-memory.js';
 import { Fenced, openEnd } from './identity.js';
 import { HEAD_BYTES, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
     from './ring.js';
+import { byNumber } from './by-number.js';
 import { createQueue } from './queue.js';
 import { readText, readUnits, writeText, writeUnits } from './text.js';
 
@@ -86,8 +87,9 @@ function takeSettlers(resolve, reject){
  *
  * @typedef {{ resolve: (this: WaitingCall, value: any) => void,
  *     reject: (this: WaitingCall, error: Error) => void, target: string, method: string,
- *     value?: any, error?: Error, id?: number, timeoutMs?: number }} WaitingCall  `id` and
- *     `timeoutMs` of one with a deadline, for its record that waits past it (`expireCall`)
+ *     value?: any, error?: Error, id?: number, timeoutMs?: number, again?: boolean }} WaitingCall
+ *     `id` and `timeoutMs` of one with a deadline, for its record that waits past it
+ *     (`expireCall`); `again` where the record serves another call once this one is answered
  */
 /**
  * How a blocking `ask` is settled: into its call, which it reads once its wait ends.
@@ -463,6 +465,62 @@ const putText = (bytes, view, at, text, end)=>{
     view.setUint32(at, text.length * 2 + 1, true);
     return 4 + units;
 };
+/** What a pump of words alone names. @type {Record<string, string[]>} */
+const NO_METHODS = Object.freeze({});
+/**
+ * Whether each of `only`'s own is a list of names: walked in place, as a side may pump so at
+ * each of its turns.
+ *
+ * @param {Record<string, unknown>} only
+ */
+const namesMethods = only=>{
+    for (const target in only)
+    {
+        const list = Object.hasOwn(only, target) ? only[target] : NO_NAMES;
+        if (!Array.isArray(list))
+        {
+            return false;
+        }
+        for (let k = 0; k < list.length; k++)
+        {
+            if (typeof list[k] !== 'string')
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+};
+/** @type {string[]} */
+const NO_NAMES = [];
+/** @param {number} length @returns {any[]} */
+const newList = length=>new Array(length);
+/** The longest list of arguments kept for the calls after, and the most of one length. */
+const LIST_LONGEST = 16;
+const LISTS_KEPT = 64;
+/**
+ * Lists of arguments, each used again once its call began: a handler is handed what is in one,
+ * never the list. `listOf` a list of `length`, `letGo` one whose call began.
+ */
+const openLists = ()=>{
+    /** @type {any[][][]} by length */
+    const free = Array.from({ length: LIST_LONGEST + 1 }, ()=>[]);
+    return {
+        /** @param {number} length @returns {any[]} */
+        listOf: length=>(length <= LIST_LONGEST ? free[length].pop() : undefined)
+            ?? new Array(length),
+        /** @param {unknown} list */
+        letGo: list=>{
+            if (Array.isArray(list) && list.length <= LIST_LONGEST
+                && free[list.length].length < LISTS_KEPT)
+            {
+                // Nothing of a call kept past it.
+                list.fill(undefined);
+                free[list.length].push(list);
+            }
+        },
+    };
+};
 /**
  * A part's values read at `at` of `view`, `length` bytes: its arguments, a list, or its
  * one answer; with `count`, `count` argument lists one after another, a list of them. A
@@ -470,8 +528,9 @@ const putText = (bytes, view, at, text, end)=>{
  *
  * @param {FixedPart} part @param {DataView} view @param {number} at @param {number} length
  * @param {number} [count]  argument lists to read; 0 for one
+ * @param {(length: number) => any[]} [listOf]  what makes each list
  */
-const readFixed = (part, view, at, length, count = 0)=>{
+const readFixed = (part, view, at, length, count = 0, listOf = newList)=>{
     const lists = count === 0 ? 1 : count;
     if (part.texts === 0 ? length !== part.bytes * lists : length < part.bytes * lists)
     {
@@ -487,11 +546,11 @@ const readFixed = (part, view, at, length, count = 0)=>{
     const end = at + length;
     const bytes = part.texts === 0 ? null
         : new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
-    const all = count === 0 ? null : new Array(count);
+    const all = count === 0 ? null : listOf(count);
     let values = null;
     for (let n = 0; n < lists; n++)
     {
-        values = new Array(codes.length);
+        values = listOf(codes.length);
         for (let k = 0; k < codes.length; k++)
         {
             const code = codes[k];
@@ -1575,9 +1634,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * handed their answer: each answer settles its own, in whatever order
      * the answers come.
      *
-     * @type {Map<number, WaitingCall>}
+     * @type {import('./by-number.js').ByNumber<WaitingCall>}
      */
-    const waiting = new Map();
+    const waiting = byNumber();
     /**
      * The ids of calls that went and whose caller stopped waiting - its time ran out, a
      * wait that threw - while their answer may still come: each held until it does, or
@@ -1588,6 +1647,16 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {Set<number>}
      */
     const late = new Set();
+    /**
+     * What asks that ended waited with, for the next ones: as many as were ever inside one
+     * another.
+     *
+     * @type {WaitingCall[]}
+     */
+    const asksFree = [];
+    /** @returns {WaitingCall} */
+    const askMade = ()=>({ resolve: askAnswered, reject: askFailed, target: '', method: '',
+        value: undefined, error: undefined, id: 0, timeoutMs: 0 });
     /**
      * The next id free: an opening's 20 bits of a word on the wire, starting again past
      * them, never one a call waiting or a late answer holds. A side holding every id is
@@ -2651,6 +2720,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw new Error(`link: nothing answers ${target}.${method}`);
             }
             result = handler(...args);
+            argLists.letGo(args);
         }
         catch (e){
             settleCall(id, named, false, e);
@@ -2751,7 +2821,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const count = taken[at + 1];
         const named = taken[at + 2];
         const value = taken[at + 3];
-        const lists = !(value instanceof Unread) && value !== undefined;
+        const each = !(value instanceof Unread) && value !== undefined;
         const kept = taken[at + 4];
         /** @type {Burst} */
         const own = kept !== null && !Array.isArray(kept) ? kept
@@ -2764,7 +2834,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 leave(at);
             }
             own.running++;
-            const one = dispatch(-1, named, lists ? value[k] : value);
+            const one = dispatch(-1, named, each ? value[k] : value);
             own.running--;
             if (one !== undefined)
             {
@@ -2777,6 +2847,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
         }
     };
+    /** The lists the other side's calls hand their arguments in. */
+    const argLists = openLists();
     /** The failures of this side's calls in place, by number, come before their answers. @type {Map<number, any>} */
     const failures = new Map();
     /**
@@ -2907,10 +2979,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             {
                 fixed = answerOf(waiting.get(first));
             }
-            value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place)
+            value = fixed === undefined ? decodeValue(bytes, at + RECORD_HEAD, at + length, place,
+                kind === CALL || kind === TELL ? argLists.listOf : null)
                 : fixed === null ? undefined
                     : readFixed(fixed, readView(bytes), at + RECORD_HEAD, length - RECORD_HEAD,
-                        kind === TELL ? first : 0);
+                        kind === TELL ? first : 0, argLists.listOf);
         }
         catch (e){
             release(takenLends);
@@ -3075,6 +3148,11 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             else
             {
                 call.reject(value);
+            }
+            if (call.again === true)
+            {
+                call.resolve = call.reject = noSettle;
+                callsFree.push(call);
             }
         }
     };
@@ -3330,7 +3408,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             }
             const length = words[slot.at + REQUEST_BYTES];
             tallied(number, length);
-            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0, length));
+            args = /** @type {any[]} */ (readFixed(fixed.args, slot.requestView, 0, length, 0,
+                argLists.listOf));
         }
         catch (e){
             args = new Unread(e);
@@ -3676,14 +3755,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @returns {Record<string, string[]> | null}
      */
     const onlyOf = options=>{
-        const only = options?.only === undefined && options?.words === true ? {} : options?.only;
+        const only = options?.only === undefined && options?.words === true ? NO_METHODS
+            : options?.only;
         if (only === undefined)
         {
             return null;
         }
         if (typeof only !== 'object' || only === null || Array.isArray(only)
-            || !Object.values(only).every(list=>Array.isArray(list)
-                && list.every(name=>typeof name === 'string')))
+            || !namesMethods(/** @type {Record<string, unknown>} */ (only)))
         {
             throw new TypeError('link: a pump\'s only names methods by target: { target:'
                 + ' [method, ...] }');
@@ -4126,7 +4205,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @param {string | undefined} method @param {number} timeoutMs @param {boolean} beforeSend
      */
     const sleepFrom = (seen, until, what, method, timeoutMs, beforeSend)=>{
-        const left = until - performance.now();
+        // An endless wait reads no clock: a number made on the heap each time.
+        const left = until === Infinity ? Infinity : until - performance.now();
         if (left <= 0)
         {
             throw waitFailure(TIMED_WAIT, what, method, timeoutMs, beforeSend);
@@ -4200,10 +4280,9 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
     const ended = ()=>{
         letGo();
         late.clear();
-        for (const [id, call] of [...waiting])
+        for (const call of waiting.takeAll())
         {
-            waiting.delete(id);
-            timers.clear(id);
+            timers.clear(/** @type {number} */ (call.id));
             call.reject(new LinkClosed(callName(call.target, call.method)));
         }
         for (let slot = 0; slot < slots; slot++)
@@ -4456,6 +4535,8 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         }
     };
 
+    /** The records of calls with no deadline that were answered, for the next ones. @type {WaitingCall[]} */
+    const callsFree = [];
     /** The call `sendNow` sends, set just before its promise is made. */
     let callId = 0;
     let callTarget = '';
@@ -4472,8 +4553,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
         const args = callArgs;
         // Not kept past the send: the arguments are the caller's.
         callArgs = NO_ARGS;
-        sendCall(callId, args, { resolve, reject, target: callTarget, method: callMethod },
-            Infinity, Infinity);
+        const call = callsFree.pop() ?? { resolve, reject, target: '', method: '', again: true };
+        call.resolve = resolve;
+        call.reject = reject;
+        call.target = callTarget;
+        call.method = callMethod;
+        sendCall(callId, args, call, Infinity, Infinity);
     };
 
     /**
@@ -5015,10 +5100,12 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             const id = takeId(target, method);
             const started = performance.now();
             const until = deadlineOf(timeoutMs);
-            /** @type {WaitingCall} */
-            const got = { resolve: askAnswered, reject: askFailed, target, method,
-                value: undefined, error: undefined, id,
-                timeoutMs: until === Infinity ? 0 : timeoutMs };
+            // One of those asks that ended made: a wait that throws leaves its own behind.
+            const got = asksFree.pop() ?? askMade();
+            got.target = target;
+            got.method = method;
+            got.id = id;
+            got.timeoutMs = until === Infinity ? 0 : timeoutMs;
             const ticket = sendCall(id, args, got, until, timeoutMs);
             try
             {
@@ -5039,11 +5126,14 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 throw e;
             }
             note(target, method, performance.now() - started);
-            if (got.error !== undefined)
+            const { value, error } = got;
+            got.value = got.error = undefined;
+            asksFree.push(got);
+            if (error !== undefined)
             {
-                throw got.error;
+                throw error;
             }
-            return got.value;
+            return value;
         },
 
         /**

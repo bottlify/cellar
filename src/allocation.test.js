@@ -184,18 +184,59 @@ test('a link\'s word call makes nothing; a call in place makes its promise; a va
         left.pump();
         await answered;
     });
-    // Written in place and read where they lie, no view made: the arguments and
-    // the answer decoded as values, the waiting call's entry and its map's
-    // room, the promise - 504.0 bytes in five runs on Node 24, a constant, not a
-    // size; the bound that and `NOISE_BYTES`. A name made a call ("target.method", for
-    // its count) was 25 more, and a context for the closures of a handler's promise,
-    // made where the handler answered at once, 40 (544.0 to 545.9 in 1.4.3).
-    assert.ok(valueCall - awaited < 507, `${valueCall.toFixed(1)} bytes a value call, an`
+    // The promise with its two settlers, 216 bytes, and this test's own list of arguments, 16:
+    // 232.0 on Node 24. The waiting call's record and its place by number, and the list the
+    // other side reads the arguments into, are used again.
+    assert.ok(valueCall - awaited < 234, `${valueCall.toFixed(1)} bytes a value call, an`
         + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
 });
 
-test('a method\'s ask in place makes the list of arguments the answering side hands its handler'
-    + ' and the clock\'s numbers its wait is counted by, no record or value', async()=>{
+test('an ask, a call told and a pump of some of them make nothing of their own', async()=>{
+    const { a, b } = createLinkMemory({ words: 4 });
+    let got = 0;
+    const serving = openLink(b, { sum: { add: (/** @type {number} */ x,
+        /** @type {number} */ y)=>x + y, none: ()=>undefined, say: (/** @type {number} */ x)=>{
+        got += x;
+    } } }, { words: ()=>4 });
+    const asking = openLink(a, {});
+    const args = [1, 2];
+    /** @type {any[]} */
+    const none = [];
+    const words = { words: true };
+    const only = { only: { sum: ['say'] } };
+    /** @type {[string, () => void][]} */
+    const roads = [
+        ['an ask of values', ()=>{
+            got += asking.ask('sum', 'add', args);
+        }],
+        ['an ask of nothing', ()=>asking.ask('sum', 'none', none)],
+        ['a call told', ()=>{
+            asking.tell('sum', 'say', args);
+            serving.pump();
+        }],
+        ['a pump of words alone', ()=>{
+            serving.pump(words);
+        }],
+        ['a pump of named methods', ()=>{
+            asking.tell('sum', 'say', args);
+            serving.pump(only);
+        }],
+        ['an idle of no time', ()=>{
+            serving.idle(0);
+        }],
+    ];
+    for (const [what, road] of roads)
+    {
+        const made = await measured(()=>{
+            road();
+            return undefined;
+        });
+        assert.ok(made < NOISE_BYTES, `${made.toFixed(1)} bytes ${what}: ${allocatedWhere()}`);
+    }
+    assert.ok(got > 0);
+});
+
+test('a method\'s ask in place makes no list, record or value', async()=>{
     const { a, b } = createLinkMemory({ words: 4 });
     openLink(b, { sum: { add: (/** @type {number} */ x, /** @type {number} */ y)=>x + y } });
     const asking = openLink(a, {}, { methods: { sum: { add: { args: ['i32', 'f64'],
@@ -206,10 +247,9 @@ test('a method\'s ask in place makes the list of arguments the answering side ha
         sum += asking.ask('sum', 'add', args);
         return undefined;
     });
-    // The list the answering side reads the arguments into, 64 bytes, and the clock's
-    // readings of the ask's wait (`figures().asked`), 18 to 35 sampled: 82.5 to 100.0 in
-    // three runs on Node 24 beside two other agents' work. A value call makes 504 and more.
-    assert.ok(asked < 110, `${asked.toFixed(1)} bytes an ask in place: ${allocatedWhere()}`);
+    // A list of the arguments made a call was 64 bytes.
+    assert.ok(asked < NOISE_BYTES, `${asked.toFixed(1)} bytes an ask in place:`
+        + ` ${allocatedWhere()}`);
     assert.ok(sum > 0);
 });
 
@@ -260,6 +300,14 @@ test('a frame put out and read back makes its name in the page file and the view
     const yes = { evict: ()=>true, restore: ()=>true, drop: ()=>true };
     const space = openFrames({ ...parts, pageFile: yes });
     space.map(0, 65536);
+    // Frames mapped and unmapped: the pages in a list used again, the entries read signed.
+    const mapped = await measured(()=>{
+        space.map(8 * 65536, 8 * 65536);
+        space.unmap(8 * 65536, 8 * 65536);
+        space.settle();
+        return undefined;
+    });
+    assert.ok(mapped < 8, `${mapped.toFixed(1)} bytes a map and unmap of 8: ${allocatedWhere()}`);
     let out = 0;
     /** @param {typeof space} from */
     const outAndBack = from=>measured(()=>{

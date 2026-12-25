@@ -532,7 +532,7 @@ test('a worker counts a disk refusal once across a short take and retry', async(
     let attempts = 0;
     // No page given before is found, so each is asked for by itself.
     const answer = replacing(reader.pages, 'takeGiven', ()=>null, ()=>replacing(reader.pages,
-        'take', ()=>++attempts === 1 ? null : take(), ()=>reader.space.pin(0, 2 * F)));
+        'take', (/** @type {any} */ into)=>++attempts === 1 ? null : take(into), ()=>reader.space.pin(0, 2 * F)));
     assert.equal(attempts, 2);
     assert.equal(answer, 'failed');
     assert.equal(reader.space.figures().restoreFailed, 1);
