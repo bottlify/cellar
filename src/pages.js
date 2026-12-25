@@ -72,7 +72,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b00000;
+const PAGES_LAYOUT = -0x50b10000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -442,7 +442,7 @@ export const ROOM_PINNED = 3;
 export const pagesAccountBytes = options=>{
     const { count, spaces = SPACES, room = 0 } = bytesOptions('pagesAccountBytes',
         '{ count, spaces, room }', options);
-    return (bindingJournal(spaces) + 2 + HERE * HERE_WORDS + 2 * Math.ceil((count + room) / 32)
+    return (bindingJournal(spaces) + 3 + HERE * HERE_WORDS + 2 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
 };
 
@@ -539,6 +539,12 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(length: number) => (number | null)} rowRoom  {@internal} in an account without homes,
  *     where a row of frames goes on: `length` free pages inside the memory's length, or half as
  *     many, or `length` past its end. Null where there are none
+ * @property {(length: number, beside: number, row: number) =>
+ *     ({ page: number, given: number[], length: number }[] | null)} takeGiven  {@internal}
+ *     `length` pages in as few runs as may be, of those given before, and never given ones only
+ *     for as many as those lack: from page `beside` on where it lies free, else where `row` of
+ *     them lie. Fewer where they ran out or the memory would not have it; null where none given
+ *     before is free
  * @property {() => ({ page: number, length: number } | null)} homesAhead  {@internal} the homes the
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
@@ -907,7 +913,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     // The binding guard admits just one journal entry at a time.
     const H_RETURN = bindingJournal(spaces);
     const H_HERE = H_RETURN + 2;
-    const HEAD_WORDS = H_HERE + HERE * HERE_WORDS;
+    /** Moved at every page given back: while it stands, no page that was not free is. */
+    const H_GIVES = H_HERE + HERE * HERE_WORDS;
+    const HEAD_WORDS = H_GIVES + 1;
     /**
      * The epochs a word of a space goes by before they come round: a space is its word's
      * place and the epoch that word had as the space joined it (`epoch * spaces + place`),
@@ -1127,6 +1135,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** @param {number} index */
     const clearBit = index=>{
         Atomics.and(used, index >>> 5, ~(1 << (index & 31)));
+        Atomics.add(head, H_GIVES, 1);
     };
     /**
      * The hint of page `index` set by one that did not take it in its word's step
@@ -2175,6 +2184,95 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         return never;
     };
+    /** `H_GIVES` as it stood when no page given before was free (`givenBack`). */
+    let noneAt = -1;
+    /** The pages of hint word `word` given before and free now, the run kept as taken. @param {number} word */
+    const givenBits = word=>{
+        const past = count - (word << 5);
+        return Atomics.load(once, word) & ~(Atomics.load(used, word)
+            | (keptTo > keptFrom ? keptBits(word) : 0)) & (past >= 32 ? -1 : (1 << past) - 1);
+    };
+    /**
+     * How many pages given before are free now, `most` at most: those cost the machine nothing
+     * more. None is known at once until one is given back.
+     *
+     * @param {number} most
+     */
+    const givenBack = most=>{
+        const gives = Atomics.load(head, H_GIVES);
+        if (gives === noneAt)
+        {
+            return 0;
+        }
+        let found = 0;
+        for (let word = 0; word << 5 < count && found < most; word++)
+        {
+            found += bitsOf(givenBits(word));
+        }
+        noneAt = found === 0 && keptTo === keptFrom ? gives : -1;
+        return Math.min(found, most);
+    };
+    /** The run of free pages given before `givenRun` found: its first index and its length. */
+    const foundRun = { start: -1, length: 0 };
+    /**
+     * The shortest run of free pages given before that holds `length`, else the longest there is,
+     * left in `foundRun`.
+     *
+     * @param {number} length
+     */
+    const givenRun = length=>{
+        foundRun.start = -1;
+        foundRun.length = 0;
+        let since = 0;
+        const ends = (/** @type {number} */ end)=>{
+            const long = end - since;
+            const best = foundRun.length;
+            if (long > 0 && (long >= length ? best < length || long < best : long > best))
+            {
+                foundRun.start = since;
+                foundRun.length = long;
+            }
+            since = end + 1;
+        };
+        for (let word = 0; word << 5 < count; word++)
+        {
+            const bits = givenBits(word);
+            if (bits === -1)
+            {
+                continue;
+            }
+            const from = word << 5;
+            if (bits === 0)
+            {
+                ends(from);
+                since = from + 32;
+                continue;
+            }
+            for (let taken = ~bits; taken !== 0; taken &= taken - 1)
+            {
+                ends(from + 31 - Math.clz32(taken & -taken));
+            }
+        }
+        ends(count);
+    };
+    /**
+     * How many pages from `start`, `length` at most, are free, `fresh` of them never given.
+     *
+     * @param {number} start @param {number} length @param {number} fresh
+     */
+    const freeFrom = (start, length, fresh)=>{
+        let index = start;
+        for (let left = fresh; index >= 0 && index < Math.min(count, start + length); index++)
+        {
+            const bit = 1 << (index & 31);
+            if ((Atomics.load(used, index >>> 5) & bit) !== 0 || intoKept(index, 1)
+                || ((Atomics.load(once, index >>> 5) & bit) === 0 && --left < 0))
+            {
+                break;
+            }
+        }
+        return index - start;
+    };
     /** How many pages below the homes what can move leaves for what never moves. */
     const keptBelow = ()=>(
         // Before a program is there most of it: what never moves comes with one, in long ranges.
@@ -3112,6 +3210,39 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             start = start < 0 ? roomFor(half, 1, true) : start;
             start = start < 0 ? roomFor(length, 1) : start;
             return start < 0 ? null : first + start;
+        },
+        takeGiven(length, beside, row){
+            readKept();
+            const back = givenBack(length);
+            if (back === 0)
+            {
+                return null;
+            }
+            /** @type {{ page: number, given: number[], length: number }[]} */
+            const got = [];
+            let fresh = length - back;
+            let left = length;
+            for (let next = beside; left > 0;)
+            {
+                let start = next - first;
+                let long = freeFrom(start, left, fresh);
+                if (long === 0)
+                {
+                    givenRun(Math.max(left, row));
+                    start = foundRun.start;
+                    long = Math.min(left, foundRun.length);
+                }
+                const run = long > 0 ? self.takeAt(first + start, long) : null;
+                if (run === null)
+                {
+                    break;
+                }
+                got.push({ ...run, length: long });
+                left -= long;
+                fresh -= long - run.given.length;
+                next = first + start + long;
+            }
+            return got;
         },
         roomToGrow(length, unit = 1, among = false){
             readKept();

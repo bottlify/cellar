@@ -2252,6 +2252,45 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return got;
     };
 
+    /** Pages wherever they lie, `length` or as many as there are. @param {number} length */
+    const takeSingles = length=>{
+        /** @type {{ page: number, given: boolean }[]} */
+        const got = [];
+        try
+        {
+            for (let k = 0; k < length; k++)
+            {
+                const one = pages.take();
+                if (one === null)
+                {
+                    break;
+                }
+                got.push(one);
+            }
+        }
+        catch (e){
+            // A take that throws (a grow lock held): those taken before it go back.
+            giveUnplaced(got);
+            throw e;
+        }
+        count1('fallbackPages', got.length);
+        return got;
+    };
+    /** The pages of `runs`, one by one.
+     * @param {{ page: number, given: number[], length: number }[]} runs */
+    const pagesOf = runs=>{
+        const got = [];
+        for (const { page, given, length } of runs)
+        {
+            for (let k = 0, met = 0; k < length; k++)
+            {
+                const was = given[met] === page + k;
+                met += was ? 1 : 0;
+                got.push({ page: page + k, given: was });
+            }
+        }
+        return got;
+    };
     /**
      * Pages for the `wanted` frames from `first`, one run where possible:
      * its last page, saved delta, neighbour, any run or single pages. As many as were
@@ -2303,17 +2342,24 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const index = HOMES + Math.floor(first / EXTENT);
         const home = Atomics.load(words, index);
         const preferred = first + home - FRAMES_MOST - 1;
-        let run = null;
         // A free frame remembers its page even outside the extent's preferred run.
         // Claim it normally so reuse never holds RAM or trusts old contents.
-        if (stateOf(first) === FREE)
+        const kept = stateOf(first) === FREE ? pageOf(first) : 0;
+        const last = kept === NO_PAGE || kept === preferred ? 0 : kept;
+        // Without a window pages the program gave back come before any never touched, whatever row
+        // that parts: a touched one is the machine's for good.
+        if (pages.homes === 0)
         {
-            const last = pageOf(first);
-            if (last && last !== preferred && last !== NO_PAGE)
+            const runs = pages.takeGiven(length, before >= 0 ? before + 1 : last || preferred,
+                before >= 0 ? ROW : length);
+            if (runs !== null && runs.length > 0)
             {
-                run = pages.takeAt(last, length);
+                const got = pagesOf(runs);
+                // One taken by another meanwhile parted them: the rest where any is.
+                return got.length === length ? got : got.concat(takeSingles(length - got.length));
             }
         }
+        let run = last ? pages.takeAt(last, length) : null;
         // Without a window a stretch's place is worth no longer memory; the page after a
         // neighbour is, as a row grows by it, and comes first: the row may have moved.
         const rows = pages.homes === 0;
@@ -2383,27 +2429,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return Array.from({ length }, (_, k)=>({ page: run.page + k,
                 given: run.given.includes(run.page + k) }));
         }
-        /** @type {{ page: number, given: boolean }[]} */
-        const got = [];
-        try
-        {
-            for (let k = 0; k < length; k++)
-            {
-                const one = pages.take();
-                if (one === null)
-                {
-                    break;
-                }
-                got.push(one);
-            }
-        }
-        catch (e){
-            // A take that throws (a grow lock held): those taken before it go back.
-            giveUnplaced(got);
-            throw e;
-        }
-        count1('fallbackPages', got.length);
-        return got;
+        return takeSingles(length);
     };
     /**
      * Each page of `got` still taken by this opening and not placed, given back: what a

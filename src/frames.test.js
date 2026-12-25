@@ -1815,7 +1815,7 @@ test('a gone of a live opening fences it before its repair: the opening, racing 
 test('a fault on a frame let go of (zero) that another thread unmaps before it is given a page'
     + ' backs nothing: the frame stays unmapped', async()=>{
     let races = 0;
-    for (const at of ['pages.take', 'pages.takeAt', 'pages.takeRun'])
+    for (const at of ['pages.take', 'pages.takeAt', 'pages.takeRun', 'pages.takeGiven'])
     {
         const s = await spaceOf(8, 6);
         assert.equal(s.space.map(3 * F, F), 'ok');

@@ -69,6 +69,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- Without a window, frames mapped again after others were given back lie on the pages given back
+  first: a page never touched is taken only where those run out.
 - In a worker of WebKit's (Safari's engine) a wait on the event loop could sleep for ever: the
   engine loses a wake that comes as the worker's loop turns. While such a wait sleeps a timer now
   turns the loop, 1 ms after it began and then ever further apart, 64 ms at the most.
