@@ -15,8 +15,10 @@ import { test } from './test.fixture.js';
 import { memoryDisk } from './disk.fixture.js';
 import { FRAME_BYTES as F, frameAt, mapFrame } from './frame-table.js';
 import { framesBytes, openFrames } from './frames.js';
+import { openKeeper } from './keeper.js';
 import { createMemory, openMemory } from './memory.js';
 import { openQuiet, quietBytes } from './quiet.js';
+import { createReader } from './reader.js';
 import { reserveFlags } from './shared.js';
 
 const MIB = 1 << 20;
@@ -353,4 +355,30 @@ test('a floor full of bodies: one more has its place as the coldest go to the di
         counted(b);
         b.run.close();
     }
+});
+
+test('a keeper a host opens over run.arena has the floor as the run\'s own; the host\'s ranges'
+    + ' there are no part of it; its thread gone, the floor is kept for the next', async()=>{
+    const run = await createMemory({ memory: { hot: 32 * MIB, cacheFloor: 4 * MIB }, threads: 4 });
+    const other = openMemory(run.memory);
+    const at = run.arena.take(20 * F);
+    assert.equal(run.pages.figures().cached, 0, 'a host\'s range');
+    const keeper = await openKeeper({ memory: other.arena, budget: 16 * MIB, disk: null });
+    const reader = createReader({ shared: keeper.shared, keeper: keeper.calls });
+    const { cached } = run.pages.figures();
+    assert.ok(cached > 0, 'its index');
+    for (let page = run.pages.take(); page !== null; page = run.pages.take())
+    {
+        run.pages.placed(page.page);
+    }
+    for (let n = 0; n < 30; n++)
+    {
+        assert.equal(reader.put(`code/${n}`, new Uint8Array(60_000).fill(n)), true, `code ${n}`);
+    }
+    assert.ok(run.pages.figures().cached > cached + 20);
+    run.arena.give(at, 20 * F);
+    assert.equal(run.pages.figures().cached + run.pages.figures().floorLacks, 64);
+    run.identities.gone(other.identity.id, { ended: true });
+    assert.deepEqual([run.pages.figures().cached, run.pages.figures().floorLacks], [0, 64]);
+    run.close();
 });

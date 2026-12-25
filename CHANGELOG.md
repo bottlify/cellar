@@ -28,6 +28,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A memory made whole.** `createMemory({ memory: { whole: true } })` makes it as long as it may ever be, and it never grows. `run.growIfRoom(at, bytes)` is `grow` that answers -1 where there is no room after the range.
 - **Cellar's own pages have names too:** `small` for small ranges, `link` for a worker's link, `states` for the words of a space's frames.
 - **A floor for the cache.** `createMemory({ memory: { cacheFloor: bytes } })` keeps that much of the RAM for the cache: in a RAM a program keeps full, a body put later was refused every time.
+- **`sameRun(a, b)`** says whether two buffers are one run's memory.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
@@ -63,6 +64,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A lending costs no memory for its stash till a lend is copied there.** Its stash is no longer cleared as it is made.
 - **A memory is no longer than what is in use and a step.** A range that grows lay past the memory's end, and frames without a window 16 MiB apart: a small process had 109 MiB of length for 25 in use, and has 27. JavaScriptCore writes every page a memory grows by. A memory grows by 1 to 4 MiB at a time now.
 - **A miss in a full RAM with no disk costs the same whatever the RAM's size.** The frames' clock went over every frame that has nowhere to go, up to four times a miss; it looks at those that can leave.
+- **The cache gives back what a load left empty.** After a load its segments kept every page the bodies had taken till somebody asked: 114 MiB for 16 of bodies in a model of a game. A quiet sweep gives them back, and moves bodies together where half is holes.
 - **Small ranges share pages.** Past the first 1 MiB of small places, one of up to 32 KiB took a page of 64 KiB for itself; they share pages now.
 - **A reader forgets names it has not met lately.** It remembers two generations of 1,024 names in place of 65,536: half a megabyte a thread at the most, where it could be 8.
 - **A thread loads the part of Cellar it uses.** A build that splits its code keeps in each thread the modules that thread names, and the keeper is loaded when one is opened.

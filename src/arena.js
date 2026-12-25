@@ -61,7 +61,8 @@ export const RANGE_UNIT = 4096;
  * makes yet, `runOver(length, ranges, into)` where one
  * lies among pages free and ranges its user can give back, `keeperRun(generation, says)` that
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
- * `overFloor()` how many pages its user holds past those it keeps whatever is wanted;
+ * `overFloor()` how many pages its user holds past those it keeps whatever is wanted, and
+ * `forCache()` the arena whose ranges count to those, which a keeper asks for as it opens;
  * `onWanted(answer, inWait)` runs `answer` on its user's thread's event loop each time that
  * want rises, and `inWait` in that thread's own waits for room, and `wantsAt()` is the word
  * that moves then, for a wait of that thread to watch; `wants()` which want it is by now, and
@@ -84,7 +85,7 @@ export const RANGE_UNIT = 4096;
  *         into: { at: number, free: number, most: number }) => void,
  *     homesAhead?: () => ({ at: number, bytes: number } | null),
  *     clearable?: (length: number) => number,
- *     overFloor?: () => number,
+ *     overFloor?: () => number, forCache?: () => Arena,
  *     homesFrom?: number,
  *     beside?: (bytes: number) => boolean,
  *     homesEnd?: () => number,

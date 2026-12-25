@@ -1611,7 +1611,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         try
         {
             const was = lackNow();
-            Atomics.add(head, word, by);
+            Atomics.store(head, word, Math.max(0, Atomics.load(head, word) + by));
             const lacks = lackNow() - was;
             if (lacks !== 0)
             {
@@ -2057,7 +2057,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 leaveHere(place, opening);
             }
         }
-        if (Atomics.compareExchange(head, H_GIVER, opening, 0) === opening)
+        const wasGiver = Atomics.compareExchange(head, H_GIVER, opening, 0) === opening;
+        if (wasGiver)
         {
             Atomics.store(head, H_SPARE, 0);
             // The run it was making is made by nobody now.
@@ -2104,6 +2105,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 charged += Atomics.load(charges, slot) & CHARGED;
             }
+            // The keeper's own thread gone, none of the cache's are held for it.
+            wasGiver && Atomics.store(head, H_CACHED, 0);
             charged += lackNow();
             Atomics.store(head, H_CHARGED, charged);
             charged > 0 && countLeft();
@@ -4394,7 +4397,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         }
         return start * PAGE_BYTES;
     };
-    return {
+    /** @type {ReturnType<typeof pageArena>} */
+    const self = {
         memory,
         // Its pages are the account's from the take: a range holds them all.
         holds: PAGE_BYTES,
@@ -4487,6 +4491,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             }
         },
         overFloor: ()=>(cache ? pages.overFloor() : Infinity),
+        // Whatever arena of the run a host opens its keeper over: its ranges are the cache's.
+        forCache: ()=>(cache || pages.floor === 0 ? self : pageArena(memory, pages, mark, true)),
         // The run's memory's one want, which the keeper answers as a giver beside the
         // spaces: the demand. What the spaces have on its way already is not given twice,
         // but for takers it did not come to by their first look.
@@ -4657,4 +4663,5 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             pages.dropRun();
         },
     };
+    return self;
 }
