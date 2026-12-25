@@ -67,4 +67,5 @@ about a second after the last. A blocking wait (`wait`) and a page's own thread 
 other engines pay nothing. `WebAssembly.compile` and `instantiate` are
 answered the same way and lost the same way: `turning(promise)` (`@bottlify/cellar/advanced`)
 guards one. A worker's own `Atomics.waitAsync` has no such guard. `npm run
-test:webkit` shows the wakes lost and the guard at work, in WebKitGTK.
+test:webkit` shows the wakes lost and the guard at work, in WebKitGTK, and that a thread's turns
+leave it its timers there.

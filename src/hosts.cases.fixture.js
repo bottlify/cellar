@@ -224,6 +224,37 @@ export const hostCases = {
         }
         return { said };
     },
+    async ['turns one after another leave the thread its timers'](){
+        /** @type {string[]} */
+        const said = [];
+        const bell = openDoorbell(createDoorbell());
+        /** @type {Record<string, () => Promise<unknown>>} */
+        const turns = { 'turn': ()=>bell.turn(),
+            'turnThen': ()=>new Promise(resolve=>bell.turnThen(()=>resolve(undefined))) };
+        for (const [name, turn] of Object.entries(turns))
+        {
+            let timers = 0;
+            const timer = setInterval(()=>timers++, 5);
+            const until = performance.now() + 500;
+            while (performance.now() < until)
+            {
+                const from = performance.now();
+                while (performance.now() - from < 1)
+                {
+                    // A slice of the thread's work.
+                }
+                await turn();
+            }
+            clearInterval(timer);
+            // A worker of WebKit's had one in a second, its wakes run before every timer.
+            if (timers < 10)
+            {
+                return { said, fail: `${name}: ${timers} timers of 5 ms in 500 ms of turns` };
+            }
+            said.push(`${name}: ${timers} timers of 5 ms in 500 ms of turns`);
+        }
+        return { said };
+    },
     async ['a run attaches a module worker with no message of its own: it joins, a call each'
         + ' way over the link, a ring it placed read here, the host\'s own messages pass in'
         + ' order around attach, and end says it gone, its places back'](){
