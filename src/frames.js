@@ -6175,6 +6175,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * A page for a chunk's states, taken as what never moves is: one that lay in the home of a
+     * frame to come kept that frame astray for the space's life, and every one after it.
+     */
+    const takeForState = ()=>pages.takeRun(1, 1, 'stays', runTaken);
+    /**
      * The state pages of the chunks of frames `[first, end)` there: a page taken
      * from the account, zeroed and recorded where a chunk has none - its page word,
      * then the directory (a thread that ends between leaves a page recorded that
@@ -6191,11 +6196,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 continue;
             }
-            let got = pages.take();
+            let got = takeForState();
             if (got === null)
             {
                 const room = makeRoom(1);
-                got = room === 'ok' ? pages.take() : null;
+                got = room === 'ok' ? takeForState() : null;
                 if (got === null)
                 {
                     return room === 'ok' ? 'later' : room;

@@ -1595,3 +1595,33 @@ test('a turn that empties a page for the frame that waits for it puts none of th
     keeper.close();
     run.close();
 });
+
+test('the page of a chunk\'s states lies in no home, the room below the homes full of bodies',
+    async()=>{
+        const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
+        const { run, space } = s;
+        const { pages } = run;
+        const keeper = await run.openKeeper({ disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        for (let n = 0; n < 2600; n++)
+        {
+            assert.ok(reader.put(`b/${n}`, new Uint8Array(100_000)));
+        }
+        // What is left below goes to small loans, till one has a page past the homes.
+        while (true)
+        {
+            const loan = pages.takeRun(1, 1, 'stays-here');
+            assert.ok(loan !== null);
+            pages.placed(loan.page);
+            if (loan.page >= pages.homesAt)
+            {
+                break;
+            }
+        }
+        assert.equal(space.map(4100 * F, F), 'ok');
+        const states = Array.from({ length: pages.count }, (_, k)=>pages.first + k).filter(page=>
+            pages.holderOf(page).name === 'states');
+        assert.ok(states.length > 0);
+        assert.deepEqual(states.filter(page=>page >= pages.homesAt), []);
+        run.close();
+    });
