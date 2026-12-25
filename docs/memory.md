@@ -330,6 +330,17 @@ step, to a taker that waits (`withRoom`) from an ask nobody waits for; the one t
 again. `figures()` counts those (`runsGaveWay`), and the asks let go of past their bound, 0 in a
 sound run (`runsOverdue`).
 
+**What a thread keeps from others it lets go of while it waits.** Pages lent to another thread may
+come back only by this one's hand: the lends told, the answers read. `run.pages.settledBy(fn)` says
+how, once a thread: `fn` is called at each look of every wait for pages in Cellar - a `place`, a
+reader's urgent room, `withRoom` - before the pages are asked for again, and answers whether a
+reader has pages of this thread's still. Those are waited for 5 s, where a pin nobody lets go of is
+given one. It takes no pages itself.
+
+`figures().longWaits` counts the waits of a second and more on every thread, their ms, and of the
+longest its pages, its thread and the thread whose section held it (0 for none), each by the place of
+its identity.
+
 **No two that wait wait for each other.** A frame leaves once the threads inside a section of its
 space have left it, and one that waits for pages in there does not leave. So a taker that waits says
 which space it is inside a section of, and nothing is put out for another's want there: neither a

@@ -398,7 +398,7 @@ test('the account lies in what the memory holds and never in the pages it hands 
     const memory = memoryOf(16);
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 0, count: 16 }), /lies in/);
     assert.throws(()=>openPages({ identity: identity(), memory, at: PAGE_BYTES, first: 2, count: 4 }), /hold/);
-    assert.equal(pagesAccountBytes({ count: 12 }), (654 + 4 * 64 + 2 + 12) * 4,
+    assert.equal(pagesAccountBytes({ count: 12 }), (660 + 4 * 64 + 2 + 12) * 4,
         'head and binding journal, four words a space, two bit sets, a taker a page');
     openPages({ identity: identity(), memory, at: 0, first: 1, count: 12 });
     assert.throws(()=>openPages({ identity: identity(), memory, at: 0, first: 1, count: 13 }), /of 12 pages/,
@@ -616,7 +616,8 @@ test('a thread that ends holding pages it took and had not placed: gone gives th
         lockedBy: 0, locksBroken: 0, reclaimed: 3,
         unplaced: 0, demand: 0, spaces: 0, held: 0, committed: 0, limit: 0,
         floor: 0, cached: 0, floorLacks: 0, floorStops: 0,
-        runsGaveWay: 0, runsOverdue: 0 });
+        runsGaveWay: 0, runsOverdue: 0,
+        longWaits: { times: 0, ms: 0, longest: null } });
     assert.throws(()=>pages.gone(pages.id), /not another's/);
     assert.throws(()=>pages.placed(said.run), /not taken by opening/);
 });
@@ -704,9 +705,9 @@ test('a thread that ends holding the grow lock: gone breaks it, its holder named
 test('an account has as many spaces of frames as it was made for: chosen at its making, every'
     + ' opening saying the same, one more refused loudly', ()=>{
     const memory = memoryOf(8);
-    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (654 + 4 * 2 + 2 * 1 + 8) * 4);
+    assert.equal(pagesAccountBytes({ count: 8, spaces: 2 }), (660 + 4 * 2 + 2 * 1 + 8) * 4);
     assert.equal(pagesAccountBytes({ count: 8, spaces: 2, room: 40 }),
-        (654 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
+        (660 + 4 * 2 + 2 * 2 + 8 + 2 * 40) * 4,
         'a taker and a charge a page of room');
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 8,
         spaces: 2 });

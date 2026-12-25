@@ -80,6 +80,9 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- `pages.settledBy(fn)`: what a thread lets go of for others at each look of any wait for pages in
+  Cellar. A program's thread slept for a page that only its own next step would have freed.
+  `figures().longWaits` counts the waits of a second and more, and names the thread that held the longest.
 - Threads that wait for homes the cache has a page of ask each in a word of its own, eight at once: a
   second one's wait ran out while the first was answered. `figures().slowDiskCalls` counts the calls
   of the disk that took 8, 50 and 200 ms.

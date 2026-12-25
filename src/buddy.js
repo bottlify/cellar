@@ -161,11 +161,12 @@ export function createBuddy(bytes, store){
     let freedMost = top;
 
     /**
-     * @param {Int32Array} all  the words, read once by the call
+     * @param {Int32Array} all  the words, and the marks, read once by the call
+     * @param {Int8Array} marks
      * @param {number} order @param {number} start  a block not free, added free
      */
-    const addFree = (all, order, start)=>{
-        views.signed[MARKS + start] = FREE | order;
+    const addFree = (all, marks, order, start)=>{
+        marks[MARKS + start] = FREE | order;
         if (order > freedMost)
         {
             freedMost = order;
@@ -183,10 +184,10 @@ export function createBuddy(bytes, store){
         all[TAILS + order] = start;
     };
 
-    /** @param {Int32Array} all @param {number} start  a free block, taken off its list */
-    const takeFree = (all, start)=>{
-        const order = views.signed[MARKS + start] & ORDER;
-        views.signed[MARKS + start] = -1;
+    /** @param {Int32Array} all @param {Int8Array} marks @param {number} start  a free block, taken off its list */
+    const takeFree = (all, marks, start)=>{
+        const order = marks[MARKS + start] & ORDER;
+        marks[MARKS + start] = -1;
         if (all[PREVIOUS + start] >= 0)
         {
             all[NEXT + all[PREVIOUS + start]] = all[NEXT + start];
@@ -208,32 +209,32 @@ export function createBuddy(bytes, store){
     /**
      * The block of `order` at `start` free, joined with its twins as far as they are.
      *
-     * @param {Int32Array} all @param {number} order @param {number} start
+     * @param {Int32Array} all @param {Int8Array} marks @param {number} order @param {number} start
      */
-    const join = (all, order, start)=>{
+    const join = (all, marks, order, start)=>{
         while (order < top)
         {
             const twin = start ^ (1 << order);
-            if (views.signed[MARKS + twin] !== (FREE | order))
+            if (marks[MARKS + twin] !== (FREE | order))
             {
                 break;
             }
-            takeFree(all, twin);
+            takeFree(all, marks, twin);
             start = Math.min(start, twin);
             order++;
         }
-        addFree(all, order, start);
+        addFree(all, marks, order, start);
     };
 
     /**
      * The order of the free block that holds the one of `order` at `start`, past `top` where
      * none does.
      *
-     * @param {number} start @param {number} order
+     * @param {Int8Array} marks @param {number} start @param {number} order
      */
-    const freeAround = (start, order)=>{
+    const freeAround = (marks, start, order)=>{
         let at = order;
-        while (at <= top && views.signed[MARKS + (start & -(1 << at))] !== (FREE | at))
+        while (at <= top && marks[MARKS + (start & -(1 << at))] !== (FREE | at))
         {
             at++;
         }
@@ -244,17 +245,17 @@ export function createBuddy(bytes, store){
      * The free block of order `at` that holds `start` taken off its list and split down to
      * the one of `order` that starts there, the half that does not hold it left free each time.
      *
-     * @param {Int32Array} all
+     * @param {Int32Array} all @param {Int8Array} marks
      * @param {number} start @param {number} at @param {number} order
      */
-    const splitTo = (all, start, at, order)=>{
+    const splitTo = (all, marks, start, at, order)=>{
         let block = start & -(1 << at);
-        takeFree(all, block);
+        takeFree(all, marks, block);
         while (at > order)
         {
             at--;
             const upper = block + (1 << at);
-            addFree(all, at, start >= upper ? block : upper);
+            addFree(all, marks, at, start >= upper ? block : upper);
             block = start >= upper ? upper : block;
         }
     };
@@ -266,22 +267,22 @@ export function createBuddy(bytes, store){
      * these steps again for now, a temporary exception measured there; `placeAt`
      * calls this.
      *
-     * @param {Int32Array} all
+     * @param {Int32Array} all @param {Int8Array} marks
      * @param {number} start @param {number} order @param {number} count
      * @param {number} length @param {number} owner
      */
-    const body = (all, start, order, count, length, owner)=>{
+    const body = (all, marks, start, order, count, length, owner)=>{
         for (let end = 1 << order, piece = order - 1; piece >= 0; piece--)
         {
             if (end - (1 << piece) >= count)
             {
                 end -= 1 << piece;
-                addFree(all, piece, start + end);
+                addFree(all, marks, piece, start + end);
             }
         }
         all[OWNERS + start] = owner;
         all[LENGTHS + start] = count;
-        views.signed[MARKS + start] = BODY;
+        marks[MARKS + start] = BODY;
         all[GIVEN]++;
         all[USED] += count * GRAIN;
         all[ASKED] += length;
@@ -290,16 +291,17 @@ export function createBuddy(bytes, store){
     if (fresh)
     {
         const all = views.ints;
+        const marks = views.signed;
         all.fill(-1, HEADS, NEXT);
         all.fill(0, GIVEN, GIVEN + 3);
-        views.signed.fill(-1, MARKS, MARKS + grains);
-        addFree(all, top, 0);
+        marks.fill(-1, MARKS, MARKS + grains);
+        addFree(all, marks, top, 0);
     }
     else if (store?.from !== undefined)
     {
         for (let at = store.from / GRAIN; at < grains; at *= 2)
         {
-            join(views.ints, log2(at), at);
+            join(views.ints, views.signed, log2(at), at);
         }
     }
 
@@ -327,11 +329,11 @@ export function createBuddy(bytes, store){
      * another wrote over have a length or a mark no list has: a walk that went on by them would
      * stand still or go back, and never end.
      *
-     * @param {Int32Array} all
+     * @param {Int32Array} all @param {Int8Array} marks
      * @param {number} at
      */
-    const stepAt = (all, at)=>{
-        const mark = views.signed[MARKS + at];
+    const stepAt = (all, marks, at)=>{
+        const mark = marks[MARKS + at];
         const step = mark === BODY ? all[LENGTHS + at] : (mark & FREE) !== 0 && mark > 0
             ? 1 << (mark & ORDER) : 0;
         return step > 0 && step <= grains - at ? step : notWhole(at);
@@ -373,6 +375,7 @@ export function createBuddy(bytes, store){
                 return -1;
             }
             const all = views.ints;
+            const marks = views.signed;
             const count = Math.ceil(length / GRAIN);
             const order = orderOf(count);
             /** The last grain a body may start at. */
@@ -402,12 +405,12 @@ export function createBuddy(bytes, store){
             {
                 return -1;
             }
-            takeFree(all, start);
+            takeFree(all, marks, start);
             // Split down to the order asked, the upper halves left free.
             while (at > order)
             {
                 at--;
-                addFree(all, at, start + (1 << at));
+                addFree(all, marks, at, start + (1 << at));
             }
             // A temporary exception: `body`'s steps written here again, not called.
             // `body` has no cold part to move out (no throw, message or figure), yet
@@ -421,12 +424,12 @@ export function createBuddy(bytes, store){
                 if (end - (1 << piece) >= count)
                 {
                     end -= 1 << piece;
-                    addFree(all, piece, start + end);
+                    addFree(all, marks, piece, start + end);
                 }
             }
             all[OWNERS + start] = owner;
             all[LENGTHS + start] = count;
-            views.signed[MARKS + start] = BODY;
+            marks[MARKS + start] = BODY;
             all[GIVEN]++;
             all[USED] += count * GRAIN;
             all[ASKED] += length;
@@ -449,13 +452,13 @@ export function createBuddy(bytes, store){
                 return false;
             }
             // The free block that holds it, of its order or larger.
-            const at = freeAround(start, order);
+            const at = freeAround(views.signed, start, order);
             if (at > top)
             {
                 return false;
             }
-            splitTo(views.ints, start, at, order);
-            body(views.ints, start, order, count, length, owner);
+            splitTo(views.ints, views.signed, start, at, order);
+            body(views.ints, views.signed, start, order, count, length, owner);
             return true;
         },
         /**
@@ -469,8 +472,9 @@ export function createBuddy(bytes, store){
          */
         grow(offset, length, below = bytes){
             const all = views.ints;
+            const marks = views.signed;
             const start = grainAt(offset);
-            if (start < 0 || views.signed[MARKS + start] !== BODY)
+            if (start < 0 || marks[MARKS + start] !== BODY)
             {
                 throw new Error(`cache: no body at ${offset} to grow`);
             }
@@ -487,18 +491,18 @@ export function createBuddy(bytes, store){
             // The grains after it: free blocks, each starting where the one before ends
             // (its tail was left so, and given back so).
             let end = start + count;
-            for (; end < start + wanted; end += 1 << (views.signed[MARKS + end] & ORDER))
+            for (; end < start + wanted; end += 1 << (marks[MARKS + end] & ORDER))
             {
                 // Nothing starts there, a body does, or a page given away.
-                if ((views.signed[MARKS + end] & AWAY) !== FREE)
+                if ((marks[MARKS + end] & AWAY) !== FREE)
                 {
                     return false;
                 }
             }
             for (let at = start + count; at < end;)
             {
-                const step = 1 << (views.signed[MARKS + at] & ORDER);
-                takeFree(all, at);
+                const step = 1 << (marks[MARKS + at] & ORDER);
+                takeFree(all, marks, at);
                 at += step;
             }
             all[LENGTHS + start] = wanted;
@@ -512,7 +516,7 @@ export function createBuddy(bytes, store){
                 {
                     piece++;
                 }
-                join(all, piece, at);
+                join(all, marks, piece, at);
                 at += 1 << piece;
             }
             return true;
@@ -524,13 +528,14 @@ export function createBuddy(bytes, store){
          */
         give(offset, length){
             const all = views.ints;
+            const marks = views.signed;
             let at = grainAt(offset);
-            if (at < 0 || views.signed[MARKS + at] !== BODY)
+            if (at < 0 || marks[MARKS + at] !== BODY)
             {
                 throw new Error(`cache: no body at ${offset} to give back`);
             }
             const count = all[LENGTHS + at];
-            views.signed[MARKS + at] = -1;
+            marks[MARKS + at] = -1;
             all[GIVEN]--;
             all[USED] -= count * GRAIN;
             all[ASKED] -= length;
@@ -540,7 +545,7 @@ export function createBuddy(bytes, store){
             {
                 if (at + (1 << piece) <= offset / GRAIN + count)
                 {
-                    join(all, piece, at);
+                    join(all, marks, piece, at);
                     at += 1 << piece;
                 }
             }
@@ -578,6 +583,7 @@ export function createBuddy(bytes, store){
          */
         ownersInto(from, span, found){
             const all = views.ints;
+            const marks = views.signed;
             let count = 0;
             let at = grainOf(from);
             // Only where a body or a free block starts is a mark: the first
@@ -586,9 +592,9 @@ export function createBuddy(bytes, store){
             for (let order = log2(span / GRAIN) + 1; order <= top; order++)
             {
                 const start = at & -(1 << order);
-                if (views.signed[MARKS + start] !== -1)
+                if (marks[MARKS + start] !== -1)
                 {
-                    if (views.signed[MARKS + start] === BODY && start + all[LENGTHS + start] > at)
+                    if (marks[MARKS + start] === BODY && start + all[LENGTHS + start] > at)
                     {
                         found[count++] = all[OWNERS + start];
                         at = start + all[LENGTHS + start];
@@ -599,11 +605,11 @@ export function createBuddy(bytes, store){
             while (at < (from + span) / GRAIN)
             {
                 // A body or a free block starts here.
-                if (views.signed[MARKS + at] === BODY)
+                if (marks[MARKS + at] === BODY)
                 {
                     found[count++] = all[OWNERS + at];
                 }
-                at += stepAt(all, at);
+                at += stepAt(all, marks, at);
             }
             return count;
         },
@@ -617,7 +623,8 @@ export function createBuddy(bytes, store){
             for (let at = 0; at < grains;)
             {
                 const all = views.ints;
-                if (views.signed[MARKS + at] === BODY)
+                const marks = views.signed;
+                if (marks[MARKS + at] === BODY)
                 {
                     const length = all[LENGTHS + at];
                     visit(at * GRAIN, all[OWNERS + at]);
@@ -625,7 +632,7 @@ export function createBuddy(bytes, store){
                 }
                 else
                 {
-                    const mark = views.signed[MARKS + at];
+                    const mark = marks[MARKS + at];
                     at += mark === -1 ? 1 : 1 << (mark & ORDER);
                 }
             }
@@ -717,30 +724,31 @@ export function createBuddy(bytes, store){
         withdrawAt(offset, span){
             const unit = log2(span / GRAIN);
             const start = grainAt(offset);
-            const at = start < 0 ? top + 1 : freeAround(start, unit);
+            const at = start < 0 ? top + 1 : freeAround(views.signed, start, unit);
             if (at > top)
             {
                 return false;
             }
-            splitTo(views.ints, start, at, unit);
+            splitTo(views.ints, views.signed, start, at, unit);
             views.signed[MARKS + start] = AWAY | unit;
             return true;
         },
         /** The span withdrawn at `offset` room again, joined as far as it goes. @param {number} offset */
         restore(offset){
             const all = views.ints;
+            const marks = views.signed;
             const start = grainOf(offset);
-            const mark = views.signed[MARKS + start];
+            const mark = marks[MARKS + start];
             if ((mark & AWAY) !== AWAY || mark === -1)
             {
                 throw new Error(`cache: no room withdrawn at ${offset}`);
             }
-            views.signed[MARKS + start] = -1;
-            join(all, mark & ORDER, start);
+            marks[MARKS + start] = -1;
+            join(all, marks, mark & ORDER, start);
         },
         /** Whether the span at `offset` is free, withdrawn or not. @param {number} offset @param {number} span */
         bare: (offset, span)=>self.away(offset)
-            || (grainAt(offset) >= 0 && freeAround(offset / GRAIN, log2(span / GRAIN)) <= top),
+            || (grainAt(offset) >= 0 && freeAround(views.signed, offset / GRAIN, log2(span / GRAIN)) <= top),
         /** Whether a span withdrawn starts at `offset`. @param {number} offset */
         away(/** @type {number} */ offset){
             const at = grainAt(offset);
@@ -755,17 +763,18 @@ export function createBuddy(bytes, store){
          * @param {number} length @param {number} span @param {number} below @param {number} [past]
          */
         formable(length, span, below, past = 0){
+            const marks = views.signed;
             const size = Math.max(blockOf(length), span) / GRAIN;
             for (let block = past / GRAIN; block + size <= grains
                 && block * GRAIN + length <= below; block += size)
             {
                 let some = false;
                 let at = block;
-                while (at < block + size && views.signed[MARKS + at] !== -1
-                    && (views.signed[MARKS + at] & FREE) !== 0)
+                while (at < block + size && marks[MARKS + at] !== -1
+                    && (marks[MARKS + at] & FREE) !== 0)
                 {
-                    some ||= (views.signed[MARKS + at] & AWAY) === AWAY;
-                    at += 1 << (views.signed[MARKS + at] & ORDER);
+                    some ||= (marks[MARKS + at] & AWAY) === AWAY;
+                    at += 1 << (marks[MARKS + at] & ORDER);
                 }
                 if (some && at >= block + size)
                 {
@@ -777,11 +786,12 @@ export function createBuddy(bytes, store){
         /** Where the last body ends, 0 with none. */
         end(){
             const all = views.ints;
+            const marks = views.signed;
             let end = 0;
             for (let at = 0; at < grains;)
             {
-                const placed = views.signed[MARKS + at] === BODY;
-                at += stepAt(all, at);
+                const placed = marks[MARKS + at] === BODY;
+                at += stepAt(all, marks, at);
                 end = placed ? at : end;
             }
             return end * GRAIN;

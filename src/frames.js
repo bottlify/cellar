@@ -8315,7 +8315,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         open: ()=>!closed,
         ending: ()=>Atomics.load(words, H_ENDING) !== 0, give: giveForTake });
     // Told apart from others' sections in a wait of this thread's (`Pages.coming`).
-    pages.insideBy(frames, place, ()=>quiet.mine());
+    pages.insideBy(frames, place, ()=>quiet.mine(), ()=>heldBy().map(one=>one.slot + 1));
     // The thread's way to put out frames for a take that is no space's (a place, a reach):
     // the first opening on that opening of the account, one given a page file before it.
     if (pageFile !== null)
