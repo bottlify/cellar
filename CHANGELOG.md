@@ -32,7 +32,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 
 ### Speed, memory and size
 
-- **The keeper loads when it is opened.** Bundled with code splitting, a thread that opens none leaves its 143 KB out. The rest has grown: `createMemory` starts with 231 KB, where all of it was 203 (minified, before compression).
+- **Parts load when they are used, and the whole has grown.** Bundled with code splitting (minified, before compression), `createMemory` starts with 231 KB; opening a keeper loads 79 KB more, and frames ended from outside or given room 63. In 2.0.0 `createMemory` with its keeper was 203 KB in one piece.
 - **Memory is no longer than its use.** A small process had 109 MiB of length for 25 in use, and has 27. The cache gives back what a load left empty, small places share pages, and a stash costs nothing until it is used.
 - **Room costs the cache less.** The keeper gives as it is asked, not at its next sweep; empty pages go first, then bodies are moved together, and only then does the least recently read body leave.
 - **Fewer old buffers held.** Views of a memory that grew in 73 steps held 73 buffers of it, now one a doubling.
