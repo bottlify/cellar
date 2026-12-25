@@ -51,6 +51,7 @@ import { NAMED, PAGE_BYTES, SETTLE_MS, namedMark, openPages, pageArena, pagesAcc
 import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
+import { growSpans } from './spans-grown.js';
 import { spansBytes, spansHeadBytes, spansOver, writeSpansHead } from './spans.js';
 import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
@@ -116,8 +117,14 @@ const ADDRESSES_MOST = PLACE_REACH;
  * memory's repair visits - and the mark of its name (`namedMark`), 0 for none. A record a page
  * of the account and of the room, so a run never lacks one and a give finds its own by its page.
  */
-const RUN_WORDS = 4;
+const RUN_WORDS = 6;
 const KIND_SPANS = 1;
+/**
+ * A step of spans that grow (`growSpans`): spans in the list of a first run, which is `KIND_SPANS`
+ * and has the most they may take in its sixth word. The fifth word of each is the next step's
+ * record, one more, 0 for none; a step's sixth, when it was found empty.
+ */
+const KIND_STEP = -1;
 /**
  * A page of small ranges, taken once the head's segment has no block for one: spans any thread's
  * place and give reach under the places' lock. Full, its kind is this, else this, one, and the
@@ -530,6 +537,19 @@ function handleOf(memory, directory, identities, identity, pages){
         bufferReaching(memory, (pageOf(n) + runs[n]) * PAGE_BYTES);
         return spansOver({ memory, head: pageOf(n) * PAGE_BYTES, identity });
     };
+    /** The steps opened here, by record: one taken there again is as long, or opened anew. @type {Map<number, ReturnType<typeof spansOf>>} */
+    const stepsOpen = new Map();
+    /** The spans of step `n`, or of a first run. @param {number} n */
+    const stepSpans = n=>{
+        let spans = stepsOpen.get(n);
+        if (spans === undefined || spansBytes({ bytes: spans.bytes }) > runs[n] * PAGE_BYTES
+            || spansBytes({ bytes: spans.bytes }) <= (runs[n] - 1) * PAGE_BYTES)
+        {
+            spans = spansOf(n);
+            stepsOpen.set(n, spans);
+        }
+        return spans;
+    };
     /** The small pages opened here, by record: a page small again is its old one's spans. @type {Map<number, ReturnType<typeof spansOf>>} */
     const smallPages = new Map();
     /** The spans of the small page of record `n`. @param {number} n */
@@ -658,12 +678,25 @@ function handleOf(memory, directory, identities, identity, pages){
         {
             // Its spans go with it only where they are this thread's: a span another
             // holds - lent to it, or placed by it - is that thread's to give first.
-            const others = [...spansOf(n).owners()].filter(owner=>owner !== identity.id);
+            const steps = stepsOf(n);
+            const others = [...new Set(steps.flatMap(one=>[...spansOf(one).owners()]))]
+                .filter(owner=>owner !== identity.id);
             if (others.length > 0)
             {
                 throw new RangeError(`memory: the spans at ${at} hold spans of identity`
                     + ` ${others.join(', ')}: given back by them first, or at their gone`);
             }
+        }
+        else if (runs[n + 2] === KIND_STEP)
+        {
+            throw new RangeError(`memory: the range at ${at} is a step of spans that grow: they`
+                + ' give it back');
+        }
+        // The steps first: the last found by the first's list, whatever stops this between.
+        for (let one = runs[n + 2] === KIND_SPANS ? runs[n + 4] - 1 : -1; one >= 0;
+            one = runs[n + 4] - 1)
+        {
+            dropStep(n, one);
         }
         if (giveRun(n, identity.id) > 0)
         {
@@ -671,6 +704,120 @@ function handleOf(memory, directory, identities, identity, pages){
         }
         return true;
     };
+    /** The runs of the spans of record `n`, the first and its steps. Under the lock. @param {number} n */
+    const stepsOf = n=>{
+        const all = [n];
+        for (let one = runs[n + 4] - 1; one >= 0; one = runs[one + 4] - 1)
+        {
+            all.push(one);
+        }
+        return all;
+    };
+    /**
+     * Step `n`, the one after `before`, out of the list and given back. Under the lock.
+     *
+     * @param {number} before @param {number} n
+     */
+    const dropStep = (before, n)=>{
+        const holder = runs[n + 1];
+        // This thread's before it is in no list: its gone then finds it, listed or not.
+        Atomics.store(runs, n + 1, identity.id);
+        Atomics.store(runs, before + 4, runs[n + 4]);
+        giveRun(n, holder);
+    };
+    /** Whether step `n` is in the list of any first run. Under the lock. @param {number} n */
+    const listedStep = n=>{
+        for (let one = 0; one < runs.length; one += RUN_WORDS)
+        {
+            if (runs[one + 1] !== 0 && runs[one + 4] === n + 1)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    /**
+     * The spans of record `n` after thread `id` is gone: its own, of the first run and of every
+     * step, given back or returned to their lenders, then all held on by a live thread that holds
+     * a span of any - a span lent on by a thread gone stays its borrower's. False where they were
+     * its and none is left: the steps given back, the first run its caller's to give. Under the
+     * lock.
+     *
+     * @param {number} n @param {number} id
+     */
+    const keptSpans = (n, id)=>{
+        const steps = stepsOf(n);
+        for (const one of steps)
+        {
+            spansOf(one).gone(id);
+        }
+        if (runs[n + 1] !== id)
+        {
+            return true;
+        }
+        for (const one of steps)
+        {
+            for (const owner of spansOf(one).owners())
+            {
+                if (owner !== id && identities.live(owner))
+                {
+                    runs[n + 1] = owner;
+                    return true;
+                }
+            }
+        }
+        while (runs[n + 4] > 0)
+        {
+            dropStep(n, runs[n + 4] - 1);
+        }
+        return false;
+    };
+    /** The spans that grow of record `n`, this thread's opening. @param {number} n */
+    const grownOf = n=>growSpans({ first: n, most: runs[n + 5],
+        locked: work=>{
+            open();
+            lock();
+            try
+            {
+                return work();
+            }
+            finally
+            {
+                unlockOwned(head, H_LOCK, identity);
+            }
+        },
+        next: one=>runs[one + 4] - 1,
+        spans: stepSpans,
+        take: (bytes, wait)=>{
+            let at = -1;
+            try
+            {
+                at = placeRun(spansBytes({ bytes }), false, wait, runs[n + 3]);
+            }
+            catch (e){
+                // No room for a step is the spans full, not a failure of the memory's.
+                if (/** @type {any} */ (e)?.name !== 'RoomRefused')
+                {
+                    throw e;
+                }
+            }
+            if (at < 0)
+            {
+                return -1;
+            }
+            writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
+            return recordAt(at);
+        },
+        link: one=>{
+            runs[one + 4] = runs[n + 4];
+            Atomics.store(runs, one + 2, KIND_STEP);
+            Atomics.store(runs, n + 4, one + 1);
+        },
+        drop: dropStep,
+        emptySince: one=>runs[one + 5],
+        setEmpty: (one, at)=>{
+            runs[one + 5] = at;
+        } });
     /**
      * Root `root`, a keeper's, as the head's word holds it: the page it starts.
      *
@@ -984,21 +1131,16 @@ function handleOf(memory, directory, identities, identity, pages){
                     }
                     continue;
                 }
-                // Spans: its own given back or returned to their lenders, then the run
-                // held on by a live thread that holds a span of it - a span lent on by
-                // a thread gone stays its borrower's - or given back with none left.
-                if (runs[n + 2] === KIND_SPANS)
+                if (runs[n + 2] === KIND_SPANS && keptSpans(n, id))
                 {
-                    const spans = spansOf(n);
-                    spans.gone(id);
-                    const heir = holder === id ? [...spans.owners()]
-                        // cold loop: a gone thread's ranges taken back, once a thread
-                        .find(owner=>owner !== id && identities.live(owner)) : undefined;
-                    if (heir !== undefined)
-                    {
-                        runs[n + 1] = heir;
-                        continue;
-                    }
+                    continue;
+                }
+                // A step is its first run's, whoever took it: only one in no list, its taker or
+                // giver gone between, is given back here.
+                if (runs[n + 2] === KIND_STEP && listedStep(n))
+                {
+                    Atomics.store(runs, n + 1, identity.id);
+                    continue;
                 }
                 if (holder === id)
                 {
@@ -1173,6 +1315,8 @@ function handleOf(memory, directory, identities, identity, pages){
         runs[n] = length;
         runs[n + 2] = 0;
         runs[n + 3] = naming;
+        runs[n + 4] = 0;
+        runs[n + 5] = 0;
         runs[n + 1] = identity.id;
     };
     /** The mark of the name the run being placed is under (`named`), 0 for none. */
@@ -1577,7 +1721,7 @@ function handleOf(memory, directory, identities, identity, pages){
                 throw new RangeError(`memory: no range placed at ${at}`);
             }
             if (runs[n + 1] !== identity.id || pageOf(n) >= roomFirst
-                || runs[n + 2] === KIND_SPANS)
+                || runs[n + 2] === KIND_SPANS || runs[n + 2] === KIND_STEP)
             {
                 throw new RangeError(`memory: the range at ${at} is ${runs[n + 1] !== identity.id
                     ? `identity ${runs[n + 1]}'s, grown only by its holder`
@@ -1618,19 +1762,24 @@ function handleOf(memory, directory, identities, identity, pages){
          * left in it is the giver's, and throws where another holds one. Opened on
          * another thread from its place with `spansAt(at)`.
          *
-         * `name` as `place`'s.
+         * `name` as `place`'s. `most`, more than `bytes`: spans that grow (`growSpans`), a step of
+         * `bytes` taken now and others as they fill, `most` bytes of them at the most, each given
+         * back once it was empty some seconds; the same spans but for `figures`.
          *
-         * @param {number} bytes @param {{ name?: string }} [options]
+         * @param {number} bytes @param {{ name?: string, most?: number }} [options]
          */
         spans(bytes, options){
             open();
             const mark = options?.name === undefined ? 0 : namedMark(options.name);
+            const most = options?.most ?? 0;
+            most === 0 || whole('memory', 'the most of spans', most, bytes, 2 ** 31 - 1);
             identity.check();
             const at = placeRun(spansBytes({ bytes }), false, true, mark);
             writeSpansHead(bufferReaching(memory, at + spansBytes({ bytes })), at, bytes);
             lock();
             try
             {
+                runs[recordAt(at) + 5] = most > bytes ? most : 0;
                 runs[recordAt(at) + 2] = KIND_SPANS;
             }
             finally
@@ -1653,7 +1802,7 @@ function handleOf(memory, directory, identities, identity, pages){
             {
                 throw new RangeError(`memory: no spans placed at ${at}`);
             }
-            return spansOf(n);
+            return runs[n + 5] > 0 ? grownOf(n) : spansOf(n);
         },
 
         /**

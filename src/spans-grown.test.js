@@ -1,0 +1,223 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * Spans that grow (`run.spans(bytes, { most })`): one step of them taken at first, another as no
+ * step has room, up to `most`; given back once empty a while, but for the first. Any thread places
+ * in any step, and what one thread placed outlives the thread that took the step.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { createMemory, openMemory } from './memory.js';
+
+const KIB = 1024;
+const MIB = 1 << 20;
+const F = 65536;
+
+const grown = async(options = {}, hot = 64 * MIB)=>{
+    const run = await createMemory({ memory: { hot }, threads: 4 });
+    const free = run.pages.free();
+    const spans = run.spans(MIB, { most: 16 * MIB, ...options });
+    /** The pages the spans hold now. */
+    const pages = ()=>free - run.pages.free();
+    return { run, spans, free, pages };
+};
+const zeros = (/** @type {any} */ run, /** @type {number} */ at, /** @type {number} */ bytes)=>
+    new Uint8Array(run.memory.buffer, at, bytes).every(byte=>byte === 0);
+
+test('one step is taken as they are made, another as the last is nearly full, to the most asked:'
+    + ' then a place is refused as ever', async()=>{
+    const { run, spans, pages } = await grown({ most: 4 * MIB });
+    assert.ok(pages() <= 17, `${pages()} pages at first`);
+    assert.equal(spans.bytes, 4 * MIB);
+    const places = new Set();
+    let first = 0;
+    for (;;)
+    {
+        const at = spans.placeIfRoom(64 * KIB);
+        if (at < 0)
+        {
+            break;
+        }
+        assert.ok(zeros(run, at, 64 * KIB) && !places.has(at));
+        new Uint8Array(run.memory.buffer, at, 64 * KIB).fill(0xee);
+        places.add(at);
+        first = places.size === 8 ? pages() : first;
+    }
+    assert.ok(first <= 17, 'half of the first step used takes no other');
+    assert.equal(places.size, 64, 'all four steps full');
+    assert.ok(pages() <= 4 * 17);
+    assert.throws(()=>spans.place(64 * KIB), { name: 'NoRoom' });
+    assert.equal(spans.figures().usedBytes, 4 * MIB);
+    places.forEach(at=>spans.give(at));
+    assert.equal(spans.figures().usedBytes, 0);
+    assert.throws(()=>spans.give([...places][0]), RangeError);
+    run.close();
+});
+
+test('the next step is had ahead, before the last is full: a place that finds it full already has'
+    + ' the next', async()=>{
+    const { spans, pages, run } = await grown();
+    const one = pages();
+    for (let n = 0; n < 12; n++)
+    {
+        spans.place(64 * KIB);
+    }
+    assert.equal(pages(), one);
+    spans.place(64 * KIB);
+    assert.ok(pages() > one, 'under a quarter left');
+    const two = pages();
+    for (let n = 0; n < 8; n++)
+    {
+        spans.place(64 * KIB);
+    }
+    assert.equal(pages(), two, 'and no more than one ahead');
+    run.close();
+});
+
+test('a span larger than a step has one of its own, as long as it is; it is given back with it',
+    async()=>{
+        const { run, spans, pages } = await grown();
+        const before = pages();
+        const large = spans.place(3 * MIB + 5);
+        assert.ok(zeros(run, large, 3 * MIB + 5));
+        assert.ok(pages() - before <= 50, `${pages() - before} pages for 3 MiB`);
+        assert.equal(spans.placeIfRoom(17 * MIB), -1);
+        spans.give(large);
+        assert.equal(spans.figures().usedBytes, 0);
+        run.close();
+    });
+
+test('a step empty a while is given back, not at once and never the first; one used again stays',
+    async()=>{
+        let now = 1_000_000;
+        const real = Date.now;
+        Date.now = ()=>now;
+        try
+        {
+            const { run, spans, pages } = await grown();
+            const one = pages();
+            const all = Array.from({ length: 40 }, ()=>spans.place(64 * KIB));
+            const most = pages();
+            all.forEach(at=>spans.give(at));
+            spans.give(spans.place(64 * KIB));
+            assert.equal(pages(), most, 'none at once');
+            now += 2000;
+            spans.give(spans.place(64 * KIB));
+            assert.equal(pages(), most, 'nor within seconds');
+            now += 4000;
+            const kept = spans.place(64 * KIB);
+            assert.equal(pages(), one, 'all but the first');
+            // At once, with no call between to mend a list that named one given back.
+            assert.equal(spans.figures().steps, 1);
+            spans.give(kept);
+            now += 60_000;
+            spans.give(spans.place(64 * KIB));
+            assert.equal(pages(), one);
+            // Empty, used and empty again: its time begins anew.
+            const some = Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
+            some.forEach(at=>spans.give(at));
+            now += 2500;
+            const used = Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
+            const withStep = pages();
+            used.forEach(at=>spans.give(at));
+            now += 2500;
+            spans.give(spans.place(64 * KIB));
+            assert.equal(pages(), withStep, 'used between');
+            now += 4000;
+            spans.give(spans.place(64 * KIB));
+            assert.equal(pages(), one);
+            // One in use past the time stays, however long the others were empty.
+            const again = Array.from({ length: 40 }, ()=>spans.place(64 * KIB));
+            const last = /** @type {number} */ (again.pop());
+            again.forEach(at=>spans.give(at));
+            now += 10_000;
+            spans.give(spans.place(64 * KIB));
+            assert.ok(pages() > one && pages() < most);
+            assert.ok(zeros(run, last, 64 * KIB));
+            spans.give(last);
+            run.close();
+        }
+        finally
+        {
+            Date.now = real;
+        }
+    });
+
+test('no page for another step: the spans are full, and have a step again once there is',
+    async()=>{
+        const { run, spans } = await grown({}, 16 * MIB);
+        const rest = [];
+        for (let one = run.pages.take(); one !== null; one = run.pages.take())
+        {
+            run.pages.placed(one.page);
+            rest.push(one.page);
+        }
+        let placed = 0;
+        while (spans.placeIfRoom(64 * KIB) >= 0)
+        {
+            placed++;
+        }
+        assert.equal(placed, 16);
+        assert.throws(()=>spans.place(64 * KIB), { name: 'NoRoom' });
+        rest.forEach(page=>{
+            run.pages.retake(page);
+            run.pages.give(page);
+        });
+        assert.ok(spans.place(64 * KIB) > 0);
+        run.close();
+    });
+
+test('another thread\'s opening places in every step and takes steps of its own; what it holds'
+    + ' outlives the first thread, and all goes with the last', async()=>{
+    const { run, spans, free } = await grown();
+    const other = openMemory(run.memory);
+    const theirs = other.spansAt(spans.memory.at);
+    assert.equal(theirs.bytes, 16 * MIB);
+    const mine = Array.from({ length: 20 }, ()=>spans.place(64 * KIB));
+    const held = Array.from({ length: 40 }, ()=>theirs.place(64 * KIB));
+    held.forEach((at, n)=>new Uint8Array(run.memory.buffer, at, 64 * KIB).fill(n + 1));
+    assert.equal(new Set([...mine, ...held]).size, 60);
+    assert.deepEqual([...spans.owners()].sort(), [run.identity.id, other.identity.id].sort());
+    assert.throws(()=>run.give(spans.memory.at), RangeError, 'another holds spans of them');
+    // A step is theirs to give back, not a caller's who reads whose its page is.
+    const step = run.pages.first + run.pages.holderOf(Math.floor(held[39] / F)).id - 2;
+    assert.throws(()=>run.give(step * F), /a step of spans/);
+    // The first thread gone: its spans go, the other's stay where they are.
+    other.identities.gone(run.identity.id);
+    assert.deepEqual([...theirs.owners()], [other.identity.id]);
+    held.forEach((at, n)=>assert.ok(new Uint8Array(other.memory.buffer, at, 64 * KIB)
+        .every(byte=>byte === n + 1)));
+    const more = Array.from({ length: 30 }, ()=>theirs.place(64 * KIB));
+    [...held, ...more].forEach(at=>theirs.give(at));
+    other.give(spans.memory.at);
+    assert.equal(other.pages.free(), free);
+    other.close();
+});
+
+test('a span lent, grown and taken back lies in whichever step it was placed', async()=>{
+    const { run, spans } = await grown();
+    const other = openMemory(run.memory);
+    const theirs = other.spansAt(spans.memory.at);
+    const places = Array.from({ length: 30 }, ()=>spans.place(40 * KIB));
+    const at = places[29];
+    assert.equal(spans.grow(at, 60 * KIB), at);
+    spans.lend(at, other.identity.id);
+    assert.ok([...theirs.owners()].includes(other.identity.id));
+    spans.takeBack(at);
+    assert.deepEqual([...spans.owners()], [run.identity.id]);
+    assert.throws(()=>spans.grow(at, 2 * MIB), { name: 'NoRoom' });
+    other.close();
+    run.close();
+});
+
+test('spans grown bear their name in every step', async()=>{
+    const { run, spans } = await grown({ name: 'sound' });
+    const places = Array.from({ length: 40 }, ()=>spans.place(64 * KIB));
+    assert.ok(places.every(at=>run.pages.holderOf(Math.floor(at / F)).name === 'sound'));
+    run.close();
+});

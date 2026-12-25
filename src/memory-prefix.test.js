@@ -17,6 +17,8 @@ import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { createMemory, openMemory } from './memory.js';
 
+/** A step of the spans that grow here. */
+const STEP = 4 * 65536;
 const STOPPED = new Error('memory probe: stopped here, as a thread terminated');
 const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor', 'exchange',
     'compareExchange']);
@@ -138,10 +140,61 @@ const CASES = {
     }, work: (dying, at)=>{
         dying.give(at);
     } },
+    spansGrown: { work: dying=>{
+        const spans = dying.spans(STEP, { most: 4 * STEP });
+        for (let i = 0; i < 5; i++)
+        {
+            spans.place(65536);
+        }
+    } },
+    stepOfAnothersSpans: { before: run=>grownOf(/** @type {any} */ (run), 0), work: (dying, at)=>{
+        const spans = dying.spansAt(at);
+        for (let i = 0; i < 5; i++)
+        {
+            spans.place(65536);
+        }
+    } },
+    stepGivenBack: { before: (run, owner)=>grownOf(owner, 5), work: (dying, at)=>later(()=>{
+        dying.spansAt(at).giveIfPlaced(-1);
+    }) },
+    stepOfAnothersGivenBack: { before: run=>grownOf(/** @type {any} */ (run), 5),
+        work: (dying, at)=>later(()=>{
+            dying.spansAt(at).giveIfPlaced(-1);
+        }) },
+    giveOfSpansGrown: { before: (run, owner)=>grownOf(owner, 5), work: (dying, at)=>{
+        dying.give(at);
+    } },
     giveOfFullPage: { full: true, before: (run, owner)=>placed(owner, 124), work: (dying, at)=>{
         dying.give(at);
     } },
 };
+/**
+ * Spans of `owner`'s that grow, `count` of 64 KiB placed in them and given back, so the steps they
+ * took are empty: where they are.
+ *
+ * @param {Opening} owner @param {number} count
+ */
+function grownOf(owner, count){
+    const spans = owner.spans(STEP, { most: 4 * STEP });
+    const places = Array.from({ length: count }, ()=>spans.place(65536));
+    places.forEach(at=>spans.give(at));
+    // Seen empty: the clock of each begins.
+    spans.giveIfPlaced(-1);
+    return spans.memory.at;
+}
+/** `work` a minute later, by the clock steps are given back on. @param {() => void} work */
+function later(work){
+    const now = Date.now;
+    Date.now = ()=>now() + 60_000;
+    try
+    {
+        work();
+    }
+    finally
+    {
+        Date.now = now;
+    }
+}
 /** `count` small ranges of `owner`'s: the last. @param {Opening} owner @param {number} count */
 function placed(owner, count){
     let at = -1;
@@ -178,7 +231,7 @@ for (const [name, { before, full, work }] of Object.entries(CASES))
                 run.identities.gone(dying.identity.id);
                 // A range of the host's that the dead was giving: given now, or still
                 // its own to give.
-                if (name === 'giveOthersRun')
+                if (name === 'giveOthersRun' || name.startsWith('stepOfAnothers'))
                 {
                     try
                     {

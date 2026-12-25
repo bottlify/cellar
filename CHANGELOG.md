@@ -4,6 +4,7 @@ The public API is the two entries `@bottlify/cellar` and `@bottlify/cellar/advan
 
 ## Unreleased
 
+- **Spans that grow.** `run.spans(bytes, { most })` takes a step of `bytes` and others as they fill, to `most`, each given back once it was empty some seconds; any thread places in any, and a span outlives the thread that took its step.
 - **A place and spans may have a name.** `run.place(bytes, { name: 'files' })` and `run.spans(bytes, { name })`: `pages.holderOf` answers it of their pages, on any thread. The memory's layout is 7.
 - **A lending made costs no memory for its stash till a lend is copied there.** Its stash is no longer zeroed as it is made: one of 16 MiB took 16.5 MiB of the process, used or not.
 - **A refusal of pages says how things stood.** `figures().refused` of the pages' account, which a space's figures show too, has the last charge the limit refused or take that got no page: what was wanted, committed, taken, spare, free, and whether the keeper answered as it was asked anew. Any thread reads it.

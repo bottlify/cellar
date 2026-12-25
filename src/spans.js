@@ -518,6 +518,8 @@ export function spansOver({ memory, head, base: said, identity }){
         memory: { memory, at: head },
         /** The bytes the spans may take. */
         bytes: room,
+        /** Whether byte `at` of the memory lies among the spans, placed or free. @param {number} at */
+        reaches: (/** @type {number} */ at)=>at >= base && at < base + room,
         /**
          * A span of `bytes`, this thread's: its byte in the memory, its bytes zeros, a
          * multiple of 512 from the spans' start - or, of `PACKED_MOST` bytes or fewer,
@@ -837,7 +839,8 @@ export function spansOver({ memory, head, base: said, identity }){
          * this opening's, where a value of its class is placed with no block free.
          */
         figures(){
-            return { bytes: room, usedBytes: buddy.used(),
+            // One step, as spans that grow have several.
+            return { steps: 1, bytes: room, usedBytes: buddy.used(),
                 largestBytes: buddy.largest(room), largestSlotBytes: largestSlot(),
                 lent: Atomics.load(words, LENT),
                 refused: Atomics.load(words, REFUSED), packed: Atomics.load(words, PACKED),
