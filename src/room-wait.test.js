@@ -1236,3 +1236,32 @@ test('a taker refused that asks again goes before those that came after its firs
         assert.equal(first !== null, wants, `${late} ms after the refusal`);
     }
 });
+
+test('a run whose frames, more than it needs, wait for a reader that never leaves: made of the'
+    + ' cache\'s bodies in well under a second', async()=>{
+    const { run, keeper, fill } = await bodiesOf(MIB, false);
+    try
+    {
+        const table = new Uint32Array(run.memory.buffer, run.place(FRAMES * 4), FRAMES);
+        closeTable(table);
+        const at = run.place(quietBytes({ slots: 8 }));
+        const quiet = openQuiet({ memory: run.memory, at, slots: 8, identity: run.identity });
+        const space = openFrames({ memory: run.memory, table, nullFrame: F, pages: run.pages,
+            quiet, at: run.place(framesBytes({ count: FRAMES, pageCount: run.pages.count })),
+            pageFile: { evict: ()=>true, restore: ()=>false, drop: ()=>true } });
+        assert.equal(space.map(0, 40 * F), 'ok');
+        // Not to the last page: the cache would take each body in for one put out, by thousands.
+        fill(4);
+        const reader = openQuiet({ memory: run.memory, at, slots: 8,
+            identity: run.identity.identities.join() });
+        reader.enter(reader.join());
+        const { got, refused, ms } = ended(()=>run.place(8 * F));
+        assert.equal(refused, undefined, `${ms} ms: ${refused?.message}`);
+        assert.ok(got > 0 && ms < 700, `${ms} ms`);
+        assert.ok(keeper.figures().gaveForDemand >= 8);
+    }
+    finally
+    {
+        run.close();
+    }
+});
