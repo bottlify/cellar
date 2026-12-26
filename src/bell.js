@@ -566,10 +566,16 @@ const madeHook = ()=>{
         : all.length === 1 && all[0].words === null ? all[0].serve : ()=>{
             /** @type {unknown[] | null} */
             let failed = null;
+<<<<<<< HEAD
             // Indexed: the walk of a list's own iterator is an object a step.
             for (let k = 0; k < all.length; k++)
             {
                 const one = all[k];
+=======
+            for (let i = 0; i < all.length; i++)
+            {
+                const one = all[i];
+>>>>>>> ffe220e
                 if (!one.live)
                 {
                     continue;
@@ -669,9 +675,9 @@ export const tellSleeps = (words, index, sleeps = -1)=>{
  * @param {Int32Array} words
  */
 const sayInTurn = words=>{
-    for (const one of signs)
+    for (let i = 0; i < signs.length; i++)
     {
-        const sign = one.deref();
+        const sign = signs[i].deref();
         if (sign === undefined)
         {
             continue;
@@ -703,18 +709,18 @@ const sayInTurn = words=>{
 const sayAsleep = (words, at)=>{
     const place = words.byteOffset / 4 + at + 1 | 0;
     let quiet = true;
-    for (const one of signs)
+    for (let i = 0; i < signs.length; i++)
     {
-        const sign = one.deref();
+        const sign = signs[i].deref();
         quiet = !sign?.same || Atomics.compareExchange(sign.words, sign.index, IN_TURN, place)
             !== RUNG && quiet;
     }
     return quiet;
 };
 const sayAwake = ()=>{
-    for (const one of signs)
+    for (let i = 0; i < signs.length; i++)
     {
-        const sign = one.deref();
+        const sign = signs[i].deref();
         sign !== undefined && unsay(sign);
     }
 };
@@ -1438,6 +1444,16 @@ const sleepLost = (sleeper, error)=>{
     return endSleep(sleeper, null, error);
 };
 /**
+ * The answer of a wait whose word stood still at a wake, made once a wait at most. Apart from
+ * `sleepOver`, which would make room for these functions at each sleep of any wait.
+ *
+ * @param {Sleeper} sleeper @returns {Promise<WaitEnd>}
+ */
+const ownAnswer = sleeper=>new Promise((resolve, reject)=>{
+    sleeper.resolve = resolve;
+    sleeper.reject = reject;
+});
+/**
  * A sleep of `sleeper` over: how its wait ended, or, where its word stands still, asleep
  * again, the wait's own answer the first time and nothing after.
  *
@@ -1480,11 +1496,8 @@ const sleepOver = sleeper=>{
     }
     asleepBy(quit);
     end.then(sleeper.woken, sleeper.lost);
-    // cold loop: once a wait at most, and only one whose word stood still at a wake
-    return sleeper.resolve !== null ? undefined : new Promise((resolve, reject)=>{
-        sleeper.resolve = resolve;
-        sleeper.reject = reject;
-    });
+    // One that tells its quit has no promise to keep.
+    return sleeper.resolve !== null || quit?.broke ? undefined : ownAnswer(sleeper);
 };
 
 /**
