@@ -54,7 +54,8 @@ import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
 import { growSpans } from './spans-grown.js';
-import { spansBytes, spansHeadBytes, spansOver, writeSpansHead } from './spans.js';
+import { SPANS_STEP, spansBytes, spansHeadBytes, spansOver, spansWithin, writeSpansHead }
+    from './spans.js';
 import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
@@ -849,6 +850,8 @@ function handleOf(memory, directory, identities, identity, pages){
     };
     /** The spans that grow of record `n`, this thread's opening. @param {number} n */
     const grownOf = n=>growSpans({ first: n, most: runs[n + 5],
+        longest: Atomics.load(new Int32Array(bufferReaching(memory, pageOf(n) * PAGE_BYTES + 128),
+            pageOf(n) * PAGE_BYTES, 32), SPANS_STEP),
         lock: ()=>{
             open();
             lock();
@@ -1851,18 +1854,34 @@ function handleOf(memory, directory, identities, identity, pages){
          *
          * `name` as `place`'s. `most`, more than `bytes`: spans that grow (`growSpans`), a step of
          * `bytes` taken now and others as they fill, `most` bytes of them at the most, each given
-         * back once it was empty some seconds; the same spans but for `figures`.
+         * back once it was empty some seconds; the same spans but for `figures`. `step`: runs that
+         * grow, the first of the pages `bytes` need, each after it as long as all before it are
+         * together, up to `step` bytes with its head, and each filled with spans to its end.
          *
-         * @param {number} bytes @param {{ name?: string, most?: number }} [options]
+         * @param {number} bytes @param {{ name?: string, most?: number, step?: number }} [options]
          */
         spans(bytes, options){
             open();
             const mark = options?.name === undefined ? 0 : namedMark(options.name);
             const most = options?.most ?? 0;
             most === 0 || whole('memory', 'the most of spans', most, bytes, 2 ** 31 - 1);
+            const step = options?.step ?? 0;
+            if (step !== 0)
+            {
+                whole('memory', 'the longest step of spans', step, PAGE_BYTES, 2 ** 30);
+                if (most === 0 || step % PAGE_BYTES !== 0)
+                {
+                    throw new RangeError(`memory: spans that grow by steps up to ${step} bytes:`
+                        + ' whole pages, and with the most of them all');
+                }
+            }
             identity.check();
-            const at = placeRun(spansBytes({ bytes }), false, true, mark);
-            writeSpansHead(memory, at, bytes);
+            const length = Math.ceil(spansBytes({ bytes }) / PAGE_BYTES) * PAGE_BYTES;
+            const filled = step === 0 ? bytes
+                : Math.max(bytes, Math.min(most, spansWithin(length)));
+            const at = placeRun(length, false, true, mark);
+            writeSpansHead(memory, at, filled);
+            new Int32Array(memory.buffer, at, 32)[SPANS_STEP] = most > bytes ? step : 0;
             lock();
             try
             {

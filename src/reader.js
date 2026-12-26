@@ -35,6 +35,7 @@ import {
     checkReserve, stateOf, stateWord, viewIndex, wordPlace,
 } from './shared.js';
 import { bufferTo, buffersOf, bytesKept, bytesOf, keptEnd, viewReaching } from './bytes.js';
+import { byName } from './by-name.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { checkTimeout, deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
@@ -222,9 +223,6 @@ const KNOWN_MOST = 1024;
  * @typedef {{ id: number, nameAt: number, epoch: number, view: Uint8Array | undefined }} Found
  */
 
-/** Entries of ended reservations a reader keeps by name, at most (`writing`). */
-const ENDED_MOST = 1 << 12;
-
 /** How a reservation ended (`finish`). */
 const LATE = 0;
 const ENDED = 1;
@@ -279,17 +277,8 @@ export function createReader({ shared, keeper, identity, pages }){
     const freeSlots = [];
     /** Slots ever used, the first included. */
     let slotsUsed = 1;
-    /**
-     * Reserved and not committed yet: each name's slot, -1 for a name whose
-     * reservation ended. An entry is kept when its reservation ends, so that
-     * the next reserve of the name changes it in place: a map that empties
-     * makes its table again at each delete. Past `ENDED_MOST` ended entries
-     * (its size less the slots in use) the map is made again of those still
-     * reserved.
-     *
-     * @type {Map<string, number>}
-     */
-    let writing = new Map();
+    /** Reserved and not committed yet: each name's slot. */
+    const writing = byName();
     const GRANTED = 0;
     /**
      * Where the keeper writes its answer: a record that never moves, copied
@@ -791,7 +780,7 @@ export function createReader({ shared, keeper, identity, pages }){
         // The name's slot here looked up once: a writer that claims nothing pays the
         // one lookup a reserve always made.
         const slot = writing.get(name);
-        const claim = slot === undefined || slot < 0 ? -1 : slotBefore(name, slot);
+        const claim = slot < 0 ? -1 : slotBefore(name, slot);
         if (claim < -1)
         {
             return claim === -2 - LEFT ? ROOM_SUPERSEDED : ROOM_LATE;
@@ -1097,7 +1086,7 @@ export function createReader({ shared, keeper, identity, pages }){
             return -1;
         }
         const slot = writing.get(name);
-        return slot !== undefined && slot >= 0 && places[slot + P_SEGMENT] < 0 ? slot : -1;
+        return slot >= 0 && places[slot + P_SEGMENT] < 0 ? slot : -1;
     };
     /**
      * How `name`'s claim here was lost, let go of on the way: `LEFT` where a newer
@@ -1110,7 +1099,7 @@ export function createReader({ shared, keeper, identity, pages }){
      */
     const claimLost = name=>{
         const slot = writing.get(name);
-        return slot === undefined || slot < 0 || places[slot + P_SEGMENT] >= 0 ? NOT_LOST
+        return slot < 0 || places[slot + P_SEGMENT] >= 0 ? NOT_LOST
             : claimLostAt(name, slot);
     };
     /** `claimLost` of the claim in `slot`. @param {string} name @param {number} slot */
@@ -1133,7 +1122,7 @@ export function createReader({ shared, keeper, identity, pages }){
      */
     const endOf = name=>{
         const slot = writing.get(name);
-        if (slot === undefined || slot < 0)
+        if (slot < 0)
         {
             return -1;
         }
@@ -1144,26 +1133,8 @@ export function createReader({ shared, keeper, identity, pages }){
     const endSlot = (name, slot)=>{
         held(-writes[slot / PLACE_WORDS]);
         writes[slot / PLACE_WORDS] = 0;
-        writing.set(name, -1);
+        writing.delete(name);
         freeSlots.push(slot);
-        const active = slotsUsed - 1 - freeSlots.length;
-        if (!closed && writing.size - active > ENDED_MOST)
-        {
-            if (active === 0)
-            {
-                writing.clear();
-                return;
-            }
-            /** @type {Map<string, number>} */
-            const live = new Map();
-            writing.forEach((kept, key)=>{
-                if (kept >= 0)
-                {
-                    live.set(key, kept);
-                }
-            });
-            writing = live;
-        }
     };
 
     /**
@@ -1312,7 +1283,7 @@ export function createReader({ shared, keeper, identity, pages }){
         for (;;)
         {
             const slot = writing.get(name);
-            if (slot !== undefined && slot >= 0 && (places[slot + P_SEGMENT] >= 0
+            if (slot >= 0 && (places[slot + P_SEGMENT] >= 0
                 || claimOf(name) >= 0))
             {
                 // Its own claim or reservation: this reader makes it.
@@ -1688,13 +1659,13 @@ export function createReader({ shared, keeper, identity, pages }){
             usable();
             // The name's slot looked up once, as a commit always did.
             const slot = writing.get(name);
-            if (slot !== undefined && slot >= 0 && places[slot + P_SEGMENT] < 0
+            if (slot >= 0 && places[slot + P_SEGMENT] < 0
                 && claimLostAt(name, slot) === NOT_LOST)
             {
                 throw new Error(`cache: ${name} is claimed here, not reserved: its body is put or`
                     + ' reserved first');
             }
-            if (slot === undefined || slot < 0 || places[slot + P_SEGMENT] < 0)
+            if (slot < 0 || places[slot + P_SEGMENT] < 0)
             {
                 throw new Error(`cache: ${name} was not reserved here`);
             }
@@ -2133,13 +2104,10 @@ export function createReader({ shared, keeper, identity, pages }){
             entries.close();
             // What it reserved, held or claimed and did not commit given up: a reader
             // closed commits nothing, and its room would wait for its thread's gone.
-            for (const [name, slot] of writing)
+            for (const name of writing.names())
             {
-                if (slot >= 0)
-                {
-                    lift(slot);
-                    endOf(name);
-                }
+                lift(writing.get(name));
+                endOf(name);
             }
             writing.clear();
             younger.clear();

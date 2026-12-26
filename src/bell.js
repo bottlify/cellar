@@ -38,7 +38,7 @@
 
 import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
-import { createLateness, createTurns, createWakeTurns, inWebKit, losesWakes }
+import { createDeadlines, createLateness, createTurns, createWakeTurns, inWebKit, losesWakes }
     from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
@@ -1077,11 +1077,14 @@ function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told
     let slept = false;
     // Each reading of the clock is a number made on the heap, and a wait that serves in slices of
     // a millisecond took two a slice. Read before the first, then once in some slices, `unread` how
-    // many go without: never more than half of what is left holds.
+    // many go without: never more than half of what is left holds, by how long the turns since the
+    // last reading (`since`) took with what they served.
     let unread = 0;
+    let lastLeft = 0;
+    let since = 0;
     // Whether the sleep before was of all the time left, or there was none: its end is looked at
     // before anything is served again.
-    let atEnd = true;
+    let allLeft = true;
     // Read again only as the servers change: a field of a fraction or Infinity is a number made
     // at each reading.
     let { servers, sliceMs } = serving;
@@ -1102,7 +1105,7 @@ function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told
         }
         /** @type {number | undefined} undefined for no end; a slice as it is, no number made */
         let sleep;
-        if (deadline !== Infinity && atEnd)
+        if (deadline !== Infinity && allLeft)
         {
             const left = deadline - clock.now();
             if (left <= 0)
@@ -1110,6 +1113,8 @@ function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told
                 return 'timed-out';
             }
             sleep = left;
+            lastLeft = left;
+            since = 0;
         }
         // Asked before it serves or counts itself asleep: a wait it cannot make
         // leaves no sleeper and runs nothing.
@@ -1150,12 +1155,13 @@ function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told
         {
             sleep = sliceMs;
         }
+        since++;
         if (unread > 0 && served)
         {
             unread--;
-            atEnd = false;
+            allLeft = false;
         }
-        else if (deadline !== Infinity && (serve !== null || served || !atEnd))
+        else if (deadline !== Infinity && (serve !== null || served || !allLeft))
         {
             const left = deadline - clock.now();
             if (left <= 0)
@@ -1166,10 +1172,13 @@ function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told
             {
                 sleep = left;
             }
-            atEnd = sleep === left;
+            allLeft = sleep === left;
             // 4, 2, 1 or none of what is left.
-            unread = !served ? 0 : left > 8 * sliceMs ? 4 : left > 4 * sliceMs ? 2
-                : left > 2 * sliceMs ? 1 : 0;
+            const turn = (lastLeft - left) / since + sliceMs;
+            unread = !served ? 0 : left > 8 * turn ? 4 : left > 4 * turn ? 2
+                : left > 2 * turn ? 1 : 0;
+            lastLeft = left;
+            since = 0;
         }
         if (told && !sayAsleep(words, bell))
         {
@@ -1489,6 +1498,7 @@ const ownAnswer = sleeper=>new Promise((resolve, reject)=>{
  */
 const sleepOver = sleeper=>{
     late !== null && watchedWoke(sleeper);
+    DEADLINES?.look();
     const { words, index, seen, sleeps, quit } = sleeper;
     // Ended by its owner (`Doorbell.quit`): off the count already.
     if (quit === null || !quit.ended)
@@ -1571,10 +1581,11 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
                 // A word of memory not shared only this thread moves, between turns:
                 // looked at again on a later turn, as where there is no waitAsync.
                 const waited = isShared(words.buffer) ? /** @type {any} */ (Atomics).waitAsync
-                    ?.(words, bell, rung, left === Infinity ? undefined
+                    ?.(words, bell, rung, left === Infinity || DEADLINES !== null ? undefined
                         : NODE ? Math.ceil(left) : left) : undefined;
                 if (waited?.async || !waited)
                 {
+                    waited && left !== Infinity && DEADLINES?.add(words, bell, deadline);
                     hold();
                     // No waitAsync here, or memory not shared: look again on a later turn.
                     // cold loop: a timer's turn only where the platform has no other wait.
@@ -1608,8 +1619,19 @@ let held = 0;
 /** @type {ReturnType<typeof setInterval> | null} */
 let holding = null;
 /** What turns the loop while a wait sleeps, where the platform loses wakes. */
-export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0, undefined, asked=>
-    late?.looked(asked)) : null;
+export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0, (turn, ms)=>
+    setTimeout(()=>{
+        DEADLINES?.look();
+        turn();
+    }, ms), asked=>late?.looked(asked)) : null;
+/** The deadlines of this thread's waits, where the platform's own are not to be used. */
+const DEADLINES = losesWakes(globalThis) ? createDeadlines({
+    later: (then, ms)=>setTimeout(then, ms), now: ()=>performance.now(),
+    // On a word nobody moves or notifies: it always runs to its end, and no two at once.
+    beat: ms=>/** @type {any} */ (Atomics).waitAsync(still ??= new Int32Array(newBuffer(4)), 0, 0,
+        ms).value }) : null;
+/** @type {Int32Array | null} */
+let still = null;
 /**
  * Node lets a thread whose loop has only async waits end: something of the
  * loop's own keeps it while any sleeps, one for all of them, not a timer
@@ -2012,6 +2034,7 @@ export const turnThen = then=>{
         late?.turnBegan();
         // Its wake is the engine's as any wait's: the timer that turns the loop is kept for it too.
         TURNS?.began();
+        DEADLINES?.look();
         wakeTurn();
         return;
     }

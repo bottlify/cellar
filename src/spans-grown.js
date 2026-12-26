@@ -14,7 +14,9 @@
  */
 
 import { mayBlock } from './bell.js';
+import { PAGE_BYTES } from './pages.js';
 import { NoRoom } from './reader.js';
+import { spansBytes, spansWithin } from './spans.js';
 
 /** How long a step is empty before it is given back: one taken and given at each frame costs more. */
 const EMPTY_MS = 3000;
@@ -27,6 +29,8 @@ const LOOK_MS = 500;
  * @typedef {Object} Steps
  * @property {number} first  the first run
  * @property {number} most  the bytes all may take
+ * @property {number} longest  the bytes of the longest run steps grow to, each run filled; 0 where
+ *     every step has the first's bytes
  * @property {() => void} lock  the lock of places taken
  * @property {() => void} unlock
  * @property {(n: number) => number} next  the step after `n`, -1 for none
@@ -45,9 +49,10 @@ const clock = ()=>Date.now() | 0 || 1;
 
 /** @param {Steps} steps */
 export function growSpans(steps){
-    const { first, most, spans } = steps;
+    const { first, most, longest, spans } = steps;
     const base = spans(first);
-    const step = base.bytes;
+    /** The bytes of a step as long as steps get. */
+    const step = longest > 0 ? spansWithin(longest) : base.bytes;
 
     /**
      * `visit` of each step in turn till one answers what is not undefined: that. Under the lock.
@@ -153,6 +158,16 @@ export function growSpans(steps){
         }
         return true;
     };
+    /**
+     * The bytes of the step after `bytes` held in all: as many pages as are held, so all the steps
+     * double, up to the longest.
+     *
+     * @param {number} bytes
+     */
+    const nextAfter = bytes=>longest === 0 ? step
+        : Math.min(step, spansWithin(Math.ceil(bytes / PAGE_BYTES) * PAGE_BYTES));
+    /** Whether under a quarter of the next step is left in all. Under the lock. */
+    const nearlyFull = ()=>spareInAll() < nextAfter(held()) / 4;
     let looked = clock() - LOOK_MS | 0;
     /** The steps empty a while given back, but the first. Under the lock. */
     const dropEmpty = ()=>{
@@ -193,8 +208,15 @@ export function growSpans(steps){
      * @param {boolean} wait
      */
     const placeAhead = (bytes, wait)=>{
-        const room = Math.max(step, bytes);
-        if (locked(held) + room > most)
+        const all = locked(held);
+        let room = Math.max(nextAfter(all), bytes);
+        if (longest > 0)
+        {
+            // A longer span's run is filled too, and the last one ends at the most.
+            const pages = Math.ceil(spansBytes({ bytes: room }) / PAGE_BYTES);
+            room = Math.max(bytes, Math.min(spansWithin(pages * PAGE_BYTES), most - all));
+        }
+        if (room <= 0 || all + room > most)
         {
             return -1;
         }
@@ -236,6 +258,8 @@ export function growSpans(steps){
         placeIfRoom(bytes){
             let spare = step;
             let found = -1;
+            /** @type {boolean} */
+            let ahead;
             steps.lock();
             try
             {
@@ -247,7 +271,7 @@ export function growSpans(steps){
                     // What is left in all only as the one placed in is nearly full.
                     spare = found < 0 ? spare : of.spare();
                 }
-                spare = found >= 0 && spare < step / 4 ? spareInAll() : spare;
+                ahead = found >= 0 && spare < step / 4 && nearlyFull();
             }
             finally
             {
@@ -257,7 +281,7 @@ export function growSpans(steps){
             {
                 return placeAhead(bytes, mayBlock());
             }
-            spare < step / 4 && placeAhead(0, false);
+            ahead && placeAhead(0, false);
             return found;
         },
         /** `Spans.give`. @param {number} at */
