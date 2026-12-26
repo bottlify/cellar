@@ -270,6 +270,17 @@ export const IN_PIECES = -3;
 /** Bit words the lender looks at for lends done, at each lend. */
 const LOOK_WORDS = 2;
 /**
+ * The lends still out it meets there before the look stops, the next lend's going on from there:
+ * each is a line the borrower's thread writes, and with hundreds out a lend read 64 of them.
+ * What is done is found all the same: a round of all those out takes a quarter as many lends.
+ */
+const LOOK_OUT = 4;
+/**
+ * The bytes for each of which a lend looks at one more: the room of one done is found soon where
+ * lends are long, its look small beside the copy, and the next copy lies in memory still warm.
+ */
+const LOOK_BYTES_SHIFT = 13;
+/**
  * The inverse of the width of a bucket of `claim`'s index for each size class
  * c of a lend's length: 2^-(c + 1), a product by it as exact as a quotient.
  */
@@ -1278,8 +1289,19 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             inUse[w >>> 5] |= 1 << (w & 31);
         }
     }
+    /** The slots in use now, a lend done and not given back yet among them, and the most ever. */
+    let usedNow = 0;
+    let usedMost = 0;
+    for (let w = 0; w < bitCount; w++)
+    {
+        for (let bits = words[BITS + w]; bits !== 0; bits &= bits - 1)
+        {
+            usedMost = ++usedNow;
+        }
+    }
     /** Slot `slot`'s bit set: in use. @param {number} slot */
     const setBit = slot=>{
+        usedMost = Math.max(usedMost, ++usedNow);
         Atomics.or(words, BITS + (slot >>> 5), 1 << (slot & 31));
         inUse[slot >>> 10] |= 1 << ((slot >>> 5) & 31);
     };
@@ -1287,6 +1309,7 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
     const clearBit = slot=>{
         const w = slot >>> 5;
         const bit = 1 << (slot & 31);
+        usedNow--;
         if ((Atomics.and(words, BITS + w, ~bit) & ~bit) === 0)
         {
             inUse[w >>> 5] &= ~(1 << (w & 31));
@@ -1415,15 +1438,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             }
         }
     };
-    /**
-     * The lends done in the slots of bit word `w` given back; where `keep`, the
-     * first one found kept for the lend that looks - its pin let go of, its bit
-     * left set, no change but its next state - and answered, else -1.
-     *
-     * @param {number} w @param {boolean} keep
-     */
-    const giveBackWord = (w, keep)=>{
-        let kept = -1;
+    /** The lends done in the slots of bit word `w` given back. @param {number} w */
+    const giveBackWord = w=>{
         for (let bits = words[BITS + w]; bits !== 0; bits &= bits - 1)
         {
             const slot = w * 32 + 31 - Math.clz32(bits & -bits);
@@ -1431,22 +1447,77 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 break;
             }
-            if (keep && kept < 0 && (Atomics.load(words, slotOf(slot) + STATE) & STATE_BITS)
-                === DONE)
-            {
-                letGo(slotOf(slot));
-                kept = slot;
-                continue;
-            }
             giveBack(slot);
         }
+    };
+    /** The bit of the cursor's word the next look begins at. */
+    let cursorBit = 0;
+    /**
+     * The look of a lend of `length` bytes for those done, from where the last one stopped, till
+     * it met `LOOK_OUT` lends still out and more for its bytes, or `LOOK_WORDS` words: each given
+     * back, but the first, kept for the lend that looks - its pin let go of, its bit left set, no
+     * change but its next state - and answered, else -1.
+     *
+     * @param {number} length
+     */
+    const lookForDone = length=>{
+        const most = LOOK_OUT + (length >>> LOOK_BYTES_SHIFT);
+        const start = words[CURSOR];
+        let cursor = start;
+        let kept = -1;
+        let out = 0;
+        // A word once a lend: come round to where it began, the look ends, or it would give back
+        // the slot it kept, not lent yet.
+        for (let k = 0, past = -1; k < LOOK_WORDS && out < most; k++)
+        {
+            const w = nextInUse(cursor);
+            const from = (w - start + bitCount) % bitCount;
+            if (w < 0 || from <= past)
+            {
+                break;
+            }
+            past = from;
+            let bits = words[BITS + w] & (w === start ? -1 << cursorBit : -1);
+            cursor = (w + 1) % bitCount;
+            cursorBit = 0;
+            for (; bits !== 0; bits &= bits - 1)
+            {
+                const bit = 31 - Math.clz32(bits & -bits);
+                const slot = w * 32 + bit;
+                if (slot >= slots)
+                {
+                    break;
+                }
+                const s = slotOf(slot);
+                const state = Atomics.load(words, s + STATE) & STATE_BITS;
+                if (state === DONE && kept < 0)
+                {
+                    letGo(s);
+                    kept = slot;
+                }
+                else if (state === DONE || state === FREE)
+                {
+                    giveBack(slot);
+                }
+                else if (++out === most)
+                {
+                    if (bit < 31)
+                    {
+                        cursor = w;
+                        cursorBit = bit + 1;
+                    }
+                    break;
+                }
+            }
+        }
+        words[CURSOR] = cursor;
         return kept;
     };
     /** Every lend done given back. */
     const giveBackAll = ()=>{
         for (let w = 0; w < bitCount; w++)
         {
-            giveBackWord(w, false);
+            giveBackWord(w);
         }
     };
     /**
@@ -2098,28 +2169,11 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             enter();
             try
             {
-                // The lends done in a few bit words in use given back at each lend, the
-                // look going round them; all where a lend is short.
+                // Some of the lends done given back at each lend; all where a lend is short.
                 // The first done is this lend's slot, its bit set already.
-                // A word once a lend: come round to where it began, the look ends, or it
-                // would give back the slot it kept, not lent yet.
-                const start = words[CURSOR];
-                let cursor = start;
-                let slot = -1;
-                for (let k = 0, past = -1; k < LOOK_WORDS; k++)
-                {
-                    const w = nextInUse(cursor);
-                    const from = (w - start + bitCount) % bitCount;
-                    if (w < 0 || from <= past)
-                    {
-                        break;
-                    }
-                    past = from;
-                    const kept = giveBackWord(w, slot < 0);
-                    slot = slot < 0 ? kept : slot;
-                    cursor = (w + 1) % bitCount;
-                }
-                words[CURSOR] = cursor;
+                const cursor = words[CURSOR];
+                const bit = cursorBit;
+                let slot = lookForDone(length);
                 let fresh = slot < 0;
                 slot = fresh ? freeSlot() : slot;
                 // Bytes of a thread's own are copied now, and a lend with its room holds
@@ -2142,6 +2196,9 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
                     }
                     if (room < 0)
                     {
+                        // Every one done was given back: a refusal leaves the look where it was.
+                        words[CURSOR] = cursor;
+                        cursorBit = bit;
                         return refuse();
                     }
                 }
@@ -2496,7 +2553,8 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             sides.end();
         },
         gone: sides.gone,
-        figures: ()=>sides.figures(walked()),
+        /** With `slotsMost`, the most slots this opening had in use at once. */
+        figures: ()=>({ ...sides.figures(walked()), slotsMost: usedMost }),
     };
     return self;
 }
