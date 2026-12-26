@@ -40,6 +40,7 @@ import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
 import { createTurns, inWebKit, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
+import { createSpares } from './spares.js';
 
 /**
  * About how long a wait looks at most before it sleeps, in ms (`LOOKS_PER_MS`):
@@ -1113,8 +1114,8 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
  *     lost: (error: unknown) => WaitEnd | undefined }} Sleeper
  */
 
-/** The records of waits that sleep no more. @type {Sleeper[]} */
-const spareSleepers = [];
+/** The records of waits that sleep no more. */
+const spareSleepers = /** @type {typeof createSpares<Sleeper>} */ (createSpares)();
 const NO_WORDS = new Int32Array(0);
 /** @returns {Sleeper} */
 const newSleeper = ()=>{

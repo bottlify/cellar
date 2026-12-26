@@ -90,6 +90,23 @@ const classOf = bytes=>{
     }
     return k;
 };
+/**
+ * `count` words of `all` zeroed from `at`: a few by stores, as a `fill` is a call into the runtime
+ * that costs more than they do.
+ *
+ * @param {Int32Array} all @param {number} at @param {number} count
+ */
+const zeroWords = (all, at, count)=>{
+    if (count > 16)
+    {
+        all.fill(0, at, at + count);
+        return;
+    }
+    for (let word = at; word < at + count; word++)
+    {
+        all[word] = 0;
+    }
+};
 /** The slots of a slab of class `k`. @param {number} k */
 const slotsOf = k=>Math.floor((GRAIN - SLAB_HEAD) / CLASSES[k]);
 
@@ -369,7 +386,7 @@ export function spansOver({ memory, head, base: said, identity }){
             step();
             all[LENDERS + g] = SLAB;
             step();
-            all.fill(0, slabWord(g, 0), slabWord(g, SLAB_HEAD / 4));
+            zeroWords(all, slabWord(g, 0), SLAB_HEAD / 4);
             step();
             all[slabWord(g, S_CLASS)] = k;
             step();
@@ -599,7 +616,7 @@ export function spansOver({ memory, head, base: said, identity }){
             {
                 // A slot is whole words at a multiple of 8: zeroed by words, with none of
                 // zero's checks, which cost a small value more than its stores.
-                views.ints.fill(0, at / 4, (at + CLASSES[k]) / 4);
+                zeroWords(views.ints, at / 4, CLASSES[k] / 4);
                 return at;
             }
             const length = buddy.lengthOf(offset);

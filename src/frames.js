@@ -1406,16 +1406,22 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
         validate();
         lockOwned(words, H_LOCK, identity, goneOf, 'frames');
     };
+    /** Whether the section under way edited the table: its word odd, till the lock is let go of. */
+    let edited = false;
     // Mark the whole edit, including the seam on the frame before it.
     const changing = ()=>{
-        if (!(Atomics.load(words, LAYOUT) & 1))
+        if (!edited && !(Atomics.load(words, LAYOUT) & 1))
         {
             Atomics.add(words, LAYOUT, 1);
         }
+        edited = true;
     };
     const unlock = ()=>{
-        if (Atomics.load(words, LAYOUT) & 1)
+        // Nobody edits but under the lock: the word is read by whoever edited, or broke the lock
+        // of one that may have.
+        if (edited)
         {
+            edited = false;
             Atomics.add(words, LAYOUT, 1);
         }
         unlockOwned(words, H_LOCK, identity);
@@ -1451,6 +1457,8 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
             {
                 count1('locksBroken');
             }
+            // Broken: whoever had it may have ended in the middle of an edit.
+            edited = (Atomics.load(words, LAYOUT) & 1) !== 0;
         }
         else if (busy === undefined)
         {

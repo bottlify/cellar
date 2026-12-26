@@ -58,6 +58,7 @@ import { createLendingMemory, lendingBytes, lendingMemoryAt, openBorrower, openL
 import { decodeValue, encodeInto, encodeValue, setOwn, unlend } from './codec.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
+import { createSpares } from './spares.js';
 import { Fenced, openEnd } from './identity.js';
 import { HEAD_BYTES, RingClosed, createRingMemory, openRing, ringBytes, ringMemoryAt }
     from './ring.js';
@@ -4203,8 +4204,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {SideWait[]}
      */
     const sleepers = [];
-    /** @type {SideWait[]} */
-    const spareSleepers = [];
+    const spareSleepers = /** @type {typeof createSpares<SideWait>} */ (createSpares)();
     /**
      * The serve's own wait, which its loop goes on from.
      *
