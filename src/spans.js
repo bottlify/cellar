@@ -58,7 +58,7 @@ const PACKED = 6;
 const PACKED_BYTES = 7;
 const FIRST_SLAB = 8;
 const HEAD_BYTES = 128;
-/** @internal The word of a first run's head that says how long its steps grow, in bytes. */
+/** The word of a first run's head that says how long its steps grow, in bytes. */
 export const SPANS_STEP = 31;
 const SPANS_LAYOUT = 0x53504e02;
 /**
@@ -147,7 +147,6 @@ export const spansBytes = ({ bytes })=>spansHeadBytes(bytes) + spanRoom(bytes);
  * The most bytes of spans that lie with their head in `bytes`, which hold one grain of them at
  * least: a run of whole pages filled.
  *
- * @internal
  * @param {number} bytes
  */
 export const spansWithin = bytes=>{
