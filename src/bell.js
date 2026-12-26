@@ -896,9 +896,15 @@ function waitTimed(words, index, seen, sleeps, timeoutMs, spin){
         return Atomics.load(words, index) === seen ? 'timed-out' : 'moved';
     }
     const reach = timeoutMs >= MAX_SPIN_MS ? most : Math.min(most, looksFor(timeoutMs));
-    let looks = 0;
-    while (looks < reach && Atomics.load(words, index) === seen)
+    let looks = most > 0 ? 1 : 0;
+    // The loop of `waitFor`, its bound asked once in some looks: a shorter one looks as often in
+    // less time, and the thread slept, and was woken, where it had seen its answer come.
+    while (looks > 0 && Atomics.load(words, index) === seen)
     {
+        if ((looks & SPIN_LOOKS) === 0 && looks >= reach)
+        {
+            break;
+        }
         looks++;
     }
     if (Atomics.load(words, index) !== seen)

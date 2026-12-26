@@ -15,16 +15,25 @@
 /** Places a table starts with. */
 const LEAST = 16;
 /** How many of a name's last units say where it falls: names of one kind differ there. */
-const TOLD = 12;
+const TOLD = 8;
 
+/** The name asked last and where it falls: a name is reserved, committed and forgotten in a row. */
+let lastName = '';
+let lastFall = 0;
 /** @param {string} name */
 const fallOf = name=>{
+    if (name === lastName)
+    {
+        return lastFall;
+    }
     let sum = name.length;
     for (let k = Math.max(0, name.length - TOLD); k < name.length; k++)
     {
         sum = Math.imul(sum ^ name.charCodeAt(k), 0x01000193);
     }
-    return Math.imul(sum, 0x9e3779b1) >>> 7;
+    lastName = name;
+    lastFall = Math.imul(sum, 0x9e3779b1) >>> 7;
+    return lastFall;
 };
 
 /** @returns {ByName} */
