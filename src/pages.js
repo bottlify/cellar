@@ -550,8 +550,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * body of the cache; `'stays'`, what is held long, the cache's bodies leaving for it below a
  * program's homes, some milliseconds waited for; `'stays-here'`, with no such wait: the keeper's
  * own, whose bodies cannot leave while it takes, a place that does not wait, a short loan.
+ * `'apart'`, a frame with no home: below the homes while enough is left there for what is held,
+ * else at the far end, where a program comes last.
  *
- * @typedef {'moves' | 'stays' | 'stays-here'} TakeKind
+ * @typedef {'moves' | 'stays' | 'stays-here' | 'apart'} TakeKind
  */
 
 /**
@@ -575,9 +577,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     null where none is
  * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
  *     pages is free beside the homes a space's program is on
- * @property {(length: number, unit?: number) => (number | null)} roomToStay  {@internal} where
- *     `length` pages lie free one after another for a range that never moves, in an account with
- *     homes: the highest below them, else from the far end; null where there are none
+ * @property {(length: number, unit?: number, far?: boolean) => (number | null)} roomToStay
+ *     {@internal} where `length` pages lie free one after another for a range that never moves, in
+ *     an account with homes: the highest below them, or with `far` from the far end; null for none
  * @property {(length: number, unit?: number, among?: boolean) => (number | null)} roomToGrow
  *     {@internal} the first page of a free run of `length`, inside the memory's length or as near
  *     past it as can be; in an account with homes beside its program's, or `among` them. Null
@@ -2775,7 +2777,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         }
         const edge = edgeNow();
         const moves = kind === 'moves';
-        const below = !moves || freeBelow() - length >= keptBelow()
+        const below = !(moves || kind === 'apart') || freeBelow() - length >= keptBelow()
             ? lowestRun(0, homesLo, length, unit) : null;
         if (below !== null)
         {
@@ -3817,12 +3819,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 : among ? highestIn(homesLo, edgeNow(), length, unit) : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },
-        roomToStay(length, unit = 1){
+        roomToStay(length, unit = 1, far = false){
             readKept();
-            // From the homes down, and from the far end: what takes a page at a time comes from the
-            // other side of either, so it is the last to end a range's room.
-            const low = highestIn(0, homesLo, length, unit);
-            const start = low >= 0 ? low : highestIn(edgeNow(), count, length, unit);
+            const start = far ? highestIn(edgeNow(), count, length, unit)
+                : highestIn(0, homesLo, length, unit);
             return start < 0 ? null : first + start;
         },
         highestRun(length, unit = 1, limit = count){
@@ -5029,10 +5029,17 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         // none each page more of the cache's held bodies was a segment of its own, by hundreds.
         const most = Math.ceil(room / PAGE_BYTES);
         const near = stays && beside ? Math.min(most, STAYS_ROOM) : 0;
-        for (let free = near; run === null && free > length; free = Math.floor(free / 2))
+        // Below the homes in whatever room there is, before the far end: that is the homes' too.
+        for (let far = false, free = near; run === null && free >= length;
+            free = Math.floor(free / 2))
         {
-            const page = pages.roomToStay(free, unit);
+            const page = pages.roomToStay(free, unit, far);
             run = page === null ? null : pages.takeAt(page, length);
+            if (run === null && !far && Math.floor(free / 2) < length)
+            {
+                far = true;
+                free = near * 2;
+            }
         }
         let free = stays && beside ? length : most;
         let among = false;

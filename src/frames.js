@@ -2277,6 +2277,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return got;
     };
 
+    /**
+     * A page for a frame that has no home, or has lost it: beside a program's homes, out of its
+     * way (`'apart'`).
+     */
+    const takeOne = ()=>(pages.homes > 0 ? homeless(pages.takeRun(1, 1, 'apart')) : pages.take());
+    /** @param {{ page: number, given: number[] } | null} run */
+    const homeless = run=>(run === null ? null : { page: run.page, given: run.given.length > 0 });
+
     /** Pages wherever they lie, `length` or as many as there are. @param {number} length */
     const takeSingles = length=>{
         /** @type {{ page: number, given: boolean }[]} */
@@ -2285,7 +2293,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             for (let k = 0; k < length; k++)
             {
-                const one = pages.take();
+                const one = takeOne();
                 if (one === null)
                 {
                     break;
@@ -2346,7 +2354,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             homeBusy = false;
             // Where any take that names no place goes: beside the program's homes while it can.
-            const one = pages.take();
+            const one = takeOne();
             if (one !== null)
             {
                 Atomics.add(words, WINDOW_AT + W_STRAYED, 1);
@@ -2360,6 +2368,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return got;
             }
+        }
+        // In an account with homes a frame with none stands in no home a program may come to: it
+        // does not leave, and the frame whose home that is lay elsewhere for good.
+        if (pages.homes > 0)
+        {
+            const run = length > 1 ? pages.takeRun(length, 1, 'apart') : null;
+            return run === null ? takeSingles(length) : Array.from({ length }, (_, k)=>({
+                page: run.page + k, given: run.given.includes(run.page + k) }));
         }
         const before = first > 0 && (stateOf(first - 1) & KIND) === RESIDENT
             ? pageOf(first - 1) : -1;
