@@ -338,16 +338,6 @@ const CLEAR_TRIES = 4;
 const STAYS_MS = 1000;
 /** The program's part of the homes grows by this many pages at a time. */
 const EDGE_STEP = 64;
-/**
- * The homes past those the program has that others keep out of: 64 MiB of them, an eighth of all
- * where those are few. More would leave pages touched before to lie free there.
- *
- * @internal
- * @param {Pages} pages
- */
-export const homesAhead = pages=>Math.min(1024, pages.homes >>> 3);
-/** How far ahead of the program the cache's bodies leave its homes, in pages. */
-const CLEAR_AHEAD = 256;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
 const GROW_LEAST = 64;
 /**
@@ -3670,10 +3660,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         },
         homesAhead(){
-            // Emptied only as the program is near: with all that is kept for it emptied at once,
-            // one that grew no more left some 60 MiB of pages given before to nobody.
-            const edge = homes.count > 0
-                ? Atomics.load(head, H_EDGE) - Math.max(0, homesAhead(self) - CLEAR_AHEAD) : 0;
+            const edge = homes.count > 0 ? Atomics.load(head, H_EDGE) : 0;
             const cleared = Math.max(homesLo, Atomics.load(head, H_CLEARED));
             if (edge <= cleared)
             {

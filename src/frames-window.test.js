@@ -1635,30 +1635,35 @@ test('a program that stops growing leaves few pages touched and free ahead of it
     const keeper = await run.openKeeper({ disk: null });
     const reader = run.reader({ ...keeper.calls });
     run.place(20 * MIB);
-    const step = 4 * MIB;
-    let most = 0;
-    for (let at = 0, n = 0; at < 232 * MIB; at += step, n++)
+    const step = 2 * MIB;
+    let bodies = 0;
+    let at = 0;
+    for (let turn = 0; turn < 160; turn++)
     {
-        for (let got = space.map(at, step); got !== 'ok'; got = space.map(at, step))
+        // Most of it at once, the rest little by little.
+        const wanted = turn < 12 ? (turn + 1) * 16 * MIB : Math.min(268, 192 + turn / 2) * MIB;
+        for (; at + step <= wanted; at += step)
         {
-            assert.equal(got, 'later');
-            keeper.sweep();
-            space.settle();
+            for (let got = space.map(at, step); got !== 'ok'; got = space.map(at, step))
+            {
+                assert.equal(got, 'later');
+                keeper.sweep();
+                space.settle();
+            }
         }
-        for (let k = 0; k < 16; k++)
+        // Bodies that come and go, 24 MB of them at a time.
+        for (let k = 0; k < (turn < 12 ? 40 : 12); k++, bodies++)
         {
-            reader.put(`b/${n}/${k}`, new Uint8Array(60_000));
+            reader.put(`b/${bodies}`, new Uint8Array(30_000 + bodies * 7919 % 60_000));
+            keeper.drop(`b/${bodies - 400}`);
         }
-        // A keeper with time for all that is asked of it.
-        for (let turn = 0; turn < 20; turn++)
-        {
-            keeper.sweep();
-        }
+        keeper.sweep();
         space.settle();
-        most = Math.max(most, run.pages.figures().touchedFree);
+        await new Promise(resolve=>setImmediate(resolve));
     }
-    // Some 16 MiB ahead of the program and the holes the cache left: 60 of them lay so.
-    assert.ok(most <= 32 * 16, `${most} pages touched and free`);
+    const left = run.pages.figures().touchedFree;
+    // The 16 MiB ahead of the program and the holes the cache left: 50 of them lay so.
+    assert.ok(left <= 30 * 16, `${left} pages touched and free`);
     keeper.close();
     run.close();
 });
