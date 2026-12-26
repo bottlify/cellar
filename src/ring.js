@@ -78,6 +78,13 @@ const READER_END = 8;
 const WRITER_END = 10;
 const OPENINGS = 12;
 const GONE = 13;
+/**
+ * How far either side of a ring of records counts, in fours of bytes, before it begins anew: a
+ * count below it is a small integer in every engine. A whole count of bytes passes 1 GiB in a
+ * busy ring's first minutes, and Chrome makes a number on the heap of each larger one that
+ * `Atomics.load` answers or `Atomics.store` is given: a hundred bytes a record from then on.
+ */
+const COUNTS = 2 ** 30;
 const WRITTEN = 16;
 const OWN_BELL = 17;
 const READ = 32;
@@ -87,8 +94,9 @@ const CONTROL_WORDS = 48;
  * A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records.
  * Version 3: a length word carries the flags of a record's parts. Version 4: each side's
  * words on a line of its own. Version 5: the places of its bells in its control words.
+ * Version 6: a ring of records counts in fours (`COUNTS`).
  */
-const RING_LAYOUT = 0x524e4705;
+const RING_LAYOUT = 0x524e4706;
 /**
  * The same of a ring of records whose bodies lie at multiples of 8, not 4
  * (`createRingMemory`'s `align`): a reader views 8-byte elements in place.
@@ -668,7 +676,7 @@ export function openSides(memory, layout, other = layout, opening, writers = fal
  */
 export function openRing(memory, opening){
     const sides = openSides(memory, RING_LAYOUT, RING_LAYOUT_8, opening);
-    const { control, bytes, capacity, mask, bell, load, roomSpin, freed } = sides;
+    const { control, bytes, capacity, mask, bell, roomSpin, freed } = sides;
     const words = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     /**
      * Where every record's length word, every body and every part's body lie: at
@@ -676,7 +684,18 @@ export function openRing(memory, opening){
      * its length word first, so its body is aligned as its head is.
      */
     const align = control[LAYOUT] === RING_LAYOUT_8 ? 8 : 4;
-    /** @param {number} n */
+    /** A count of this ring's, in fours of bytes, below `COUNTS`. @param {number} index */
+    const load = index=>Atomics.load(control, index);
+    /**
+     * The count `bytesMore`, whole fours, past `count`.
+     *
+     * @param {number} count @param {number} bytesMore
+     */
+    const past = (count, bytesMore)=>(count + (bytesMore >>> 2)) & (COUNTS - 1);
+    /** The bytes from count `from` up to count `to`. @param {number} from @param {number} to */
+    const between = (from, to)=>((to - from) & (COUNTS - 1)) * 4;
+    /** Where in the buffer count `count` lies. @param {number} count */
+    const lies = count=>count << 2 & mask;
     /** @param {number} n */
     const aligned = n=>alignUp(n, align);
     /** The longest record: one that fits however the ring is positioned. */
@@ -783,10 +802,10 @@ export function openRing(memory, opening){
             {
                 return closed ? cutPart() : -1;
             }
-            let at = read & mask;
+            let at = lies(read);
             if (words.getUint32(at, true) === WRAP)
             {
-                read = (read + (capacity - at)) >>> 0;
+                read = past(read, capacity - at);
                 freed(read);
                 at = 0;
             }
@@ -802,7 +821,7 @@ export function openRing(memory, opening){
             }
             else if (partsIn === 0)
             {
-                freed(read + align + said + aligned(length));
+                freed(past(read, align + said + aligned(length)));
                 cutCount += (head & MORE) === 0 ? 1 : 0;
                 continue;
             }
@@ -820,7 +839,7 @@ export function openRing(memory, opening){
      * record it is of marked as being read until its last part.
      */
     const tookPart = ()=>{
-        freed(partRead + partStep);
+        freed(past(partRead, partStep));
         partsIn = partEnd === 'part' ? partWay : 0;
     };
     /**
@@ -864,7 +883,10 @@ export function openRing(memory, opening){
             {
                 throw new GatherRefused(need, exact, gatherPlace?.length ?? null);
             }
-            gatherPlace.set(bytes.subarray(at, at + partIn), gatheredLength);
+            // Within the run by its own views, none made for the part: a view for each was a
+            // hundred bytes. A place outside of the run, or a ring, is copied by one.
+            copyWithinRun(gatherPlace, gatheredLength, bytes, at, partIn)
+                || gatherPlace.set(bytes.subarray(at, at + partIn), gatheredLength);
             gatheredLength += partIn;
             tookPart();
             if (partEnd === 'last')
@@ -895,7 +917,7 @@ export function openRing(memory, opening){
                 peeked = false;
                 return -1;
             }
-            const at = read & mask;
+            const at = lies(read);
             const head = words.getUint32(at, true);
             if ((head & PART_FLAGS) === 0)
             {
@@ -932,8 +954,8 @@ export function openRing(memory, opening){
      */
     const placeFor = length=>{
         const written = load(WRITTEN);
-        const free = capacity - ((written - load(READ)) >>> 0);
-        const tail = capacity - (written & mask);
+        const free = capacity - between(load(READ), written);
+        const tail = capacity - lies(written);
         const need = align + aligned(length);
         const skip = tail < need ? tail : 0;
         if (skip + need > free)
@@ -959,7 +981,7 @@ export function openRing(memory, opening){
         {
             throw closedOf(control);
         }
-        const at = from & mask;
+        const at = lies(from);
         // The tail skipped is marked only now: until the count moves, the
         // reader looks at none of these bytes.
         if (skip > 0)
@@ -967,7 +989,7 @@ export function openRing(memory, opening){
             words.setUint32(at, WRAP, true);
         }
         words.setUint32((at + skip) & mask, head, true);
-        sides.wrote(from + skip + room + aligned(length));
+        sides.wrote(past(from, skip + room + aligned(length)));
     };
 
     /**
@@ -1010,8 +1032,8 @@ export function openRing(memory, opening){
      * `align`, so the room is too.
      */
     const limitOf = ()=>Math.min(partMost(), capacity - partBody,
-        capacity - ((partFrom - load(READ)) >>> 0) - partSkip - partHead,
-        expected >= 0 ? expected - partsOut : Infinity);
+        capacity - between(load(READ), partFrom) - partSkip - partHead,
+        expected >= 0 ? expected - partsOut : capacity);
     /**
      * A place in the record already published, asked for: the writer's error, said.
      *
@@ -1070,7 +1092,7 @@ export function openRing(memory, opening){
         partFrom = placedFrom;
         partSkip = skip;
         partHead = head;
-        partBody = (((placedFrom & mask) + skip) & mask) + head;
+        partBody = ((lies(placedFrom) + skip) & mask) + head;
         if (head > align)
         {
             words.setUint32(partBody - align, expected, true);
@@ -1099,7 +1121,7 @@ export function openRing(memory, opening){
             return false;
         }
         partSkip = skip;
-        partBody = (((placedFrom & mask) + skip) & mask) + partHead;
+        partBody = ((lies(placedFrom) + skip) & mask) + partHead;
         bytes.copyWithin(partBody - partHead + align, from, from + partHead - align + partLength);
         partLimit = limitOf();
         return true;
@@ -1689,7 +1711,7 @@ export function openRing(memory, opening){
             reserved = length;
             reservedFrom = placedFrom;
             reservedSkip = skip;
-            return (((placedFrom & mask) + skip) & mask) + align;
+            return ((lies(placedFrom) + skip) & mask) + align;
         },
 
         /**
@@ -1844,7 +1866,7 @@ export function openRing(memory, opening){
             }
             // A record handed whole from the ring is read with no record in
             // parts begun: nothing to mark, only its room to give back.
-            freed(partRead + partStep);
+            freed(past(partRead, partStep));
         },
 
         /**
@@ -2028,7 +2050,8 @@ export function openRing(memory, opening){
         },
         otherGone: sides.otherGone,
         /** Bytes held, records and their framing: for diagnostics. */
-        held: sides.held,
+        /** Bytes held: for diagnostics. */
+        held: ()=>between(load(READ), load(WRITTEN)),
     };
     return self;
 }
