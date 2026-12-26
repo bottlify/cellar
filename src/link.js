@@ -535,7 +535,10 @@ const openLists = ()=>{
                 && free[list.length].length < LISTS_KEPT)
             {
                 // Nothing of a call kept past it.
-                list.fill(undefined);
+                for (let k = 0; k < list.length; k++)
+                {
+                    list[k] = undefined;
+                }
                 free[list.length].push(list);
             }
         },

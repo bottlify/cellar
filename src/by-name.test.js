@@ -17,7 +17,7 @@ test('numbers by name are what a map has, set, changed and deleted in any order'
     const next = (/** @type {number} */ most)=>(state = state * 48271 % 2147483647) % most;
     for (let step = 0; step < 60_000; step++)
     {
-        // Some alike to their last twelve units, so that they fall on one place.
+        // Some alike to their last units, so that they fall on one place.
         const n = next(700);
         const name = n < 60 ? `${n}/the same end` : n < 90 ? 'x'.repeat(n - 60) : `body/${n}`;
         if (next(2) === 0)
