@@ -350,6 +350,8 @@ const STEP_LEAST = 16;
 const STEP_MOST = 64;
 /** How much of it is emptied at a turn of the keeper, in pages. */
 const LOW_STEP = 128;
+/** The most looks for such pages left out after one that gained nothing. */
+const LOW_PAUSE = 64;
 /** The pages below a program's homes the cache leaves for what never moves: 16 MiB of them. */
 const LOW_KEPT = 256;
 /** A place wanted in one word: the page and 1 more in the low bits, the length above. */
@@ -2767,6 +2769,12 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      * @type {Map<number, number>}
      */
     const stayed = new Map();
+    /** What lies on each page below the homes, as `clearableLow` looked: 0 free, 1 may leave. */
+    let lowLies = /** @type {Uint8Array | null} */ (null);
+    /** The pages free there at `lowShort`'s last look, the looks left out after it, and to leave. */
+    let lowHad = -1;
+    let lowPause = 0;
+    let lowSkips = 0;
     /**
      * Where the `length` pages below the homes lie whose every page is free or the keeper's, the
      * fewest of them its: -1 where there are none.
@@ -2792,6 +2800,44 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             least = Math.min(least, held);
         }
         return best;
+    };
+    /**
+     * Pages below the homes for the keeper to move its bodies out of, `LOW_STEP` in a row, or half
+     * as many, and so on, where what stays has cut it up: those with the fewest bodies. One look
+     * at each page for all the lengths; null where none can go.
+     *
+     * @returns {{ page: number, length: number } | null}
+     */
+    const clearableLow = ()=>{
+        lowLies ??= new Uint8Array(homesLo);
+        const now = stayed.size > 0 ? performance.now() : 0;
+        for (let index = 0; index < homesLo; index++)
+        {
+            lowLies[index] = (Atomics.load(used, index >>> 5) & 1 << (index & 31)) === 0 ? 0
+                : self.movable(first + index) && !((stayed.get(index) ?? 0) > now) ? 1
+                    : LOW_STEP + 1;
+        }
+        for (let length = LOW_STEP; length > 0; length >>>= 1)
+        {
+            let best = -1;
+            let least = length + 1;
+            let held = 0;
+            for (let start = homesLo - 1; start >= 0; start--)
+            {
+                held += lowLies[start] - (start + length < homesLo ? lowLies[start + length] : 0);
+                // All of them free is no place to empty.
+                if (start + length <= homesLo && held > 0 && held < least)
+                {
+                    best = start;
+                    least = held;
+                }
+            }
+            if (best >= 0)
+            {
+                return { page: first + best, length };
+            }
+        }
+        return null;
     };
     /**
      * The highest run within `[lo, top)`, claimed; null where there is none, or the memory would
@@ -3620,21 +3666,25 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         },
         lowRoom: length=>homes.count === 0 || highestIn(0, homesLo, length, 1) >= 0,
         lowShort(){
-            if (homes.count === 0 || freeBelow() >= keptBelow())
+            const free = homes.count === 0 ? 0 : freeBelow();
+            if (homes.count === 0 || free >= keptBelow())
             {
+                lowPause = lowSkips = 0;
+                lowHad = -1;
                 return null;
             }
-            readKept();
-            // Shorter where what stays has cut it up: every page of it serves some place.
-            for (let length = LOW_STEP; length > 0; length >>>= 1)
+            if (lowSkips > 0)
             {
-                const start = clearableBelow(length, 1);
-                if (start >= 0)
-                {
-                    return { page: first + start, length };
-                }
+                lowSkips--;
+                return null;
             }
-            return null;
+            // Nothing gained since it was asked last: what lies there stays, or has nowhere to go,
+            // as in a RAM the program and the cache fill, and a look costs as much each time.
+            lowPause = free > lowHad ? 0 : Math.min(LOW_PAUSE, lowPause * 2 || 1);
+            lowSkips = lowPause;
+            lowHad = free;
+            readKept();
+            return clearableLow();
         },
         placeWanted(){
             for (let slot = H_PLACES; slot < H_PLACES + PLACES; slot++)
