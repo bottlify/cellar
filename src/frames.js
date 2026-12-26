@@ -331,12 +331,13 @@ const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
 const WINDOW_LEFT_MS = 200;
 /**
- * The homes past those the program has that others keep out of: 64 MiB of them, an eighth of all
- * where those are few. More would leave pages touched before to lie free there.
+ * The homes past those the program has that others keep out of: 16 MiB of them, an eighth of all
+ * where those are few. The cache lies right past them and leaves them as the program grows, so as
+ * many pages lie touched and free as it stops: with 64 MiB, some 50 MiB for the rest of a run.
  *
  * @param {import('./pages.js').Pages} pages
  */
-const homesAhead = pages=>Math.min(1024, pages.homes >>> 3);
+const homesAhead = pages=>Math.min(256, pages.homes >>> 3);
 /** How long a map waits for its homes to be moved out of, at most, in ms. */
 const HOME_MS = 8;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
@@ -6194,6 +6195,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     };
 
     /**
+     * A page for a chunk's states, taken as what never moves is: one that lay in the home of a
+     * frame to come kept that frame astray for the space's life, and every one after it.
+     */
+    const takeForState = ()=>pages.takeRun(1, 1, 'stays');
+    /**
      * The state pages of the chunks of frames `[first, end)` there: a page taken
      * from the account, zeroed and recorded where a chunk has none - its page word,
      * then the directory (a thread that ends between leaves a page recorded that
@@ -6210,11 +6216,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 continue;
             }
-            let got = pages.take();
+            let got = takeForState();
             if (got === null)
             {
                 const room = makeRoom(1);
-                got = room === 'ok' ? pages.take() : null;
+                got = room === 'ok' ? takeForState() : null;
                 if (got === null)
                 {
                     return room === 'ok' ? 'later' : room;

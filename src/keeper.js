@@ -586,9 +586,15 @@ async function keeperOf(options, taking){
      * `takeRange` for the index as it grows: refused, the next reserve makes the place of
      * bodies (`makeIndexPlace`), which a page put out may not.
      *
-     * @param {number} bytes
+     * @param {number} bytes @param {boolean} wanted  asked for by what cannot wait
      */
-    const takeForIndex = bytes=>{
+    const takeForIndex = (bytes, wanted)=>{
+        // Never moved, so not where a program comes: one that can wait is taken once a sweep has
+        // emptied room below its homes, as no body can leave in this call.
+        if (!wanted && arena.lowRoom?.(bytes) === false)
+        {
+            return -1;
+        }
         const at = takeRange(bytes);
         indexWants = at < 0 ? bytes : 0;
         return at;
@@ -1244,7 +1250,7 @@ async function keeperOf(options, taking){
             return true;
         }
         const room = Math.min(MAX_NAME_UNITS, Math.max(units, namesRoom * 2));
-        const at = room > namesRoom ? takeForIndex(room * 2) : -1;
+        const at = room > namesRoom ? takeForIndex(room * 2, units > namesRoom) : -1;
         if (at < 0)
         {
             if (units > namesRoom)
@@ -1339,9 +1345,11 @@ async function keeperOf(options, taking){
      * The next chunk of records, its let-go bits with it, before any record of
      * it is anyone's, so a reader letting one go finds its bit. A chunk is never
      * moved: readers meet on its words in place. Whether the memory gave it.
+     *
+     * @param {boolean} wanted  a record waits for it
      */
-    const addChunk = ()=>{
-        const at = takeForIndex(RECORD_CHUNK_WORDS * 4);
+    const addChunk = wanted=>{
+        const at = takeForIndex(RECORD_CHUNK_WORDS * 4, wanted);
         if (at < 0)
         {
             return false;
@@ -1368,7 +1376,7 @@ async function keeperOf(options, taking){
             return -1;
         }
         // The chunk the record lies in, where the one taken ahead was refused.
-        if ((id >>> 12) >= chunks.length && !addChunk())
+        if ((id >>> 12) >= chunks.length && !addChunk(true))
         {
             return -1;
         }
@@ -1378,7 +1386,7 @@ async function keeperOf(options, taking){
         if (id === count && id + RECORD_CHUNK / AHEAD >= chunks.length * RECORD_CHUNK
             && chunks.length < MAX_RECORDS / RECORD_CHUNK)
         {
-            addChunk();
+            addChunk(false);
         }
         if (id !== count)
         {
@@ -1596,7 +1604,7 @@ async function keeperOf(options, taking){
             return true;
         }
         const slots = (named + 1) * 4 > table.length ? table.length * 2 : table.length;
-        const at = takeForIndex(slots * 4);
+        const at = takeForIndex(slots * 4, (named + left + 1) * 4 > table.length * 3);
         if (at < 0)
         {
             return named + left + 1 < table.length;
@@ -2296,6 +2304,8 @@ async function keeperOf(options, taking){
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
     let avoidFrom = 0;
     let avoidEnd = 0;
+    /** Whether the segment begun last lies there. */
+    let madeAvoided = false;
     /** Whether segment `at` reaches into them. @param {number} at */
     const avoided = at=>avoidEnd > 0 && segmentAt(at).base < avoidEnd
         && segmentAt(at).base + segmentAt(at).size > avoidFrom;
@@ -2378,11 +2388,22 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
+        if (avoidEnd > 0 && madeAvoided)
+        {
+            return -1;
+        }
         const made = newShared(list, need);
         if (made < 0)
         {
             noneOver = need;
             noneAt = tick();
+            return -1;
+        }
+        // Begun where bodies are not moved to, as nothing was free elsewhere: it goes back empty,
+        // and no other is begun for what `clearPlace` moves now.
+        madeAvoided = avoided(made);
+        if (madeAvoided)
+        {
             return -1;
         }
         const offset = placeCovered(made, length);
@@ -2450,6 +2471,7 @@ async function keeperOf(options, taking){
         {
             avoidFrom = arena.homesFrom ?? 0;
             avoidEnd = program;
+            madeAvoided = false;
             const beside = placeIn(list, length);
             avoidEnd = 0;
             if (beside >= 0)
@@ -3663,13 +3685,18 @@ async function keeperOf(options, taking){
         return true;
     };
     /**
-     * Shared segment `at`'s room lists out of `[from, end)`, to a range of their length elsewhere.
+     * Whether a segment's lists reach into `[from, end)`.
      *
-     * @param {number} at @param {number} from @param {number} end
+     * @param {NonNullable<typeof segments[number]>} one @param {number} from @param {number} end
      */
-    const moveLists = (at, from, end)=>{
-        const one = segmentAt(at);
-        const bytes = buddyBytes(one.cover);
+    const listsIn = (one, from, end)=>one.lists >= 0 && one.lists < end
+        && one.lists + buddyBytes(one.cover) > from;
+    /**
+     * A range of `bytes` for a segment's lists out of `[from, end)`, -1 where there is none.
+     *
+     * @param {number} bytes @param {number} from @param {number} end
+     */
+    const listsOutside = (bytes, from, end)=>{
         /** @type {number[]} */
         const inside = [];
         let lists = takeSegment(bytes, RANGE_UNIT);
@@ -3682,6 +3709,42 @@ async function keeperOf(options, taking){
         {
             arena.give(range, bytes);
             sayTaken(-bytes);
+        }
+        return lists;
+    };
+    /**
+     * Shared segment `at`'s room lists out of `[from, end)`, to a range of their length elsewhere.
+     *
+     * @param {number} at @param {number} from @param {number} end
+     * @param {boolean} must  bodies cooled for their room where there is none
+     */
+    const moveLists = (at, from, end, must)=>{
+        const one = segmentAt(at);
+        const bytes = buddyBytes(one.cover);
+        let lists = listsOutside(bytes, from, end);
+        if (lists < 0 && must)
+        {
+            // None free that is not the program's: pages of other bodies are, once they leave.
+            heldAt = segmentStorage();
+            const need = heldOf(bytes);
+            giveFree(gaveBack, need);
+            gaveBack(need, 0) || coolFor(gaveBack, need);
+            lists = listsOutside(bytes, from, end);
+        }
+        // Its last body gone with those, it holds no lists.
+        if (lists >= 0 && segments[at] !== one)
+        {
+            arena.give(lists, bytes);
+            sayTaken(-bytes);
+            return;
+        }
+        // Nor where bodies are not moved to now (`avoided`): a page just emptied for the frame that
+        // waits for it was the first free, and the frame lay astray for it.
+        if (lists >= 0 && avoidEnd > 0 && lists < avoidEnd && lists + bytes > avoidFrom)
+        {
+            arena.give(lists, bytes);
+            sayTaken(-bytes);
+            return;
         }
         if (lists < 0)
         {
@@ -3707,16 +3770,19 @@ async function keeperOf(options, taking){
      */
     const clearPlace = (from, bytes, must = true, beside = 0)=>{
         const end = from + bytes;
+        let stayedIn;
         avoidFrom = beside > 0 ? Math.min(from, arena.homesFrom ?? from) : from;
         avoidEnd = Math.max(end, beside);
+        madeAvoided = false;
         try
         {
-            moveOutOf(from, end, must && avoidEnd === end);
+            stayedIn = moveOutOf(from, end, must && avoidEnd === end);
             if (avoidEnd > end && must)
             {
                 avoidFrom = from;
                 avoidEnd = end;
-                moveOutOf(from, end, true);
+                madeAvoided = false;
+                stayedIn = moveOutOf(from, end, true);
             }
         }
         finally
@@ -3724,11 +3790,12 @@ async function keeperOf(options, taking){
             avoidEnd = 0;
         }
         letGoEmpty(0);
+        return stayedIn;
     };
     /** How many bodies found no place to move to, before the rest of a place not must go stay too. */
     const UNMOVED_MOST = 4;
     /**
-     * `clearPlace`'s work.
+     * `clearPlace`'s work: how many bodies stayed that need not go now.
      *
      * @param {number} from @param {number} end @param {boolean} must
      */
@@ -3742,9 +3809,10 @@ async function keeperOf(options, taking){
             {
                 continue;
             }
-            if (one.lists >= 0 && one.lists < end && one.lists + buddyBytes(one.cover) > from)
+            listsIn(one, from, end) && moveLists(at, from, end, must);
+            if (segments[at] !== one)
             {
-                moveLists(at, from, end);
+                continue;
             }
             if (one.base >= end || one.base + one.reach <= from)
             {
@@ -3775,13 +3843,15 @@ async function keeperOf(options, taking){
         {
             // A segment of such an arena goes whole or not at all.
             letGoEmpty(0);
-            return;
+            return unmoved;
         }
         // Once all went: a move that found its room there first took a page given back again.
         for (let at = 0; at < segments.length; at++)
         {
             const one = segments[at];
-            if (!one || one.buddy === null || one.base >= end)
+            // A segment begun for them on the way may have put its lists there.
+            one && listsIn(one, from, end) && moveLists(at, from, end, must);
+            if (!one || one !== segments[at] || one.buddy === null || one.base >= end)
             {
                 continue;
             }
@@ -3796,6 +3866,7 @@ async function keeperOf(options, taking){
                 }
             }
         }
+        return unmoved;
     };
 
     /** The free bytes of each page of a segment, `packPages`'s. @type {Int32Array | null} */
@@ -4337,6 +4408,24 @@ async function keeperOf(options, taking){
         return stay === 0 ? 0 : stay + listsHeld(liveSegments);
     };
     /**
+     * The homes ahead of the program that a body was left in as they were emptied - one being read
+     * or lent, or with no place to go to: tried again at later turns, one a turn.
+     *
+     * @type {{ at: number, bytes: number, tries: number }[]}
+     */
+    const leftAhead = [];
+    /** Whether the turn before emptied room below the homes. */
+    let lowBefore = false;
+    /** How often homes ahead are tried. */
+    const AHEAD_TRIES = 32;
+    /** @param {number} at @param {number} bytes @param {number} tries */
+    const clearAhead = (at, bytes, tries)=>{
+        if (clearPlace(at, bytes, false, arena.homesEnd?.()) > 0 && tries > 1)
+        {
+            leftAhead.push({ at, bytes, tries: tries - 1 });
+        }
+    };
+    /**
      * The run's memory's demand answered from the cold bodies, a giver beside the spaces
      * of frames (`Arena.wanted`, the pages a space short of them or a taker that is no
      * space wants): at a sweep and as it rises, the pages no body lies in, then those of
@@ -4351,16 +4440,34 @@ async function keeperOf(options, taking){
         takeLetGo();
         // Places first: a frame waits for one, and pages given go to whoever takes them.
         // Those asked by now, each but once: what is asked meanwhile is the next want's.
-        for (let k = 0, place = arena.placeWanted?.() ?? null; k < PLACES_AT_ONCE && place !== null;
-            k++, place = arena.placeWanted?.() ?? null)
+        let places = 0;
+        for (let place = arena.placeWanted?.() ?? null; places < PLACES_AT_ONCE && place !== null;
+            places++, place = arena.placeWanted?.() ?? null)
         {
             clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
             arena.placeCleared?.(place);
         }
-        const ahead = arena.homesAhead?.() ?? null;
+        // What is emptied ahead of need, at a turn that emptied nothing asked for: its bodies went
+        // to the pages just emptied, and a long place asked for found none twice and lay far off.
+        // Room below in turn with the homes ahead, which a program that grows on and on asks for at
+        // each: left for last there was none, and the index lay at the far end.
+        const low = places === 0 && !lowBefore ? arena.lowShort?.() ?? null : null;
+        lowBefore = low !== null;
+        const ahead = places === 0 && low === null ? arena.homesAhead?.() ?? null : null;
         if (ahead !== null)
         {
-            clearPlace(ahead.at, ahead.bytes, false, arena.homesEnd?.());
+            clearAhead(ahead.at, ahead.bytes, AHEAD_TRIES);
+        }
+        else if (places === 0 && low === null && leftAhead.length > 0)
+        {
+            const again = /** @type {typeof leftAhead[number]} */ (leftAhead.shift());
+            clearAhead(again.at, again.bytes, again.tries);
+        }
+        // Room below for what never moves, before it is asked for: its own index grows from a call
+        // no body can leave in.
+        if (low !== null)
+        {
+            clearPlace(low.at, low.bytes, false, arena.homesEnd?.());
         }
         const unit = arena.holds ?? 0;
         // Its floor is not given, whoever wants it.

@@ -67,11 +67,16 @@ import { RUN_MAGIC, markRun } from './same-memory.js';
 const MAGIC = RUN_MAGIC;
 const LAYOUT = 7;
 /**
- * Where the homes of a space's frames begin (`window`): room below them for what never moves, as
- * the tables a translator keeps for a process, 85 MiB of one host's. The same place for every run
- * of a RAM of 512 MiB and more, a quarter up a smaller one.
+ * Where the homes of a space's frames begin (`window`), in pages: an eighth up the RAM, 128 MiB
+ * at most. Below lies what never moves, as a translator's tables for a process. One host's, in
+ * MiB: 47 of a game in a RAM of 512; in one of 1,024, 67 to 94 of two games, and 80 of a small
+ * 64-bit program on 4 threads, where 85 were first met. What has no room there takes the last
+ * homes, so a program loses no more than its bytes.
+ *
+ * @param {number} hotPages
  */
-const HOMES_AT = 128 * 1024 * 1024;
+const homesFrom = hotPages=>Math.min(HOMES_MOST, hotPages >>> 3);
+const HOMES_MOST = 128 * 1024 * 1024 / PAGE_BYTES;
 const H_MAGIC = 0;
 const H_LAYOUT = 1;
 const H_ADDRESS = 2;
@@ -155,7 +160,7 @@ const SMALL_LOOKS = 16;
  *     memory's addresses, hot and reserve together, up to 2 TiB (Cellar's words) and what
  *     the engine makes, a memory64 past 4 GiB; window: how many bytes of one space's
  *     frames lie each at its own place in the RAM (`openFrames`' `window`), 0 by default: as many
- *     as asked for or as the RAM has past the first 128 MiB (past a quarter of a smaller one);
+ *     as asked for or as the RAM has past its first eighth, 128 MiB at most;
  *     whole: the memory made as long as it may ever be, and never grown, for an engine that writes
  *     every page a memory grows by and none of one made so (JavaScriptCore). Refused by the engine
  *     it grows as any, said on the console. The pages written are as many either way;
@@ -353,7 +358,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
             + ` (${headPages} pages) and its small ranges (${small} bytes)`);
     }
     // The homes begin at one page whatever the head's length, as generated code keeps the place.
-    const homesAt = Math.min(HOMES_AT / PAGE_BYTES, Math.floor(hotPages / 4));
+    const homesAt = homesFrom(hotPages);
     const homes = windowPages === 0 || homesAt < headPages ? { at: 0, count: 0 }
         : { at: homesAt, count: Math.min(windowPages, hotPages - homesAt) };
     // The one place the memory's kind is chosen, by its addresses: a 64-bit memory past 4 GiB.

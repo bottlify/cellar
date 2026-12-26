@@ -84,6 +84,8 @@ export const RANGE_UNIT = 4096;
  *     taken?: (offset: number) => boolean,
  *     stretchOf?: (length: number, pages: number[], most: number,
  *         into: { at: number, free: number, most: number }) => void,
+ *     lowRoom?: (bytes: number) => boolean,
+ *     lowShort?: () => ({ at: number, bytes: number } | null),
  *     homesAhead?: () => ({ at: number, bytes: number } | null),
  *     clearable?: (length: number) => number,
  *     overFloor?: () => number, forCache?: () => Arena,
