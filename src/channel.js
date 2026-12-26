@@ -37,8 +37,8 @@
 
 /* eslint-disable no-unmodified-loop-condition -- the counters move through serve and sendQueued, which the rule cannot see */
 import { awake, checkBound, createSpin, createTimers, deadlineOf, lookAsync,
-    publish as publishWord, serveHere, servedHere, serverLook, timerAt, waitFor as waitWord,
-    waitForAsync as waitWordAsync } from './bell.js';
+    publish as publishWord, serveHere, servedHere, serverLook, tellSleeps, timerAt,
+    waitFor as waitWord, waitForAsync as waitWordAsync, wakeAsleep } from './bell.js';
 import { WrongLayout, bytesOf, drawNumber, numberOf, placeIn } from './bytes.js';
 import { openEnd } from './identity.js';
 import { createQueue } from './queue.js';
@@ -48,7 +48,7 @@ import { readText, writeText } from './text.js';
 const UNSENT_SLOTS = 16;
 
 /** The header, in 32-bit words. */
-const HEADER_WORDS = 20;
+const HEADER_WORDS = 22;
 /** Requests written, answers read, and the asking side's waits asleep on `ANSWERED`
  * (a blocking ask and the pump of calls may both be). */
 const ASKED = 0;
@@ -83,6 +83,8 @@ const SERVER_OWNER = 14;
 const OPENINGS = 16;
 /** The channel's number, two words (`drawNumber`): a server of it found in place by it. */
 const NUMBER = 17;
+/** Where the serving side's thread sleeps, asleep for something else (`tellSleeps`), 0 awake. */
+const SLEEPS_ON = 20;
 /** Negative client id, last store (1), or the server cancelled its wait (2). */
 const FINISHED = 19;
 // Both a client takeover and cancellation can race the other end's
@@ -102,12 +104,14 @@ const publishUntilClosed = (words, next)=>{
     }
 };
 /** A word no zeroed or foreign memory holds: "CHN" and the layout's version. */
-const CHANNEL_LAYOUT = 0x43484e06;
+const CHANNEL_LAYOUT = 0x43484e07;
 const RETIRED = -0x7fffffff;
 /** The four counts, for a test that starts them near their wrap. */
 export const COUNTS = Object.freeze([ASKED, TAKEN, ANSWERED, READ]);
 /** The two bells, for a test of the close. */
 export const BELLS = Object.freeze([SERVER_BELL, CLIENT_BELL]);
+/** The word that says where the serving thread sleeps, for a test. */
+export const SLEEPS_ON_WORD = SLEEPS_ON;
 /** The closed word, for a test of what a close leaves. */
 export const CLOSED_WORD = CLOSED;
 /** @param {number} counter the bell of the side that waits for it */
@@ -339,13 +343,26 @@ function endOver(memory, { spinMs, identity }, owner){
         return word < 0 ? readText(bytes, at + 4, ~word) : null;
     };
 
+    /** The memory's words, where the serving side may sleep on one: made at the first need. */
+    let whole = /** @type {Int32Array | null} */ (null);
+    let published = 0;
+    /** Whether the serving side took the last request published. */
+    const taken = ()=>Atomics.load(words, TAKEN) === (published | 0)
+        || Atomics.load(words, CLOSED) !== 0;
     /**
-     * Publishes a count and rings the other side if it said it sleeps.
+     * Publishes a count and rings the other side if it said it sleeps: a request wakes the
+     * serving side's thread out of a wait for something else too.
      *
      * @param {number} counter @param {number} value @param {number} sleeps
      */
     const publish = (counter, value, sleeps)=>{
         publishWord(words, counter, value, sleeps, bellOf(counter));
+        if (counter === ASKED && Atomics.load(words, SLEEPS_ON) !== 0)
+        {
+            published = value;
+            wakeAsleep(words, SLEEPS_ON, whole ??= new Int32Array(words.buffer, 0,
+                Math.floor(words.buffer.byteLength / 4)), taken);
+        }
     };
 
     /**
@@ -1034,6 +1051,7 @@ export function openServer(memory, options = {}){
     const end = endOver(memory, options, SERVER_OWNER);
     end.take();
     const { words } = end;
+    const untell = tellSleeps(words, SLEEPS_ON);
     let taken = Atomics.load(words, TAKEN);
     // A serving end opened anew after one that wrote an answer and did not say
     // so: said now, or its asker would wait for it for ever.
@@ -1189,6 +1207,8 @@ export function openServer(memory, options = {}){
         /** What this side's blocking waits learnt of their spin, for diagnostics. */
         spin: end.spin,
         close(){
+            // First: once closed, the memory may be another's.
+            untell();
             if (end.close())
             {
                 withdraw?.();

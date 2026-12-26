@@ -40,6 +40,7 @@ import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
 import { createTurns, inWebKit, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
+import { sameRun } from './same-memory.js';
 import { createSpares } from './spares.js';
 
 /**
@@ -599,6 +600,91 @@ const madeHook = ()=>{
 };
 
 /**
+ * Where this thread says which word it sleeps on (`tellSleeps`): a word of each channel it serves,
+ * so that a request wakes it out of a wait for something else. `buffer` the last such word lay in,
+ * and whether that is the channel's memory: only there does a place name it.
+ *
+ * @typedef {{ words: Int32Array, index: number, buffer: ArrayBufferLike | null, same: boolean }}
+ *     Sign
+ */
+/** Held weakly, as the servers of `serveHere` are: a channel dropped without a close goes.
+ * @type {readonly WeakRef<Sign>[]} */
+let signs = [];
+/**
+ * Has every blocking wait of this thread that serves say where it sleeps, in word `index` of
+ * `words`: the place of the word it sleeps on in their memory, in words and one more, 0 while it
+ * is awake. Answers the function that ends it.
+ *
+ * @param {Int32Array} words @param {number} index
+ */
+export const tellSleeps = (words, index)=>{
+    /** @type {Sign} */
+    const sign = { words, index, buffer: null, same: false };
+    Atomics.store(words, index, 0);
+    signs = [...signs.filter(one=>one.deref() !== undefined), new WeakRef(sign)];
+    let live = true;
+    return ()=>{
+        if (live)
+        {
+            live = false;
+            signs = signs.filter(one=>one.deref() !== sign);
+            Atomics.store(words, index, 0);
+        }
+    };
+};
+/** Word `at` of `words` said slept on, by every sign in its memory. @param {Int32Array} words @param {number} at */
+const saySleep = (words, at)=>{
+    for (const one of signs)
+    {
+        const sign = one.deref();
+        if (sign === undefined)
+        {
+            continue;
+        }
+        if (sign.buffer !== words.buffer)
+        {
+            sign.buffer = words.buffer;
+            sign.same = sameRun(sign.words.buffer, words.buffer);
+        }
+        sign.same && Atomics.store(sign.words, sign.index, words.byteOffset / 4 + at + 1 | 0);
+    }
+};
+const sayAwake = ()=>{
+    for (const one of signs)
+    {
+        const sign = one.deref();
+        sign?.same && Atomics.store(sign.words, sign.index, 0);
+    }
+};
+/** Tries at a thread on its way to sleep: some 20 us, where it takes less than one. */
+const WAKE_TRIES = 200;
+/**
+ * Wakes the thread that said in word `index` of `words` where it sleeps (`tellSleeps`), after what
+ * it is to see was published: nothing of the word it sleeps on is moved, so its wait looks, serves
+ * and sleeps on. It says so before its last look at what it serves, so either that look sees what
+ * was published or the word is found here. Between that look and the sleep itself a notify wakes
+ * nobody: tried again, until it wakes one, or the thread says it is awake, or `seen()`; past the
+ * tries, as with a thread the system took off its core there, the wait's slice ends its sleep.
+ *
+ * @param {Int32Array} words @param {number} index
+ * @param {Int32Array} memory  the memory's words from its first
+ * @param {() => boolean} seen
+ */
+export const wakeAsleep = (words, index, memory, seen)=>{
+    const at = Atomics.load(words, index);
+    // Past the buffer this side was opened over: grown since, its slice wakes it.
+    if (at === 0 || (at >>> 0) > memory.length)
+    {
+        return;
+    }
+    for (let tries = 0; tries < WAKE_TRIES && Atomics.notify(memory, (at >>> 0) - 1) === 0
+        && Atomics.load(words, index) === at && !seen(); tries++)
+    {
+        // On its way to sleep.
+    }
+};
+
+/**
  * A server of this thread's waits, checked: `sliceMs` a time a sleep may take, or
  * Infinity; `bell` the place of a word in shared memory, as a doorbell's memory is.
  *
@@ -640,7 +726,9 @@ function serverOf(serve, bell, sliceMs){
  * a sleep watches one word, the one the wait waits on. So the thread's waits
  * sleep `sliceMs` at most between turns while the server is given (1 ms by
  * default) - a ring of another thread is served that late at most, and a turn
- * where nothing rang costs a load a bell.
+ * where nothing rang costs a load a bell. A request on a channel this thread serves
+ * does wake it, whatever word it sleeps on (`tellSleeps`): thousands asked one after
+ * another took a slice each.
  * `sliceMs` Infinity is a server served only at a turn the wait makes anyway:
  * before its first sleep and once its word moved - its events this thread's own,
  * or ringing the word the wait sleeps on.
@@ -869,6 +957,29 @@ function waitTimed(words, index, seen, sleeps, timeoutMs, spin){
  * @returns {WaitEnd}
  */
 function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
+    if (signs.length === 0 || serving.hook === null || serving.running)
+    {
+        return sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, false);
+    }
+    try
+    {
+        return sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, true);
+    }
+    finally
+    {
+        sayAwake();
+    }
+}
+
+/**
+ * `sleepFor`, `told` where the thread says where it sleeps (`tellSleeps`).
+ *
+ * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
+ * @param {number} deadline @param {number} closed @param {number} bell
+ * @param {(() => void) | null} serve @param {boolean} told
+ * @returns {WaitEnd}
+ */
+function sleepIn(words, index, seen, sleeps, deadline, closed, bell, serve, told){
     let slept = false;
     // Each reading of the clock is a number made on the heap, and a wait that serves in slices of
     // a millisecond took two a slice. Read before the first, then once in some slices, `unread` how
@@ -923,6 +1034,9 @@ function sleepFor(words, index, seen, sleeps, deadline, closed, bell, serve){
                 break;
             }
         }
+        // Said before the turn: what is asked after it finds where to wake this. At each, as a
+        // wait inside `serve` said its own.
+        told && saySleep(words, bell);
         const served = serveTurn();
         if (served)
         {
