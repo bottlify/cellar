@@ -11,6 +11,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { MessageChannel, receiveMessageOnPort } from 'node:worker_threads';
 import { test } from './test.fixture.js';
 import { FRAME_BYTES, mapFrame, placeOf } from './frame-table.js';
 import { keeperFile, readByte, writeByte } from './frames.fixture.js';
@@ -108,6 +109,35 @@ test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to
     growMemory(large.memory, 1);
     assert.equal(large.memory.buffer.byteLength, 2 * F, 'grown by a BigInt, as its kind takes');
     assert.equal(reaches(large.memory, 3 * F), false, 'its length asked again, a BigInt grow');
+});
+
+test('a shared memory that came by a message, its kind written down by no one here, says itself'
+    + ' which it is: one past 4 GiB is read past the length this thread saw, and grows', ()=>{
+    const { port1, port2 } = new MessageChannel();
+    /** @type {[number, string][]} */
+    const asked = [[2 * G4, 'i64'], [16 * F, 'i32']];
+    for (const [most, kind] of asked)
+    {
+        if (kind === 'i64' && engineRefusal(most) !== null)
+        {
+            continue;
+        }
+        const { memory } = newMemory({ bytes: F, most });
+        port1.postMessage(memory);
+        const came = /** @type {any} */ (receiveMessageOnPort(port2)).message;
+        assert.notEqual(came, memory);
+        growMemory(memory, 1);
+        assert.ok(reaches(came, 2 * F));
+        assert.equal(memoryKind(came), kind);
+        growMemory(came, 1);
+        assert.equal(came.buffer.byteLength, 3 * F);
+    }
+    // One not shared is not asked: a growth by nothing detaches its buffer.
+    const own = new WebAssembly.Memory({ initial: 1, maximum: 2 });
+    const { buffer } = own;
+    assert.equal(memoryKind(own), 'i32');
+    assert.equal(buffer.byteLength, F);
+    port1.close();
 });
 
 test('a run\'s memory of 8 GiB hot and 8 GiB limit: a memory64, its pages placed past 4 GiB',

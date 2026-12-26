@@ -556,6 +556,15 @@ export const orderingCases = {
     [STAMPS]: ms=>stampsRace(ms, false),
     async [ENDS](ms){
         const ends = await race('ends', await endsMemory(), ms);
+        // On a loaded machine the threads meet seldom: raced again, all of it counted, not failed.
+        for (let more = 0; more < 4 && ends.torn === 0 && ends.met < ENDS_MET; more++)
+        {
+            const again = await race('ends', await endsMemory(), ms);
+            ends.torn += again.torn;
+            ends.read += again.read;
+            ends.written += again.written;
+            ends.met += again.met;
+        }
         const said = [`spaces ended: ${ends.torn} written or met after of ${ends.written}, looked`
             + ` for room ${ends.read} times, ${ends.met} frames put out for others`];
         return { said, torn: ends.torn, read: ends.read,
