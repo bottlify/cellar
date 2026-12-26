@@ -60,3 +60,55 @@ process.exit(0);`;
         assert.ok(made < 8, `${made.toFixed(1)} bytes of lists a wait: ${sites.slice(0, 400)}`);
     }
 });
+
+test('a wait makes nothing of Cellar\'s own in code not compiled well yet: on the event loop, and'
+    + ' blocking with servers whose doorbell and channel say where it sleeps', ()=>{
+    const measure = `
+import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
+import { createDoorbell, openDoorbell, serveWhileWaiting } from './bell.js';
+import { channelBytes, createChannel, openServer } from './channel.js';
+import { createMemory } from './memory.js';
+import { createRingMemory, openRing } from './ring.js';
+const run = await createMemory({ memory: { hot: 8 << 20 }, threads: 4 });
+const place = ()=>createDoorbell({ memory: run.memory, at: run.place(64) });
+const memory = createRingMemory({ capacity: 4096 });
+const reader = openRing(memory, { side: 'reader', identity: run.identity });
+const writer = openRing(memory, { side: 'writer', identity: run.identities.join() });
+const doorbell = place();
+const bell = openDoorbell(place());
+const shape = { slots: 4, slotBytes: 64 };
+openServer(createChannel({ ...shape, memory: run.memory, at: run.place(channelBytes(shape)) }));
+serveWhileWaiting(()=>{}, { bell: doorbell });
+serveWhileWaiting(()=>{});
+let ended = ()=>{};
+const taken = resolve=>{
+    ended = resolve;
+};
+const over = ()=>ended();
+for (const wait of [()=>{
+    const waited = new Promise(taken);
+    reader.waitBellThen(reader.bell.seen(), undefined, over, over);
+    writer.bell.ring();
+    return waited;
+}, ()=>{
+    bell.wait(bell.seen(), 0.05, 0);
+}])
+{
+    await bytesPerCall(wait, { calls: 500 });
+    console.log(allocatedWhere(Infinity));
+}
+process.exit(0);`;
+    const { stdout, stderr } = spawnSync(process.execPath, ['--no-turbofan', '--no-maglev',
+        '--input-type=module', '-e', measure], { encoding: 'utf8',
+        cwd: new URL('.', import.meta.url) });
+    const said = stdout.trim().split('\n');
+    assert.equal(said.length, 2, stderr);
+    for (const sites of said)
+    {
+        // Not the engine's: its sleep (`lookAsync`), its promises, the clock's numbers.
+        const own = /(?:next|values|push|pop|say\w+|sleepOver|\S*hook) \S+ ([\d.]+) B/g;
+        const made = [...sites.matchAll(own)]
+            .reduce((sum, [, bytes])=>sum + Number(bytes), 0);
+        assert.ok(made < 8, `${made.toFixed(1)} bytes a wait: ${sites.slice(0, 500)}`);
+    }
+});
