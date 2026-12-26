@@ -36,6 +36,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 ### Speed, memory and size
 
 - **Parts load when they are used, and the whole has grown.** Bundled with code splitting (minified, before compression), `createMemory` starts with 231 KB; opening a keeper loads 79 KB more, and frames ended from outside or given room 63. In 2.0.0 `createMemory` with its keeper was 203 KB in one piece.
+- **A memory with a window grows with its use.** The cache lies past the program, an eighth of what is held at the most, and moves on ahead of it; it lay at the far end of the RAM.
 - **Memory is no longer than its use.** A small process had 109 MiB of length for 25 in use, and has 27. The cache gives back what a load left empty, small places share pages, and a stash costs nothing until it is used.
 - **Room costs the cache less.** The keeper gives as it is asked, not at its next sweep; empty pages go first, then bodies are moved together, and only then does the least recently read body leave.
 - **Fewer old buffers held.** Views of a memory that grew in 73 steps held 73 buffers of it, now one a doubling.
