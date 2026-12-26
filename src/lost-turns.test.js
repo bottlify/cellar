@@ -7,7 +7,8 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { loopLateness, turning } from './bell.js';
-import { createLateness, createTurns, createWakeTurns, losesWakes } from './lost-turns.js';
+import { createDeadlines, createLateness, createTurns, createWakeTurns, losesWakes }
+    from './lost-turns.js';
 
 /** Timers on a clock moved by hand, one at a time. */
 const byHand = ()=>{
@@ -201,4 +202,68 @@ test('how late a loop came to its waits is kept: its longest turn, its timer, an
         asleepMs: 1014, asleepAt: 2070, lost: 1 });
     // No platform that loses no wakes keeps any.
     assert.equal(loopLateness(), null);
+});
+
+test('the deadlines of a thread\'s waits have one timer, however many waits woken before their time'
+    + ' there were, and wake what sleeps there at the earliest', async()=>{
+    let now = 0;
+    /** @type {{ at: number, then: () => void }[]} */
+    let timers = [];
+    /** @type {(() => void) | null} */
+    let beaten = null;
+    let beats = 0;
+    const due = createDeadlines({ now: ()=>now,
+        later: (then, ms)=>timers.push({ at: now + ms, then }),
+        beat: ()=>{
+            beats++;
+            return new Promise(resolve=>{
+                beaten = ()=>resolve(undefined);
+            });
+        } });
+    const to = (/** @type {number} */ ms)=>{
+        now = ms;
+        const passed = timers.filter(timer=>timer.at <= now);
+        timers = timers.filter(timer=>timer.at > now);
+        passed.forEach(timer=>timer.then());
+    };
+    const words = new Int32Array(new SharedArrayBuffer(16));
+    const asleep = (/** @type {number} */ index)=>{
+        const one = { woken: false };
+        void /** @type {any} */ (Atomics).waitAsync(words, index, 0).value.then(()=>{
+            one.woken = true;
+        });
+        return one;
+    };
+    const settled = ()=>new Promise(resolve=>setTimeout(resolve, 5));
+    // Ten thousand waits of a minute on one word, each over at once.
+    for (let k = 0; k < 10_000; k++)
+    {
+        now += 0.01;
+        due.add(words, 0, now + 60_000);
+    }
+    assert.deepEqual([timers.length, due.size(), beats], [1, 1, 1]);
+    // One sooner on another word: its own time, and the others' still.
+    const [soon, later] = [asleep(1), asleep(0)];
+    due.add(words, 1, 104);
+    to(103.5);
+    await settled();
+    assert.equal(soon.woken, false);
+    to(105);
+    await settled();
+    assert.deepEqual([soon.woken, later.woken, due.size()], [true, false, 1]);
+    // No timer comes, as in a flood of messages: what runs meanwhile looks, or the beat does.
+    const [third, fourth] = [asleep(2), asleep(3)];
+    due.add(words, 2, 110);
+    now = 111;
+    due.look();
+    await settled();
+    assert.equal(third.woken, true);
+    due.add(words, 3, 120);
+    now = 700;
+    /** @type {any} */ (beaten)();
+    await settled();
+    assert.deepEqual([fourth.woken, later.woken, beats], [true, false, 2]);
+    to(70_000);
+    await settled();
+    assert.deepEqual([later.woken, due.size(), timers.length], [true, 0, 0]);
 });
