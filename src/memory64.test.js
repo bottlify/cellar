@@ -114,7 +114,9 @@ test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to
 test('a shared memory that came by a message, its kind written down by no one here, says itself which'
     + ' it is: one past 4 GiB is read past the length this thread saw, and grows', ()=>{
     const { port1, port2 } = new MessageChannel();
-    for (const [most, kind] of /** @type {[number, string][]} */ ([[8 * G4, 'i64'], [16 * F, 'i32']]))
+    /** @type {[number, string][]} */
+    const asked = [[2 * G4, 'i64'], [16 * F, 'i32']];
+    for (const [most, kind] of asked)
     {
         if (kind === 'i64' && engineRefusal(most) !== null)
         {
