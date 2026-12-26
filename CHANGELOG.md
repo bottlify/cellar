@@ -8,6 +8,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 
 ### When you upgrade from 2.0.0
 
+- **All of a doorbell's place is Cellar's.** `createDoorbell({ memory, at })` takes `doorbellBytes()`, 64, and uses four words of them where it used two: words of a host's own in the rest are written over. Two words a host laid out itself are used as before.
 - **Every thread takes the new version at once.** The shared layouts have changed: an older build that opens a run's memory, or a newer one that opens an older run's, throws `WrongLayout`. Ask sizes anew where you place a primitive yourself (`identitiesBytes` and the others).
 - **Serve all of `dist/`.** Loaded by URL, `cellar.min.js` imports more shared files than before, one of them only as a keeper is opened. A bundler needs nothing done.
 - **There is no way back for a saved cache.** 2.1.0 reads the index 2.0.0 saved, and 2.0.0 reads none that 2.1.0 wrote.

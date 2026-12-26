@@ -727,14 +727,29 @@ export const wakeAsleep = (words, index, memory)=>{
     }
 };
 /**
- * The doorbells of this thread, by the memory each was made as or opened over: a server rung by
- * one says where its thread sleeps in it, which it does in no other word it is told of.
- *
- * @type {WeakSet<object>}
+ * Past a doorbell's count and its sleepers': where its thread sleeps, asleep for something else
+ * (`tellSleeps`), and what says that these words are a doorbell's, written as it is made. A place
+ * of two words that its host laid out itself has other things of the host's there: with no mark
+ * they are neither read nor written, and its waits hear another thread's ring once a slice.
  */
-const doorbells = new WeakSet();
-/** Where a doorbell's word says so, past its count and its sleepers'. */
 const SLEEPS_ON = 2;
+const MARK = 3;
+const DOORBELL = 0x42454c4c;
+/**
+ * The words from `at` made a doorbell's, its count and sleepers as they are.
+ *
+ * @param {Int32Array} words @param {number} at
+ */
+export const markDoorbell = (words, at)=>{
+    words[at + SLEEPS_ON] = 0;
+    words[at + MARK] = DOORBELL;
+};
+/**
+ * Whether a doorbell was made at word `at` of `words`, not two words laid out by a host.
+ *
+ * @param {Int32Array} words @param {number} at
+ */
+const madeAt = (words, at)=>at + MARK < words.length && Atomics.load(words, at + MARK) === DOORBELL;
 
 /**
  * A server of this thread's waits, checked: `sliceMs` a time a sleep may take, or
@@ -800,8 +815,7 @@ export function serveWhileWaiting(serve, { bell, sliceMs = 1 } = {}){
         throw new TypeError('bell: what is served while waiting is a function');
     }
     const one = serverOf(serve, bell, sliceMs);
-    const untell = one.words !== null && doorbells.has(/** @type {object} */ (bell))
-        && one.index + SLEEPS_ON < one.words.length
+    const untell = one.words !== null && madeAt(one.words, one.index)
         ? tellSleeps(one.words, one.index + SLEEPS_ON) : null;
     serving.servers = [...serving.servers, one];
     madeHook();
@@ -1695,18 +1709,20 @@ export async function waitUntilAsync(words, index, sleeps, ready, deadline){
 }
 
 /**
- * Where a doorbell lies: the count it is rung by at `index` of the buffer's
- * words, and the count of the waits asleep on it in the word after.
+ * Where a doorbell lies, from word `index` of the buffer: `doorbellBytes()` of it, all Cellar's,
+ * whatever of them it uses (`createDoorbell`). Its first word is the count it is rung by, the
+ * second the count of the waits asleep on it.
  *
  * @typedef {{ buffer: SharedArrayBuffer, index: number }} DoorbellMemory
  */
 
-/** The bytes a doorbell takes where it is placed: its two words, on a line of their own. */
+/** The bytes a doorbell takes where it is placed, a line of their own: none of them is the host's. */
 export const doorbellBytes = ()=>64;
 
 /**
- * A doorbell: two words at byte `at` of `memory` (a range of one shared memory,
- * `doorbellBytes()` long, as every primitive is placed), or of its own.
+ * A doorbell at byte `at` of `memory` (a range of one shared memory,
+ * `doorbellBytes()` long, as every primitive is placed), or of its own. All of that range is the
+ * doorbell's: how many of its words are used is Cellar's to change.
  *
  * @param {{ memory?: WebAssembly.Memory | SharedArrayBuffer, at?: number }} [place]
  * @returns {DoorbellMemory}
@@ -1714,14 +1730,13 @@ export const doorbellBytes = ()=>64;
 export function createDoorbell({ memory, at } = {}){
     if (memory === undefined)
     {
-        const apart = { buffer: newBuffer(16), index: 0 };
-        doorbells.add(apart);
-        return apart;
+        const buffer = newBuffer(16);
+        markDoorbell(new Int32Array(buffer), 0);
+        return { buffer, index: 0 };
     }
     const place = placeIn('doorbell', { memory, at }, doorbellBytes());
-    const placed = { buffer: place.buffer, index: place.at / 4 };
-    doorbells.add(placed);
-    return placed;
+    markDoorbell(new Int32Array(place.buffer, place.at, 4), 0);
+    return { buffer: place.buffer, index: place.at / 4 };
 }
 
 /**
@@ -1738,9 +1753,7 @@ export function openDoorbell(memory){
     const words = new Int32Array(buffer, 0, Math.floor(buffer.byteLength / 4));
     const at = memory.index;
     const sleeps = at + 1;
-    // A word of a buffer of two alone has none: one made by an earlier minor version.
-    const sleepsOn = at + SLEEPS_ON < words.length ? at + SLEEPS_ON : -1;
-    doorbells.add(memory);
+    const sleepsOn = madeAt(words, at) ? at + SLEEPS_ON : -1;
     /** The spin of this opening's waits: the thread that waits on it opens it. */
     const spin = createSpin();
     return {
