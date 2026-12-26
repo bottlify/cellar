@@ -1695,11 +1695,11 @@ test('a keeper whose code does not come, its file not fetched, fails to open wit
     assert.equal(same, true, 'no page kept');
 });
 
-test('a window asked for: homes within the RAM, 128 MiB up or a quarter of a smaller one, wherever'
+test('a window asked for: homes within the RAM, an eighth of it up and 128 MiB at most, wherever'
     + ' the head ends; the RAM, the room and the memory\'s length as without', async()=>{
     const run = await createMemory({ memory: { hot: 32 * MIB, reserve: 16 * MIB,
         window: 64 * MIB }, threads: 4 });
-    assert.deepEqual(run.window, { at: 8 * MIB, bytes: 24 * MIB });
+    assert.deepEqual(run.window, { at: 4 * MIB, bytes: 28 * MIB });
     assert.deepEqual([run.hot, run.reserve, run.address], [32 * MIB, 16 * MIB, 'i32']);
     assert.ok(run.memory.buffer.byteLength < 2 * MIB);
     const reached = run.place(4 * MIB, { reaching: true });
@@ -1713,12 +1713,13 @@ test('a window asked for: homes within the RAM, 128 MiB up or a quarter of a sma
     const plain = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
     assert.equal(plain.window, null);
     plain.close();
-    for (const [hot, threads] of [[512, 4], [2048, 250], [2048, 4], [4096, 4], [6144, 4]])
+    for (const [hot, threads, at] of [[512, 4, 64], [768, 4, 96], [1024, 4, 128], [2048, 250, 128],
+        [2048, 4, 128], [4096, 4, 128], [6144, 4, 128]])
     {
         const large = await createMemory({ memory: { hot: hot * MIB, window: 2048 * MIB },
             threads });
-        assert.deepEqual(large.window, { at: 128 * MIB,
-            bytes: Math.min(2048, hot - 128) * MIB }, `${hot} MiB`);
+        assert.deepEqual(large.window, { at: at * MIB,
+            bytes: Math.min(2048, hot - at) * MIB }, `${hot} MiB`);
         assert.ok(large.memory.buffer.byteLength < 64 * MIB);
         large.close();
     }

@@ -17,7 +17,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### New: a run's memory
 
-- **A program's frames at one constant.** `createMemory({ memory: { window } })` sets places aside for one space's frames, and `openFrames({ window: true })` puts each at its guest address plus `space.window.at`. Generated code adds a constant and looks nothing up. `space.windowStateAt` names the word that says while that holds ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)).
+- **A program's frames at one constant.** `createMemory({ memory: { window } })` sets places aside for one space's frames, and `openFrames({ window: true })` puts each at its guest address plus `space.window.at`. Generated code adds a constant and looks nothing up. `space.windowStateAt` names the word that says while that holds ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)). The places begin an eighth up the RAM, 128 MiB at most.
 - **A worker leaves a run and lives on.** `run.leave(worker)` closes the worker's part and keeps its thread for another run. It answers what the worker still had open, if anything. In the worker, `joined({ left })` is told first.
 - **The memory of a process that was killed.** `run.spaceOf(at)` names a space of frames, and `await run.endSpace(space, { threads, pageFile })` ends it from outside once its threads have ended.
 - **A place that does not wait.** `run.place(bytes, { wait: false })` answers -1 where there is no room now.
