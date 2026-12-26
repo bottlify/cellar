@@ -253,6 +253,25 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
          */
         older: (a, b)=>(before(a, b) ? a : b),
         /**
+         * The era of the thread inside a section that entered first, -1 with none inside: a ticket
+         * has passed where it is no later than this. So while it stays, no ticket that waited goes
+         * by, nor one taken since: whoever looked at them all need not look again.
+         *
+         * @internal
+         */
+        oldest(){
+            let least = -1;
+            for (let slot = 0; slot < slots; slot++)
+            {
+                const word = Atomics.load(words, HEAD_WORDS + slot);
+                if ((word & 1) !== 0 && (least < 0 || before(word >>> 1, least)))
+                {
+                    least = word >>> 1;
+                }
+            }
+            return least;
+        },
+        /**
          * Whether ticket `ticket` has passed: every thread inside a section now
          * entered at its era or later. Any thread asks it.
          *

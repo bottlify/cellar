@@ -556,6 +556,41 @@ test('a thread that ended inside its section holds every page given back until i
     assert.deepEqual(s.space.figures().heldBy, []);
 });
 
+test('pages given back one by one while a thread is inside its section are looked at once, not at'
+    + ' each: and given the moment it leaves, or another that came first', async()=>{
+    const s = await spaceOf(256, 260);
+    const [first, second] = [0, 1].map(()=>{
+        const { quiet } = openSpace(s.memory, 256, 260, null);
+        const slot = quiet.join();
+        return { enter: ()=>quiet.enter(slot), leave: ()=>quiet.leave(slot) };
+    });
+    let looks = 0;
+    const { passed } = s.quiet;
+    s.quiet.passed = (...asked)=>{
+        looks++;
+        return passed(...asked);
+    };
+    assert.equal(s.space.map(0, 256 * F), 'ok');
+    first.enter();
+    for (let frame = 0; frame < 128; frame++)
+    {
+        s.space.unmap(frame * F, F);
+    }
+    // One in the section later holds back only what is given after it came.
+    second.enter();
+    for (let frame = 128; frame < 256; frame++)
+    {
+        s.space.unmap(frame * F, F);
+    }
+    // Each settle's walk over all before it was some 32,000.
+    assert.ok(looks < 1000, `${looks} looks`);
+    assert.equal(s.space.settle(), 256);
+    first.leave();
+    assert.equal(s.space.settle(), 128);
+    second.leave();
+    assert.equal(s.space.settle(), 0);
+});
+
 test('an opening gone while it held the lock: gone breaks it, named in the figures', async()=>{
     const s = await spaceOf(4, 2);
     const dead = openSpace(s.memory, 4, 2, null).space;
