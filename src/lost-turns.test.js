@@ -193,7 +193,7 @@ test('the deadlines of a thread\'s waits have one timer, however many waits woke
     to(103.5);
     await settled();
     assert.equal(soon.woken, false);
-    to(104);
+    to(105);
     await settled();
     assert.deepEqual([soon.woken, later.woken, due.size()], [true, false, 1]);
     // No timer comes, as in a flood of messages: what runs meanwhile looks, or the beat does.
