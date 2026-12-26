@@ -235,6 +235,26 @@ test('two words a host laid out as a doorbell have nothing past them read or wri
     }
 });
 
+test('a server that takes itself away inside its turn leaves nothing said in its doorbell', ()=>{
+    const memory = new SharedArrayBuffer(128);
+    const doorbell = createDoorbell({ memory, at: 0 });
+    const words = new Int32Array(memory);
+    const bell = openDoorbell(doorbell);
+    const other = openDoorbell(createDoorbell({ memory, at: 64 }));
+    let turns = 0;
+    const unserve = serveWhileWaiting(()=>{
+        turns++;
+        // Counted among the sleepers, whose word is all that a ring looks at.
+        assert.deepEqual([words[1], words[2]], [1, -1]);
+        unserve();
+        assert.deepEqual([words[1], words[2]], [0, 0]);
+    }, { bell: doorbell });
+    bell.ring();
+    other.wait(other.seen(), 5, 0);
+    assert.equal(turns, 1);
+    assert.deepEqual([words[1], words[2]], [0, 0]);
+});
+
 test('an ask of a thread that says it sleeps where it does not wait long to wake it', ()=>{
     const asks = createChannel(SHAPE);
     const client = openClient(asks);
