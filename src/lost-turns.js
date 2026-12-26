@@ -41,15 +41,20 @@ export const losesWakes = scope=>typeof scope.WorkerGlobalScope === 'function'
  *
  * @param {() => boolean} asleep
  * @param {(fire: () => void, ms: number) => unknown} [later]
+ * @param {(asked: number) => void} [told]  called at each, with how many ms ahead it was asked, and
+ *     with 0 as the first of a row is
  */
-export function createTurns(asleep, later = setTimeout){
+export function createTurns(asleep, later = setTimeout, told = ()=>{}){
     let turning = false;
     let begun = false;
     let left = 0;
+    let asked = TURN_MS;
     const turn = ()=>{
+        told(asked);
         left = begun || asleep() ? LEFT_TURNS : left - 1;
         turning = left > 0;
-        turning && later(turn, begun ? TURN_MS : IDLE_MS);
+        asked = begun ? TURN_MS : IDLE_MS;
+        turning && later(turn, asked);
         begun = false;
     };
     return {
@@ -59,6 +64,8 @@ export function createTurns(asleep, later = setTimeout){
             if (!turning)
             {
                 turning = true;
+                asked = TURN_MS;
+                told(0);
                 later(turn, TURN_MS);
             }
         },
@@ -73,7 +80,9 @@ const TIMED_MS = 8;
  * wake of a wait on this thread's own word, and once in `TIMED_MS` by a timer, so that the thread's
  * others have their time. While messages come on and on no timer comes, and a
  * turn in a flood of them stood 5.6 s: a message to this thread itself stands in their row, and
- * whichever is first makes the turn. Not a wait with an end of its own: while one stood, other
+ * whichever is first makes the turn. The turn after one a message made is a wake's again: the
+ * message was the row's last, and with one in it at every turn no timer of the thread came, in a
+ * minute of such a flood in Safari. Not a wait with an end of its own: while one stood, other
  * threads' wakes came some 10 ms late (measured, 2.52.6).
  *
  * @param {() => void} goOn
@@ -85,6 +94,8 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
     /** Whether a turn waits for a timer or a message: the second of them finds none. */
     let due = false;
     let timedAt = -Infinity;
+    /** Whether a message made the last timed turn, the timer of it to come still. */
+    let byMessage = false;
     const first = ()=>{
         if (due)
         {
@@ -92,19 +103,83 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
             goOn();
         }
     };
+    const read = ()=>{
+        byMessage ||= due;
+        first();
+    };
     return ()=>{
         const at = now();
         // While one waits so already, the next go on by their wakes.
-        if (!due && at - timedAt >= TIMED_MS)
+        if (!due && !byMessage && at - timedAt >= TIMED_MS)
         {
             timedAt = at;
             due = true;
             later(first);
-            inRow(first);
+            inRow(read);
             return;
         }
+        byMessage = false;
         const wakes = woken();
         // No waitAsync here: a turn by a timer, as such a wait's.
         wakes === null ? void later(goOn) : void wakes.then(goOn);
+    };
+}
+
+/**
+ * How late this thread's event loop came to its waits, kept where the platform loses wakes and
+ * null elsewhere (`loopLateness`): the longest of each, and when it was, on the thread's clock.
+ */
+export function createLateness(now = ()=>performance.now()){
+    /** The waits asleep on the event loop. @type {import('./bell.js').Sleeper[]} */
+    const asleep = [];
+    const said = { turnMs: 0, turnAt: 0, timerMs: 0, timerAt: 0, asleepMs: 0, asleepAt: 0,
+        lost: 0 };
+    let began = 0;
+    let looked = 0;
+    return {
+        asleep,
+        said,
+        turnBegan(){
+            // The first of those under way: they end in their order.
+            began = began === 0 ? now() : began;
+        },
+        turnOver(){
+            const took = began === 0 ? 0 : now() - began;
+            began = 0;
+            if (took > said.turnMs)
+            {
+                said.turnMs = took;
+                said.turnAt = now();
+            }
+        },
+        /** The timer's turn, asked for `asked` ms ahead; 0, it begins. @param {number} asked */
+        looked(asked){
+            const at = now();
+            const over = asked === 0 ? 0 : at - looked - asked;
+            looked = at;
+            if (over > said.timerMs)
+            {
+                said.timerMs = over;
+                said.timerAt = at;
+            }
+            for (let i = 0; i < asleep.length; i++)
+            {
+                const { words, index, seen, movedAt } = asleep[i];
+                if (movedAt === 0 && Atomics.load(words, index) !== seen)
+                {
+                    asleep[i].movedAt = at;
+                }
+            }
+        },
+        /** `sleeper` awake, its word seen moved at `movedAt`. @param {number} movedAt */
+        woke(movedAt){
+            const at = now();
+            said.lost++;
+            if (at - movedAt > said.asleepMs)
+            {
+                said.asleepMs = at - movedAt;
+                said.asleepAt = at;
+            }
+        },
     };
 }

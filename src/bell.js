@@ -38,7 +38,8 @@
 
 import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
-import { createTurns, createWakeTurns, inWebKit, losesWakes } from './lost-turns.js';
+import { createLateness, createTurns, createWakeTurns, inWebKit, losesWakes }
+    from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
 import { createSpares } from './spares.js';
@@ -1317,13 +1318,43 @@ const ENDED = Object.freeze(/** @type {Record<WaitEnd, Promise<WaitEnd>>} */ ({
  * sleep, that sleep's promise and the one the wait is answered with. A wake that finds the
  * word unmoved makes the wait an answer of its own, `resolve`, which every later wake keeps:
  * the next sleep's promise answered instead would hold one more for each such wake.
+ * `at`, its place among those asleep (`late`), and `movedAt`, when its word was first seen moved
+ * with it asleep still, 0 for never.
  *
  * @typedef {{ words: Int32Array, index: number, seen: number, sleeps: number, deadline: number,
- *     closed: number, bell: number, quit: WaitQuit | null,
+ *     closed: number, bell: number, quit: WaitQuit | null, at: number, movedAt: number,
  *     resolve: ((end: WaitEnd) => void) | null, reject: ((error: unknown) => void) | null,
  *     woken: () => WaitEnd | Promise<WaitEnd> | undefined,
  *     lost: (error: unknown) => WaitEnd | undefined }} Sleeper
  */
+
+const late = losesWakes(globalThis) ? createLateness() : null;
+/** @param {Sleeper} sleeper */
+const watchSleep = sleeper=>{
+    const { asleep } = /** @type {ReturnType<typeof createLateness>} */ (late);
+    sleeper.at = asleep.length;
+    sleeper.movedAt = 0;
+    asleep.push(sleeper);
+};
+/** @param {Sleeper} sleeper */
+const watchedWoke = sleeper=>{
+    const { asleep, woke } = /** @type {ReturnType<typeof createLateness>} */ (late);
+    const last = /** @type {Sleeper} */ (asleep.pop());
+    if (last !== sleeper)
+    {
+        asleep[sleeper.at] = last;
+        last.at = sleeper.at;
+    }
+    sleeper.movedAt !== 0 && woke(sleeper.movedAt);
+};
+/**
+ * How late this thread's event loop came to its waits, in ms, where the platform loses wakes (a
+ * worker of WebKit's), null elsewhere: `turnMs` the longest turn (`Doorbell.turnThen`), `timerMs`
+ * the latest its timer came that turns the loop while a wait sleeps, `asleepMs` the longest a wait
+ * slept on once that timer saw its word moved, and `lost` how many did: a wake that came late or
+ * never. Each with when it was, on this thread's `performance.now()`.
+ */
+export const loopLateness = ()=>(late === null ? null : { ...late.said });
 
 /** The records of waits that sleep no more. */
 const spareSleepers = /** @type {typeof createSpares<Sleeper>} */ (createSpares)();
@@ -1332,7 +1363,8 @@ const NO_WORDS = new Int32Array(0);
 const newSleeper = ()=>{
     /** @type {Sleeper} */
     const sleeper = { words: NO_WORDS, index: 0, seen: 0, sleeps: 0, deadline: Infinity, closed: -1,
-        bell: 0, quit: null, resolve: null, reject: null, woken: ()=>sleepOver(sleeper),
+        bell: 0, quit: null, at: -1, movedAt: 0, resolve: null, reject: null,
+        woken: ()=>sleepOver(sleeper),
         lost: error=>sleepLost(sleeper, error) };
     return sleeper;
 };
@@ -1379,6 +1411,7 @@ const sleptAsync = (sleeping, words, index, seen, sleeps, deadline, closed, bell
     sleeper.bell = bell;
     sleeper.quit = quit;
     asleepBy(quit);
+    late !== null && watchSleep(sleeper);
     return /** @type {Promise<WaitEnd>} */ (sleeping.then(sleeper.woken, sleeper.lost));
 };
 /**
@@ -1426,6 +1459,7 @@ const endSleep = (sleeper, end, error)=>{
  * @param {Sleeper} sleeper @param {unknown} error @returns {WaitEnd | undefined}
  */
 const sleepLost = (sleeper, error)=>{
+    late !== null && watchedWoke(sleeper);
     const { quit } = sleeper;
     if (quit === null || !quit.ended)
     {
@@ -1454,6 +1488,7 @@ const ownAnswer = sleeper=>new Promise((resolve, reject)=>{
  * @param {Sleeper} sleeper @returns {WaitEnd | Promise<WaitEnd> | undefined}
  */
 const sleepOver = sleeper=>{
+    late !== null && watchedWoke(sleeper);
     const { words, index, seen, sleeps, quit } = sleeper;
     // Ended by its owner (`Doorbell.quit`): off the count already.
     if (quit === null || !quit.ended)
@@ -1489,6 +1524,7 @@ const sleepOver = sleeper=>{
         return endSleep(sleeper, end === 'moved' ? 'woke' : end);
     }
     asleepBy(quit);
+    late !== null && watchSleep(sleeper);
     end.then(sleeper.woken, sleeper.lost);
     // One that tells its quit has no promise to keep.
     return sleeper.resolve !== null || quit?.broke ? undefined : ownAnswer(sleeper);
@@ -1572,7 +1608,8 @@ let held = 0;
 /** @type {ReturnType<typeof setInterval> | null} */
 let holding = null;
 /** What turns the loop while a wait sleeps, where the platform loses wakes. */
-export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0) : null;
+export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0, undefined, asked=>
+    late?.looked(asked)) : null;
 /**
  * Node lets a thread whose loop has only async waits end: something of the
  * loop's own keeps it while any sleeps, one for all of them, not a timer
@@ -1925,6 +1962,7 @@ let turnsTo = 0;
 /** @type {MessagePort | null} */
 let turnPort = null;
 const turned = ()=>{
+    late?.turnOver();
     const then = turns[turnsFrom];
     turns[turnsFrom++] = noTurn;
     // Written over from the start once all went on: the list keeps its room.
@@ -1971,6 +2009,7 @@ export const turnThen = then=>{
     turns[turnsTo++] = then;
     if (WEBKIT)
     {
+        late?.turnBegan();
         // Its wake is the engine's as any wait's: the timer that turns the loop is kept for it too.
         TURNS?.began();
         wakeTurn();
