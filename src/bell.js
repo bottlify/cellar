@@ -1691,13 +1691,14 @@ export function openDoorbell(memory){
          * @returns {WaitEnd}
          */
         wait: (seen, timeoutMs, spinMs)=>{
+            const looking = spinMs === undefined ? spin : spinUpTo(spin, spinMs);
             // One of no time looks and answers: no clock is read, no server run.
             if (timeoutMs === 0)
             {
+                nextLooks(looking);
                 return Atomics.load(words, at) === (seen | 0) ? 'timed-out' : 'moved';
             }
-            return waitFor(words, at, seen, sleeps, deadlineOf(timeoutMs),
-                spinMs === undefined ? spin : spinUpTo(spin, spinMs));
+            return waitFor(words, at, seen, sleeps, deadlineOf(timeoutMs), looking);
         },
         /**
          * The same on the event loop; with `quit`, one its owner can end at once.
