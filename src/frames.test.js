@@ -604,6 +604,28 @@ test('an opening gone while it held the lock: gone breaks it, named in the figur
     assert.throws(()=>s.space.gone(s.space.id), /not another's/);
 });
 
+test('an opening gone in the middle of an edit of the table: whoever breaks its lock ends the edit,'
+    + ' and one gone outside of any leaves the word as it was', async()=>{
+    const { stateAt } = layoutOf(4, 2);
+    for (const editing of [true, false])
+    {
+        const s = await spaceOf(4, 2);
+        const dead = openSpace(s.memory, 4, 2, null).space;
+        assert.equal(s.space.map(0, F), 'ok');
+        const word = new Int32Array(s.memory.buffer, s.space.layoutEpochAt, 1);
+        const before = Atomics.load(word, 0);
+        // An odd word tells every reader that the table is being edited: it reads it no more.
+        editing && Atomics.add(word, 0, 1);
+        Atomics.store(new Int32Array(s.memory.buffer, stateAt, 2), 1, dead.id);
+        s.space.gone(dead.id);
+        assert.equal(s.space.figures().locksBroken, 1);
+        assert.equal(Atomics.load(word, 0) & 1, 0);
+        assert.ok(!editing || Atomics.load(word, 0) !== before);
+        assert.equal(s.space.map(F, F), 'ok');
+        assert.equal(Atomics.load(word, 0) & 1, 0);
+    }
+});
+
 for (const [lock, dies] of /** @type {const} */ ([
     // Inside a map, the frames' lock held (`placed` is under it).
     ['the frames\' lock', (/** @type {any} */ s, /** @type {any} */ y)=>{
