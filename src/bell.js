@@ -566,16 +566,10 @@ const madeHook = ()=>{
         : all.length === 1 && all[0].words === null ? all[0].serve : ()=>{
             /** @type {unknown[] | null} */
             let failed = null;
-<<<<<<< HEAD
             // Indexed: the walk of a list's own iterator is an object a step.
             for (let k = 0; k < all.length; k++)
             {
                 const one = all[k];
-=======
-            for (let i = 0; i < all.length; i++)
-            {
-                const one = all[i];
->>>>>>> ffe220e
                 if (!one.live)
                 {
                     continue;
