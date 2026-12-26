@@ -345,10 +345,6 @@ function endOver(memory, { spinMs, identity }, owner){
 
     /** The memory's words, where the serving side may sleep on one: made at the first need. */
     let whole = /** @type {Int32Array | null} */ (null);
-    let published = 0;
-    /** Whether the serving side took the last request published. */
-    const taken = ()=>Atomics.load(words, TAKEN) === (published | 0)
-        || Atomics.load(words, CLOSED) !== 0;
     /**
      * Publishes a count and rings the other side if it said it sleeps: a request wakes the
      * serving side's thread out of a wait for something else too.
@@ -359,9 +355,8 @@ function endOver(memory, { spinMs, identity }, owner){
         publishWord(words, counter, value, sleeps, bellOf(counter));
         if (counter === ASKED && Atomics.load(words, SLEEPS_ON) !== 0)
         {
-            published = value;
             wakeAsleep(words, SLEEPS_ON, whole ??= new Int32Array(words.buffer, 0,
-                Math.floor(words.buffer.byteLength / 4)), taken);
+                Math.floor(words.buffer.byteLength / 4)));
         }
     };
 
