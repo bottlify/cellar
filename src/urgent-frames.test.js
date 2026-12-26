@@ -168,6 +168,45 @@ test('the RAM held by a space\'s cold frames, the keeper\'s segments of 16 MiB: 
     }
 });
 
+test('the RAM held by a space\'s cold frames: urgent holds past the 2 MiB a segment\'s first lists'
+    + ' cover are granted one after another, each run asked with the lists it needs', async()=>{
+    for (const [length, holds] of [[2 * MIB + 1, 2], [2.2 * MIB, 2], [4 * MIB, 1]])
+    {
+        const { run, reader } = await fullOfFrames(0, true, 16 * MIB);
+        try
+        {
+            for (let n = 0; n < holds; n++)
+            {
+                const started = performance.now();
+                assert.equal(reader.hold(`held/${n}`, Math.floor(length), URGENT)?.length,
+                    Math.floor(length));
+                const ms = performance.now() - started;
+                assert.ok(ms < 900, `${length} bytes, hold ${n}: ${ms} ms`);
+            }
+            assert.deepEqual([run.pages.demand(), run.pages.takersDemand()], [0, 0]);
+        }
+        finally
+        {
+            run.close();
+        }
+    }
+});
+
+test('a run not had in its caller\'s time is refused with who holds the pages', async()=>{
+    const { run } = await fullOfFrames();
+    try
+    {
+        // Its take finds no use for a run made, as one that needs a range more beside it.
+        assert.throws(()=>run.pages.withRoom(8, ()=>null, ()=>'none', undefined, undefined,
+            performance.now() + 100),
+        /not had in its caller's time .* of 127 pages \d+ free, .*\d+ the frames'/);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
 test('the RAM held by a space whose put-outs nobody serves, or whose frames are all pinned: an'
     + ' urgent reserve ends bounded, NoRoom naming the pages it asked of the spaces', async()=>{
     const unservedRun = await fullOfFrames(0, false);

@@ -1760,6 +1760,21 @@ async function keeperOf(options, taking){
             firstCover /= 2;
         }
     }
+    /**
+     * What the lists of a segment begun for `need` bytes cover from its take: them all, as longer
+     * lists asked beside a run of pages made for it are refused, and the run given back for want
+     * of a page or two.
+     *
+     * @param {number} need
+     */
+    const coverFor = need=>{
+        let cover = firstCover;
+        while (cover < need && cover < segmentBytes)
+        {
+            cover *= 2;
+        }
+        return cover;
+    };
     /** What room lists covering `cover` bytes hold of the memory. @param {number} cover */
     const listsOf = cover=>heldOf(buddyBytes(cover));
     /** What the room lists of the segments of `list` hold of the memory. @param {number[]} list */
@@ -1821,11 +1836,12 @@ async function keeperOf(options, taking){
      *
      * @param {number} base @param {number} size
      * @param {number} [lists]  the room lists' range, absent for an own segment
+     * @param {number} [cover]  what they cover
      */
-    const addSegment = (base, size, lists = -1)=>{
-        const buddy = lists < 0 ? null : openLists(lists, firstCover, true);
+    const addSegment = (base, size, lists = -1, cover = firstCover)=>{
+        const buddy = lists < 0 ? null : openLists(lists, cover, true);
         const at = segments.length;
-        segments.push({ base, size, lists, cover: firstCover, buddy, emptySince: tick(),
+        segments.push({ base, size, lists, cover, buddy, emptySince: tick(),
             length: 0, reach: 0, away: 0, recallAt: -1, recallOn: -1, stoppedAt: -1,
             weighed: false,
             owner: -1 });
@@ -1835,7 +1851,7 @@ async function keeperOf(options, taking){
         }
         else
         {
-            controlTaken += listsOf(firstCover);
+            controlTaken += listsOf(cover);
         }
         counts.segmentsMade++;
         settleControl();
@@ -2007,10 +2023,11 @@ async function keeperOf(options, taking){
         // free for growth: two pages apart, which the spaces' demand gives as any.
         const together = reaching && whole > holdUnit;
         const stays = list === heldSegments;
-        const listsRoom = listsOf(firstCover);
+        const cover = coverFor(whole);
+        const listsRoom = listsOf(cover);
         const lists = together
             ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays)
-            : takeSegment(buddyBytes(firstCover), RANGE_UNIT, undefined, stays);
+            : takeSegment(buddyBytes(cover), RANGE_UNIT, undefined, stays);
         const base = lists < 0 ? -1 : together ? lists + listsRoom
             : reaching ? takeSegment(whole, segmentAlign, segmentBytes, stays)
                 : takeSegment(segmentBytes);
@@ -2018,20 +2035,20 @@ async function keeperOf(options, taking){
         {
             if (!together && lists >= 0)
             {
-                arena.give(lists, buddyBytes(firstCover));
-                sayTaken(-buddyBytes(firstCover));
+                arena.give(lists, buddyBytes(cover));
+                sayTaken(-buddyBytes(cover));
             }
             // Both ranges, whichever was refused: with room for that one alone the next
             // take would be refused the other.
             if (!together && reaching && whole > 0)
             {
-                refusedBytes = -(heldOf(buddyBytes(firstCover)) + heldOf(whole));
+                refusedBytes = -(heldOf(buddyBytes(cover)) + heldOf(whole));
             }
             heldBytes -= whole;
             account.give(whole, kind);
             return -1;
         }
-        const at = addSegment(base, segmentBytes, lists);
+        const at = addSegment(base, segmentBytes, lists, cover);
         segmentAt(at).reach = whole;
         const zeroTo = zeroAsked && arena.takesZero === true ? whole : 0;
         for (let page = 0; page < zeroTo; page += holdUnit)
@@ -2380,7 +2397,7 @@ async function keeperOf(options, taking){
         // Kept off a program's homes, with no pages beside them: a segment that lies there already
         // is filled before one more is begun, which would cut up what is free.
         if (avoidEnd > 0 && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
-            && arena.beside?.(freshNeed(length) + listsOf(firstCover)) === false)
+            && arena.beside?.(need + listsOf(coverFor(need))) === false)
         {
             return -1;
         }
@@ -4143,7 +4160,7 @@ async function keeperOf(options, taking){
      */
     const makePlace = (need, spare)=>{
         roomCosts();
-        const bytes = need + listsOf(firstCover);
+        const bytes = need + listsOf(coverFor(need));
         if (reaching && need > holdUnit)
         {
             // Whole segments first, which lie together; else a run's bodies one by one.
