@@ -10,11 +10,11 @@
  * thread reading PCM does, and any parser of a stream.
  */
 
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { READ_WORD, RingClosed, WRITTEN_WORD, createRingMemory, openByteRing, openRing }
+import { LAYOUT_WORD, RingClosed, createRingMemory, openByteRing, openRing, startBytesAt }
     from './ring.js';
 import { createDoorbell } from './bell.js';
 
@@ -135,8 +135,7 @@ test('the counts wrap at 2^32', ()=>{
     const { memory, writer, reader } = ringOf(64);
     const control = /** @type {Int32Array} */ (memory.control);
     // Both counts 20 bytes short of 2^32.
-    control[WRITTEN_WORD] = -20;
-    control[READ_WORD] = -20;
+    startBytesAt(control, 2 ** 32 - 20);
     const data = Uint8Array.from({ length: 50 }, (_, k)=>k + 1);
     assert.equal(writer.write(data), true);
     assert.equal(reader.available(), 50);
@@ -252,10 +251,11 @@ test('the counts of bytes written and consumed go on past 2^31 and 2^32, said un
     const control = memory.control instanceof Int32Array ? memory.control
         : new Int32Array(memory.control);
     // An empty ring whose counts are 8 bytes before each wrap.
-    for (const [at, said] of [[2 ** 31 - 8, 2 ** 31 + 8], [-8, 8]])
+    for (const [at, said] of [[2 ** 30 - 8, 2 ** 30 + 8], [2 ** 31 - 8, 2 ** 31 + 8],
+        [3 * 2 ** 30 - 8, 3 * 2 ** 30 + 8], [2 ** 32 - 8, 8]])
     {
-        control[WRITTEN_WORD] = at;
-        control[READ_WORD] = at;
+        startBytesAt(control, at);
+        assert.equal(writer.written(), at);
         assert.equal(writer.write(Uint8Array.from({ length: 16 }, (_, k)=>k + 1)), true);
         assert.equal(writer.written(), said);
         assert.equal(reader.available(), 16);
@@ -263,5 +263,27 @@ test('the counts of bytes written and consumed go on past 2^31 and 2^32, said un
         reader.consume(16);
         assert.equal(reader.consumed(), said);
         assert.equal(writer.free(), 64);
+        // What `Atomics.load` answers past 2^30 either way is a number on the heap in Chrome.
+        assert.ok(control.every((word, index)=>index === LAYOUT_WORD || index < 2 || Math.abs(word)
+            <= 2 ** 30), control.join());
+    }
+});
+
+test('a count read as its writer goes from one quarter of 2^32 to the next is never one off', ()=>{
+    const { memory, writer } = ringOf(64);
+    const control = /** @type {Int32Array} */ (memory.control);
+    for (const at of [2 ** 30, 2 ** 31, 3 * 2 ** 30, 2 ** 32])
+    {
+        startBytesAt(control, at - 4);
+        const store = Atomics.store;
+        /** @type {number[]} */
+        const seen = [];
+        replacing(Atomics, 'store', (/** @type {[any, number, any]} */ ...args)=>{
+            const done = store(...args);
+            seen.push(writer.written());
+            return done;
+        }, ()=>writer.write(new Uint8Array(8)));
+        assert.ok(seen.length >= 2 && seen.every(count=>count === at - 4
+            || count === (at + 4) % 2 ** 32), `${at}: ${seen}`);
     }
 });
