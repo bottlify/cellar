@@ -18,7 +18,7 @@ import * as root from './index.js';
 import { waitFor } from './advanced.js';
 import { identity } from './identity.fixture.js';
 
-const { createDoorbell, deadlineOf, openPages, serveWhileWaiting } = root;
+const { createDoorbell, deadlineOf, openDoorbell, openPages, serveWhileWaiting } = root;
 
 /**
  * A stand-in space of frames over `pages`: it holds `held` of the pages taken and
@@ -155,4 +155,18 @@ async()=>{
         { bell: { buffer: bell.buffer, index: 4 } }), RangeError);
     assert.throws(()=>root.serveWhileWaiting(()=>{},
         { bell: /** @type {any} */ ({ buffer: new ArrayBuffer(8), index: 0 }) }), RangeError);
+});
+
+test('a wait whose server takes long ends at its time: the turns it makes with no look at the clock'
+    + ' are counted by how long they take', ()=>{
+    const bell = openDoorbell(createDoorbell());
+    const still = new Int32Array(new SharedArrayBuffer(4));
+    let turns = 0;
+    const stop = serveWhileWaiting(()=>{
+        turns++;
+        Atomics.wait(still, 0, 0, 30);
+    });
+    assert.equal(bell.wait(bell.seen(), 60, 0), 'timed-out');
+    stop();
+    assert.ok(turns >= 1 && turns <= 3, `${turns} turns of 30 ms in 60`);
 });

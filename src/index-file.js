@@ -81,8 +81,12 @@ const checksumBare = (bytes, from, to)=>{
     return hash >>> 0;
 };
 
+/** The most a writer keeps between chunks: one that grew past it is let go of. */
+const KEPT_BYTES = 256 * 1024;
+
 /**
- * Builds one chunk: its entries added one at a time, then the chunk made.
+ * Builds one chunk: its entries added one at a time, then the chunk made. `again` begins the next
+ * over the same bytes, the chunk before it written by then.
  *
  * @param {number} [expected]  the bytes it is likely to take, so that it is not moved as it grows
  */
@@ -104,7 +108,18 @@ export function chunkWriter(expected = 0){
             view = new DataView(bytes.buffer);
         }
     };
-    return {
+    const self = {
+        /** The next chunk begun, the last one's bytes let go of. */
+        again(){
+            if (bytes.length > KEPT_BYTES)
+            {
+                bytes = new Uint8Array(64 * 1024);
+                view = new DataView(bytes.buffer);
+            }
+            start = top = HEAD_BYTES + RESERVED_PACKS * 8 + 4;
+            count = 0;
+            return self;
+        },
         /** Entries added. */
         count: ()=>count,
         /**
@@ -191,6 +206,7 @@ export function chunkWriter(expected = 0){
             return out;
         },
     };
+    return self;
 }
 
 /**

@@ -194,3 +194,30 @@ test('a chunk is handed where it was written, its head before its entries: with 
     assert.equal(small.buffer.byteLength, 64 * 1024, 'a view of the writer\'s buffer, not a copy');
     assert.ok(small.length < 200);
 });
+
+test('a writer makes the next chunk where the last one was, nothing of that left in it, but not'
+    + ' where one grew long', ()=>{
+    const writer = chunkWriter();
+    const put = (/** @type {string} */ name)=>{
+        const units = Array.from(name, unit=>unit.charCodeAt(0));
+        writer.entry(1, 2, 3, 0, 4, units, 0, units.length);
+    };
+    const made = (/** @type {number} */ generation)=>writer.finish({ kind: DELTA, generation,
+        nextPack: 5, packs: [1, 4] });
+    put('a name that is long');
+    put('another');
+    const first = made(1).slice();
+    const { buffer } = made(1);
+    writer.again();
+    put('b');
+    const next = made(2);
+    assert.equal(next.buffer, buffer);
+    assert.deepEqual(readChunk(first, 0, 9)?.entries.length, 2);
+    const read = readChunk(next, 0, 9);
+    assert.deepEqual([read?.generation, read?.entries.map(([name])=>name)], [2, ['b']]);
+    writer.again();
+    put('c'.repeat(300_000));
+    assert.ok(made(3).buffer.byteLength > 256 * 1024);
+    writer.again();
+    assert.equal(made(4).buffer.byteLength, 64 * 1024);
+});

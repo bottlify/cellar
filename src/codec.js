@@ -820,6 +820,20 @@ const lengthOf = (tag, unit)=>{
     left(tag, length * unit);
     return length;
 };
+/** @param {number} length @returns {any[]} */
+const newList = length=>new Array(length);
+/** The list that lies next, `listOf` its length filled. @param {(length: number) => any[]} listOf */
+const takeList = listOf=>{
+    at++;
+    // Each element a tag byte at least.
+    const length = lengthOf(ARRAY, 1);
+    const list = listOf(length);
+    for (let i = 0; i < length; i++)
+    {
+        list[i] = take();
+    }
+    return list;
+};
 /** @returns {any} */
 const take = ()=>{
     if (at >= end)
@@ -937,14 +951,8 @@ const take = ()=>{
             return place.take(lend, length, kindNamed(kind, length), unitOf(kind));
         }
         case ARRAY: {
-            // Each element a tag byte at least.
-            const length = lengthOf(tag, 1);
-            const list = new Array(length);
-            for (let i = 0; i < length; i++)
-            {
-                list[i] = take();
-            }
-            return list;
+            at--;
+            return takeList(newList);
         }
         case OBJECT: {
             // Each entry a key and a value, a tag byte each at least.
@@ -976,9 +984,11 @@ const take = ()=>{
  *
  * @param {Uint8Array} source @param {number} [from] @param {number} [to]
  * @param {CodecPlace | null} [where]
+ * @param {((length: number) => any[]) | null} [listOf]  where the value is a list, what makes it:
+ *     a caller that reads one and lets go of it has it used again
  * @returns {any}
  */
-export function decodeValue(source, from = 0, to = source.length, where = null){
+export function decodeValue(source, from = 0, to = source.length, where = null, listOf = null){
     // A plain array of the bytes: a subclass's slice (a Node.js Buffer's) is a
     // view, and a byte array handed back would change with the input.
     bytes = source.constructor === Uint8Array ? source
@@ -991,7 +1001,8 @@ export function decodeValue(source, from = 0, to = source.length, where = null){
     place = where;
     try
     {
-        const value = take();
+        const value = listOf !== null && to > from && bytes[from] === ARRAY ? takeList(listOf)
+            : take();
         if (at !== end)
         {
             throw new Error(`codec: ${end - at} bytes after the value`);

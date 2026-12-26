@@ -7381,6 +7381,8 @@ async function keeperOf(options, taking){
      */
     /** @type {Saving | null} */
     let saving = null;
+    /** What the chunks of what changed are made in, one after another. @type {ReturnType<typeof chunkWriter> | null} */
+    let deltas = null;
     /**
      * The index file flushed where it grew long with no flush to make it sure, so that the next
      * base may begin the other: as a save finds `nothing` to write, or at `SETTLE_NOW_BYTES`
@@ -7757,7 +7759,8 @@ async function keeperOf(options, taking){
             one.target = current < 0 ? (generation + 1) % 2 : anew ? 1 - current : current;
             one.at = anew ? 0 : slots[one.target].end;
             // Each entry's words and its name, of a byte a unit most often.
-            one.writer = chunkWriter(one.asBase ? named * 22 + namedUnits + 4096 : 0);
+            one.writer = one.asBase ? chunkWriter(named * 22 + namedUnits + 4096)
+                : (deltas ??= chunkWriter()).again();
             one.onlyCopies = anew ? new Set() : new Set(slots[current].onlyCopies);
             // As its entries begin: a pack left later may be named by one entered before.
             one.leaving = [...packs.keys()].filter(number=>!isOpen(number)
