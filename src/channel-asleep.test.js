@@ -207,6 +207,34 @@ test('a link\'s asks wake the thread that serves it out of a wait for a ring\'s 
     run.close();
 });
 
+test('two words a host laid out as a doorbell have nothing past them read or written, rung and'
+    + ' served by, where one made has', ()=>{
+    for (const made of [true, false])
+    {
+        const memory = new SharedArrayBuffer(128);
+        const words = new Int32Array(memory);
+        const memoryOf = made ? createDoorbell({ memory, at: 0 }) : { buffer: memory, index: 0 };
+        made || words.fill(30_001, 2);
+        const bell = openDoorbell(memoryOf);
+        /** @type {number[]} */
+        const third = [];
+        let turns = 0;
+        const unserve = serveWhileWaiting(()=>{
+            turns++;
+            third.push(words[2]);
+        }, { bell: memoryOf });
+        const other = openDoorbell({ buffer: memory, index: 16 });
+        bell.ring();
+        other.wait(other.seen(), 5, 0);
+        bell.ring();
+        other.wait(other.seen(), 5, 0);
+        unserve();
+        assert.equal(turns, 2);
+        assert.deepEqual(third, made ? [-1, -1] : [30_001, 30_001]);
+        assert.ok(made || words.subarray(2, 16).every(word=>word === 30_001), 'the host\'s');
+    }
+});
+
 test('an ask of a thread that says it sleeps where it does not wait long to wake it', ()=>{
     const asks = createChannel(SHAPE);
     const client = openClient(asks);

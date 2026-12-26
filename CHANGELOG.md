@@ -8,6 +8,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### When you upgrade
 
+- **All of a doorbell's place is Cellar's.** `createDoorbell({ memory, at })` takes `doorbellBytes()`, 64, and uses four words of them where it used two. A host that kept words of its own in the rest finds them written over. Two words a host laid out itself and opens with `openDoorbell` are used as before, and nothing past them.
 - **Use one version on every thread of a run.** The layouts of the run's memory, the pages' account, a space of frames, a lending and a table of identities have changed. An older build that opens one throws `WrongLayout`. A host that places these itself asks their sizes anew (`identitiesBytes` and the others).
 - **A saved cache is read and written anew.** The first 2.1.0 run reads an index 2.0.0 saved. 2.0.0 reads none that 2.1.0 wrote.
 - **`run.limit` can be lower on a small disk.** The commit limit counts half of the disk's room for the page file, where it counted all of it, so that files a program writes have room beside it. This shows where the disk has less than four times the RAM.

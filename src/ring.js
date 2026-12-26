@@ -38,8 +38,8 @@
  * reader is rung to find it closed, after it has read what was written before.
  */
 
-import { createSpin, deadlineOf, openDoorbell, sharedOnly, waitFor, waitForAsync, whole,
-    wake } from './bell.js';
+import { createSpin, deadlineOf, markDoorbell, openDoorbell, sharedOnly, waitFor, waitForAsync,
+    whole, wake } from './bell.js';
 import { WrongLayout, alignUp, bufferReaching, bufferTo,
     bytesOf, isBufferOf, placeIn }
     from './bytes.js';
@@ -398,6 +398,7 @@ export function createRingMemory({ capacity, mode = 'records', bell, roomBell = 
             : align === 8 ? RING_LAYOUT_8 : RING_LAYOUT;
     control[CAPACITY] = size;
     const rung = bell ?? { buffer: place.buffer, index: place.at / 4 + OWN_BELL };
+    bell === undefined && markDoorbell(control, OWN_BELL);
     control[BELL_AT] = bellPlace(rung, place.buffer, memory);
     control[ROOM_BELL_AT] = bellPlace(roomBell, place.buffer, memory);
     return { control, data: new Uint8Array(place.buffer, place.at + HEAD_BYTES, size),
