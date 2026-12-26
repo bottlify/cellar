@@ -2957,6 +2957,8 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
 
     // The pages `settlePage` gave in the walk under way: no closure a settle.
     let gave = 0;
+    /** `quiet.oldest` at this opening's last walk whole, of pages given back alone; -1 for none. */
+    let oldestWalked = -1;
     let transferBusy = false;
     /**
      * Page `page`, waiting for quiet, settled where its quiet came: given back to
@@ -3088,7 +3090,16 @@ function framesOf({ memory, table: entries, at, nullFrame, base = 0, pages, quie
             || pages.movesAside()) && inState(EVICTING) > 0) || leaves)
         {
             gave = 0;
-            eachWaiting(settlePage);
+            // Read before the walk. Pages given back alone wait for nothing but their tickets: a
+            // program that gives thousands back one by one inside one section had each settle
+            // walk them all, 40 ms for 16 MiB.
+            const oldest = leaves || inState(EVICTING) > 0 ? -1 : quiet.oldest();
+            if (oldest < 0 || oldest !== oldestWalked)
+            {
+                oldestWalked = -1;
+                eachWaiting(settlePage);
+                oldestWalked = oldest;
+            }
             // Those that wait for pages, or a run, are woken, not spun. A page given is off
             // the demand; a taker it did not reach wants it again.
             if (gave > 0)
