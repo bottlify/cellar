@@ -8,6 +8,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### When you upgrade
 
+- **All of a doorbell's place is Cellar's.** `createDoorbell({ memory, at })` takes `doorbellBytes()`, 64, and uses four words of them where it used two. A host that kept words of its own in the rest finds them written over. Two words a host laid out itself and opens with `openDoorbell` are used as before, and nothing past them.
 - **Use one version on every thread of a run.** The layouts of the run's memory, the pages' account, a space of frames, a lending and a table of identities have changed. An older build that opens one throws `WrongLayout`. A host that places these itself asks their sizes anew (`identitiesBytes` and the others).
 - **A saved cache is read and written anew.** The first 2.1.0 run reads an index 2.0.0 saved. 2.0.0 reads none that 2.1.0 wrote.
 - **`run.limit` can be lower on a small disk.** The commit limit counts half of the disk's room for the page file, where it counted all of it, so that files a program writes have room beside it. This shows where the disk has less than four times the RAM.
@@ -67,6 +68,10 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
 - A claim that finds the stash full and no read bringing room for 250 ms takes the rooms held for lends made ahead (`figures().roomsGivenUp`).
+- **A ring of records makes nothing however long it runs.** A record that came in parts is gathered with no view of each part, and the ring counts in fours of bytes: past 1 GiB each record made some hundred bytes in Chrome. A ring of bytes made as much at each read and write of a piece, and makes nothing too; its `written` and `consumed` count to 2^32 as before.
+- **Slower than 2.0.0, for what it gives:** a range mapped again by 6 in a hundred, 10 ns for 16 frames, for a window in which code finds a frame with no table; a body of 300 KB put past the cache's budget by 7 in a hundred on a long run (3 us of 43), as empty pages go before bodies: the same RAM holds 353 of them where it held 259.
+- **Pages given back one by one cost the same each.** While a thread was inside its section, each unmap looked at every page still waiting: 16 MiB a frame at a time took 40 ms with 200 MiB waiting, 5 since.
+- **A request wakes a thread asleep for something else.** A thread that serves a channel in its waits (`serveWhileWaiting`) heard a request once a millisecond where it slept for a ring's room or another word. A request wakes it there now, 1.07 ms each before and 0.006 since, and so does a ring of the doorbell a server is named by (`bell`), as a link's ask is.
 - **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
 - **A run of frames and bodies together is made while its thread sleeps.** The keeper chose it, nobody put its frames out, and it was refused after a second.
 - **A run the frames do not give is made of the cache.** Its frames chosen and held up, the keeper was not asked, and the run refused after 1 or 5 s with room there.

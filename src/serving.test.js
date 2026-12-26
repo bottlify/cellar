@@ -152,7 +152,7 @@ async()=>{
     assert.throws(()=>root.serveWhileWaiting(()=>{}, { sliceMs: 0 }), RangeError);
     assert.throws(()=>root.serveWhileWaiting(()=>{}, { sliceMs: 2000 }), RangeError);
     assert.throws(()=>root.serveWhileWaiting(()=>{},
-        { bell: { buffer: bell.buffer, index: 2 } }), RangeError);
+        { bell: { buffer: bell.buffer, index: 4 } }), RangeError);
     assert.throws(()=>root.serveWhileWaiting(()=>{},
         { bell: /** @type {any} */ ({ buffer: new ArrayBuffer(8), index: 0 }) }), RangeError);
 });
