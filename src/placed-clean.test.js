@@ -28,7 +28,7 @@ test('a place the keeper of this thread moves its bodies for is zeros, and the b
         {
             /** @type {number[]} */
             const kept = [];
-            for (let n = 0; n < 500; n++)
+            for (let n = 0; n < 1200; n++)
             {
                 reader.put(`${round}/${n}`, new Uint8Array(size).fill(1 + n % 250)) && kept.push(n);
             }
