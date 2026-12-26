@@ -1584,11 +1584,11 @@ export function openRing(memory, opening){
         const wait = { asleep: false, ended: false, over: end=>{
             const { then } = wait;
             wait.then = null;
-            wait.fail = undefined;
+            wait.broke = undefined;
             const how = waitEnded(wait, end);
             then !== null && then(how);
             return how;
-        }, then: null, fail: undefined };
+        }, then: null, broke: undefined };
         waits.push(wait);
         return wait;
     };
@@ -1681,7 +1681,7 @@ export function openRing(memory, opening){
                     return waitEnded(wait, end);
                 }
                 wait.then = then;
-                wait.fail = fail;
+                wait.broke = fail;
                 return null;
             }
             endedWatch();

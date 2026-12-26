@@ -29,7 +29,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 - **What the cache keeps.** `need(name)` holds a body somewhere whatever room is wanted, `hotMost` bounds a prefix in memory, `memory: { cacheFloor }` keeps a part of the RAM for the cache.
 - **The cache in small parts.** `savePart()` and `sweepPart()` do a bounded part of the work at a call. A body cut short by a power cut is found by its sum and not served.
 - **Links and lending.** `link.pump({ words: true })`, `borrower.readBegun` for a part of a lend, and a copy in as many pieces as it needs (`MOST_PIECES` is deprecated and bounds nothing).
-- **Waits for a loop.** `bell.waitOver`, `bell.turnThen` and a ring's `waitBellThen` go on with a function the caller keeps, and make nothing beside what the platform makes for a sleep ([Bell](docs/bell.md)).
+- **Waits for a loop.** `bell.waitOver`, `bell.turnThen` and a ring's `waitBellThen` and a link's `idleThen` go on with a function the caller keeps, and make nothing beside what the platform makes for a sleep ([Bell](docs/bell.md)).
 - **Helpers.** `sameRun`, `copyWithinRun`, `zero`, `frameName`; in `advanced`, `viewsTo`, `savedBodyWhole` and `turning`.
 - **For finding a fault.** `watchLeft: true` reports a thread that writes into memory it gave back. Refusals say what was free, who held the rest and how long the wait was; `pages.stands()` says it at any moment. `link.figures()` has how long its sends waited for room (`roomWaits`), `pages.figures()` the waits of a second and more (`longWaits`).
 

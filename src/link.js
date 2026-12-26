@@ -4211,7 +4211,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
      * @type {import('./bell.js').WaitQuit}
      */
     const serveSleep = { asleep: false, ended: false, over: undefined,
-        fail: undefined };
+        broke: undefined };
     /** @returns {SideWait} */
     const newSleeper = ()=>{
         /** @type {SideWait} */
@@ -4227,8 +4227,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 bell.quit(sleeper);
             },
             over: how=>{
-                const { wakes, woke, failed, error } = sleeper;
+                const { wakes, woke, failed, error, then } = sleeper;
                 sleeper.wakes = null;
+                sleeper.then = null;
+                sleeper.broke = undefined;
                 sleeper.error = undefined;
                 spareSleepers.push(sleeper);
                 if (wakes !== null)
@@ -4239,8 +4241,10 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 {
                     throw error;
                 }
-                return woke ? 'woke' : how;
-            } };
+                const ended = woke ? 'woke' : how;
+                then !== null && then(ended);
+                return ended;
+            }, then: null, broke: undefined };
         sleepers.push(sleeper);
         return sleeper;
     };
@@ -4817,7 +4821,7 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
             goOn();
         };
         serveSleep.over = goOn;
-        serveSleep.fail = reject;
+        serveSleep.broke = reject;
         goOn();
     });
     /**
@@ -5174,6 +5178,46 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
                 observe(wakes);
             }
             return result;
+        },
+
+        /**
+         * `idleAsync` for a loop that a kept function goes on with: what `idleAsync`'s promise
+         * would settle with where it did not sleep, `then` not called; or null, and `then` is
+         * called with how the wait ended as it does. No promise is made for it but the platform's
+         * own. `fail` is told what the wait failed with; what `then` throws nothing catches.
+         *
+         * @param {(() => boolean) | undefined} ready
+         * @param {(end: WaitEnd) => void} then @param {(error: unknown) => void} fail
+         * @param {number} [timeoutMs]
+         * @returns {'handled' | WaitEnd | null}
+         */
+        idleThen(ready, then, fail, timeoutMs = Infinity){
+            if (state.let)
+            {
+                return 'closed';
+            }
+            const seen = bell.seen();
+            if (handledNow(ready) || (askRoom() && handledNow(ready)))
+            {
+                return 'handled';
+            }
+            if (closed())
+            {
+                return 'closed';
+            }
+            const sleeper = spareSleepers.pop() ?? newSleeper();
+            sleeper.ended = false;
+            sleeper.woke = false;
+            sleeper.failed = false;
+            const how = bell.waitOver(seen, timeoutMs, sleeper);
+            if (how !== null)
+            {
+                spareSleepers.push(sleeper);
+                return how;
+            }
+            sleeper.then = then;
+            sleeper.broke = fail;
+            return null;
         },
 
         /**
@@ -5710,5 +5754,6 @@ export function openLink(end, handlers = {}, { words: wordsHandler, spinMs, afte
  * (`idleAsync`'s `wakes`) it listens to, and which way one ended it.
  *
  * @typedef {WaitQuit & import('./wake.js').Listener & { wakes: readonly Promise<unknown>[] | null,
- *     woke: boolean, failed: boolean, error: unknown }} SideWait
+ *     woke: boolean, failed: boolean, error: unknown,
+ *     then: ((end: WaitEnd) => void) | null }} SideWait
  */

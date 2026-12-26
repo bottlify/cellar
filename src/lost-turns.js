@@ -19,14 +19,20 @@ const IDLE_MS = 16;
 const LEFT_TURNS = 60;
 
 /**
- * Whether this thread's waits lose wakes: a worker of WebKit's, which says so by name alone.
+ * Whether the thread's engine is WebKit, a page or a worker: it says so by name alone.
+ *
+ * @param {any} scope
+ */
+export const inWebKit = scope=>typeof scope.process === 'undefined'
+    && /AppleWebKit\//.test(scope.navigator?.userAgent)
+    && !/Chrom(?:e|ium)\//.test(scope.navigator.userAgent);
+/**
+ * Whether this thread's waits lose wakes: a worker of WebKit's.
  *
  * @param {any} scope
  */
 export const losesWakes = scope=>typeof scope.WorkerGlobalScope === 'function'
-    && scope instanceof scope.WorkerGlobalScope && typeof scope.process === 'undefined'
-    && /AppleWebKit\//.test(scope.navigator?.userAgent)
-    && !/Chrom(?:e|ium)\//.test(scope.navigator.userAgent);
+    && scope instanceof scope.WorkerGlobalScope && inWebKit(scope);
 
 /**
  * The turns of a thread's loop while `asleep()` says a wait of it sleeps, and a while after. One

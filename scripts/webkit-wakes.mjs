@@ -9,6 +9,8 @@
  * runs: two threads hand a turn to and fro through a doorbell, and a worker compiles a module
  * again and again, each with the guard and with the platform's own wait. The guarded must never
  * stand; that the bare ones do says the engine loses wakes still, and the guard is wanted.
+ * Before them the host case of a thread's turns (`src/hosts.cases.fixture.js`), in a worker and
+ * on the page: WebKit alone runs a worker's wakes before all its timers.
  *
  *     apt-get install -y webkit2gtk-driver xvfb
  *     node scripts/webkit-wakes.mjs [seconds a case, 10]
@@ -68,8 +70,28 @@ onmessage = async({ data: { what, count, turn, bells } })=>{
     }
 };`;
 
-/** Runs in the page: each case for a while, and how it stood. @param {number} seconds */
-const page = async seconds=>{
+/** The host case of turns, in a worker: posts its verdict. */
+const TURNS = 'turns one after another leave the thread its timers';
+const turnsWorker = `
+import { hostCases } from '/src/hosts.cases.fixture.js';
+hostCases[${JSON.stringify(TURNS)}]().then(postMessage);`;
+
+/**
+ * Runs in the page: each case for a while, and how it stood.
+ *
+ * @param {number} seconds @param {string} turns
+ */
+const page = async(seconds, turns)=>{
+    const { hostCases } = await import(/** @type {any} */ ('/src/hosts.cases.fixture.js'));
+    const inWorker = await new Promise(resolve=>{
+        const thread = new Worker('/turns.js', { type: 'module' });
+        thread.onmessage = event=>resolve(event.data);
+        thread.onerror = event=>resolve({ said: [], fail: event.message });
+    });
+    for (const [where, verdict] of [['worker', inWorker], ['page', await hostCases[turns]()]])
+    {
+        await fetch('/said', { method: 'POST', body: JSON.stringify({ where, verdict }) });
+    }
     const { createDoorbell } = await import(/** @type {any} */ ('/src/bell.js'));
     for (const what of ['wait', 'wait, guarded', 'compile', 'compile, guarded'])
     {
@@ -126,8 +148,9 @@ const end = why=>{
     rmSync(home, { recursive: true, force: true, maxRetries: 5 });
     process.exit(failed ? 1 : 0);
 };
-const files = new Map([['/worker.js', worker],
-    ['/', `<!doctype html><script type="module">(${page})(${SECONDS})</script>`]]);
+const files = new Map([['/worker.js', worker], ['/turns.js', turnsWorker],
+    ['/', `<!doctype html><script type="module">(${page})(${SECONDS},
+        ${JSON.stringify(TURNS)})</script>`]]);
 const server = createServer((request, response)=>{
     const path = normalize(request.url ?? '/');
     if (request.method === 'POST')
@@ -136,7 +159,14 @@ const server = createServer((request, response)=>{
         request.on('data', part=>(body += part));
         request.on('end', ()=>{
             response.end();
-            const { what, rounds, stood } = JSON.parse(body);
+            const { what, rounds, stood, where, verdict } = JSON.parse(body);
+            if (verdict !== undefined)
+            {
+                failed ||= verdict.fail !== undefined;
+                console.log(`  turns, ${where}: ${[...verdict.said,
+                    ...verdict.fail === undefined ? [] : [`${verdict.fail}  FAILED`]].join('; ')}`);
+                return;
+            }
             if (what === undefined)
             {
                 end();
