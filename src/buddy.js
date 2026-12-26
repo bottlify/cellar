@@ -171,11 +171,12 @@ export function createBuddy(bytes, store){
         {
             freedMost = order;
         }
+        const last = all[TAILS + order];
         all[NEXT + start] = -1;
-        all[PREVIOUS + start] = all[TAILS + order];
-        if (all[TAILS + order] >= 0)
+        all[PREVIOUS + start] = last;
+        if (last >= 0)
         {
-            all[NEXT + all[TAILS + order]] = start;
+            all[NEXT + last] = start;
         }
         else
         {
@@ -187,22 +188,24 @@ export function createBuddy(bytes, store){
     /** @param {Int32Array} all @param {Int8Array} marks @param {number} start  a free block, taken off its list */
     const takeFree = (all, marks, start)=>{
         const order = marks[MARKS + start] & ORDER;
+        const next = all[NEXT + start];
+        const previous = all[PREVIOUS + start];
         marks[MARKS + start] = -1;
-        if (all[PREVIOUS + start] >= 0)
+        if (previous >= 0)
         {
-            all[NEXT + all[PREVIOUS + start]] = all[NEXT + start];
+            all[NEXT + previous] = next;
         }
         else
         {
-            all[HEADS + order] = all[NEXT + start];
+            all[HEADS + order] = next;
         }
-        if (all[NEXT + start] >= 0)
+        if (next >= 0)
         {
-            all[PREVIOUS + all[NEXT + start]] = all[PREVIOUS + start];
+            all[PREVIOUS + next] = previous;
         }
         else
         {
-            all[TAILS + order] = all[PREVIOUS + start];
+            all[TAILS + order] = previous;
         }
     };
 
