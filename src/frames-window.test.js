@@ -1604,6 +1604,30 @@ test('a turn that empties a page for the frame that waits for it puts none of th
     run.close();
 });
 
+test('room below the homes that is not to be had is looked for seldom, in a RAM that is full',
+    async()=>{
+        const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 8192, flagged: true });
+        const { run, space } = s;
+        const { pages } = run;
+        const keeper = await run.openKeeper({ disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        assert.equal(space.map(0, 300 * MIB), 'ok');
+        for (let n = 0; n < 4000 && pages.free() > 8; n++)
+        {
+            reader.put(`b/${n}`, new Uint8Array(100_000));
+        }
+        let looks = 0;
+        for (let asked = 0; asked < 256; asked++)
+        {
+            looks += pages.lowShort() === null ? 0 : 1;
+        }
+        // Each look goes over every page below: at every turn of the keeper, 8 ms of it.
+        assert.ok(looks > 0 && looks <= 12, `${looks} looks of 256`);
+        space.close({ end: true });
+        keeper.close();
+        run.close();
+    });
+
 test('homes ahead asked for at every turn leave the room below its turns', async()=>{
     const { run } = await windowed({ flagged: true });
     const { pages } = run;
