@@ -259,7 +259,7 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
          *
          * @internal
          */
-        oldest(){
+        oldestInside(){
             let least = -1;
             for (let slot = 0; slot < slots; slot++)
             {

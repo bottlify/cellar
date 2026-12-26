@@ -2908,7 +2908,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     // The pages `settlePage` gave in the walk under way: no closure a settle.
     let gave = 0;
-    /** `quiet.oldest` at this opening's last walk whole, of pages given back alone; -1 for none. */
+    /** `quiet.oldestInside` at this opening's last whole walk of pages given back alone, or -1. */
     let oldestWalked = -1;
     let transferBusy = false;
     /**
@@ -3044,7 +3044,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             // Read before the walk. Pages given back alone wait for nothing but their tickets: a
             // program that gives thousands back one by one inside one section had each settle
             // walk them all, 40 ms for 16 MiB.
-            const oldest = leaves || inState(EVICTING) > 0 ? -1 : quiet.oldest();
+            const oldest = leaves || inState(EVICTING) > 0 ? -1 : quiet.oldestInside();
             if (oldest < 0 || oldest !== oldestWalked)
             {
                 oldestWalked = -1;
