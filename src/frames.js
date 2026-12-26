@@ -51,7 +51,7 @@ import { FRAMES_MOST, FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, FRAME_OUT, FRAME_T
 export { frameName };
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
-    bindingJournal, framedBy, namedMark, pagesAccountBytes } from './pages.js';
+    bindingJournal, framedBy, namedMark, pagesAccountBytes, homesAhead } from './pages.js';
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
@@ -330,13 +330,6 @@ const FRAME_FLAGS = 4;
 const WINDOW_LEFT = 2;
 /** How long a share waits for the readers of a window given up: many slices of guest code. */
 const WINDOW_LEFT_MS = 200;
-/**
- * The homes past those the program has that others keep out of: 64 MiB of them, an eighth of all
- * where those are few. More would leave pages touched before to lie free there.
- *
- * @param {import('./pages.js').Pages} pages
- */
-const homesAhead = pages=>Math.min(1024, pages.homes >>> 3);
 /** How long a map waits for its homes to be moved out of, at most, in ms. */
 const HOME_MS = 8;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
