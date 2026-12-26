@@ -90,14 +90,50 @@ const WRITTEN = 16;
 const OWN_BELL = 17;
 const READ = 32;
 const ROOM = 33;
+/**
+ * A ring of bytes' counts go to 2^32 for its host (`written`, `consumed`), and are kept in two
+ * words for `COUNTS`' reason: the count's low 31 bits, as a small integer of either sign, and
+ * `PARTS` words on, which quarter of 2^32 it is in. That one is written first, and only as a
+ * quarter ends: whoever reads the count's own word before it may find it one quarter ahead, told
+ * by the bit both hold.
+ */
+const PARTS = 5;
+const QUARTER = 2 ** 30;
+/** The low 31 bits of `count` as a small integer. @param {number} count */
+const small = count=>((count & 0x7fffffff) ^ QUARTER) - QUARTER;
+/**
+ * The count of bytes in word `word` of a ring of bytes' `control`, whole: below 2^32.
+ *
+ * @param {Int32Array} control @param {number} word
+ */
+const wholeCount = (control, word)=>{
+    const low = Atomics.load(control, word);
+    const quarter = Atomics.load(control, word + PARTS);
+    const its = ((low >>> 30) & 1) === (quarter & 1) ? quarter : quarter + 3;
+    return (its & 3) * QUARTER + (low & QUARTER - 1);
+};
+/**
+ * An empty ring's counts set to `count`, for a test that starts them near their wrap.
+ *
+ * @internal
+ * @param {Int32Array} control @param {number} count
+ */
+export const startBytesAt = (control, count)=>{
+    for (const word of [WRITTEN, READ])
+    {
+        control[word + PARTS] = Math.floor(count / QUARTER);
+        control[word] = small(count | 0);
+    }
+};
 const CONTROL_WORDS = 48;
 /**
  * A word no zeroed or foreign memory holds: "RNG" and the layout's version, a ring of records.
  * Version 3: a length word carries the flags of a record's parts. Version 4: each side's
  * words on a line of its own. Version 5: the places of its bells in its control words.
  * Version 6: a ring of records counts in fours (`COUNTS`).
+ * Version 7: a ring of bytes counts in two words (`PARTS`).
  */
-const RING_LAYOUT = 0x524e4706;
+const RING_LAYOUT = 0x524e4707;
 /**
  * The same of a ring of records whose bodies lie at multiples of 8, not 4
  * (`createRingMemory`'s `align`): a reader views 8-byte elements in place.
@@ -2120,13 +2156,32 @@ export function openRing(memory, opening){
  */
 export function openByteRing(memory, opening){
     const sides = openSides(memory, BYTES_LAYOUT, BYTES_LAYOUT, opening);
-    const { control, bytes, capacity, mask, load, freed } = sides;
+    const { control, bytes, capacity, mask } = sides;
+    /** A count's low bits (`PARTS`), which say where it lies. @param {number} word */
+    const load = word=>Atomics.load(control, word);
+    /** Bytes in the ring. */
+    const held = ()=>(load(WRITTEN) - load(READ)) & 0x7fffffff;
+    /**
+     * The count in `word`, this side's own, `length` bytes on: its low bits, to be published, the
+     * quarter it comes to told first.
+     *
+     * @param {number} word @param {number} length
+     */
+    const movedBy = (word, length)=>{
+        const from = load(word);
+        const to = small(from + length | 0);
+        if (((from ^ to) & QUARTER) !== 0)
+        {
+            Atomics.store(control, word + PARTS, load(word + PARTS) + 1 & 3);
+        }
+        return to;
+    };
     /** The bytes `reserve` holds until `commit` or `abandon` (-1: none). */
     let reserved = -1;
     /** Bytes there to read now, from the reader's side. */
-    const available = ()=>(load(WRITTEN) - load(READ)) >>> 0;
+    const available = held;
     /** Bytes free to write now, from the writer's side: less what it holds reserved. */
-    const free = ()=>capacity - ((load(WRITTEN) - load(READ)) >>> 0) - Math.max(reserved, 0);
+    const free = ()=>capacity - held() - Math.max(reserved, 0);
     /**
      * The buffer seen as elements of one type, made the first time a type is
      * asked for and kept: a copy in a reader's or writer's own element type
@@ -2226,9 +2281,9 @@ export function openByteRing(memory, opening){
         /** The writer's: bytes free to write now. */
         free,
         /** Bytes ever written, a count that wraps at 2^32: where the next write begins. */
-        written: ()=>load(WRITTEN),
+        written: ()=>wholeCount(control, WRITTEN),
         /** Bytes ever consumed, a count that wraps at 2^32. */
-        consumed: ()=>load(READ),
+        consumed: ()=>wholeCount(control, READ),
         /**
          * The writer's: room for `length` bytes from `bytes[at]`, the offset it
          * returns, wrapping at the buffer's end (`capacity - at` bytes there, the
@@ -2276,7 +2331,7 @@ export function openByteRing(memory, opening){
             }
             // Published by the count, as a record is: a reader that sees it sees
             // the bytes stored before it.
-            sides.wrote(load(WRITTEN) + length);
+            sides.wrote(movedBy(WRITTEN, length));
         },
         /** The writer's: gives back the room `reserve` gave, nothing published. */
         abandon(){
@@ -2421,13 +2476,14 @@ export function openByteRing(memory, opening){
          */
         consume(length){
             whole('ring', 'bytes consumed of those there', length, 0, available());
-            freed(load(READ) + length);
+            sides.freed(movedBy(READ, length));
         },
 
         close: sides.close,
         closed: sides.closed,
         otherGone: sides.otherGone,
-        held: sides.held,
+        /** Bytes held: for diagnostics. */
+        held,
     };
     return self;
 }
