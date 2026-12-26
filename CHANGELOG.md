@@ -67,6 +67,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A copy in pieces has as many as it needs.** Past 64 a claim waited with most of the stash free. `MOST_PIECES` is gone; `figures().piecedBytes` says how much is copied so.
 - **`borrower.readBegun(lend, at, length, target, offset)`** reads part of a lend begun, wherever its bytes lie.
 - A claim that finds the stash full and no read bringing room for 250 ms takes the rooms held for lends made ahead (`figures().roomsGivenUp`).
+- **A ring of records makes nothing however long it runs.** A record that came in parts is gathered with no view of each part, and the ring counts in fours of bytes: past 1 GiB each record made some hundred bytes in Chrome.
 - **A wait answers by the time its caller named.** An urgent reserve, or a cold body waited for, could wait 30 s for a page where it says one; a claim over several lends waited its limit for each.
 - **A run of frames and bodies together is made while its thread sleeps.** The keeper chose it, nobody put its frames out, and it was refused after a second.
 - **A run the frames do not give is made of the cache.** Its frames chosen and held up, the keeper was not asked, and the run refused after 1 or 5 s with room there.

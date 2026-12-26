@@ -18,7 +18,8 @@ import { replacing, test } from './test.fixture.js';
 import { cacheOf } from './cache.fixture.js';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createBuddy } from './buddy.js';
-import { createRingMemory, openRing } from './ring.js';
+import { READ_WORD, WRITTEN_WORD, createRingMemory, openRing, ringBytes, ringMemoryAt }
+    from './ring.js';
 import { createJournalMemory, openJournal } from './journal.js';
 import { createLinkMemory, openLink } from './link.js';
 import { openPages } from './pages.js';
@@ -192,6 +193,51 @@ test('a link\'s word call makes nothing; a call in place makes its promise; a va
     // made where the handler answered at once, 40 (544.0 to 545.9 in 1.4.3).
     assert.ok(valueCall - awaited < 507, `${valueCall.toFixed(1)} bytes a value call, an`
         + ` awaited body ${awaited.toFixed(1)}: ${allocatedWhere()}`);
+});
+
+test('a record that came in parts, gathered in the run\'s memory, makes nothing, and its counts'
+    + ' stay small integers however far the ring goes', async()=>{
+    const run = await createMemory({ memory: { hot: 32 << 20 }, threads: 2 });
+    const capacity = 16 << 10;
+    const memory = { memory: run.memory, at: run.place(ringBytes({ capacity })) };
+    createRingMemory({ capacity, ...memory });
+    const piece = new Uint8Array(run.memory.buffer, run.place(1 << 10), 1 << 10).fill(7);
+    for (const [start, where] of /** @type {const} */ ([[0, 'from 0'],
+        [2 ** 28, 'past 1 GiB'], [2 ** 30 - 9000, 'round its counts\' end']]))
+    {
+        const lies = ringMemoryAt(run.memory, memory.at);
+        const words = new Int32Array(run.memory.buffer, memory.at);
+        Atomics.store(words, WRITTEN_WORD, start);
+        Atomics.store(words, READ_WORD, start);
+        const reader = openRing(lies);
+        const writer = openRing(lies);
+        const place = run.place(4 << 20);
+        reader.gatherInto({ memory: run.memory, at: place, bytes: 64 << 10 });
+        let sum = 0;
+        /** @param {Uint8Array} bytes @param {number} at @param {number} length */
+        const take = (bytes, at, length)=>{
+            sum += bytes[at + length - 1] + length;
+        };
+        const bytes = await measured(()=>{
+            for (let k = 0; k < 12; k++)
+            {
+                writer.record.write(piece);
+                reader.drainAt(take);
+            }
+            writer.record.end();
+            reader.drainAt(take);
+            return undefined;
+        });
+        // What `Atomics.load` answers past 2^30 is a number on the heap in Chrome.
+        assert.ok(words[WRITTEN_WORD] >= 0 && words[WRITTEN_WORD] < 2 ** 30);
+        assert.equal(words[READ_WORD], words[WRITTEN_WORD]);
+        const { gathered, gatheredBytes } = reader.figures();
+        assert.ok(gathered > 1000 && gatheredBytes === gathered * 12 * piece.length);
+        assert.equal(sum, gathered * (12 * piece.length + 7));
+        assert.ok(bytes < NOISE_BYTES, `${where}: ${bytes.toFixed(1)} bytes a record of 12 parts: ${
+            allocatedWhere(8)}`);
+    }
+    run.close();
 });
 
 test('a method\'s ask in place makes the list of arguments the answering side hands its handler'

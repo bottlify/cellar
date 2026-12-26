@@ -53,6 +53,9 @@ const wordsOf = (buffer, end)=>{
     return words;
 };
 
+/** The four bytes from `from`, nought past the end. @param {Uint8Array} bytes @param {number} from */
+const wordAt = (bytes, from)=>bytes[from] | bytes[from + 1] << 8 | bytes[from + 2] << 16
+    | bytes[from + 3] << 24;
 /**
  * `bytes` added to `lanes`: whole steps of them, but for a body's last part, whose odd bytes
  * at the end make a step filled with zeros.
@@ -60,7 +63,11 @@ const wordsOf = (buffer, end)=>{
  * @param {Int32Array} lanes @param {Uint8Array} bytes
  */
 export function addToSum(lanes, bytes){
-    let [a, b, c, d] = lanes;
+    // One by one: taken apart as a list, an engine makes the list's iterator.
+    let a = lanes[0];
+    let b = lanes[1];
+    let c = lanes[2];
+    let d = lanes[3];
     const steps = Math.floor(bytes.length / SUM_STEP);
     let at = 0;
     if ((bytes.byteOffset & 3) === 0)
@@ -81,14 +88,12 @@ export function addToSum(lanes, bytes){
         }
         at = steps * SUM_STEP;
     }
-    const word = (/** @type {number} */ from)=>(bytes[from] | bytes[from + 1] << 8
-        | bytes[from + 2] << 16 | bytes[from + 3] << 24);
     for (; at < bytes.length; at += SUM_STEP)
     {
-        a = Math.imul(a ^ word(at), PRIME);
-        b = Math.imul(b ^ word(at + 4), PRIME);
-        c = Math.imul(c ^ word(at + 8), PRIME);
-        d = Math.imul(d ^ word(at + 12), PRIME);
+        a = Math.imul(a ^ wordAt(bytes, at), PRIME);
+        b = Math.imul(b ^ wordAt(bytes, at + 4), PRIME);
+        c = Math.imul(c ^ wordAt(bytes, at + 8), PRIME);
+        d = Math.imul(d ^ wordAt(bytes, at + 12), PRIME);
         a = a << 13 | a >>> 19;
         b = b << 13 | b >>> 19;
         c = c << 13 | c >>> 19;
