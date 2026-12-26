@@ -111,8 +111,8 @@ test('a memory\'s kind follows its most: a memory64 past 4 GiB, a memory32 up to
     assert.equal(reaches(large.memory, 3 * F), false, 'its length asked again, a BigInt grow');
 });
 
-test('a shared memory that came by a message, its kind written down by no one here, says itself which'
-    + ' it is: one past 4 GiB is read past the length this thread saw, and grows', ()=>{
+test('a shared memory that came by a message, its kind written down by no one here, says itself'
+    + ' which it is: one past 4 GiB is read past the length this thread saw, and grows', ()=>{
     const { port1, port2 } = new MessageChannel();
     /** @type {[number, string][]} */
     const asked = [[2 * G4, 'i64'], [16 * F, 'i32']];
