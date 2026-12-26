@@ -45,4 +45,6 @@ An `ask` from a thread that cannot block throws if it would have to sleep. If a 
 
 Closing rejects subsequent calls and ends waits with `ChannelClosed`. Requests sent before close are still served and answers written before close remain available. Create a new channel when replacing a worker; do not reuse an old link as if the old endpoints were still alive.
 
+A thread that serves a channel inside its blocking waits (`serveWhileWaiting`) is woken by a request whatever it sleeps for, a ring's room or another doorbell: it says in the channel's head which word of the memory it sleeps on, and a request notifies that word, moving nothing. Where that word lies in another memory, or past the buffer the asking side was opened over, the wait looks once a `sliceMs`, as at any other server.
+
 Blocking waits use [adaptive spin](bell.md#adaptive-spin): `spinMs`, where an end is opened with one, is the most it looks.
