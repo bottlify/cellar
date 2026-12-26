@@ -1722,19 +1722,78 @@ const turned = ()=>{
     then();
 };
 const WEBKIT = inWebKit(globalThis);
-const turnedByTimer = ()=>{
-    setTimeout(turned, 0);
+/**
+ * A turn of WebKit's, where a wake runs before every timer and message, and a timer only once no
+ * message is left to be read: the function answered calls `goOn` once for each call of it, by the
+ * wake of a wait on this thread's own word, and once in `TIMED_MS` by a timer begun in that wake,
+ * so that the thread's others have their time. While messages come on and on no timer comes, and a
+ * turn in a flood of them stood 5.6 s: a message to this thread itself stands in their row, and
+ * whichever is first makes the turn. Not a wait with an end of its own: while one stood, other
+ * threads' wakes came some 10 ms late (measured, 2.52.6).
+ *
+ * @internal
+ * @param {() => void} goOn
+ * @param {{ woken: () => Promise<unknown> | null, later: (then: () => void) => unknown,
+ *     inRow: (then: () => void) => void, now: () => number }} host  `inRow` calls the same
+ *     function each time, once this thread read the messages sent to it by now
+ */
+export function createWakeTurns(goOn, { woken, later, inRow, now }){
+    /** Whether a turn waits for a timer or a message: the second of them finds none. */
+    let due = false;
+    let timedAt = -Infinity;
+    const first = ()=>{
+        if (due)
+        {
+            due = false;
+            goOn();
+        }
+    };
+    const timed = ()=>{
+        if (due)
+        {
+            // Another turn waits so already: this one goes on as it is.
+            goOn();
+            return;
+        }
+        due = true;
+        later(first);
+        inRow(first);
+    };
+    return ()=>{
+        const at = now();
+        const byTimer = at - timedAt >= TIMED_MS;
+        timedAt = byTimer ? at : timedAt;
+        const wakes = woken();
+        // No waitAsync here: a turn by a timer, as such a wait's.
+        wakes === null ? void later(goOn) : void wakes.then(byTimer ? timed : goOn);
+    };
+}
+/** How often a turn is a timer's in WebKit. */
+const TIMED_MS = 8;
+/** @type {MessagePort | null} */
+let rowPort = null;
+/** @param {() => void} then */
+const inRow = then=>{
+    if (rowPort === null)
+    {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = then;
+        rowPort = port2;
+    }
+    rowPort.postMessage(0);
 };
+const wakeTurn = createWakeTurns(turned, { woken: wokenHere, later: then=>setTimeout(then, 0),
+    inRow, now: ()=>performance.now() });
 /**
  * `then` called after a turn of this thread's event loop, as `nextTurn`'s promise is settled: in a
  * browser by a message this thread sends itself, whose handler is one for all. A wait on a word
  * makes the engine's answer, its promise and the one of its `then` at each turn, some 150 bytes in
  * Chrome where a message makes 16. The order is `nextTurn`'s (`hosts.cases.fixture.js`).
  *
- * In WebKit by a timer begun as a wait on this thread's own word wakes. The wait alone runs before
- * every timer and message of a worker, which had one timer in a second of turns; a port's messages
- * pass through the page's thread, and a turn took as long as that was busy, 41 ms; a timer begun
- * by a timer is held back 4 ms, one begun by a wake is not: 8 us a turn (measured, 2.52.6).
+ * In WebKit by a wait on this thread's own word that wakes, and by a timer now and then
+ * (`createWakeTurns`). The wait alone runs before every timer and message of a worker, which had
+ * one timer in a second of turns; a port's messages pass through the page's thread, and a turn
+ * took as long as that was busy, 41 ms (measured, 2.52.6).
  *
  * @param {() => void} then
  */
@@ -1747,8 +1806,9 @@ export const turnThen = then=>{
     turns[turnsTo++] = then;
     if (WEBKIT)
     {
-        const woken = wokenHere();
-        woken === null ? turnedByTimer() : void woken.then(turnedByTimer);
+        // Its wake is the engine's as any wait's: the timer that turns the loop is kept for it too.
+        TURNS?.began();
+        wakeTurn();
         return;
     }
     if (turnPort === null)
