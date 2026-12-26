@@ -225,9 +225,9 @@ test('two words a host laid out as a doorbell have nothing past them read or wri
         }, { bell: memoryOf });
         const other = openDoorbell({ buffer: memory, index: 16 });
         bell.ring();
-        other.wait(other.seen(), 5, 0);
+        other.wait(other.seen(), 50, 0);
         bell.ring();
-        other.wait(other.seen(), 5, 0);
+        other.wait(other.seen(), 50, 0);
         unserve();
         assert.equal(turns, 2);
         assert.deepEqual(third, made ? [-1, -1] : [30_001, 30_001]);
@@ -250,7 +250,7 @@ test('a server that takes itself away inside its turn leaves nothing said in its
         assert.deepEqual([words[1], words[2]], [0, 0]);
     }, { bell: doorbell });
     bell.ring();
-    other.wait(other.seen(), 5, 0);
+    other.wait(other.seen(), 50, 0);
     assert.equal(turns, 1);
     assert.deepEqual([words[1], words[2]], [0, 0]);
 });

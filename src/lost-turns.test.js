@@ -124,6 +124,19 @@ test('a turn of WebKit\'s is made once for each asked, by its wake, and once in 
     assert.deepEqual([made, timers.length], [3, 1]);
     arrive(timers);
     assert.equal(made, 3);
+    // After one a message made, the next leaves the row alone, however late it is.
+    now = 100;
+    await ask();
+    arrive(messages);
+    now = 200;
+    await ask();
+    assert.deepEqual([made, messages.length], [asked, 0]);
+    now = 300;
+    await ask();
+    assert.equal(messages.length, 1);
+    arrive(timers);
+    arrive(messages);
+    assert.equal(made, asked);
     // Ever so many, their timers and messages in any order, some late by many turns.
     let state = 7;
     const chance = (/** @type {number} */ of)=>(state = state * 48271 % 2147483647) % of === 0;
