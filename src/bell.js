@@ -37,7 +37,8 @@
  */
 
 import { placeIn } from './bytes.js';
-import { createTurns, createWakeTurns, inWebKit, losesWakes } from './lost-turns.js';
+import { createDeadlines, createTurns, createWakeTurns, inWebKit, losesWakes }
+    from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
 import { createSpares } from './spares.js';
@@ -1249,6 +1250,7 @@ const ownAnswer = sleeper=>new Promise((resolve, reject)=>{
  * @param {Sleeper} sleeper @returns {WaitEnd | Promise<WaitEnd> | undefined}
  */
 const sleepOver = sleeper=>{
+    DEADLINES?.look();
     const { words, index, seen, sleeps, quit } = sleeper;
     // Ended by its owner (`Doorbell.quit`): off the count already.
     if (quit === null || !quit.ended)
@@ -1330,10 +1332,11 @@ export function lookAsync(words, index, seen, sleeps, deadline, closed, bell){
                 // A word of memory not shared only this thread moves, between turns:
                 // looked at again on a later turn, as where there is no waitAsync.
                 const waited = isShared(words.buffer) ? /** @type {any} */ (Atomics).waitAsync
-                    ?.(words, bell, rung, left === Infinity ? undefined
+                    ?.(words, bell, rung, left === Infinity || DEADLINES !== null ? undefined
                         : NODE ? Math.ceil(left) : left) : undefined;
                 if (waited?.async || !waited)
                 {
+                    waited && left !== Infinity && DEADLINES?.add(words, bell, deadline);
                     hold();
                     // No waitAsync here, or memory not shared: look again on a later turn.
                     // cold loop: a timer's turn only where the platform has no other wait.
@@ -1367,7 +1370,19 @@ let held = 0;
 /** @type {ReturnType<typeof setInterval> | null} */
 let holding = null;
 /** What turns the loop while a wait sleeps, where the platform loses wakes. */
-export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0) : null;
+export const TURNS = losesWakes(globalThis) ? createTurns(()=>held > 0, (turn, ms)=>
+    setTimeout(()=>{
+        DEADLINES?.look();
+        turn();
+    }, ms)) : null;
+/** The deadlines of this thread's waits, where the platform's own are not to be used. */
+const DEADLINES = losesWakes(globalThis) ? createDeadlines({
+    later: (then, ms)=>setTimeout(then, ms), now: ()=>performance.now(),
+    // On a word nobody moves or notifies: it always runs to its end, and no two at once.
+    beat: ms=>/** @type {any} */ (Atomics).waitAsync(still ??= new Int32Array(newBuffer(4)), 0, 0,
+        ms).value }) : null;
+/** @type {Int32Array | null} */
+let still = null;
 /**
  * Node lets a thread whose loop has only async waits end: something of the
  * loop's own keeps it while any sleeps, one for all of them, not a timer
@@ -1760,6 +1775,7 @@ export const turnThen = then=>{
     {
         // Its wake is the engine's as any wait's: the timer that turns the loop is kept for it too.
         TURNS?.began();
+        DEADLINES?.look();
         wakeTurn();
         return;
     }

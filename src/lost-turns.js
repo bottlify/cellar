@@ -108,3 +108,111 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
         wakes === null ? void later(goOn) : void wakes.then(goOn);
     };
 }
+
+/** The longest a deadline is late where a flood of messages lets no timer come. */
+const BEAT_MS = 500;
+/**
+ * The deadlines of a WebKit worker's waits on the event loop, kept here and not by the engine:
+ * `Atomics.waitAsync` given a time makes a timer of its own that a wake does not end, held with
+ * its wait till it fires, some 100 a second in a game and for good where the thread comes to no
+ * timer; and as one fires another thread's wake is lost now and then, 10 ms until the loop turns.
+ * One timer for them all, set for the earliest: what sleeps on a word whose time came is woken by
+ * a notify, and looks at the clock itself. One woken before its time leaves it to be met, which
+ * wakes whoever sleeps there then once for nothing. A timer comes late while messages come on and
+ * on: whatever runs meanwhile looks as well (`look`), and one wait of the engine's, `BEAT_MS` long
+ * and never woken, while any deadline is left.
+ *
+ * @param {{ later: (then: () => void, ms: number) => unknown, now: () => number,
+ *     beat: (ms: number) => Promise<unknown> | null }} host
+ */
+export function createDeadlines({ later, now, beat }){
+    /** @typedef {{ words: Int32Array, index: number, at: number }} Due */
+    /** @type {Due[]} */
+    const pending = [];
+    /** @type {Due[]} */
+    const spare = [];
+    const none = new Int32Array(0);
+    /** The earliest of them, and what the last timer set was set for. */
+    let earliest = Infinity;
+    let setFor = Infinity;
+    let beats = false;
+    const fired = ()=>{
+        setFor = Infinity;
+        look();
+        arm();
+    };
+    const arm = ()=>{
+        if (earliest < setFor)
+        {
+            setFor = earliest;
+            later(fired, Math.max(0, Math.ceil(earliest - now())));
+        }
+        if (earliest !== Infinity && !beats)
+        {
+            beats = true;
+            void beat(BEAT_MS)?.then(beaten);
+        }
+    };
+    const beaten = ()=>{
+        beats = false;
+        look();
+        arm();
+    };
+    /** Wakes what sleeps on each word whose time came. */
+    const look = ()=>{
+        const at = earliest === Infinity ? 0 : now();
+        if (earliest > at)
+        {
+            return;
+        }
+        earliest = Infinity;
+        for (let k = pending.length - 1; k >= 0; k--)
+        {
+            const one = pending[k];
+            if (one.at > at)
+            {
+                earliest = Math.min(earliest, one.at);
+                continue;
+            }
+            const last = /** @type {Due} */ (pending.pop());
+            if (last !== one)
+            {
+                pending[k] = last;
+            }
+            Atomics.notify(one.words, one.index);
+            one.words = none;
+            spare.push(one);
+        }
+    };
+    return {
+        look,
+        /** The words there are deadlines for, for a test. */
+        size: ()=>pending.length,
+        /**
+         * What sleeps on `words[index]` is woken at `at`, or before.
+         *
+         * @param {Int32Array} words @param {number} index @param {number} at
+         */
+        add(words, index, at){
+            let k = pending.length - 1;
+            while (k >= 0 && (pending[k].words !== words || pending[k].index !== index))
+            {
+                k--;
+            }
+            if (k < 0)
+            {
+                const one = spare.pop() ?? { words, index, at };
+                one.words = words;
+                one.index = index;
+                one.at = at;
+                pending.push(one);
+            }
+            else if (at < pending[k].at)
+            {
+                pending[k].at = at;
+            }
+            earliest = Math.min(earliest, at);
+            arm();
+        },
+    };
+}
