@@ -5,5 +5,5 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { CannotWait, SPIN_MS, createDoorbell, deadlineOf, doorbellBytes, mayWait, openDoorbell,
-    serveWhileWaiting } from '../bell.js';
+export { CannotWait, SPIN_MS, createDoorbell, deadlineOf, doorbellBytes, loopLateness, mayWait,
+    openDoorbell, serveWhileWaiting } from '../bell.js';

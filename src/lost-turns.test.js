@@ -6,8 +6,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { turning } from './bell.js';
-import { createTurns, createWakeTurns, losesWakes } from './lost-turns.js';
+import { loopLateness, turning } from './bell.js';
+import { createLateness, createTurns, createWakeTurns, losesWakes } from './lost-turns.js';
 
 /** Timers on a clock moved by hand, one at a time. */
 const byHand = ()=>{
@@ -147,4 +147,45 @@ test('a turn where no wait can be made is a timer\'s', ()=>{
     turn();
     turn();
     assert.equal(made, 2);
+});
+
+test('how late a loop came to its waits is kept: its longest turn, its timer, and a wait asleep on'
+    + ' though its word had moved', ()=>{
+    let now = 1000;
+    const late = createLateness(()=>now);
+    const host = byHand();
+    let held = 0;
+    const turns = createTurns(()=>true, (fire, ms)=>host.later(()=>{
+        now += held;
+        held = 0;
+        fire();
+    }, ms), late.looked);
+    const to = (/** @type {number} */ ms)=>{
+        now = 1000 + ms;
+        host.to(ms);
+    };
+    turns.began();
+    const words = new Int32Array(new SharedArrayBuffer(4));
+    const sleeper = /** @type {any} */ ({ words, index: 0, seen: 0, movedAt: 0 });
+    late.asleep.push(sleeper);
+    to(8);
+    assert.deepEqual([late.said.timerMs, sleeper.movedAt], [0, 0]);
+    // Moved, and nobody told the loop: the timer sees it at its next turn.
+    Atomics.store(words, 0, 1);
+    held = 40;
+    to(16);
+    assert.deepEqual([late.said.timerMs, late.said.timerAt], [40, 1056]);
+    assert.equal(sleeper.movedAt, 1056);
+    now = 2070;
+    late.woke(sleeper.movedAt);
+    late.turnBegan();
+    now = 2100;
+    late.turnOver();
+    late.turnBegan();
+    now = 2105;
+    late.turnOver();
+    assert.deepEqual(late.said, { turnMs: 30, turnAt: 2100, timerMs: 40, timerAt: 1056,
+        asleepMs: 1014, asleepAt: 2070, lost: 1 });
+    // No platform that loses no wakes keeps any.
+    assert.equal(loopLateness(), null);
 });
