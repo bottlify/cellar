@@ -11,8 +11,8 @@
  * BigInts), any other a memory32. The kind follows from how
  * much the host asks for and nothing else, and is recorded with the memory where
  * it is made (`newMemory`) or, on another thread, where it is opened with the
- * kind its maker wrote down (`adoptMemory`): nothing here looks at a memory to
- * guess it.
+ * kind its maker wrote down (`adoptMemory`). A shared one that came by a message, with no
+ * kind written down here, is asked: what it takes a growth by says it for sure (`askedKind`).
  *
  * How large a memory64 may be is the engine's to say, not Cellar's: a memory is
  * asked for at the size the host wants, and an engine's refusal is said in its
@@ -122,12 +122,40 @@ export const isShared = buffer=>typeof SharedArrayBuffer === 'function'
     && buffer instanceof SharedArrayBuffer;
 
 /**
- * `memory`'s kind on this thread: as made or adopted here; a memory neither is a
- * memory32, as every memory made before memory64 was.
+ * The kind of a memory made or adopted nowhere on this thread, asked of it once: a memory64 takes
+ * a growth by a BigInt alone, and refuses a number before anything is done. Only of a shared one:
+ * a growth by nothing detaches the buffer of any other, a memory32 as every one before memory64.
  *
  * @param {WebAssembly.Memory} memory @returns {MemoryKind}
  */
-export const memoryKind = memory=>kinds.get(memory) ?? 'i32';
+const askedKind = memory=>{
+    if (!(memory instanceof WebAssembly.Memory && isShared(memory.buffer)))
+    {
+        return 'i32';
+    }
+    /** @type {MemoryKind} */
+    let kind = 'i32';
+    try
+    {
+        memory.grow(0);
+    }
+    catch (e){
+        if (!(e instanceof TypeError))
+        {
+            throw e;
+        }
+        kind = 'i64';
+    }
+    kinds.set(memory, kind);
+    return kind;
+};
+
+/**
+ * `memory`'s kind on this thread: as made or adopted here, else as it says itself (`askedKind`).
+ *
+ * @param {WebAssembly.Memory} memory @returns {MemoryKind}
+ */
+export const memoryKind = memory=>kinds.get(memory) ?? askedKind(memory);
 
 /**
  * Grows `memory` by `pages` pages, as its kind takes the count.
