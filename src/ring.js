@@ -45,6 +45,7 @@ import { WrongLayout, alignUp, bufferReaching, bufferTo,
     from './bytes.js';
 import { openEnd } from './identity.js';
 import { copyWithinRun } from './same-memory.js';
+import { createSpares } from './spares.js';
 
 /**
  * Words of the control block, on three cache lines by who writes them. The
@@ -1551,8 +1552,8 @@ export function openRing(memory, opening){
     let unwatch = ()=>{};
     /** The waits made, each used again once it ended. @type {import('./bell.js').WaitQuit[]} */
     const waits = [];
-    /** @type {import('./bell.js').WaitQuit[]} */
-    const spareWaits = [];
+    const spareWaits = /** @type {typeof createSpares<import('./bell.js').WaitQuit>} */ (
+        createSpares)();
     const stopWatching = ()=>{
         watchedWriter = 0;
         unwatch();

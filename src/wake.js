@@ -4,6 +4,8 @@
  * See LICENSE for details
  */
 
+import { createSpares } from './spares.js';
+
 /**
  * A fetch or host call can outlive thousands of short idle waits. Give each
  * outstanding answer just one reaction and keep only its current listeners.
@@ -16,8 +18,8 @@
  * @type {WeakMap<Promise<unknown>, Listened>}
  */
 const listening = new WeakMap();
-/** Records of answers that settled, used again by later ones. @type {Listened[]} */
-const spare = [];
+/** Records of answers that settled, used again by later ones. */
+const spare = /** @type {typeof createSpares<Listened>} */ (createSpares)();
 
 /**
  * The listeners of `one` told, its answer settled: `failed`, with `error`.
@@ -102,8 +104,8 @@ export function observe(answers){
  *     looked: (value: any) => void, lookFailed: (error: unknown) => void }} Waiter
  */
 
-/** The records of waits that are over. @type {Waiter[]} */
-const spareWaiters = [];
+/** The records of waits that are over. */
+const spareWaiters = /** @type {typeof createSpares<Waiter>} */ (createSpares)();
 /** @type {readonly Promise<unknown>[]} */
 const NONE = [];
 
