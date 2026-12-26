@@ -1628,6 +1628,37 @@ test('room below the homes that is not to be had is looked for seldom, in a RAM 
         run.close();
     });
 
+test('bodies held by thousands beside a program\'s homes lie in few segments, as they come and as'
+    + ' others leave', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 8192, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    // Little room below the homes, as a program's tables leave it.
+    run.place(20 * MIB);
+    assert.equal(space.map(0, 200 * MIB), 'ok');
+    const sizes = [90, 700, 1500, 1900, 2000, 9000, 30_000];
+    let held = 0;
+    const hold = ()=>reader.hold(`h/${held}`, sizes[held++ % sizes.length]) !== null;
+    for (let n = 0; n < 6000; n++)
+    {
+        assert.ok(hold());
+        n % 20 === 0 && reader.put(`b/${n}`, new Uint8Array(60_000));
+    }
+    const full = keeper.figures().segments;
+    for (let n = 0; n < 6000; n++)
+    {
+        keeper.drop(`h/${n}`);
+        assert.ok(hold());
+        n % 100 === 0 && keeper.sweep();
+    }
+    const { segments } = keeper.figures();
+    // 40 MiB of them in segments of up to 16: each page that grew one was one more, by hundreds.
+    assert.ok(full <= 40 && segments <= 60, `${full} segments, then ${segments}`);
+    keeper.close();
+    run.close();
+});
+
 test('homes ahead asked for at every turn leave the room below its turns', async()=>{
     const { run } = await windowed({ flagged: true });
     const { pages } = run;

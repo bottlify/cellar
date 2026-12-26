@@ -341,6 +341,11 @@ const EDGE_STEP = 64;
 /** The pages a range that grows is given beside a program's homes, at least: 4 MiB. */
 const GROW_LEAST = 64;
 /**
+ * The most pages looked for in a row where a range that grows and never moves begins beside homes,
+ * 2 MiB: it lies as close as others that stay, with room of its own.
+ */
+const STAYS_ROOM = 32;
+/**
  * A step past the memory's end: what it grows by at the least, and the pages left free below a
  * range that grows and lies past it, which those taken one by one fill before they reach it. A
  * 16th of its length, 1 to 4 MiB: an engine that writes every page a memory grows by
@@ -570,6 +575,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     null where none is
  * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
  *     pages is free beside the homes a space's program is on
+ * @property {(length: number, unit?: number) => (number | null)} roomToStay  {@internal} where
+ *     `length` pages lie free one after another for a range that never moves, in an account with
+ *     homes: the highest below them, else from the far end; null where there are none
  * @property {(length: number, unit?: number, among?: boolean) => (number | null)} roomToGrow
  *     {@internal} the first page of a free run of `length`, inside the memory's length or as near
  *     past it as can be; in an account with homes beside its program's, or `among` them. Null
@@ -3809,6 +3817,14 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 : among ? highestIn(homesLo, edgeNow(), length, unit) : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },
+        roomToStay(length, unit = 1){
+            readKept();
+            // From the homes down, and from the far end: what takes a page at a time comes from the
+            // other side of either, so it is the last to end a range's room.
+            const low = highestIn(0, homesLo, length, unit);
+            const start = low >= 0 ? low : highestIn(edgeNow(), count, length, unit);
+            return start < 0 ? null : first + start;
+        },
         highestRun(length, unit = 1, limit = count){
             check();
             whole('pages', 'a run of', length, 1);
@@ -5009,18 +5025,26 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         let run = null;
         let longest = Infinity;
         const beside = pages.homes > 0;
-        // What never moves is given no room to grow beside homes: it lies closest there.
-        let free = stays && beside ? length : Math.ceil(room / PAGE_BYTES);
+        // What never moves lies closest beside homes, and one that grows has some room there: with
+        // none each page more of the cache's held bodies was a segment of its own, by hundreds.
+        const most = Math.ceil(room / PAGE_BYTES);
+        const near = stays && beside ? Math.min(most, STAYS_ROOM) : 0;
+        for (let free = near; run === null && free > length; free = Math.floor(free / 2))
+        {
+            const page = pages.roomToStay(free, unit);
+            run = page === null ? null : pages.takeAt(page, length);
+        }
+        let free = stays && beside ? length : most;
         let among = false;
         while (run === null && free > length)
         {
             const page = pages.roomToGrow(free, unit, among);
             run = page === null ? null : pages.takeAt(page, length);
             // One walk of all says how long a run there is: none is made for a longer.
-            const most = page === null && !among ? pages.longestSeen() : free;
-            longest = page === null && !beside ? most : longest;
+            const seen = page === null && !among ? pages.longestSeen() : free;
+            longest = page === null && !beside ? seen : longest;
             free = Math.floor(free / 2);
-            while (free > most)
+            while (free > seen)
             {
                 free = Math.floor(free / 2);
             }
