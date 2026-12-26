@@ -35,6 +35,7 @@
  *     word 2  the segment     word 5  spans lent now
  *     word 6  values packed   word 7  the bytes of their slots
  *     word 8  by class: the first slab with a slot free (its grain + 1, 0 none)
+ *     word 31 the longest run of a step, for a first run whose steps grow (`growSpans`)
  *     byte 128 the buddy's lists, then a lender's id a grain (0 for none, `SLAB`)
  *     a slab  word 0 its class, 1 slots held, 2-3 the slots held by bit,
  *             4-5 the next and previous slab of its list (grain + 1), then slots
@@ -57,6 +58,8 @@ const PACKED = 6;
 const PACKED_BYTES = 7;
 const FIRST_SLAB = 8;
 const HEAD_BYTES = 128;
+/** @internal The word of a first run's head that says how long its steps grow, in bytes. */
+export const SPANS_STEP = 31;
 const SPANS_LAYOUT = 0x53504e02;
 /**
  * The sizes a packed value takes, each a multiple of 8: a slab's room divided
@@ -139,6 +142,20 @@ export const spansHeadBytes = bytes=>{
  * @param {{ bytes: number }} options
  */
 export const spansBytes = ({ bytes })=>spansHeadBytes(bytes) + spanRoom(bytes);
+
+/**
+ * The most bytes of spans that lie with their head in `bytes`, which hold one grain of them at
+ * least: a run of whole pages filled.
+ *
+ * @internal
+ * @param {number} bytes
+ */
+export const spansWithin = bytes=>{
+    const least = bytes - spansHeadBytes(bytes);
+    // Just past a power of two, spans of the segment below take a head half as long.
+    const more = Math.min(bytes - spansHeadBytes(least), segmentOf(least));
+    return Math.floor(Math.max(least, more) / GRAIN) * GRAIN;
+};
 
 /**
  * Where spans lie: byte `at` of `memory`, a `WebAssembly.Memory` or a

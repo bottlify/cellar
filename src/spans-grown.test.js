@@ -294,3 +294,36 @@ test('a place, a give, a look at a span of the second step and back make no garb
     assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
     run.close();
 });
+
+test('with `step`, a page at first, each run as long as all before it up to the longest, and every'
+    + ' run filled to its last page', async()=>{
+    const other = await createMemory({ memory: { hot: 64 * MIB }, threads: 4 });
+    const free = other.pages.free();
+    const had = ()=>free - other.pages.free();
+    const grows = other.spans(1, { most: 8 * MIB, step: 4 * F });
+    assert.equal(had(), 1);
+    assert.equal(grows.figures().bytes, 63_488);
+    // What another thread opens reads how they grow as well.
+    const same = other.spansAt(grows.memory.at ?? 0);
+    const places = [];
+    const seen = [had()];
+    for (let n = 0; n < 300; n++)
+    {
+        places.push((n % 2 === 0 ? grows : same).place(4096));
+        had() !== seen[seen.length - 1] && seen.push(had());
+    }
+    assert.deepEqual(seen.slice(0, 5), [1, 2, 4, 8, 12]);
+    const { steps, bytes } = grows.figures();
+    assert.ok(bytes / (had() * F) > 0.96, `${bytes} bytes in ${had()} pages, ${steps} steps`);
+    assert.equal(new Set(places).size, 300);
+    // One longer than a step has a run of its own, filled too.
+    const before = had();
+    grows.place(MIB);
+    assert.ok(had() - before <= 17 + 4, `${had() - before} pages for 1 MiB`);
+    // To the most asked and not past it.
+    while (grows.placeIfRoom(4096) >= 0);
+    assert.ok(grows.figures().bytes <= 8 * MIB && grows.figures().bytes > 8 * MIB - F);
+    assert.throws(()=>other.spans(1, { step: F }), RangeError);
+    assert.throws(()=>other.spans(1, { most: MIB, step: F + 1 }), RangeError);
+    other.close();
+});
