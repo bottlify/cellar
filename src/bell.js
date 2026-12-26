@@ -38,7 +38,7 @@
 
 import { byNumber } from './by-number.js';
 import { placeIn } from './bytes.js';
-import { createTurns, inWebKit, losesWakes } from './lost-turns.js';
+import { createTurns, createWakeTurns, inWebKit, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
 import { createSpares } from './spares.js';
@@ -1935,19 +1935,30 @@ const turned = ()=>{
     then();
 };
 const WEBKIT = inWebKit(globalThis);
-const turnedByTimer = ()=>{
-    setTimeout(turned, 0);
+/** @type {MessagePort | null} */
+let rowPort = null;
+/** @param {() => void} then */
+const inRow = then=>{
+    if (rowPort === null)
+    {
+        const { port1, port2 } = new MessageChannel();
+        port1.onmessage = then;
+        rowPort = port2;
+    }
+    rowPort.postMessage(0);
 };
+const wakeTurn = createWakeTurns(turned, { woken: wokenHere, later: then=>setTimeout(then, 0),
+    inRow, now: ()=>performance.now() });
 /**
  * `then` called after a turn of this thread's event loop, as `nextTurn`'s promise is settled: in a
  * browser by a message this thread sends itself, whose handler is one for all. A wait on a word
  * makes the engine's answer, its promise and the one of its `then` at each turn, some 150 bytes in
  * Chrome where a message makes 16. The order is `nextTurn`'s (`hosts.cases.fixture.js`).
  *
- * In WebKit by a timer begun as a wait on this thread's own word wakes. The wait alone runs before
- * every timer and message of a worker, which had one timer in a second of turns; a port's messages
- * pass through the page's thread, and a turn took as long as that was busy, 41 ms; a timer begun
- * by a timer is held back 4 ms, one begun by a wake is not: 8 us a turn (measured, 2.52.6).
+ * In WebKit by a wait on this thread's own word that wakes, and by a timer now and then
+ * (`createWakeTurns`). The wait alone runs before every timer and message of a worker, which had
+ * one timer in a second of turns; a port's messages pass through the page's thread, and a turn
+ * took as long as that was busy, 41 ms (measured, 2.52.6).
  *
  * @param {() => void} then
  */
@@ -1960,8 +1971,9 @@ export const turnThen = then=>{
     turns[turnsTo++] = then;
     if (WEBKIT)
     {
-        const woken = wokenHere();
-        woken === null ? turnedByTimer() : void woken.then(turnedByTimer);
+        // Its wake is the engine's as any wait's: the timer that turns the loop is kept for it too.
+        TURNS?.began();
+        wakeTurn();
         return;
     }
     if (turnPort === null)

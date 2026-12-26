@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
 import { turning } from './bell.js';
-import { createTurns, losesWakes } from './lost-turns.js';
+import { createTurns, createWakeTurns, losesWakes } from './lost-turns.js';
 
 /** Timers on a clock moved by hand, one at a time. */
 const byHand = ()=>{
@@ -94,4 +94,57 @@ test('a worker of WebKit\'s alone loses wakes', ()=>{
 test('where no wake is lost a promise is handed on as it is', ()=>{
     const promise = Promise.resolve(1);
     assert.equal(turning(promise), promise);
+});
+
+test('a turn of WebKit\'s is made once for each asked, by its wake, and once in 8 ms by a timer or'
+    + ' a message to the thread itself, whichever is first', async()=>{
+    let now = 0;
+    /** @type {(() => void)[]} */
+    const timers = [];
+    /** @type {(() => void)[]} */
+    const messages = [];
+    let asked = 0;
+    let made = 0;
+    const turn = createWakeTurns(()=>made++, { woken: ()=>Promise.resolve(),
+        later: then=>timers.push(then), inRow: then=>messages.push(then), now: ()=>now });
+    const ask = async()=>{
+        turn();
+        asked++;
+        await Promise.resolve();
+    };
+    const arrive = (/** @type {(() => void)[]} */ of)=>of.splice(0).forEach(then=>then());
+    // The first waits for a timer; a flood of messages lets none come, and its own is in the row.
+    await ask();
+    assert.deepEqual([made, timers.length, messages.length], [0, 1, 1]);
+    arrive(messages);
+    assert.equal(made, 1);
+    // The next go on by their wakes, the timer that came too late making none.
+    await ask();
+    await ask();
+    assert.deepEqual([made, timers.length], [3, 1]);
+    arrive(timers);
+    assert.equal(made, 3);
+    // Ever so many, their timers and messages in any order, some late by many turns.
+    let state = 7;
+    const chance = (/** @type {number} */ of)=>(state = state * 48271 % 2147483647) % of === 0;
+    for (let n = 0; n < 5000; n++)
+    {
+        now += chance(3) ? 5 : 0;
+        await ask();
+        chance(4) && arrive(timers);
+        chance(5) && arrive(messages);
+        assert.ok(made <= asked && made >= asked - 1, `${made} of ${asked}`);
+    }
+    arrive(messages);
+    arrive(timers);
+    assert.equal(made, asked);
+});
+
+test('a turn where no wait can be made is a timer\'s', ()=>{
+    let made = 0;
+    const turn = createWakeTurns(()=>made++, { woken: ()=>null, later: then=>then(),
+        inRow: ()=>{}, now: ()=>0 });
+    turn();
+    turn();
+    assert.equal(made, 2);
 });
