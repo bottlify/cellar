@@ -23,8 +23,12 @@ const F = 65536;
 const MIB = 1 << 20;
 const FRAMES = 512;
 
-/** Runs made while three threads write, each choosing its frames by `seed`. @param {number} seed */
-const movedUnder = async seed=>{
+/**
+ * Runs made while three threads write, each choosing its frames by `seed`.
+ *
+ * @param {number} seed @param {Worker[]} workers  put here, for its caller to end
+ */
+const movedUnder = async(seed, workers)=>{
     const run = await createMemory({ memory: { hot: 16 * MIB }, threads: 8, small: 256 * 1024 });
     const nullFrame = run.place(F);
     const tableAt = run.place(FRAMES * 4);
@@ -50,9 +54,9 @@ const movedUnder = async seed=>{
     }
     space.settle();
     const stop = new Int32Array(new SharedArrayBuffer(4));
-    const workers = [1, 2, 3].map(word=>new Worker(new URL('./frames-aside.worker.fixture.js',
+    workers.push(...[1, 2, 3].map(word=>new Worker(new URL('./frames-aside.worker.fixture.js',
         import.meta.url), { workerData: { memory: run.memory, frames: FRAMES, tableAt, quietAt,
-        spaceAt, nullFrame, left, stop, word, seed: seed + word } }));
+        spaceAt, nullFrame, left, stop, word, seed: seed + word } })));
     const failed = Promise.race(workers.map(worker=>new Promise((_, reject)=>{
         worker.once('error', reject);
     })));
@@ -114,5 +118,17 @@ const movedUnder = async seed=>{
 for (const seed of [12345, 777])
 {
     test(`frames moved from a run's way under three threads that write lose no write: ${seed}`,
-        { timeout: 60_000 }, ()=>movedUnder(seed));
+        { timeout: 60_000 }, async()=>{
+            /** @type {Worker[]} */
+            const workers = [];
+            try
+            {
+                await movedUnder(seed, workers);
+            }
+            finally
+            {
+                // One that failed left them writing for ever, and its suite never ended.
+                await Promise.all(workers.map(worker=>worker.terminate()));
+            }
+        });
 }
