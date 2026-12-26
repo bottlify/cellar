@@ -37,7 +37,7 @@
  */
 
 import { placeIn } from './bytes.js';
-import { createTurns, inWebKit, losesWakes } from './lost-turns.js';
+import { createTurns, createWakeTurns, inWebKit, losesWakes } from './lost-turns.js';
 import { isShared, newBuffer } from './memory64.js';
 import { sameRun } from './same-memory.js';
 import { createSpares } from './spares.js';
@@ -1722,54 +1722,6 @@ const turned = ()=>{
     then();
 };
 const WEBKIT = inWebKit(globalThis);
-/**
- * A turn of WebKit's, where a wake runs before every timer and message, and a timer only once no
- * message is left to be read: the function answered calls `goOn` once for each call of it, by the
- * wake of a wait on this thread's own word, and once in `TIMED_MS` by a timer begun in that wake,
- * so that the thread's others have their time. While messages come on and on no timer comes, and a
- * turn in a flood of them stood 5.6 s: a message to this thread itself stands in their row, and
- * whichever is first makes the turn. Not a wait with an end of its own: while one stood, other
- * threads' wakes came some 10 ms late (measured, 2.52.6).
- *
- * @internal
- * @param {() => void} goOn
- * @param {{ woken: () => Promise<unknown> | null, later: (then: () => void) => unknown,
- *     inRow: (then: () => void) => void, now: () => number }} host  `inRow` calls the same
- *     function each time, once this thread read the messages sent to it by now
- */
-export function createWakeTurns(goOn, { woken, later, inRow, now }){
-    /** Whether a turn waits for a timer or a message: the second of them finds none. */
-    let due = false;
-    let timedAt = -Infinity;
-    const first = ()=>{
-        if (due)
-        {
-            due = false;
-            goOn();
-        }
-    };
-    const timed = ()=>{
-        if (due)
-        {
-            // Another turn waits so already: this one goes on as it is.
-            goOn();
-            return;
-        }
-        due = true;
-        later(first);
-        inRow(first);
-    };
-    return ()=>{
-        const at = now();
-        const byTimer = at - timedAt >= TIMED_MS;
-        timedAt = byTimer ? at : timedAt;
-        const wakes = woken();
-        // No waitAsync here: a turn by a timer, as such a wait's.
-        wakes === null ? void later(goOn) : void wakes.then(byTimer ? timed : goOn);
-    };
-}
-/** How often a turn is a timer's in WebKit. */
-const TIMED_MS = 8;
 /** @type {MessagePort | null} */
 let rowPort = null;
 /** @param {() => void} then */

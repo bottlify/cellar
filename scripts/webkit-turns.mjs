@@ -10,8 +10,8 @@
  * thread sends it messages and wakes a wait of its, at a game's pace and as a flood that never lets
  * its row of messages be empty. No engine, no game.
  *
- *     node scripts/webkit-turns.mjs [seconds a case, 20]        in WebKitGTK, where it is installed
- *     node scripts/webkit-turns.mjs 60 --serve                  prints the address to open in Safari
+ *     node scripts/webkit-turns.mjs [seconds a case, 20]  in WebKitGTK, where it is installed
+ *     node scripts/webkit-turns.mjs 60 --serve            prints the address to open in Safari
  *
  * Says of each its turns, the longest, how many took over 100 ms, and what else the thread did.
  */

@@ -6,8 +6,8 @@
 
 import assert from 'node:assert/strict';
 import { test } from './test.fixture.js';
-import { createWakeTurns, turning } from './bell.js';
-import { createTurns, losesWakes } from './lost-turns.js';
+import { turning } from './bell.js';
+import { createTurns, createWakeTurns, losesWakes } from './lost-turns.js';
 
 /** Timers on a clock moved by hand, one at a time. */
 const byHand = ()=>{
