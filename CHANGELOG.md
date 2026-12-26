@@ -21,7 +21,7 @@ To be 2.1.0, a minor version: nothing of 2.0.0 is removed or changed in meaning,
 
 ### New
 
-- **Frames at one constant.** `createMemory({ memory: { window } })` with `openFrames({ window: true })` puts each frame at its address plus `space.window.at`, so generated code looks nothing up ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)).
+- **Frames at one constant.** `createMemory({ memory: { window } })` with `openFrames({ window: true })` puts each frame at its address plus `space.window.at`, so generated code looks nothing up ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)). The places begin an eighth up the RAM, 128 MiB at most.
 - **Frames in a row.** `space.map(from, length, { row: true })` takes pages one after another, and `space.inRow(from, length)` says whether a range lies so, for a thread's stack read across its frames' edges.
 - **A page file of its own** that uses its room again: `keeper.openPageFile()`, and `client.pageFile` on another thread ([Cache](docs/cache.md#the-runs-page-file)).
 - **Leaving and ending.** `run.leave(worker)` keeps the thread for another run; `run.endSpace(run.spaceOf(at), ...)` ends the frames of a process that was killed ([Memory](docs/memory.md)).

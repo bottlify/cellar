@@ -118,7 +118,7 @@ test('a space that asks for the window has its frames at one constant, whatever 
     + ' freed, in any order, with the cache and others taking pages beside it', async()=>{
     const s = await windowed();
     const { run, space } = s;
-    assert.deepEqual(space.window, { at: 24 * MIB, bytes: 64 * MIB });
+    assert.deepEqual(space.window, { at: 12 * MIB, bytes: 64 * MIB });
     assert.equal(s.state(), 0);
     const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
     const reader = run.reader({ ...keeper.calls });
@@ -272,7 +272,7 @@ test('one space has the window: another asks and has none, and lies in the RAM; 
     assert.equal(s.space.map(0, 4 * F), 'ok');
     s.space.close({ end: true });
     const third = s.make(true, 4096);
-    assert.deepEqual(third.space.window, { at: 24 * MIB, bytes: 64 * MIB });
+    assert.deepEqual(third.space.window, { at: 12 * MIB, bytes: 64 * MIB });
     assert.equal(third.space.map(0, F), 'ok');
     const plain = s.make(false, 256);
     assert.equal(plain.space.window, null, 'not asked for');
@@ -411,7 +411,7 @@ test('a window whose readers read the table: every frame at its home, and trims,
     + ' deferral and a source\'s first access as in any space', async()=>{
     const s = await windowed({ hot: 16 * MIB, count: 192, more: { table: true } });
     const { run, space } = s;
-    assert.deepEqual(space.window, { at: 4 * MIB, bytes: 12 * MIB });
+    assert.deepEqual(space.window, { at: 2 * MIB, bytes: 12 * MIB });
     assert.equal(space.map(0, 4 * F, { deferred: true }), 'ok');
     assert.equal(run.pages.heldByOthers(-1), 0, 'no page yet');
     assert.equal(space.fault(2), 'ok');
@@ -884,7 +884,7 @@ test('a source given late in a window: the word rises, a reader inside is waited
 test('most: the frames past it have no home, and lie anywhere by the table', async()=>{
     const s = await windowed({ flagged: true, more: { most: 48 * MIB } });
     const { run, space } = s;
-    assert.deepEqual(space.window, { at: 24 * MIB, bytes: 48 * MIB });
+    assert.deepEqual(space.window, { at: 12 * MIB, bytes: 48 * MIB });
     assert.equal(space.map(47 * MIB, 32 * F), 'ok');
     assert.equal(frameAt(s.table, 767), s.home + 767 * F);
     const top = new Int32Array(run.memory.buffer)[space.windowTopAt / 4];
@@ -1046,7 +1046,7 @@ test('a cache filled before the program is there, and the run\'s own ranges: the
         n % 9 === 0 && run.place(2 * MIB);
     }
     // A host's tables for a process, one long range: below the homes all the same.
-    assert.ok(run.place(85 * MIB) < 128 * MIB);
+    assert.ok(run.place(40 * MIB) < 64 * MIB);
     const count = 8192;
     const nullFrame = run.place(F);
     const table = new Uint32Array(run.memory.buffer, run.place(count * 4), count);
@@ -1201,10 +1201,41 @@ test('what never moves goes below the homes of a program that is on, the cache\'
         assert.ok(reader.put(`b/${n}`, new Uint8Array(MIB)));
     }
     assert.equal(space.map(0, 64 * F), 'ok');
-    assert.ok(run.place(60 * MIB) < 128 * MIB, 'a host\'s tables');
+    assert.ok(run.place(50 * MIB) < 64 * MIB, 'a host\'s tables');
     assert.ok(keeper.figures().moved > 0);
     assert.equal(reader.look('b/149'), 'hot');
     assert.equal(s.whole(), 64);
+    run.close();
+});
+
+test('what never moves and has no room below the homes lies on the last of them: a program is at'
+    + ' home up to it, and what is kept from home past it is said by the name that holds it',
+async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 8192, flagged: true });
+    const { run, space } = s;
+    const { homes, homesAt } = run.pages;
+    for (let left = homesAt * F + 8 * MIB; left > 0; left -= 8 * MIB)
+    {
+        run.place(8 * MIB, { name: 'tables' });
+    }
+    let last = 0;
+    while (last < homes && run.pages.holderOf(homesAt + last).by === 'free')
+    {
+        last++;
+    }
+    assert.ok(last < homes && last >= homes - 400, `the lowest on the home of frame ${last}`);
+    // The words of the space's own frames lie next below as it maps them.
+    const end = last - last % 16 - 32;
+    for (let frame = 0; frame < end; frame += 16)
+    {
+        assert.equal(space.map(frame * F, 16 * F), 'ok');
+    }
+    assert.equal(s.whole(), end);
+    assert.deepEqual(space.figures().away?.names, {});
+    const held = Array.from({ length: homes - last }, (_, k)=>last + k)
+        .find(frame=>run.pages.holderOf(homesAt + frame).name === 'tables');
+    assert.equal(space.map(Number(held) * F, F), 'ok');
+    assert.deepEqual(space.figures().away?.names, { tables: 1 });
     run.close();
 });
 
@@ -1509,17 +1540,19 @@ test('what never moves goes below the homes for as long as the cache has bodies 
             assert.equal(reader.put(`b/${bodies}`, new Uint8Array(64_000)), true);
         }
     };
-    put(1300);
+    // Two thirds of what lies below them, and what comes after.
+    const below = run.pages.homesAt - run.pages.first;
+    put(Math.floor(below * 2 / 3));
     let homes = 0;
-    for (let n = 0; n < 900; n++)
+    for (let n = 0; n < Math.floor(below * 0.45); n++)
     {
         homes += run.place(F) < run.pages.homesAt * F ? 0 : 1;
         n % 20 === 0 && put(20);
     }
-    const cache = Array.from({ length: run.pages.homesAt - run.pages.first }, (_, k)=>
+    const cache = Array.from({ length: below }, (_, k)=>
         run.pages.holderOf(run.pages.first + k).by).filter(by=>by === 'cache').length;
-    assert.ok(cache > 200, `${cache} pages of the cache below still`);
-    assert.ok(homes < 20, `${homes} of 900 in homes`);
+    assert.ok(cache > below / 10, `${cache} pages of the cache below still`);
+    assert.ok(homes < below / 100, `${homes} in homes`);
     run.close();
 });
 
