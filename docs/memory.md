@@ -47,11 +47,11 @@ Four sizes, each saying one thing:
   nothing up. The places begin an eighth up the RAM, 128 MiB at most (64 MiB up one of 512), the same for every
   run of that size, and are as many as asked for or as the RAM has past there. They are pages like any: others
   take below them first - what never moves has the right of way there, the cache's bodies leaving for it -
-  then from the far end of the RAM down, last of all where the space's program lies,
-  which grows up from its lowest homes: a ring held for the whole run, a body lent or held is then in no
-  frame's way until the program fills the RAM. The memory is soon as long as the RAM for it, its pages
-  between untouched. The cache's bodies that lie where a program comes to are
-  moved to free places, and cooled where there are none.
+  then past the space's program, which grows up from its lowest homes. What never moves, and a body
+  lent or held, lies from the far end of the RAM down, in no frame's way until the program fills the RAM.
+  What can move, the cache's bodies, lies past the program within an eighth of what is held, so that the
+  memory is little longer than its use, and the keeper moves it on in small parts ahead of the program.
+  Once three quarters of the RAM are held it may lie anywhere past the program.
 - **`limit`** - the commit limit: `hot` plus the page file's room on the disk, as Windows counts
   commit as RAM plus page file. `hot <= limit <= hot + min(2 * hot, half the disk's room)` (in a
   browser, what OPFS has left: `navigator.storage.estimate()`; a host that knows it says
@@ -285,8 +285,8 @@ follows from the wants, and from whole segments going for runs.
 
 ### Tried for a shorter memory beside a window, and dropped
 
-What is no program's lies at the far end of the RAM, so a run with homes has a memory as long as its RAM
-soon, touched or not. Three nearer places were built and measured (December 2026, Node 24, one thread): a bottle of
+These were tried while a body moved only as a frame came to its place. Now the keeper moves what can move on
+ahead of the program (`window` above), and only what cannot lies at the far end. Three nearer places were built and measured (December 2026, Node 24, one thread): a bottle of
 2 GiB, a program that commits 330, 600 or 1,200 MiB over a cache of 350 MiB with 270 bodies out on loan, 16 to 30
 held and a host's 85 MiB of tables. For each: frames not at home a second after the last commit / maps that
 waited for a home / the memory's length in MiB.
@@ -296,7 +296,7 @@ waited for a home / the memory's length in MiB.
 | what can move right past the program, moving on as it grows | 188 / 426 / 821 | 213 / 1,780 / 1,112 | 615 / 3,286 / 1,672 | 37 ms |
 | all a quarter of the RAM past it | 0 / 0 / 1,239 | 971 / 1,057 / 1,515 | 523 / 1,937 / 2,048 | 53 ms |
 | all half the RAM past it | 0 / 0 / 1,723 | 0 / 0 / 2,011 | 1,057 / 1,052 / 2,048 | 38 ms |
-| the far end (kept) | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 8 ms |
+| the far end (kept then) | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 0 / 0 / 2,040 | 8 ms |
 
 Whether a body can move is not known as it is laid: it can when it is put, and is lent as the program comes to
 it. The pages touched were as many in all four.

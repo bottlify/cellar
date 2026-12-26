@@ -71,6 +71,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **A run of frames and bodies together is made while its thread sleeps.** The keeper chose it, nobody put its frames out, and it was refused after a second.
 - **A run the frames do not give is made of the cache.** Its frames chosen and held up, the keeper was not asked, and the run refused after 1 or 5 s with room there.
 - **`LendTimedOut` says what the claim waited for**: a borrower's read, or room for a copy, with what the stash had free.
+- **A memory with a window grows with its use.** The cache lay at the far end of the RAM, and a run was as long as its RAM soon after it began. It lies past the program now, an eighth of what is held at the most, and moves on ahead of it ([Memory](docs/memory.md)).
 - **A memory is no longer than what is in use and a step.** A range that grows lay past the memory's end, and frames without a window 16 MiB apart: a small process had 109 MiB of length for 25 in use, and has 27. JavaScriptCore writes every page a memory grows by. A memory grows by 1 to 4 MiB at a time now.
 - **A miss in a full RAM with no disk costs the same whatever the RAM's size.** The frames' clock went over every frame that has nowhere to go, up to four times a miss; it looks at those that can leave.
 - **The cache gives back what a load left empty.** After a load its segments kept every page the bodies had taken till somebody asked: 114 MiB for 16 of bodies in a model of a game. A quiet sweep gives them back, and moves bodies together where half is holes.
