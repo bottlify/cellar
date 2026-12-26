@@ -16,7 +16,8 @@
 import assert from 'node:assert/strict';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { asOnAPage, test } from './test.fixture.js';
-import { FRAME_BYTES, isUnmapped } from './frame-table.js';
+import { FRAME_BYTES, FRAME_CHECK, FRAME_CLOSED, frameBits, isUnmapped,
+    markFrameClosed } from './frame-table.js';
 import { NULL_FRAME, fileByte, fileSource, keeperFile, layoutOf, openSpace, spaceOf,
     whole } from './frames.fixture.js';
 import { throughBound } from './frames-stop.fixture.js';
@@ -48,6 +49,24 @@ test('frames map up to the commit limit, on the disk as well as hot; one more ba
     for (let frame = 0; frame < 5; frame++)
     {
         assert.equal(s.read(frame * F + 1), 10 + frame, `frame ${frame} kept`);
+    }
+});
+
+test('a frame with a page its program closed has that said when its own page comes at last:'
+    + ' one deferred, one discarded', async()=>{
+    const s = await spaceOf(16, 4);
+    const closed = (/** @type {number} */ frame)=>frameBits(s.table, frame)
+        & (FRAME_CHECK | FRAME_CLOSED);
+    assert.equal(s.space.map(0, F, { deferred: true }), 'ok');
+    assert.equal(s.space.map(F, F), 'ok');
+    assert.equal(s.space.discard(F, F), 1);
+    for (const frame of [0, 1])
+    {
+        s.space.locked(()=>markFrameClosed(s.table, NULL_FRAME, frame, true));
+        assert.equal(s.space.fault(frame), 'ok');
+        assert.equal(closed(frame), FRAME_CHECK | FRAME_CLOSED, `frame ${frame}`);
+        s.space.locked(()=>markFrameClosed(s.table, NULL_FRAME, frame, false));
+        assert.equal(closed(frame), 0, 'and opened as any');
     }
 });
 

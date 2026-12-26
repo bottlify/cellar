@@ -6299,7 +6299,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             own(page, placed);
             pages.placed(page, 1, framed);
             advanceGeneration(placed);
-            mapTo(placed, page, 0);
+            mapTo(placed, page, frameBits(table, placed) & FRAME_CLOSED);
             kindTo(placed, RESIDENT);
             count1('mapped');
             if (first === faultPage)
