@@ -854,9 +854,6 @@ export function waitFor(words, index, seen, sleeps, deadline = Infinity, spinMs 
     return 'moved';
 }
 
-/** Whether a wait begun now runs no server of this thread's. */
-const nothingServed = ()=>serving.hook === null || serving.running;
-
 /** Run one turn without sleeping, including on threads that cannot block. */
 export function serveTurn(){
     const hook = serving.running ? null : serving.hook;
@@ -874,74 +871,6 @@ export function serveTurn(){
     {
         serving.running = false;
     }
-}
-
-/**
- * A wait of `timeoutMs` on a word that is its own bell, with nothing of the thread's to serve: no
- * clock is read, as each reading is a number made on the heap, five of them a wait where a
- * side of a game waits a thousand times a second. The sleep is given the time as it came, so
- * a wait that looked first ends that much later: a spin's length at most, and never more than
- * its own time. A sleep that ends with the word where it was, which no ring does, is waited on
- * from the clock.
- *
- * @param {Int32Array} words @param {number} index @param {number} seen @param {number} sleeps
- * @param {number} timeoutMs @param {Spin} spin
- * @returns {WaitEnd}
- */
-function waitTimed(words, index, seen, sleeps, timeoutMs, spin){
-    seen |= 0;
-    const most = nextLooks(spin);
-    if (timeoutMs <= 0)
-    {
-        return Atomics.load(words, index) === seen ? 'timed-out' : 'moved';
-    }
-    const reach = timeoutMs >= MAX_SPIN_MS ? most : Math.min(most, looksFor(timeoutMs));
-    let looks = most > 0 ? 1 : 0;
-    // The loop of `waitFor`, its bound asked once in some looks: a shorter one looks as often in
-    // less time, and the thread slept, and was woken, where it had seen its answer come.
-    while (looks > 0 && Atomics.load(words, index) === seen)
-    {
-        if ((looks & SPIN_LOOKS) === 0 && looks >= reach)
-        {
-            break;
-        }
-        looks++;
-    }
-    if (Atomics.load(words, index) !== seen)
-    {
-        if (most > 0)
-        {
-            spin.looks = learnt(spin, looks, false);
-        }
-        return 'moved';
-    }
-    // One the time cut short says nothing of the side's waits (`waitFor`).
-    if (most > 0 && looks >= most - (most >>> 3))
-    {
-        spin.looks = learnt(spin, looks, true);
-    }
-    const refused = refusalOf(words);
-    if (refused !== null)
-    {
-        throw refused;
-    }
-    let ended;
-    Atomics.add(words, sleeps, 1);
-    try
-    {
-        ended = Atomics.wait(words, index, seen, timeoutMs);
-    }
-    finally
-    {
-        Atomics.sub(words, sleeps, 1);
-    }
-    if (Atomics.load(words, index) !== seen)
-    {
-        // It counted itself asleep: a move now is a wake.
-        return 'woke';
-    }
-    return ended === 'timed-out' ? 'timed-out'
-        : sleepFor(words, index, seen, sleeps, deadlineOf(timeoutMs), -1, index, null);
 }
 
 /**
@@ -1761,16 +1690,8 @@ export function openDoorbell(memory){
          * @param {number} seen @param {number} [timeoutMs] @param {number} [spinMs]
          * @returns {WaitEnd}
          */
-        wait: (seen, timeoutMs, spinMs)=>{
-            const looking = spinMs === undefined ? spin : spinUpTo(spin, spinMs);
-            // One of no time serves nothing: it looks and answers.
-            if (timeoutMs === undefined || timeoutMs === Infinity
-                || !(timeoutMs <= 0 || nothingServed()))
-            {
-                return waitFor(words, at, seen, sleeps, deadlineOf(timeoutMs), looking);
-            }
-            return waitTimed(words, at, seen, sleeps, checkTimeout(timeoutMs), looking);
-        },
+        wait: (seen, timeoutMs, spinMs)=>waitFor(words, at, seen, sleeps,
+            deadlineOf(timeoutMs), spinMs === undefined ? spin : spinUpTo(spin, spinMs)),
         /**
          * The same on the event loop; with `quit`, one its owner can end at once.
          *
