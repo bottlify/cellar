@@ -603,17 +603,27 @@ const madeHook = ()=>{
  * Where this thread says which word it sleeps on (`tellSleeps`): a word of each channel and each
  * doorbell it serves by, so that who asks it something wakes it out of a wait for something else.
  * `buffer` the last such word lay in, and whether that is the sign's memory: only there does a
- * place name it. `count` of servers say it.
+ * place name it. `count` of servers say it. A doorbell's (`sleeps`, its word of sleepers) counts
+ * among those while it says anything but 0 (`said`): who rings it reads that word alone.
  *
  * What the word says: 0, awake, or asleep where no place names it; `IN_TURN`, at what it serves;
  * `RUNG`, asked something since that turn began; else the place of the word it sleeps on, in words
  * and one more.
  *
  * @typedef {{ words: Int32Array, index: number, buffer: ArrayBufferLike | null, same: boolean,
- *     count: number }} Sign
+ *     count: number, sleeps: number, said: boolean }} Sign
  */
 const IN_TURN = -1;
 const RUNG = -2;
+/** What `sign` said taken back: its thread awake. @param {Sign} sign */
+const unsay = sign=>{
+    if (sign.said)
+    {
+        sign.said = false;
+        Atomics.store(sign.words, sign.index, 0);
+        sign.sleeps >= 0 && Atomics.sub(sign.words, sign.sleeps, 1);
+    }
+};
 /** Held weakly, as the servers of `serveHere` are: a channel dropped without a close goes.
  * @type {readonly WeakRef<Sign>[]} */
 let signs = [];
@@ -621,9 +631,10 @@ let signs = [];
  * Has every blocking wait of this thread that serves say where it sleeps, in word `index` of
  * `words`. Answers the function that ends it, which holds what says it.
  *
- * @param {Int32Array} words @param {number} index
+ * @param {Int32Array} words @param {number} index @param {number} [sleeps]  a doorbell's word of
+ *     sleepers, -1 for none
  */
-export const tellSleeps = (words, index)=>{
+export const tellSleeps = (words, index, sleeps = -1)=>{
     const place = words.byteOffset / 4 + index;
     signs = signs.filter(one=>one.deref() !== undefined);
     /** @type {Sign | undefined} */
@@ -632,7 +643,7 @@ export const tellSleeps = (words, index)=>{
         && sameRun(one.words.buffer, words.buffer));
     if (sign === undefined)
     {
-        sign = { words, index, buffer: null, same: false, count: 0 };
+        sign = { words, index, buffer: null, same: false, count: 0, sleeps, said: false };
         Atomics.store(words, index, 0);
         signs = [...signs, new WeakRef(sign)];
     }
@@ -646,7 +657,8 @@ export const tellSleeps = (words, index)=>{
             if (--its.count === 0)
             {
                 signs = signs.filter(one=>one.deref() !== its);
-                Atomics.store(its.words, its.index, 0);
+                // Inside its own turn, maybe: what that said goes with it.
+                unsay(its);
             }
         }
     };
@@ -669,7 +681,17 @@ const sayInTurn = words=>{
             sign.buffer = words.buffer;
             sign.same = sameRun(sign.words.buffer, words.buffer);
         }
-        sign.same && Atomics.store(sign.words, sign.index, IN_TURN);
+        if (!sign.same)
+        {
+            continue;
+        }
+        if (!sign.said && sign.sleeps >= 0)
+        {
+            // Before the turn, as the word itself: a ring that finds no sleeper came before it.
+            Atomics.add(sign.words, sign.sleeps, 1);
+        }
+        sign.said = true;
+        Atomics.store(sign.words, sign.index, IN_TURN);
     }
 };
 /**
@@ -693,7 +715,7 @@ const sayAwake = ()=>{
     for (const one of signs)
     {
         const sign = one.deref();
-        sign?.same && Atomics.store(sign.words, sign.index, 0);
+        sign !== undefined && unsay(sign);
     }
 };
 /** Tries at a thread on its way to sleep: some 20 us, where it takes less than one. */
@@ -816,7 +838,7 @@ export function serveWhileWaiting(serve, { bell, sliceMs = 1 } = {}){
     }
     const one = serverOf(serve, bell, sliceMs);
     const untell = one.words !== null && madeAt(one.words, one.index)
-        ? tellSleeps(one.words, one.index + SLEEPS_ON) : null;
+        ? tellSleeps(one.words, one.index + SLEEPS_ON, one.index + 1) : null;
     serving.servers = [...serving.servers, one];
     madeHook();
     return ()=>{
@@ -1819,13 +1841,16 @@ export function openDoorbell(memory){
         },
         /** Moves the count on and wakes the waits asleep on it. */
         ring(){
-            const woke = ring(words, at, sleeps);
+            if (!ring(words, at, sleeps))
+            {
+                return false;
+            }
             // Not from inside this thread's own turn, whose next sees the count moved.
-            if (sleepsOn >= 0 && Atomics.load(words, sleepsOn) !== 0 && !serving.running)
+            if (sleepsOn >= 0 && !serving.running)
             {
                 wakeAsleep(words, sleepsOn, words);
             }
-            return woke;
+            return true;
         },
         /**
          * A promise settled after one turn of this thread's event loop: its timers
