@@ -3123,7 +3123,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 {
                     throw new RoomRefused(`${refused(a, b)}; ${wanted} page${wanted > 1 ? 's' : ''}`
                         + ` asked of the spaces of frames, not had in its caller's time (waited ${
-                            Math.round(now - asked)} ms)`, 'timed-out');
+                            Math.round(now - asked)} ms); asked ${looks} times; ${standSaid()}`,
+                    'timed-out');
                 }
                 // What was on its way failed, went elsewhere or did not come by a look's
                 // time: the keeper, which left the want to it, is asked.

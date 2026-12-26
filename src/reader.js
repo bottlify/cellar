@@ -115,7 +115,8 @@ export class NoRoom extends RangeError {
      */
     constructor(name, length, reason, { what = 'cache', detail } = {}){
         super(`${what}: no room for ${name}, ${length} bytes: ${NO_ROOM_SAID[reason]}`
-            + `${detail === undefined ? '' : ` (${detail})`}`);
+            + `${detail !== undefined ? ` (${detail})` : reason === 'held'
+                ? ' (the pages\' holders: `pages.holders()`)' : ''}`);
         this.name = 'NoRoom';
         this.reason = reason;
     }
@@ -137,8 +138,7 @@ const NO_ROOM_SAID = {
     'not-ready': 'a body that would make room goes only to the disk, and the keeper\'s first'
         + ' pack is not open yet; await `keeper.ready()`, or reserve from another thread than'
         + ' the keeper\'s, whose loop the open ends on',
-    held: `the memory's room is held by others' takes, none given back for ${URGENT_MS} ms`
-        + ' (the pages\' holders: `pages.holders()`)',
+    held: `the memory's room is held by others' takes, none given back for ${URGENT_MS} ms`,
     'cannot-wait': 'the bodies that would make room are busy, and this thread may not wait for'
         + ' them (a page\'s own thread, or memory not shared); reserve from a worker',
     pieces: 'no free block holds it: the room left is in smaller pieces',
