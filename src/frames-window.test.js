@@ -1628,6 +1628,41 @@ test('room below the homes that is not to be had is looked for seldom, in a RAM 
         run.close();
     });
 
+test('a program that stops growing leaves few pages touched and free ahead of it, though the cache'
+    + ' moved on all the while', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 8192, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    run.place(20 * MIB);
+    const step = 4 * MIB;
+    let most = 0;
+    for (let at = 0, n = 0; at < 232 * MIB; at += step, n++)
+    {
+        for (let got = space.map(at, step); got !== 'ok'; got = space.map(at, step))
+        {
+            assert.equal(got, 'later');
+            keeper.sweep();
+            space.settle();
+        }
+        for (let k = 0; k < 16; k++)
+        {
+            reader.put(`b/${n}/${k}`, new Uint8Array(60_000));
+        }
+        // A keeper with time for all that is asked of it.
+        for (let turn = 0; turn < 20; turn++)
+        {
+            keeper.sweep();
+        }
+        space.settle();
+        most = Math.max(most, run.pages.figures().touchedFree);
+    }
+    // Some 16 MiB ahead of the program and the holes the cache left: 60 of them lay so.
+    assert.ok(most <= 32 * 16, `${most} pages touched and free`);
+    keeper.close();
+    run.close();
+});
+
 test('bodies held by thousands beside a program\'s homes lie in few segments, as they come and as'
     + ' others leave', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 8192, flagged: true });
