@@ -12,10 +12,11 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
-import { test } from './test.fixture.js';
+import { replacing, test } from './test.fixture.js';
 import { SLEEPS_ON_WORD, channelBytes, createChannel, openClient, openServer } from './channel.js';
 import { createDoorbell, openDoorbell, serveWhileWaiting } from './bell.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
+import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { createMemory } from './memory.js';
 
 const ASKS = 4000;
@@ -102,34 +103,108 @@ test('where a thread sleeps is told while a wait serves alone, and no more once 
     const said = ()=>Atomics.load(word, SLEEPS_ON_WORD);
     const bell = openDoorbell(createDoorbell({ memory, at: channelBytes(SHAPE) }));
     const server = openServer(asks);
-    /** @type {number[]} */
-    const seen = [];
+    /** What the word says as the thread goes to sleep. @param {() => void} wait */
+    const asleep = wait=>{
+        /** @type {Set<number>} */
+        const seen = new Set();
+        const real = Atomics.wait;
+        replacing(Atomics, 'wait', (/** @type {[any, number, any, number?]} */ ...args)=>{
+            // No sleep but the look whether this thread may.
+            args[3] !== 0 && seen.add(said());
+            return real(...args);
+        }, wait);
+        assert.equal(said(), 0, 'awake');
+        return [...seen];
+    };
+    const waits = ()=>void bell.wait(bell.seen(), 60, 0);
     // Nobody serves in this thread's waits: a wake would serve nobody.
-    bell.wait(bell.seen(), 2);
-    let unserve = serveWhileWaiting(()=>{
-        seen.push(said());
-        // A wait inside the turn serves none, and leaves what the outer said.
-        seen.length === 1 && bell.wait(bell.seen(), 1);
-        seen.push(said());
-    });
-    bell.wait(bell.seen(), 5);
-    unserve();
+    assert.deepEqual(asleep(waits), [0]);
     const place = channelBytes(SHAPE) / 4 + 1;
-    assert.ok(seen.length >= 2 && seen.every(at=>at === place), seen.join());
-    assert.equal(said(), 0);
-    // One in another memory names no place of this one.
-    seen.length = 0;
-    unserve = serveWhileWaiting(()=>{
-        seen.push(said());
+    let turns = 0;
+    let unserve = serveWhileWaiting(()=>{
+        // At its turn; a wait inside one serves nobody, and leaves what the outer said.
+        assert.equal(said(), -1);
+        turns++ === 0 && bell.wait(bell.seen(), 1);
+        assert.equal(said(), -1);
     });
+    assert.deepEqual(asleep(waits), [-1, place]);
+    unserve();
+    // One in another memory names no place of this one.
+    unserve = serveWhileWaiting(()=>{});
     const other = openDoorbell(createDoorbell());
-    other.wait(other.seen(), 3);
-    assert.ok(seen.length > 0 && seen.every(at=>at === 0));
+    assert.deepEqual(asleep(()=>void other.wait(other.seen(), 60, 0)), [0]);
     server.close();
     word.fill(7);
     bell.wait(bell.seen(), 3);
     assert.ok(word.subarray(0, channelBytes(SHAPE) / 4).every(one=>one === 7), 'nothing written');
     unserve();
+});
+
+test('asked something as it serves, a thread takes another turn before it sleeps', ()=>{
+    const memory = new SharedArrayBuffer(channelBytes(SHAPE) + 64);
+    const asks = createChannel({ ...SHAPE, memory, at: 0 });
+    const server = openServer(asks);
+    const bell = openDoorbell(createDoorbell({ memory, at: channelBytes(SHAPE) }));
+    const word = new Int32Array(memory);
+    let turns = 0;
+    const unserve = serveWhileWaiting(()=>{
+        // What a request of another thread does between the turn's look and the turn's end.
+        turns++ === 0 && Atomics.compareExchange(word, SLEEPS_ON_WORD, -1, -2);
+    }, { sliceMs: 1000 });
+    bell.wait(bell.seen(), 200, 0);
+    assert.equal(turns, 2);
+    unserve();
+    server.close();
+});
+
+test('a link\'s asks wake the thread that serves it out of a wait for a ring\'s room, where its'
+    + ' bell was named; servers of one doorbell say it once, till the last goes', async()=>{
+    const run = await createMemory({ memory: { hot: 32 << 20 }, threads: 4 });
+    const doorbell = createDoorbell({ memory: run.memory, at: run.place(64) });
+    const { a, b } = createLinkMemory({ words: 2, memory: run.memory,
+        at: run.place(linkBytes({ words: 2 })), bellA: doorbell });
+    let answered = 0;
+    const link = openLink(a, { t: { add: (/** @type {number} */ x)=>{
+        answered++;
+        return x + 1;
+    } } });
+    const unserve = serveWhileWaiting(()=>{
+        link.pump();
+    }, { bell: link.bell.memory });
+    const second = serveWhileWaiting(()=>{}, { bell: doorbell });
+    const calls = createRingMemory({ capacity: 256, memory: run.memory,
+        at: run.place(ringBytes({ capacity: 256 })) });
+    const ring = openRing(calls);
+    while (ring.write(new Uint8Array(100)))
+    {
+        // Filled.
+    }
+    second();
+    const worker = new Worker(`
+        const { parentPort, workerData } = require('node:worker_threads');
+        const of = name=>import(new URL(name + '.js', workerData.base).href);
+        Promise.all([of('link'), of('ring')]).then(([{ openLink }, { openRing }])=>{
+            const link = openLink(workerData.b, {});
+            const took = [];
+            for (let n = 0; n < ${ASKS}; n++)
+            {
+                const from = performance.now();
+                link.ask('t', 'add', [n]);
+                took.push(performance.now() - from);
+            }
+            openRing(workerData.calls).drain(()=>{});
+            parentPort.postMessage(took);
+        });`, { eval: true, workerData: { b, calls, base: import.meta.url } });
+    const said = once(worker, 'message');
+    assert.equal(ring.writeWaiting(new Uint8Array(100), 30_000), true);
+    assert.equal(answered, ASKS);
+    const [took] = await said;
+    await worker.terminate();
+    const slept = took.filter((/** @type {number} */ ms)=>ms > 0.5).length;
+    assert.ok(slept < ASKS / 20, `${slept} of ${ASKS} asks waited a slice`);
+    unserve();
+    assert.equal(Atomics.load(new Int32Array(doorbell.buffer), doorbell.index + 2), 0);
+    run.close();
 });
 
 test('an ask of a thread that says it sleeps where it does not wait long to wake it', ()=>{
