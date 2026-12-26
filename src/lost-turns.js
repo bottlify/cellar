@@ -70,8 +70,8 @@ const TIMED_MS = 8;
 /**
  * A turn of WebKit's, where a wake runs before every timer and message, and a timer only once no
  * message is left to be read: the function answered calls `goOn` once for each call of it, by the
- * wake of a wait on this thread's own word, and once in `TIMED_MS` by a timer begun in that wake,
- * so that the thread's others have their time. While messages come on and on no timer comes, and a
+ * wake of a wait on this thread's own word, and once in `TIMED_MS` by a timer, so that the thread's
+ * others have their time. While messages come on and on no timer comes, and a
  * turn in a flood of them stood 5.6 s: a message to this thread itself stands in their row, and
  * whichever is first makes the turn. Not a wait with an end of its own: while one stood, other
  * threads' wakes came some 10 ms late (measured, 2.52.6).
@@ -92,23 +92,19 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
             goOn();
         }
     };
-    const timed = ()=>{
-        if (due)
-        {
-            // Another turn waits so already: this one goes on as it is.
-            goOn();
-            return;
-        }
-        due = true;
-        later(first);
-        inRow(first);
-    };
     return ()=>{
         const at = now();
-        const byTimer = at - timedAt >= TIMED_MS;
-        timedAt = byTimer ? at : timedAt;
+        // While one waits so already, the next go on by their wakes.
+        if (!due && at - timedAt >= TIMED_MS)
+        {
+            timedAt = at;
+            due = true;
+            later(first);
+            inRow(first);
+            return;
+        }
         const wakes = woken();
         // No waitAsync here: a turn by a timer, as such a wait's.
-        wakes === null ? void later(goOn) : void wakes.then(byTimer ? timed : goOn);
+        wakes === null ? void later(goOn) : void wakes.then(goOn);
     };
 }

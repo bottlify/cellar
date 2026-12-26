@@ -143,7 +143,7 @@ test('a turn of WebKit\'s is made once for each asked, by its wake, and once in 
 test('a turn where no wait can be made is a timer\'s', ()=>{
     let made = 0;
     const turn = createWakeTurns(()=>made++, { woken: ()=>null, later: then=>then(),
-        inRow: ()=>assert.fail('no message'), now: ()=>0 });
+        inRow: ()=>{}, now: ()=>0 });
     turn();
     turn();
     assert.equal(made, 2);
