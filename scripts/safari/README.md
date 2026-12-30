@@ -21,9 +21,15 @@ objects made, a thousand alive at a time.
 Each object over the memory is counted as the whole of it, so a heap of a few MiB passes for
 gigabytes. By size (`garbage.mjs`, the `Memory` and a view, two runs where two are given): 64 MiB,
 141; 256 MiB, 536 and 543; 858 MiB, 1772 and 1792. A Mac read 1767 MiB at 858. A heap is a thread's
-own: whether several threads each grow so was not measured.
+own, and each grows so (`threads.mjs`, two runs each): one worker that holds the `Memory` 891 and 899
+MiB, two 1786 and 1775, three 2684 and 2658; three of which one holds it, 923 and 919.
 
-`ask.mjs`: the same, and an empty `ArrayBuffer` as long as twice the memory made and let go of each
+`instances.mjs`, three runs each: an instance, two and twenty of different modules in one thread grew
+it by 887 to 890 MiB with their `Memory` let go, 887 to 908 with it held. So the weight is one
+memory's length for the `Memory` whatever number of instances hold it, and one more for
+`memory.buffer` once it was read.
+
+`ask.mjs` shows that the wait for a collection is the cause; it is no remedy to use. The same, and an empty `ArrayBuffer` as long as twice the memory made and let go of each
 million objects, its pages never touched.
 
 | shared memory | not asked | asked |
