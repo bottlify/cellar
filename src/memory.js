@@ -2336,9 +2336,12 @@ function handleOf(memory, directory, identities, identity, pages){
          * Terminates a worker attached here and says it gone, as its end does: in a
          * browser, the one way to know a worker ended.
          *
-         * @param {AttachedWorker} worker
+         * Throws where a browser's thread runs on after `withinMs`, as one in an endless loop of
+         * wasm does in WebKit: it writes on, so what it has stays its own till it ends.
+         *
+         * @param {AttachedWorker} worker @param {{ withinMs?: number }} [options]
          */
-        async end(worker){
+        async end(worker, { withinMs = THREAD_ENDS_MS } = {}){
             const end = workers.get(worker);
             if (end === undefined)
             {
@@ -2349,12 +2352,17 @@ function handleOf(memory, directory, identities, identity, pages){
             // Put off where another worker's end is to come first, and in a browser until its
             // thread has ended, 2 s after it was told to in Chromium.
             const until = performance.now() + (typeof worker.on === 'function' ? GONE_BOUND_MS
-                : THREAD_ENDS_MS);
+                : withinMs);
             while (workers.get(worker) === end && performance.now() < until)
             {
                 await (typeof worker.on === 'function' ? turn() : moment());
             }
             workers.get(worker) === end && end('ended by end()');
+            if (workers.get(worker) === end && typeof worker.on !== 'function')
+            {
+                throw new Error(`memory: the worker's thread runs on ${withinMs} ms after it was`
+                    + ' ended: what it has is given back once it stops');
+            }
         },
 
         /**

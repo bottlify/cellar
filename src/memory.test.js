@@ -1220,6 +1220,34 @@ test('a close whose worker\'s end meets a lock held stops before it gives back a
     holder.close();
 });
 
+test('a browser\'s worker whose thread runs on after it was ended keeps what it has, and that is'
+    + ' said; it is given back once the thread stops', async()=>{
+    const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
+    const before = run.figures();
+    /** @type {(value?: unknown) => void} */
+    let stops = ()=>{};
+    // No `on`: a browser's. Its thread's life is a lock held under the name it was sent.
+    const worker = { terminate: ()=>undefined, postMessage: (/** @type {any} */ message)=>{
+        const { life } = /** @type {any} */ (Object.values(message)[0]);
+        /** @type {any} */ (navigator).locks.request(life, ()=>new Promise(resolve=>{
+            stops = resolve;
+        }));
+    } };
+    const attaching = run.attach(worker, { timeoutMs: 5000 }).catch(e=>e);
+    await new Promise(resolve=>setTimeout(resolve, 20));
+    await assert.rejects(run.end(worker, { withinMs: 50 }), /thread runs on 50 ms after/);
+    assert.match(String(await attaching), /ended before it joined/);
+    const { places, identities } = run.figures();
+    assert.deepEqual([places.runs, identities.live],
+        [before.places.runs + 1, before.identities.live + 1], 'its link\'s range and its place');
+    stops();
+    await new Promise(resolve=>setTimeout(resolve, 50));
+    const after = run.figures();
+    assert.deepEqual([after.places.runs, after.identities.live],
+        [before.places.runs, before.identities.live]);
+    run.close();
+});
+
 test('run links place long records automatically only in their own memory', async()=>{
     const run = await createMemory({ memory: { hot: 8 * MIB }, threads: 4 });
     const shape = { capacity: 4096 };
