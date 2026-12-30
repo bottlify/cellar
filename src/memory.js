@@ -54,6 +54,7 @@ import { entryBytesFor } from './frame-table.js';
 import { adoptMemory, isShared, newMemory } from './memory64.js';
 import { accountBytes, createAccountMemory, openAccount } from './account.js';
 import { growSpans } from './spans-grown.js';
+import { holdLife, lifeName, lifeOver } from './thread-life.js';
 import { SPANS_STEP, spansBytes, spansHeadBytes, spansOver, spansWithin, writeSpansHead }
     from './spans.js';
 import { GRAIN } from './buddy.js';
@@ -204,6 +205,10 @@ const diskRoomOf = async said=>{
 const ENVELOPE = '@bottlify/cellar attach';
 /** How long `attach` and `joined` wait for each other by default. */
 const JOIN_MS = 30_000;
+/** Some milliseconds of this thread's event loop. */
+const moment = ()=>new Promise(resolve=>setTimeout(resolve, 4));
+/** How long `end` waits for a browser's worker to have ended; its part is given back only then. */
+const THREAD_ENDS_MS = 10_000;
 /** How long `leave` waits for a worker to have closed its part. */
 const LEAVE_MS = 10_000;
 
@@ -2140,8 +2145,10 @@ function handleOf(memory, directory, identities, identity, pages){
             /** @type {string | null} */
             let ended = null;
             const node = typeof worker.on === 'function';
-            /** Whether its thread is known to have ended: Node says so, a browser nothing. */
+            /** Whether its thread is known to have ended: Node says so, a browser by its life. */
             let exited = false;
+            const life = node ? '' : lifeName();
+            let asked = false;
             /** @type {number | null} */
             let heldSince = null;
             /** Its end put off gone on with, once. */
@@ -2177,6 +2184,23 @@ function handleOf(memory, directory, identities, identity, pages){
              * held it.
              */
             const ending = resumable([
+                ['its thread\'s end', ()=>{
+                    // One that left closed its part itself, and writes there no more. As the
+                    // memory is closed nobody waits: its owner is done with it.
+                    if (node || exited || closed || doors.get(worker)?.still === null)
+                    {
+                        return;
+                    }
+                    if (!asked)
+                    {
+                        asked = true;
+                        lifeOver(life, ()=>{
+                            exited = true;
+                            onEnd(ended);
+                        });
+                    }
+                    return LATER;
+                }],
                 ['its repair', ()=>{
                     if (theirs === null)
                     {
@@ -2281,7 +2305,7 @@ function handleOf(memory, directory, identities, identity, pages){
                     worker.addEventListener?.('error', onEnd);
                 }
                 worker.postMessage({ [ENVELOPE]: { memory, id: theirs.id, extra, link: ends.b,
-                    door: theirDoor } }, [...transfer, theirDoor]);
+                    door: theirDoor, life } }, [...transfer, theirDoor]);
             }
             catch (e){
                 end(`attach failed: ${e}`);
@@ -2322,11 +2346,13 @@ function handleOf(memory, directory, identities, identity, pages){
             }
             await worker.terminate();
             end('ended by end()');
-            // Put off where another worker's end is to come first.
-            const until = performance.now() + GONE_BOUND_MS;
+            // Put off where another worker's end is to come first, and in a browser until its
+            // thread has ended, 2 s after it was told to in Chromium.
+            const until = performance.now() + (typeof worker.on === 'function' ? GONE_BOUND_MS
+                : THREAD_ENDS_MS);
             while (workers.get(worker) === end && performance.now() < until)
             {
-                await turn();
+                await (typeof worker.on === 'function' ? turn() : moment());
             }
             workers.get(worker) === end && end('ended by end()');
         },
@@ -2675,7 +2701,7 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS, left } = {}){
     const port = workerPort();
     return new Promise((resolve, reject)=>{
         /** @param {any} event */
-        const take = event=>{
+        const take = async event=>{
             const envelope = event.data?.[ENVELOPE];
             if (envelope === undefined)
             {
@@ -2684,6 +2710,13 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS, left } = {}){
             event.stopImmediatePropagation();
             port.removeEventListener('message', take);
             clearTimeout(timer);
+            // Before a byte of the run is written here: who ends this worker knows by it when
+            // the last one was.
+            if (envelope.life && !await holdLife(envelope.life))
+            {
+                reject(new Error('memory: this worker was ended as it joined'));
+                return;
+            }
             /** @type {MemoryHandle | null} */
             let here = null;
             try

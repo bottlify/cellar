@@ -545,7 +545,11 @@ the next one (`run.end(worker)`, the memory's `close()`), which removes it once 
 event's listener has no caller, so a step that failed there is said with `console.error`, and
 `run.end(worker)` throws it; a browser worker that errs is terminated as well, as a fenced worker
 is of no use. A browser has no event for a worker that ended otherwise, so a host there ends one with
-`run.end(worker)`, which terminates it and says it gone - the one way a browser knows. After a bare
+`run.end(worker)`, which terminates it and says it gone - the one way a browser knows. `terminate()`
+answers there before the thread has stopped, and one that computes writes on (16 ms in WebKit, 2 s in
+Chromium), so what it had is given back only once it is gone: a joined worker holds a lock of the
+browser's (`navigator.locks`) for its life, and `end` waits for that lock, 10 s at the most. Where
+there are no locks it waits 5 s. The memory's `close()` does not wait. After a bare
 `worker.terminate()` there nothing here has heard of it: this side of its link stands, a `link.serve()`
 under way goes on serving, and with it the run's memory is held, until `run.end(worker)` or the memory's
 `close()` closes the link and that `serve()` settles. `attach`

@@ -384,6 +384,60 @@ export const hostCases = {
             await worker.terminate();
         }
     },
+    async ['a worker ended while it writes: what it had is another\'s only once its thread is'
+        + ' gone, and nothing is written there after'](){
+        const inNode = typeof process === 'object' && typeof window !== 'object'
+            && typeof (/** @type {any} */ (globalThis).WorkerGlobalScope) === 'undefined';
+        const url = new URL('./memory.worker.fixture.js', import.meta.url);
+        const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+        const bytes = 1 << 20;
+        let longest = 0;
+        try
+        {
+            for (let round = 0; round < 4; round++)
+            {
+                /** @type {any} */
+                const worker = inNode ? new (await import('node:worker_threads')).Worker(url)
+                    : new Worker(url, { type: 'module' });
+                const { link } = await run.attach(worker, { extra: { name: 'one' } });
+                const serving = link.serve();
+                const at = await link.call('worker', 'writes', [bytes]);
+                const words = new Int32Array(run.memory.buffer, at, bytes / 4);
+                while (Atomics.load(words, words.length - 1) !== -1)
+                {
+                    await new Promise(resolve=>setTimeout(resolve, 2));
+                }
+                const began = performance.now();
+                await run.end(worker);
+                longest = Math.max(longest, performance.now() - began);
+                await serving.catch(()=>{});
+                // Pages placed here until all of what it had is this thread's, and clean.
+                /** @type {number[]} */
+                const mine = [];
+                for (let there = 0; there < bytes / 65536;)
+                {
+                    const page = run.place(65536);
+                    mine.push(page);
+                    there += page >= at && page < at + bytes ? 1 : 0;
+                }
+                words.fill(0);
+                await new Promise(resolve=>setTimeout(resolve, 300));
+                const written = words.findIndex(word=>word !== 0);
+                if (written >= 0)
+                {
+                    return { said: [], fail: `round ${round}: word ${written} of a range given to`
+                        + ' another was written by the worker ended' };
+                }
+                mine.forEach(one=>run.give(one));
+            }
+            return { said: [`4 workers ended as they wrote, in ${Math.round(longest)} ms at the`
+                + ' most; none wrote after'] };
+        }
+        finally
+        {
+            run.close();
+        }
+    },
     async ['a link between this thread and a worker: value calls both ways by name, small,'
         + ' past the room tried and in parts, and a word call, each checked by value; the'
         + ' worker terminated mid-call, its calls fail as closed and it is said gone'](){
