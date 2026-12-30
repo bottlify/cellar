@@ -150,10 +150,11 @@ async function sampled(session, body, calls, awaits){
  *
  * @param {() => unknown} body  awaited when it answers a promise
  * @param {{ calls?: number, empty?: () => unknown }} [options]  `empty`: the same
- *     loop without what is measured (an awaited settled promise by default)
+ *     loop without what is measured: by default an awaited settled promise where `body` answers
+ *     one, else a call that makes nothing. Less the promise, a plain body of 104 bytes read 0
  * @returns {Promise<number>}
  */
-export async function bytesPerCall(body, { calls = 2000, empty = ()=>SETTLED } = {}){
+export async function bytesPerCall(body, { calls = 2000, empty: given } = {}){
     const session = new Session();
     session.connect();
     try
@@ -164,6 +165,7 @@ export async function bytesPerCall(body, { calls = 2000, empty = ()=>SETTLED } =
         const first = body();
         const bodyAwaits = awaitable(first);
         await first;
+        const empty = given ?? (bodyAwaits ? ()=>SETTLED : ()=>undefined);
         const firstEmpty = empty();
         const emptyAwaits = awaitable(firstEmpty);
         await firstEmpty;

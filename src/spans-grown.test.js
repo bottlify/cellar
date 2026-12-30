@@ -278,22 +278,24 @@ test('a full run, a thread that may not wait: a place that needs a step is refus
     run.close();
 });
 
-test('a place, a give, a look at a span of the second step and back make no garbage', async()=>{
-    const { run, spans } = await grown();
-    for (let k = 0; k < 20; k++)
-    {
-        spans.place(64 * KIB);
-    }
-    assert.ok(spans.figures().steps >= 2);
-    const made = await bytesPerCall(()=>{
-        const at = spans.placeIfRoom(16 * KIB);
-        spans.holds(at);
-        spans.ownerOf(at);
-        spans.give(at);
-    }, { calls: 40_000 });
-    assert.ok(made < 8, `${made} bytes a call: ${allocatedWhere()}`);
-    run.close();
-});
+test('a place, a give and a look at a span of the second step make the clock\'s two numbers alone',
+    async()=>{
+        const { run, spans } = await grown();
+        for (let k = 0; k < 20; k++)
+        {
+            spans.place(64 * KIB);
+        }
+        assert.ok(spans.figures().steps >= 2);
+        const made = await bytesPerCall(()=>{
+            const at = spans.placeIfRoom(16 * KIB);
+            spans.holds(at);
+            spans.ownerOf(at);
+            spans.give(at);
+        }, { calls: 40_000 });
+        // `Date.now` answers a number of 16 bytes, read once a place and once a give.
+        assert.ok(made < 33, `${made} bytes a call: ${allocatedWhere()}`);
+        run.close();
+    });
 
 test('with `step`, a page at first, each run as long as all before it up to the longest, and every'
     + ' run filled to its last page', async()=>{
