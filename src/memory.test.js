@@ -16,7 +16,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { test } from './test.fixture.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
-import { RunBroken, createMemory, openMemory } from './memory.js';
+import { RunBroken, ThreadRunsOn, createMemory, openMemory } from './memory.js';
 import { createRingMemory, openRing, ringBytes } from './ring.js';
 import { createJournalMemory, journalBytes, openJournal } from './journal.js';
 import { bodyOf } from './cache.fixture.js';
@@ -1235,7 +1235,8 @@ test('a browser\'s worker whose thread runs on after it was ended keeps what it 
     } };
     const attaching = run.attach(worker, { timeoutMs: 5000 }).catch(e=>e);
     await new Promise(resolve=>setTimeout(resolve, 20));
-    await assert.rejects(run.end(worker, { withinMs: 50 }), /thread runs on 50 ms after/);
+    await assert.rejects(run.end(worker, { withinMs: 50 }), (/** @type {any} */ e)=>
+        e instanceof ThreadRunsOn && /thread runs on 50 ms after/.test(e.message));
     assert.match(String(await attaching), /ended before it joined/);
     const { places, identities } = run.figures();
     assert.deepEqual([places.runs, identities.live],

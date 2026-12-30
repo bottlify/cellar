@@ -549,8 +549,9 @@ is of no use. A browser has no event for a worker that ended otherwise, so a hos
 answers there before the thread has stopped, and one that computes writes on (16 ms in WebKit, 2 s in
 Chromium), so what it had is given back only once it is gone: a joined worker holds a lock of the
 browser's (`navigator.locks`) for its life, and `end` waits for that lock, 10 s at the most
-(`withinMs`), then throws, and what the worker had stays its own till its thread stops: in WebKit one
-in an endless loop of wasm never did. Where there are no locks it waits 5 s. The memory's `close()` does not wait. After a bare
+(`withinMs`), then throws `ThreadRunsOn`, and what the worker had stays its own till its thread stops:
+in WebKit one in an endless loop of wasm never did. Where there are no locks it waits 5 s. The
+memory's `close()` does not wait. After a bare
 `worker.terminate()` there nothing here has heard of it: this side of its link stands, a `link.serve()`
 under way goes on serving, and with it the run's memory is held, until `run.end(worker)` or the memory's
 `close()` closes the link and that `serve()` settles. `attach`

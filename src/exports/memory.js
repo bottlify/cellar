@@ -5,4 +5,4 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { RunBroken, createMemory, joined, openMemory } from '../memory.js';
+export { RunBroken, ThreadRunsOn, createMemory, joined, openMemory } from '../memory.js';
