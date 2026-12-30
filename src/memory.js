@@ -60,7 +60,7 @@ import { SPANS_STEP, spansBytes, spansHeadBytes, spansOver, spansWithin, writeSp
 import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
-import { doorbellBytes, openDoorbell, whole } from './bell.js';
+import { doorbellBytes, openDoorbell, tellNoMore, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { WATCH_BYTES } from './left-pages.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
@@ -747,6 +747,7 @@ function handleOf(memory, directory, identities, identity, pages){
             throw new RangeError(`memory: the range at ${at} is a step of spans that grow: they`
                 + ' give it back');
         }
+        tellNoMore(memory.buffer, at, runs[n] * PAGE_BYTES);
         // The steps first: the last found by the first's list, whatever stops this between.
         dropSteps(n);
         if (giveRun(n, identity.id) > 0)
@@ -1128,6 +1129,7 @@ function handleOf(memory, directory, identities, identity, pages){
         try
         {
             const spans = smallOf(n);
+            spans.holds(at) && tellNoMore(memory.buffer, at, spans.lengthOf(at));
             if (!spans.giveIfPlaced(at))
             {
                 return false;
@@ -1248,6 +1250,7 @@ function handleOf(memory, directory, identities, identity, pages){
         // A small range's fence is checked by the spans' give.
         if (at >= smallBase && at < smallBase + small.bytes)
         {
+            smalls.holds(at) && tellNoMore(memory.buffer, at, smalls.lengthOf(at));
             if (!smalls.giveIfPlaced(at))
             {
                 throw new RangeError(`memory: no range placed at ${at}`);
@@ -1539,6 +1542,7 @@ function handleOf(memory, directory, identities, identity, pages){
         }],
         ['giving back its ranges', ()=>{
             identity.check();
+            tellNoMore(memory.buffer, 0, Infinity);
             reclaim(identity.id);
         }],
         ['ending its pages\' opening', ()=>{

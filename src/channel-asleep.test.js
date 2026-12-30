@@ -116,6 +116,46 @@ test('a serving end writes nothing in its channel\'s memory once the client is s
     assert.deepEqual([...seen], []);
 });
 
+test('a range given back is written by no wait of its giver\'s, though a bell in it is served'
+    + ' yet: a run of pages, a small one, a worker\'s link', async t=>{
+    const run = await createMemory({ memory: { hot: 32 << 20 }, threads: 4 });
+    const bell = openDoorbell(createDoorbell({ memory: run.memory, at: run.place(64) }));
+    const module = JSON.stringify(new URL('./memory.js', import.meta.url).href);
+    const worker = new Worker(`import(${module})
+        .then(async({ joined })=>(await joined()).parent.serve());`, { eval: true });
+    t.after(()=>worker.terminate());
+    const { link } = await run.attach(worker);
+    const serving = link.serve().catch(()=>{});
+    const linked = /** @type {{ index: number }} */ (link.bell.memory);
+    const large = run.place(100_000);
+    const small = run.place(64);
+    /** @type {[string, any, () => unknown][]} */
+    const ranges = [
+        ['a run', createDoorbell({ memory: run.memory, at: large + 512 }), ()=>run.give(large)],
+        ['a small range', createDoorbell({ memory: run.memory, at: small }), ()=>run.give(small)],
+        ['a link', linked, ()=>run.end(worker)],
+    ];
+    for (const [what, served, gives] of ranges)
+    {
+        const unserve = serveWhileWaiting(()=>{}, { bell: served });
+        await gives();
+        const words = new Int32Array(run.memory.buffer, served.index * 4, 4);
+        const was = [...words];
+        /** @type {string[]} */
+        const seen = [];
+        const real = Atomics.wait;
+        replacing(Atomics, 'wait', (/** @type {[any, number, any, number?]} */ ...args)=>{
+            seen.push(words.join());
+            return real(...args);
+        }, ()=>bell.wait(bell.seen(), 20, 0));
+        unserve();
+        assert.ok(seen.length > 1);
+        assert.deepEqual([...new Set([...seen, words.join()])], [was.join()], what);
+    }
+    await serving;
+    run.close();
+});
+
 test('where a thread sleeps is told while a wait serves alone, and no more once its channel is'
     + ' closed or dropped', ()=>{
     const memory = new SharedArrayBuffer(channelBytes(SHAPE) + 64);

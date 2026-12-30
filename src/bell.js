@@ -561,6 +561,34 @@ export const tellSleeps = (words, index, sleeps = -1)=>{
     };
 };
 /**
+ * This thread says no more where it sleeps in the `bytes` at byte `at` of `buffer`, about to be
+ * given back: a link's bell was served on after its worker's end gave its range, and each wait
+ * wrote eight bytes over what another had put there. Who serves by such a word serves on, woken
+ * by its slice.
+ *
+ * @param {ArrayBufferLike} buffer @param {number} at @param {number} bytes
+ */
+export const tellNoMore = (buffer, at, bytes)=>{
+    if (signs.length === 0)
+    {
+        return;
+    }
+    signs = signs.filter(one=>{
+        const sign = one.deref();
+        if (sign === undefined)
+        {
+            return false;
+        }
+        const place = sign.words.byteOffset + sign.index * 4;
+        if (place < at || place >= at + bytes || !sameRun(sign.words.buffer, buffer))
+        {
+            return true;
+        }
+        unsay(sign);
+        return false;
+    });
+};
+/**
  * Every sign in the memory of `words` said `IN_TURN`: a wait on one of them serves.
  *
  * @param {Int32Array} words
