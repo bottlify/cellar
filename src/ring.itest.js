@@ -15,7 +15,7 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { NOISE_BYTES, allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { Worker } from 'node:worker_threads';
-import { createRingMemory, openRing } from './ring.js';
+import { createRingMemory, openRing, ringBytes } from './ring.js';
 
 /**
  * `record` built in `ring` where it reserves, in room of more than it needs:
@@ -171,4 +171,51 @@ test('a writer makes nothing on the heap, copying records in or building them in
         });
         assert.ok(fielded < NOISE_BYTES, `${fielded.toFixed(2)} bytes a record built field by`
             + ` field: ${allocatedWhere()}`);
+    });
+
+test('the memory of a ring closed by either side is written by nobody once this one closed it too',
+    async t=>{
+        const ROUNDS = 4000;
+        const memory = new SharedArrayBuffer(65536);
+        // Its room bell in another ring's memory, as two rings of one conversation have.
+        const bytes = ringBytes({ capacity: 64 });
+        const turn = new Int32Array(memory, 32768, 2);
+        const worker = new Worker(`
+            const { workerData } = require('node:worker_threads');
+            import(workerData.module).then(({ openRing, ringMemoryAt })=>{
+                const turn = new Int32Array(workerData.memory, 32768, 2);
+                for (let round = 1; round <= ${ROUNDS}; round++)
+                {
+                    while (Atomics.load(turn, 0) !== round);
+                    const ring = openRing(ringMemoryAt(workerData.memory, 0));
+                    Atomics.store(turn, 1, round);
+                    ring.close();
+                    Atomics.store(turn, 1, -round);
+                }
+            });`, { eval: true, workerData: { memory,
+            module: new URL('./ring.js', import.meta.url).href } });
+        t.after(()=>worker.terminate());
+        const both = new Uint8Array(memory, 0, 4096 + bytes);
+        let late = 0;
+        for (let round = 1; round <= ROUNDS; round++)
+        {
+            const back = createRingMemory({ capacity: 64, memory, at: 4096 });
+            const ring = openRing(createRingMemory({ capacity: 64, memory, at: 0,
+                roomBell: back.bell }));
+            Atomics.store(turn, 0, round);
+            while (!ring.closed())
+            {
+                // Looked at as a thread that serves it does.
+            }
+            ring.close();
+            // Another's from here on.
+            both.fill(7);
+            while (Atomics.load(turn, 1) !== -round)
+            {
+                // The other side is through its close.
+            }
+            late += both.every(byte=>byte === 7) ? 0 : 1;
+            both.fill(0);
+        }
+        assert.equal(late, 0, `${late} of ${ROUNDS} rings written after both had closed them`);
     });
