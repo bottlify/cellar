@@ -310,6 +310,8 @@ are free). A shared segment is taken where a whole segment's pages are free afte
 highest such run (or of half of it, and so on) within the pages already reached
 plus twice the run length, searching at least the first 64 pages where available.
 This leaves the low pages for other takes without growing a sparse memory to its limit.
+In a run with a `cacheFloor` and no window a shorter run inside the memory, down to what the body
+needs, goes before growing the memory for room to grow in.
 If no longer run fits there, the lowest run that fits the request is used. Where a
 machine took the next page, the segment grows no more and a body goes to another, so a body of
 512 bytes holds one page of the machine's memory, not a whole segment. An

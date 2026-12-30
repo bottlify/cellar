@@ -1490,6 +1490,30 @@ test('the highest free run is found and not taken; an arena\'s range that will g
         'none longer than it: the lowest');
 });
 
+test('a cache reuses shorter runs before growing memory for optional room', ()=>{
+    const memory = memoryOf(256);
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 256 });
+    const arena = pageArena(memory, pages, undefined, true);
+    pages.takeAt(1, 64);
+    const held = memory.buffer.byteLength;
+    const bytes = new Uint8Array(memory.buffer);
+    bytes.fill(77, 8 * PAGE_BYTES, 14 * PAGE_BYTES);
+    for (let page = 8; page < 14; page++)
+    {
+        pages.give(page);
+    }
+    const at = arena.take(2 * PAGE_BYTES, 4 * PAGE_BYTES, 64 * PAGE_BYTES);
+    assert.equal(at, 8 * PAGE_BYTES, 'aligned in the six pages given back');
+    assert.equal(bytes[at], 0);
+    assert.equal(bytes[at + 2 * PAGE_BYTES], 77, 'the room was not taken');
+    assert.ok(arena.extend?.(at, 2 * PAGE_BYTES, 4 * PAGE_BYTES));
+    assert.equal(bytes[at + 2 * PAGE_BYTES], 0);
+    assert.equal(arena.take(2 * PAGE_BYTES, PAGE_BYTES, 64 * PAGE_BYTES), 12 * PAGE_BYTES);
+    assert.equal(memory.buffer.byteLength, held, 'even an exact fit is reused');
+    assert.ok(arena.take(2 * PAGE_BYTES, PAGE_BYTES, 64 * PAGE_BYTES) >= held);
+    assert.ok(memory.buffer.byteLength > held, 'the actual demand grows memory');
+});
+
 test('room for a growing segment does not grow a sparse memory to its limit', ()=>{
     const memory = memoryOf(1024);
     const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 1024 });

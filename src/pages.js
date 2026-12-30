@@ -564,9 +564,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     null where none is
  * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
  *     pages is free beside the homes a space's program is on
- * @property {(length: number, unit?: number, among?: boolean) => (number | null)} roomToGrow
+ * @property {(length: number, unit?: number, among?: boolean, inside?: boolean) =>
+ *     (number | null)} roomToGrow
  *     {@internal} the first page of a free run of `length`, inside the memory's length or as near
- *     past it as can be; in an account with homes beside its program's, or `among` them. Null
+ *     past it as can be unless `inside`; with homes beside its program's, or `among` them. Null
  *     where there is none
  * @property {(length: number) => (number | null)} rowRoom  {@internal} in an account without homes,
  *     where a row of frames goes on: `length` free pages inside the memory's length, or half as
@@ -3681,9 +3682,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             return got;
         },
-        roomToGrow(length, unit = 1, among = false){
+        roomToGrow(length, unit = 1, among = false, inside = false){
             readKept();
-            const start = homes.count === 0 ? roomFor(length, unit)
+            const start = homes.count === 0 ? roomFor(length, unit, inside)
                 : among ? highestIn(homesLo, edgeNow(), length, unit) : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },
@@ -4887,12 +4888,15 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         let run = null;
         let longest = Infinity;
         const beside = pages.homes > 0;
+        // A cache segment can stop growing and start another one. Try shorter runs
+        // inside memory before growing it for the actual take, never for spare room.
+        const inside = cache && !beside;
         // What never moves is given no room to grow beside homes: it lies closest there.
         let free = stays && beside ? length : Math.ceil(room / PAGE_BYTES);
         let among = false;
         while (run === null && free > length)
         {
-            const page = pages.roomToGrow(free, unit, among);
+            const page = pages.roomToGrow(free, unit, among, inside);
             run = page === null ? null : pages.takeAt(page, length);
             // One walk of all says how long a run there is: none is made for a longer.
             const most = page === null && !beside ? pages.longestSeen() : free;
@@ -4910,7 +4914,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             }
         }
         // None as long in the whole account, nor one kept for who asked: no second walk.
-        if (run === null && longest < length && pages.run() === null)
+        if (run === null && !inside && longest < length && pages.run() === null)
         {
             return -1;
         }
