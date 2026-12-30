@@ -1144,6 +1144,16 @@ export function openServer(memory, options = {}){
         : answerAll(/** @type {Handler} */ (waitingServe.handler)));
     /** @type {(() => void) | null} */
     let withdraw = null;
+    const close = ()=>{
+        // First: once closed, the memory may be another's.
+        untell();
+        if (end.close())
+        {
+            withdraw?.();
+            withdraw = null;
+            publishUntilClosed(words, 2);
+        }
+    };
 
     return {
         /** The bytes an answer holds at most: a slot's (`createChannel`'s `slotBytes`). */
@@ -1201,19 +1211,12 @@ export function openServer(memory, options = {}){
         waiting: ()=>(Atomics.load(words, ASKED) - taken) >>> 0,
         /** What this side's blocking waits learnt of their spin, for diagnostics. */
         spin: end.spin,
-        close(){
-            // First: once closed, the memory may be another's.
-            untell();
-            if (end.close())
-            {
-                withdraw?.();
-                withdraw = null;
-                publishUntilClosed(words, 2);
-            }
-        },
+        close,
         /**
          * After serving has stopped, wait for the client to finish closing before
-         * reusing the channel memory. False if this server cancelled the wait.
+         * reusing the channel memory. False if this server cancelled the wait. True closes this
+         * end too, where the client alone closed: this thread's waits said where they sleep in the
+         * memory for as long as the server was not collected, over what another had put there.
          */
         async clientFinished(){
             for (;;)
@@ -1221,6 +1224,7 @@ export function openServer(memory, options = {}){
                 const seen = Atomics.load(words, FINISHED);
                 if (seen === 1)
                 {
+                    close();
                     return true;
                 }
                 if (seen === 2)
@@ -1233,6 +1237,7 @@ export function openServer(memory, options = {}){
                     {
                         Atomics.store(words, FINISHED, 1);
                         Atomics.notify(words, FINISHED);
+                        close();
                         return true;
                     }
                     return Atomics.load(words, FINISHED) === 1;

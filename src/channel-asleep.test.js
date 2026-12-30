@@ -95,6 +95,27 @@ test('asks to a thread asleep for a ring\'s room, for its bell, and for a doorbe
     run.close();
 });
 
+test('a serving end writes nothing in its channel\'s memory once the client is said finished,'
+    + ' closed by the client alone', async()=>{
+    const memory = new SharedArrayBuffer(channelBytes(SHAPE) + 64);
+    const asks = createChannel({ ...SHAPE, memory, at: 0 });
+    const bell = openDoorbell(createDoorbell({ memory, at: channelBytes(SHAPE) }));
+    const server = openServer(asks);
+    const client = openClient(asks);
+    client.close();
+    assert.equal(await server.clientFinished(), true);
+    // Another's from here on, whose bytes no wait of this thread's may touch.
+    asks.fill(7);
+    const seen = new Set();
+    const unserve = serveWhileWaiting(()=>void asks.forEach((byte, at)=>byte !== 7
+        && seen.add(at)));
+    bell.wait(bell.seen(), 20, 0);
+    unserve();
+    server.close();
+    asks.forEach((byte, at)=>byte !== 7 && seen.add(at));
+    assert.deepEqual([...seen], []);
+});
+
 test('where a thread sleeps is told while a wait serves alone, and no more once its channel is'
     + ' closed or dropped', ()=>{
     const memory = new SharedArrayBuffer(channelBytes(SHAPE) + 64);
