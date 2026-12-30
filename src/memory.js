@@ -588,7 +588,9 @@ function handleOf(memory, directory, identities, identity, pages){
     /** The spans of step `n`, or of a first run. @param {number} n */
     const stepSpans = n=>{
         let spans = stepsOpen.get(n);
-        if (spans === undefined || stepsPages.get(n) !== runs[n])
+        // By its head as well: a step of 256 KiB and one of a grain more take as many pages, the
+        // second's lists twice as long. Read as the first, it gave out what it had given already.
+        if (spans === undefined || stepsPages.get(n) !== runs[n] || !spans.stands())
         {
             spans = spansOf(n);
             stepsOpen.set(n, spans);

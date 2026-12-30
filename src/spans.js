@@ -807,6 +807,13 @@ export function spansOver({ memory, head, base: said, identity }){
             const value = packedAt(at);
             return value === null ? buddy.lengthOf(spanOf(at)) : CLASSES[value.k];
         },
+        /**
+         * Whether the spans that lie here are the ones this was opened over still, or as long:
+         * others made here since, laid out otherwise, it would give out twice.
+         *
+         * @internal
+         */
+        stands: ()=>Atomics.load(views.ints, HEAD + BYTES) === room,
         /** Whether no span is placed. */
         empty: ()=>buddy.empty(),
         /** The bytes of the grains free, one after another or not. */

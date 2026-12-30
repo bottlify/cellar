@@ -327,3 +327,43 @@ test('with `step`, a page at first, each run as long as all before it up to the 
     assert.throws(()=>other.spans(1, { most: MIB, step: F + 1 }), RangeError);
     other.close();
 });
+
+test('a step where another lay before, as many pages but laid out otherwise, gives nothing out twice',
+    async()=>{
+        let now = 1_000_000;
+        const real = Date.now;
+        Date.now = ()=>now;
+        try
+        {
+            const run = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+            const spans = run.spans(256 * KIB, { most: 16 * MIB });
+            spans.place(200 * KIB);
+            // A step of its own, five pages, its lists for 512 KiB; then given back.
+            const large = spans.place(256 * KIB + 512);
+            const page = Math.floor(large / F);
+            spans.give(large);
+            for (let looks = 0; looks < 6; looks++)
+            {
+                now += 2000;
+                spans.giveIfPlaced(-1);
+            }
+            assert.equal(spans.figures().steps, 1);
+            // Steps of 256 KiB, five pages each, one of them there.
+            const bytes = ()=>new Uint8Array(run.memory.buffer);
+            const placed = Array.from({ length: 400 }, (_, k)=>{
+                const at = spans.place(5000);
+                bytes().fill(k % 250 + 1, at, at + 5000);
+                return at;
+            });
+            assert.ok(placed.some(at=>Math.floor(at / F) === page), 'one lies where the first did');
+            assert.equal(new Set(placed).size, placed.length);
+            placed.forEach((at, k)=>assert.ok(bytes().subarray(at, at + 5000)
+                .every(byte=>byte === k % 250 + 1), `span ${k} written over`));
+            placed.forEach(at=>spans.give(at));
+            run.close();
+        }
+        finally
+        {
+            Date.now = real;
+        }
+    });
