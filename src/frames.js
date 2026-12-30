@@ -1873,6 +1873,36 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return passed;
     };
     /**
+     * `mayStray` in the step that lays a frame on another page than its home: what it said before
+     * is no more true where the window was called whole since (`gatherWindow`), which looks at the
+     * frames that lie somewhere by then. Under the lock.
+     */
+    const mayStrayNow = ()=>{
+        raiseWindow(awayBit === 0 ? WINDOW_LEFT : WINDOW_AWAY);
+        return windowRead();
+    };
+    /**
+     * Whether each of `got`, for the frames from `first` on, is its frame's home or may be laid
+     * there all the same (`mayStrayNow`). Under the lock.
+     *
+     * @param {number} first @param {{ page: number }[]} got
+     */
+    const mayLie = (first, got)=>{
+        if (byTable || first >= homes())
+        {
+            return true;
+        }
+        for (let k = 0; k < got.length; k++)
+        {
+            const frame = first + k;
+            if (frame < homes() && got[k].page !== homeOf(frame))
+            {
+                return mayStrayNow();
+            }
+        }
+        return true;
+    };
+    /**
      * Home `page`, given back by its frame and waiting for quiet, taken again for it: no page
      * but that frame's lies there, and a thread that reads memory its program freed reads what
      * the program put there since. Not one still written to the disk. Under the lock; made once.
@@ -6270,7 +6300,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} first @param {number} end @returns {FrameAnswer}
      */
     const placeTaken = (frame, got, first, end)=>{
-        if (got.length && !fits(got.length))
+        if (got.length && (!fits(got.length) || !mayLie(frame, got)))
         {
             return 'later';
         }
@@ -6928,6 +6958,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 {
                     return false;
                 }
+                let laid = 0;
+                for (const range of ranges)
+                {
+                    if (!mayLie(range.first, got.slice(laid, laid + range.size)))
+                    {
+                        return false;
+                    }
+                    laid += range.size;
+                }
                 let offset = 0;
                 for (const range of ranges)
                 {
@@ -7101,7 +7140,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return null;
             }
             const bound = coordinated(()=>locked(()=>{
-                if (existing && !existing.active())
+                if (existing && (!existing.active()
+                    || (first < homes() && !byTable && !mayStrayNow())))
                 {
                     return false;
                 }

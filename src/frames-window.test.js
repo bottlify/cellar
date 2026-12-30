@@ -1512,3 +1512,101 @@ test('what never moves goes below the homes for as long as the cache has bodies 
     assert.ok(homes < 20, `${homes} of 900 in homes`);
     run.close();
 });
+
+/**
+ * `work` with the window called whole by another opening just as the page a frame goes astray on
+ * is taken: after the thread that takes it was told it may, before the frame is laid there.
+ *
+ * @template T @param {Awaited<ReturnType<typeof windowed>>} s @param {() => T} work
+ */
+const madeWholeMidway = (s, work)=>{
+    const other = openFrames(s.options);
+    const take = s.run.pages.take;
+    let asked = 0;
+    let whole = false;
+    const answer = replacing(s.run.pages, 'take', ()=>{
+        const page = take();
+        whole = asked++ === 0 ? other.becomeWhole() : whole;
+        return page;
+    }, work);
+    return { answer, asked, whole };
+};
+
+/**
+ * That no plain access of the space reads another's page: with the state 0 each frame lies at its
+ * home, and with 1 each that does not is flagged.
+ *
+ * @param {Awaited<ReturnType<typeof windowed>>} s @param {number} frames
+ */
+const rightFor = (s, frames)=>{
+    const flags = new Uint8Array(s.run.memory.buffer, s.options.flags.at, 2048 * 16);
+    for (let frame = 0; frame < frames; frame++)
+    {
+        if (!isUnmapped(s.table, frame, s.nullFrame)
+            && frameAt(s.table, frame) !== s.home + frame * F)
+        {
+            assert.equal(s.state(), 1, `frame ${frame} is elsewhere and the window read plainly`);
+            assert.ok((flags[frame * 16] & AWAY) !== 0, `frame ${frame} is elsewhere, unflagged`);
+        }
+    }
+    assert.equal(s.space.audit().wrong, 0);
+};
+
+test('a frame mapped away from its home as the window is called whole: its readers are told again',
+    async()=>{
+        const s = await windowed({ flagged: true });
+        const { run, space } = s;
+        assert.equal(space.map(0, 3 * F), 'ok');
+        // The home of the next is another's for good.
+        const held = run.pages.takeHome(run.pages.homesAt + 3);
+        assert.ok(held !== null);
+        run.pages.placed(held.page);
+        const { answer, asked, whole } = madeWholeMidway(s, ()=>space.map(3 * F, F));
+        assert.ok(asked > 0 && whole, 'it was called whole in between');
+        assert.equal(answer, 'ok');
+        rightFor(s, 4);
+        run.close();
+    });
+
+test('a page made its frame\'s own away from its home as the window is called whole: its readers'
+    + ' are told again', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space } = s;
+    assert.equal(space.map(0, 4 * F), 'ok');
+    s.writes(2 * F, 42);
+    const mine = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
+        space.share(2 * F, F));
+    const { answer, asked, whole } = madeWholeMidway(s, ()=>mine.makePrivate());
+    assert.ok(asked > 0 && whole, 'it was called whole in between');
+    assert.equal(answer, true);
+    assert.equal(new Uint8Array(run.memory.buffer)[frameAt(s.table, 2)], 42);
+    rightFor(s, 4);
+    run.close();
+});
+
+test('a page joined at a second address as the window is called whole: its readers are told again',
+    async()=>{
+        const s = await windowed({ flagged: true });
+        const { run, space, quiet } = s;
+        assert.equal(space.map(0, 8 * F), 'ok');
+        const first = /** @type {NonNullable<ReturnType<typeof space.share>>} */ (
+            space.share(2 * F, F));
+        const other = openFrames(s.options);
+        const passed = quiet.passed;
+        let asked = false;
+        let whole = false;
+        // The last thing asked before the frames are joined: whether the readers know.
+        const second = replacing(quiet, 'passed', (/** @type {number} */ ticket)=>{
+            const said = passed(ticket);
+            if (said && !asked)
+            {
+                asked = true;
+                whole = other.becomeWhole();
+            }
+            return said;
+        }, ()=>space.share(6 * F, F, first));
+        assert.ok(whole, 'it was called whole in between');
+        assert.ok(second !== null);
+        rightFor(s, 8);
+        run.close();
+    });
