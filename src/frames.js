@@ -339,6 +339,12 @@ const WINDOW_LEFT_MS = 200;
 const homesAhead = pages=>Math.min(1024, pages.homes >>> 3);
 /** How long a map waits for its homes to be moved out of, at most, in ms. */
 const HOME_MS = 8;
+/**
+ * How long a frame whose home has a body of the cache's that cannot leave yet - read or lent - is
+ * answered `later` before it lies elsewhere, while every frame is at home: one away has all the
+ * code of its program made again, a game's 60 MB of it. Once one is, no other waits so.
+ */
+const HOME_PATIENCE_MS = 1000;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
 const STRAY_MS = 20;
 const STRAYS_AT_ONCE = 16;
@@ -2213,6 +2219,29 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         return !pages.taken(page);
     };
+    /** The home last found the cache's still, and since when. */
+    let lostHome = -1;
+    let lostSince = 0;
+    /**
+     * Whether home `page`, the cache's after it was asked for, is waited for yet
+     * (`HOME_PATIENCE_MS`).
+     *
+     * @param {number} page
+     */
+    const waitedYet = page=>{
+        if (byTable || !pages.movable(page)
+            || Atomics.load(words, WINDOW_AT + W_STATE) !== WINDOW_WHOLE)
+        {
+            return false;
+        }
+        const now = performance.now();
+        if (lostHome !== page)
+        {
+            lostHome = page;
+            lostSince = now;
+        }
+        return now - lostSince < HOME_PATIENCE_MS;
+    };
     /**
      * The homes of the `length` frames from `first`, taken: as many from the first on as are to
      * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
@@ -2258,7 +2287,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                     // kept for another's ask: only this space's own page on its way back is
                     // waited for past `HOME_MS`.
                     homeLost = homeBusy && got.length === 0 && !comesBack(page)
-                        && !takenNow(page);
+                        && !takenNow(page) && !waitedYet(page);
                     break;
                 }
             }

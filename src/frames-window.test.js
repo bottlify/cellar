@@ -968,7 +968,8 @@ test('frames moved out of a run\'s way lie away from their homes, their readers 
 });
 
 test('a home the cache has a body on: the body moves, and the frame is at home as the map answers;'
-    + ' one being read keeps it, and the frame goes home once it is read', async()=>{
+    + ' one being read is waited for, and read on for a second the frame lies elsewhere till then',
+async()=>{
     const s = await windowed({ hot: 48 * MIB, flagged: true });
     const { run, space, table } = s;
     const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 2048 * 16);
@@ -1002,16 +1003,29 @@ test('a home the cache has a body on: the body moves, and the frame is at home a
     assert.equal(frameAt(table, first), s.home + first * F);
     assert.equal(s.state(), 0);
     assert.ok(space.figures().homeWaits >= 1 && keeper.figures().moved >= 1);
-    const next = frames.find(frame=>frame > first + 2 && over(frame) >= 0) ?? -1;
+    // Read a moment: every map of its home is answered later, and the window stays whole.
+    const soon = frames.find(frame=>frame > first + 2 && over(frame) >= 0) ?? -1;
+    reader.with(`b/${over(soon)}`, ()=>{
+        for (let asks = 0; asks < 5; asks++)
+        {
+            assert.equal(space.map(soon * F, F), 'later');
+            space.settle();
+        }
+    });
+    assert.equal(space.map(soon * F, F), 'ok');
+    assert.deepEqual([frameAt(table, soon), s.state()], [s.home + soon * F, 0]);
+    const next = frames.find(frame=>frame > soon + 2 && over(frame) >= 0) ?? -1;
     const n = over(next);
     reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>{
         let said = space.map(next * F, F);
-        for (let asks = 0; said === 'later' && asks < 50; asks++)
+        const asked = performance.now();
+        while (said === 'later' && performance.now() - asked < 5000)
         {
             space.settle();
             said = space.map(next * F, F);
         }
         assert.equal(said, 'ok');
+        assert.ok(performance.now() - asked > 900, 'its home waited for');
         assert.deepEqual(b.slice(), bodyOf(b.length, n));
     });
     assert.deepEqual([s.state(), flags[next * 16] & AWAY], [1, AWAY]);
