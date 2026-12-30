@@ -5130,6 +5130,38 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             }
             return best * (best < 0 ? 1 : PAGE_BYTES);
         },
+        /**
+         * Where `length` pages lie one after another below a program's homes, each free or this
+         * arena's and not one `stays` says never moves, with the fewest of its: -1 where there
+         * are none, or where they are all free and nothing is to move.
+         */
+        clearableLow(length, /** @type {(at: number) => boolean} */ stays){
+            let best = -1;
+            let least = Infinity;
+            let its = 0;
+            const own = (/** @type {number} */ page)=>(pages.placedAs(page) === mark ? 1 : 0);
+            for (let page = pages.first, start = page; page < pages.homesAt && least > 0; page++)
+            {
+                if (pages.taken(page) && (own(page) === 0 || stays(page * PAGE_BYTES)))
+                {
+                    start = page + 1;
+                    its = 0;
+                    continue;
+                }
+                its += own(page);
+                if (page - start + 1 > length)
+                {
+                    its -= own(start++);
+                }
+                if (page - start + 1 === length && its < least)
+                {
+                    best = start;
+                    least = its;
+                }
+            }
+            return best < 0 || least === 0 ? -1 : best * PAGE_BYTES;
+        },
+        homesTop: ()=>(pages.homes > 0 ? pages.homesAt + pages.homes : 0) * PAGE_BYTES,
         taken: offset=>pages.taken(offset / PAGE_BYTES),
         stretchOf(length, own, most, into){
             const cost = new Float64Array(pages.count);

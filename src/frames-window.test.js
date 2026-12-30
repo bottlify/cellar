@@ -1247,6 +1247,51 @@ test('what never moves goes below the homes of a program that is on, the cache\'
     run.close();
 });
 
+test('memory held in the cache goes below a program\'s homes though bodies fill what is there: they'
+    + ' leave for it, and the program comes to nothing that stays', async()=>{
+    const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    assert.equal(space.map(0, 64 * F), 'ok');
+    for (let n = 0; n < 130; n++)
+    {
+        assert.ok(reader.put(`b/${n}`, new Uint8Array(MIB).fill(n)));
+    }
+    // More than was ever left there for it, long ones and short.
+    let bytes = 0;
+    for (let n = 0; bytes < 80 * MIB; n++)
+    {
+        const length = [704 * 1024, 100_000, 3860 * 1024, 9000][n % 4];
+        const one = reader.hold(`held/${n}`, length, { zero: n % 2 === 0 });
+        assert.ok(one !== null && one.byteOffset + length <= s.home,
+            `held/${n} at ${one && (one.byteOffset - s.home) / MIB} MiB, after ${bytes}`);
+        one.fill(7);
+        bytes += length;
+    }
+    for (let n = 0; n < 130; n++)
+    {
+        assert.ok(reader.with(`b/${n}`, (/** @type {Uint8Array} */ b)=>
+            b.every(byte=>byte === n)), `b/${n}`);
+    }
+    // A program that grows till the bodies have nowhere to be but the RAM's last room.
+    for (let frame = 64; frame < 3500; frame += 32)
+    {
+        let said = space.map(frame * F, 32 * F);
+        for (let asks = 0; said === 'later' && asks < 100; asks++)
+        {
+            space.settle();
+            said = space.map(frame * F, 32 * F);
+        }
+        assert.equal(said, 'ok', `frame ${frame}`);
+    }
+    assert.deepEqual([s.state(), s.whole()], [0, 3520]);
+    const { moved, movedBytes, clearedLow } = /** @type {any} */ (keeper.figures());
+    assert.ok(clearedLow > 0 && moved > 0 && movedBytes <= 130 * MIB,
+        JSON.stringify({ moved, movedBytes, clearedLow }));
+    run.close();
+});
+
 test('a place that does not wait has no body leave for it: it lies past the program', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
     const { run, space } = s;

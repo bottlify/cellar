@@ -161,6 +161,10 @@ const COMPACT_PASS_BYTES = 1 << 20;
 const COOL_PASS_BYTES = 4 << 20;
 /** The lengths by which slow calls of the disk are counted (`slowCalls`), in ms. */
 const CALL_MS = [8, 50, 200];
+/** How often room below a program's homes is made for one body of held memory. */
+const LOW_TRIES = 3;
+/** How long a page there that stayed as it was cleared is passed over, ms. */
+const STAYED_MS = 1000;
 /** The homes frames wait for (`placeWanted`) cleared in one answer at most: 8 ms each may wait. */
 const PLACES_AT_ONCE = 8;
 /**
@@ -1004,7 +1008,7 @@ async function keeperOf(options, taking){
         pagesOut: 0, pagesOutBytes: 0, pagesIn: 0, cooledNow: 0, coolNowRefused: 0,
         // Pages of a segment given back and wanted again, and of them those another had by then.
         recalled: 0, recallMet: 0,
-        gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0,
+        gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0, clearedLow: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
@@ -2313,6 +2317,8 @@ async function keeperOf(options, taking){
      * again for the next body.
      */
     let lacksBudget = false;
+    /** Whether room below a program's homes was made for the held memory being placed. */
+    let lowMade = false;
     /** Whether `placeIn` may believe it now, and whether it did. */
     let believes = false;
     let believed = false;
@@ -2366,7 +2372,10 @@ async function keeperOf(options, taking){
                 }
             }
         }
-        for (let i = 0; i < list.length; i++)
+        // Not where a run was just made for a segment of its (`lowRoomFor`): one beside it that
+        // tries to grow takes a page of that and stops at the next.
+        const making = lowMade && list === heldSegments;
+        for (let i = making ? list.length : 0; i < list.length; i++)
         {
             const at = list[i];
             const offset = !avoided(at) && mayGrow(at, length) ? placeCovered(at, length) : -1;
@@ -2396,7 +2405,9 @@ async function keeperOf(options, taking){
         }
         // Kept off a program's homes, with no pages beside them: a segment that lies there already
         // is filled before one more is begun, which would cut up what is free.
-        if (avoidEnd > 0 && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
+        // Not what never moves: room below the homes was made for it (`lowRoomFor`).
+        if (list !== heldSegments && avoidEnd > 0
+            && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
             && arena.beside?.(need + listsOf(coverFor(need))) === false)
         {
             return -1;
@@ -2467,8 +2478,10 @@ async function keeperOf(options, taking){
             return placeOwn(length, (flags & F_HELD) !== 0);
         }
         const list = (flags & F_HELD) !== 0 ? heldSegments : liveSegments;
-        // Beside the homes a program is on, or it would move from there as soon.
-        const program = avoidEnd === 0 ? arena.homesEnd?.() ?? 0 : 0;
+        // Beside the homes a program is on, or it would move from there as soon; what never moves
+        // beside all there are, as a program comes to those later.
+        const on = avoidEnd === 0 ? arena.homesEnd?.() ?? 0 : 0;
+        const program = on > 0 && list === heldSegments ? arena.homesTop?.() ?? on : on;
         if (program > 0)
         {
             avoidFrom = arena.homesFrom ?? 0;
@@ -3757,6 +3770,50 @@ async function keeperOf(options, taking){
     const holdsAt = at=>segments.some((one, k)=>one !== null && one !== undefined
         && at >= one.base && at < one.base + one.reach && (one.buddy === null
         ? (get(one.owner, R_FLAGS) & F_HELD) !== 0 : heldSegments.includes(k)));
+    /**
+     * The pages a clear left taken - the index's own, a body's being read - each till when: a run
+     * over one would be chosen again and again. @type {Map<number, number>}
+     */
+    const stayedAt = new Map();
+    /** @param {number} at */
+    const staysAt = at=>{
+        const until = stayedAt.get(at);
+        until !== undefined && until <= now() && stayedAt.delete(at);
+        return stayedAt.has(at) || holdsAt(at);
+    };
+    /**
+     * Pages below a program's homes for memory of `length` bytes that will be held, before it is
+     * placed: where none are free there, the bodies of the fewest move beside the homes for it, as
+     * far as there is room. At the far end of the RAM a program came to it, and one page of its
+     * own away had all its code made again.
+     *
+     * @param {number} length
+     */
+    const lowRoomFor = length=>{
+        lowMade = false;
+        if ((arena.homesEnd?.() ?? 0) === 0 || arena.clearableLow === undefined)
+        {
+            return;
+        }
+        const need = ownsSegment(length) ? heldOf(length)
+            : heldOf(freshNeed(length)) + listsOf(coverFor(freshNeed(length)));
+        // The room lists of a segment begun for what moves may take a page of it: once more then.
+        for (let tries = 0; tries < LOW_TRIES; tries++)
+        {
+            const from = arena.clearableLow(Math.ceil(need / holdUnit), staysAt);
+            if (from < 0)
+            {
+                return;
+            }
+            clearPlace(from, need, false, arena.homesEnd?.());
+            counts.clearedLow++;
+            lowMade = true;
+            for (let at = from; at < from + need; at += holdUnit)
+            {
+                arena.taken?.(at) && stayedAt.set(at, now() + STAYED_MS);
+            }
+        }
+    };
     /** How many bodies found no place to move to, before the rest of a place not must go stay too. */
     const UNMOVED_MOST = 4;
     /**
@@ -8066,6 +8123,7 @@ async function keeperOf(options, taking){
             const held = state === HOT && Atomics.compareExchange(words, recordAt(id) + R_STATE,
                 stateWord(HOT), stateWord(MOVING)) === stateWord(HOT);
             const memory = (flags & F_HELD) !== 0;
+            memory && lowRoomFor(length);
             const zeroed = memory && (flags & F_ZERO) !== 0;
             if (zeroed)
             {

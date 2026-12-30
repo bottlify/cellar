@@ -86,6 +86,8 @@ export const RANGE_UNIT = 4096;
  *         into: { at: number, free: number, most: number }) => void,
  *     homesAhead?: () => ({ at: number, bytes: number } | null),
  *     clearable?: (length: number) => number,
+ *     clearableLow?: (length: number, stays: (at: number) => boolean) => number,
+ *     homesTop?: () => number,
  *     overFloor?: () => number, forCache?: () => Arena,
  *     homesFrom?: number,
  *     beside?: (bytes: number) => boolean,
