@@ -1103,6 +1103,19 @@ export function createLinkMemory(options = {}){
  * @returns {{ a: LinkEnd, b: LinkEnd }}
  */
 export function linkMemoryAt(memory, at){
+    return attachedLinkAt(memory, at);
+}
+
+/**
+ * A worker can open the same layout when sent the bells a place alone cannot
+ * name. An index is in this memory. A bell on a different buffer travels whole.
+ * The public place-only opener continues to reject links with borrowed bells.
+ *
+ * @param {WebAssembly.Memory | SharedArrayBuffer} memory @param {number} at
+ * @param {number | import('./bell.js').DoorbellMemory} [bellA]
+ * @param {number | import('./bell.js').DoorbellMemory} [bellB]
+ */
+export function attachedLinkAt(memory, at, bellA, bellB){
     const ring = ringMemoryAt(memory, at);
     const capacity = ring.data.length;
     const buffer = /** @type {SharedArrayBuffer} */ (ring.control.buffer);
@@ -1116,7 +1129,7 @@ export function linkMemoryAt(memory, at){
     {
         throw new WrongLayout('link', { at });
     }
-    if (head[BELLS] !== OWN_BELLS)
+    if (head[BELLS] !== (bellA === undefined && bellB === undefined ? OWN_BELLS : 0))
     {
         throw new WrongLayout('link', { at, detail: 'made with bells handed to it: its ends'
             + ' are handed whole' });
@@ -1131,8 +1144,10 @@ export function linkMemoryAt(memory, at){
         throw new WrongLayout('link', { at, detail: 'its range lies past the memory' });
     }
     const parts = partsOf(shape);
-    return endsAt(memory, at, shape, { buffer, index: (at + parts.bellA) / 4 },
-        { buffer, index: (at + parts.bellB) / 4 });
+    /** @param {typeof bellA} sent @param {number} offset */
+    const bell = (sent, offset)=>typeof sent === 'number' ? { buffer, index: sent }
+        : sent ?? { buffer, index: (at + offset) / 4 };
+    return endsAt(memory, at, shape, bell(bellA, parts.bellA), bell(bellB, parts.bellB));
 }
 
 /** A side's words of calls in place. @param {number} size @param {number} slots */

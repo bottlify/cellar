@@ -518,7 +518,8 @@ A host never writes a handshake. `run.attach(worker, { extra, transfer, link, ha
 place in the identities for the worker, places a link between this thread and it in the memory
 (`place` and `createLinkMemory`, as any host would), and posts one message with the memory, that
 place and `extra`, moving what `transfer` lists (ports `extra` holds) with it rather than cloning
-it; its key (`@bottlify/cellar attach`) is no host's. In the worker,
+it; its key (`@bottlify/cellar attach`) is no host's. The link goes as its place in the memory, not as
+views: WebKit gives views sent beside a memory a buffer object of their own. In the worker,
 `await joined({ handlers, calls })` takes that message, opens the memory with the place taken for
 it, opens its side of the link, and rings a word of the head that `attach` waits on - a word, not a
 reply, so nothing in the host's messages answers for it. `attach` answers `{ id, link }`: the

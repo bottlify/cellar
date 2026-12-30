@@ -60,7 +60,7 @@ import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
 import { doorbellBytes, openDoorbell, whole } from './bell.js';
-import { createLinkMemory, linkBytes, openLink } from './link.js';
+import { attachedLinkAt, createLinkMemory, linkBytes, openLink } from './link.js';
 import { WATCH_BYTES } from './left-pages.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
@@ -2278,8 +2278,15 @@ function handleOf(memory, directory, identities, identity, pages){
                 {
                     worker.addEventListener?.('error', onEnd);
                 }
-                worker.postMessage({ [ENVELOPE]: { memory, id: theirs.id, extra, link: ends.b,
-                    door: theirDoor } }, [...transfer, theirDoor]);
+                // Cloning a link's typed views alongside Memory gives the receiver a
+                // separate SharedArrayBuffer wrapper for the same pages in WebKit.
+                // Reopen the link by place, retaining only genuinely foreign buffers.
+                /** @param {import('./bell.js').DoorbellMemory | undefined} signal */
+                const sendBell = signal=>signal && isBufferOf(memory, signal.buffer)
+                    ? signal.index : signal;
+                worker.postMessage({ [ENVELOPE]: { memory, id: theirs.id, extra, linkAt: at,
+                    bellA: sendBell(shape.bellA), bellB: sendBell(shape.bellB), door: theirDoor } },
+                [...transfer, theirDoor]);
             }
             catch (e){
                 end(`attach failed: ${e}`);
@@ -2687,7 +2694,9 @@ export function joined({ handlers, calls, timeoutMs = JOIN_MS, left } = {}){
             try
             {
                 here = openMemory(envelope.memory, { id: envelope.id });
-                const parent = here.link(envelope.link, handlers, calls);
+                const end = envelope.link ?? attachedLinkAt(envelope.memory, envelope.linkAt,
+                    envelope.bellA, envelope.bellB).b;
+                const parent = here.link(end, handlers, calls);
                 answerLeave(envelope.door, here, left);
                 joinings.get(here)?.rung();
                 resolve(Object.assign(here, { extra: envelope.extra, parent }));

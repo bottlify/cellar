@@ -19,6 +19,7 @@
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { asOnAPage, test } from './test.fixture.js';
+import { createDoorbell, doorbellBytes } from './bell.js';
 import { createMemory, openMemory } from './memory.js';
 import { openRing, ringMemoryAt } from './ring.js';
 import { framesBytes, openFrames } from './frames.js';
@@ -71,6 +72,49 @@ test('an attached worker and parent both place records past the gather limit', a
     {
         await run.end(one.worker);
         await serving.catch(()=>{});
+        run.close();
+    }
+});
+
+test('attach reopens rings by place and preserves local and foreign bells', async()=>{
+    const run = await createMemory({ memory: { hot: 16 * 2 ** 20 }, threads: 4 });
+    const at = run.place(doorbellBytes(), { name: 'signal' });
+    const local = createDoorbell({ memory: run.memory, at });
+    const foreign = createDoorbell();
+    try
+    {
+        for (const shape of [{}, { bellA: local }, { bellB: foreign },
+            { bellA: foreign, bellB: local }])
+        {
+            const one = started();
+            const send = one.worker.postMessage.bind(one.worker);
+            /** @type {any} */
+            let sent;
+            one.worker.postMessage = (data, transfer)=>{
+                sent = data['@bottlify/cellar attach'];
+                send(data, transfer);
+            };
+            const { link } = await run.attach(one.worker, { link: { capacity: 4096,
+                words: 8, slots: 2, ...shape } });
+            const serving = link.serve();
+            try
+            {
+                assert.equal(sent.link, undefined);
+                assert.ok(Number.isInteger(sent.linkAt));
+                assert.equal(sent.bellA, shape.bellA === local ? local.index : shape.bellA);
+                assert.equal(sent.bellB, shape.bellB === local ? local.index : shape.bellB);
+                const value = 'a'.repeat(50000);
+                assert.equal(await link.call('worker', 'echo', [value]), value);
+            }
+            finally
+            {
+                await run.end(one.worker);
+                await serving.catch(()=>{});
+            }
+        }
+    }
+    finally
+    {
         run.close();
     }
 });
