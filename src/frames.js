@@ -1271,6 +1271,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             maybeClean(pageOf(frame));
         }
         const was = Atomics.exchange(all, index, state);
+        const changed = state ^ was;
+        // Pins alone, at every lend made and done: its kind counted as it was, and its flags and
+        // charge untouched.
+        if ((changed & (PIN - 1)) === 0)
+        {
+            Atomics.add(words, H_PINS, (state >>> PIN_SHIFT) - (was >>> PIN_SHIFT));
+            const first = (state >= PIN ? 1 : 0) - (was >= PIN ? 1 : 0);
+            if (first !== 0)
+            {
+                Atomics.add(words, H_PINNED, first);
+                const takeable = takeableNow(state) - takeableNow(was);
+                takeable !== 0 && Atomics.add(words, H_TAKEABLE, takeable);
+            }
+            wake(all, index, HEAD + H_SLEEPS);
+            return;
+        }
         // The negative FREE count already counts all backed frames. Aliases
         // take no new header word, preserving the existing memory layout.
         if ((was & KIND) !== ALIAS)

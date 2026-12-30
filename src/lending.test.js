@@ -152,7 +152,7 @@ test('a claim before the read stashes: the borrower reads the bytes as lent, the
             room: { count: 0, ms: 0, msPeak: 0, msPeakBytes: 0 } }, timedOut: 0, lostBegins: 0,
         withdrawn: 0, dropped: 0, pieced: 0, piecedBytes: 0, roomsGivenUp: 0,
         stashMost: 512, stashLongest: 512,
-        roomless: 0, idleWalks: 0, walked: 1,
+        roomless: 0, idleWalks: 0, walked: 1, slotsMost: 25,
         stashFree: 4096 });
 });
 
@@ -3151,4 +3151,47 @@ test('a lend with its room left by a close with leave keeps its room held for it
             `${how}: given back`);
         assert.equal(roomBack(lender, l.from, 4096), true, `${how}: the room back in use`);
     }
+});
+
+test('with hundreds of lends out, those read are given back as more are lent: the slots in use stay'
+    + ' near the lends out', ()=>{
+    const { from, lender, borrower } = lendingOf(4096, 1 << 16);
+    const kept = Array.from({ length: 600 }, ()=>lender.lend(from, 64));
+    assert.equal(lender.figures().slotsMost, 600);
+    // Three out at a time beside those: read in turn.
+    const out = [0, 1, 2].map(()=>lender.lend(from, 64));
+    for (let k = 0; k < 5000; k++)
+    {
+        borrowed(borrower, out[k % 3]);
+        out[k % 3] = lender.lend(from, 64);
+        assert.ok(out[k % 3] >= 0);
+    }
+    // A round of the look over 603 lends takes 151 lends, each done one waiting for it at most.
+    const { slotsMost, outstanding } = lender.figures();
+    assert.equal(outstanding, 603);
+    assert.ok(slotsMost <= 603 + 2 * 151, `${slotsMost} slots in use`);
+    for (const lend of [...kept, ...out])
+    {
+        borrowed(borrower, lend);
+    }
+    assert.equal(lender.figures().outstanding, 0);
+});
+
+test('with sixty-four lends out, a long one read gives its room back to the next few: the stash'
+    + ' holds three of them at most, not one for each lend the look goes round', ()=>{
+    const { from, lender, borrower } = lendingOf(1024, 1 << 22, 1 << 20);
+    for (let k = 0; k < 64; k++)
+    {
+        lender.lend(from, 64);
+    }
+    const length = 400_000;
+    const target = new Uint8Array(length);
+    for (let k = 0; k < 40; k++)
+    {
+        const lend = lender.lend(from, length);
+        lender.claim(from, length);
+        assert.equal(borrower.copyInto(lend, target), true);
+    }
+    const { stashMost } = lender.figures();
+    assert.ok(stashMost <= 3 * (1 << 19), `${stashMost} bytes of the stash held at most`);
 });
