@@ -1964,3 +1964,72 @@ test('every page Cellar places of its own is named: the segment of small ranges,
     assert.ok(names().filter(name=>name === 'small').length <= 2);
     run.close();
 });
+
+test('an initial length is a hint, with pages charged only on use', async()=>{
+    const hot = 32 * MIB;
+    const run = await createMemory({ memory: { hot, initial: 5 * MIB + 1 }, threads: 4 });
+    const base = await createMemory({ memory: { hot }, threads: 4 });
+    const peer = openMemory(run.memory);
+    try
+    {
+        assert.equal(run.memory.buffer.byteLength, 5 * MIB + 65536);
+        assert.equal(run.figures().pages.free, base.figures().pages.free);
+        assert.equal(run.figures().commit.limit, base.figures().commit.limit);
+        assert.equal(run.figures().head, base.figures().head);
+        assert.equal(run.limit, hot);
+        const first = run.place(8 * MIB);
+        assert.ok(run.memory.buffer.byteLength >= first + 8 * MIB);
+        new Uint8Array(run.memory.buffer)[first + 7 * MIB] = 123;
+        assert.equal(new Uint8Array(peer.memory.buffer)[first + 7 * MIB], 123);
+        run.give(first);
+        assert.equal(run.figures().pages.free, base.figures().pages.free);
+    }
+    finally
+    {
+        peer.close();
+        run.close();
+        base.close();
+    }
+    for (const memory of [{ hot, initial: 64 * MIB }, { hot, initial: 1, whole: true }])
+    {
+        const full = await createMemory({ memory, threads: 4 });
+        assert.equal(full.memory.buffer.byteLength, hot);
+        full.close();
+    }
+    for (const initial of [-1, 0.1, NaN, Infinity])
+    {
+        await assert.rejects(createMemory({ memory: { hot, initial } }), /initial bytes/);
+    }
+});
+
+test('a refused preferred initial length falls back to the head under the same maximum', async()=>{
+    const Constructor = WebAssembly.Memory;
+    const sizes = /** @type {number[][]} */ ([]);
+    const warn = console.warn;
+    WebAssembly.Memory = new Proxy(Constructor, {
+        construct(target, args, receiver){
+            sizes.push([args[0].initial, args[0].maximum]);
+            if (args[0].initial === 256)
+            {
+                throw new RangeError('initial size rejected by test');
+            }
+            return Reflect.construct(target, args, receiver);
+        },
+    });
+    try
+    {
+        console.warn = ()=>{};
+        const run = await createMemory({ memory: { hot: 32 * MIB, initial: 16 * MIB },
+            threads: 4 });
+        assert.deepEqual(sizes[0], [256, 512]);
+        assert.ok(sizes[1][0] < sizes[0][0]);
+        assert.equal(sizes[1][1], sizes[0][1]);
+        assert.equal(run.limit, 32 * MIB);
+        run.close();
+    }
+    finally
+    {
+        WebAssembly.Memory = Constructor;
+        console.warn = warn;
+    }
+});

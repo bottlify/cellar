@@ -35,6 +35,10 @@ Four sizes, each saying one thing:
   default. JavaScriptCore writes every page a shared memory grows by, and none of one made at its length: in
   Safari 1,024 MiB grown to took 984 MB and made whole 22. The pages the run writes are as many either way.
   Where the engine refuses the length the memory grows as any, said on the console.
+- **`initial`** - the length the memory is made at, in whole pages, for an engine that writes every page a
+  memory grows by where making it whole costs more than it saves; the head's length by default. Never below
+  the head, nor past hot RAM and reserve; `whole` goes before it. A length only: no page of the account is
+  taken for it. Where the engine refuses it the memory starts at the head, said on the console.
 - **`cacheFloor`** - the bytes of the hot RAM that are the cache's whatever a program wants, 0 by default, in
   whole pages, half the RAM at the most. While the cache holds fewer, no other take has the pages it lacks: a
   program that keeps the RAM full goes over its own frames that much sooner, and a body that comes later has its
