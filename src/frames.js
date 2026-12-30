@@ -1208,6 +1208,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const pageOf = frame=>get(frame, F_PAGE) & PAGE_MASK;
     /** Frame `frame` on page `page` from now on, its `MOVED` kept. @param {number} frame @param {number} page */
     const setPage = (frame, page)=>{
+        globalThis.TRACE?.(space, frame, -1, page, get(frame, F_GEN), memory.buffer);
         clean(get(frame, F_STATE)) && page !== NO_PAGE && maybeClean(page);
         put(frame, F_PAGE, page | (get(frame, F_PAGE) & MOVED));
     };
@@ -1261,6 +1262,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} frame @param {number} state
      */
     const setState = (frame, state)=>{
+        globalThis.TRACE?.(space, frame, state, pageOf(frame), get(frame, F_GEN), memory.buffer);
         const index = fw(frame, F_STATE);
         if (index < 0)
         {
