@@ -346,6 +346,8 @@ const HOME_MS = 8;
  * is not to be seen standing. Once one is away no other waits so, nor for memory held there.
  */
 const HOME_PATIENCE_MS = 50;
+/** The pages the RAM has free beside those paged out that `becomeWhole` brings back: 16 MiB. */
+const BROUGHT_SPARE = 256;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
 const STRAY_MS = 20;
 const STRAYS_AT_ONCE = 16;
@@ -1863,6 +1865,36 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         Atomics.store(words, WINDOW_AT + W_TICKET, NOBODY);
         Atomics.store(words, WINDOW_AT + W_STATE, WINDOW_WHOLE);
         return true;
+    };
+    /**
+     * The frames of the window paged out, where they are all that is away, `few` of them at the
+     * most and the RAM has that many pages free and as many more as a program soon asks: null
+     * otherwise. Under the lock.
+     *
+     * @param {number} few @returns {number[] | null}
+     */
+    const outAlone = few=>{
+        const end = homes();
+        const out = [];
+        for (let frame = 0; frame < end; frame++)
+        {
+            if (fw(frame, F_STATE) < 0)
+            {
+                frame = ((frame >>> CHUNK_SHIFT) + 1) * CHUNK_FRAMES - 1;
+                continue;
+            }
+            const kind = stateOf(frame) & KIND;
+            if (kind === FREE || ((kind === RESIDENT || kind === ALIAS)
+                && pageOf(frame) === homeOf(frame)))
+            {
+                continue;
+            }
+            if (kind !== ON_DISK || out.push(frame) > few)
+            {
+                return null;
+            }
+        }
+        return pages.free() >= out.length + BROUGHT_SPARE ? out : null;
     };
     /** Whether the last `takeFor` stopped at a home that comes free by itself, not for want of RAM. */
     let homeBusy = false;
@@ -8113,11 +8145,35 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * frame of it that is mapped lies on its page, none out, unfilled or on its way. False,
          * and nothing changed, where one does not; false for good where it is given up, or its
          * readers read the table. After it the word rises at the first want of RAM, as it does.
+         * With `bring`, frames paged out are read back first where they are all that is away, so
+         * many at the most, and the RAM has room to spare: one cold page kept a program that had
+         * 13,000 frames at home on tested reads to its end.
+         *
+         * @param {{ bring?: number }} [options]
+         * @returns {boolean}
          */
-        becomeWhole(){
+        becomeWhole({ bring = 0 } = {}){
             live();
-            return homes() > 0 && !byTable && (windowWhole() ? !goingSoon()
-                : locked(gatherWindow));
+            whole('frames', 'how many to bring back', bring);
+            if (homes() === 0 || byTable)
+            {
+                return false;
+            }
+            if (windowWhole())
+            {
+                return !goingSoon();
+            }
+            if (locked(gatherWindow))
+            {
+                return true;
+            }
+            const out = bring === 0 ? null : locked(outAlone, bring);
+            let back = out !== null && out.length > 0;
+            for (let k = 0; back && k < /** @type {number[]} */ (out).length; k++)
+            {
+                back = frames.fault(/** @type {number[]} */ (out)[k]) === 'ok';
+            }
+            return back && locked(gatherWindow);
         },
 
         /**

@@ -483,6 +483,54 @@ test('a window that starts away: a source\'s frames flagged until they are fille
     s.run.close();
 });
 
+test('a window kept from being whole by a few frames paged out reads them back where it is told'
+    + ' to and the RAM has room to spare', async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space } = s;
+    assert.equal(space.map(0, 32 * F), 'ok');
+    for (let frame = 0; frame < 32; frame++)
+    {
+        s.writes(frame * F + 5, frame + 1);
+    }
+    /** @type {number[]} */
+    const taken = [];
+    /** @param {number} left */
+    const leave = left=>{
+        while (run.pages.free() > left)
+        {
+            taken.push(/** @type {any} */ (run.pages.take()).page);
+        }
+    };
+    leave(0);
+    // Its readers are told by the first want of RAM.
+    for (let turn = 0; turn < 50 && s.state() === 0; turn++)
+    {
+        space.map(40 * F, F);
+    }
+    const flags = new Uint8Array(run.memory.buffer, s.options.flags.at, 64 * 16);
+    const away = ()=>[3, 4].filter(frame=>(flags[frame * 16] & AWAY) !== 0).length;
+    for (let turn = 0; turn < 50 && s.disk.size < 2; turn++)
+    {
+        space.evictNow(3 * F, 2 * F);
+        space.settle();
+    }
+    space.unmap(40 * F, F);
+    space.settle();
+    // One went for the want of RAM itself, maybe.
+    const out = s.disk.size;
+    assert.deepEqual([s.state(), away(), out === 2 || out === 3], [1, 2, true]);
+    leave(100);
+    assert.equal(space.becomeWhole({ bring: 8 }), false, 'no room to spare');
+    taken.splice(0).forEach(page=>run.pages.give(page));
+    assert.equal(space.becomeWhole(), false, 'not told to');
+    assert.equal(space.becomeWhole({ bring: out - 1 }), false, 'more than it may');
+    assert.deepEqual([s.state(), away()], [1, 2]);
+    assert.equal(space.becomeWhole({ bring: 8 }), true);
+    assert.deepEqual([s.state(), s.whole()], [0, 32]);
+    assert.deepEqual([s.reads(3 * F + 5), s.reads(4 * F + 5)], [4, 5]);
+    run.close();
+});
+
 test('the memory grows with the frames mapped and no further, and the window\'s top says how far;'
     + ' a top raised ahead keeps others out and grows nothing', async()=>{
     for (const more of [{}, { table: true }])

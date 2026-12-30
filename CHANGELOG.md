@@ -81,6 +81,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **`watchLeft` tells no write where room is given again as zeros.** The keeper's own zeros were read as the last owner's late write.
 - **`Keeper.onHomes()`**: the bodies that lie on a program's homes, and what keeps each there.
 - **Memory held in the cache lies below a program's homes.** Bodies filled the room there but 16 MiB, and what was held past that went to the RAM's far end, where the program came to it: one frame away from its home had all its code made again. Bodies leave for it now (`figures().clearedLow`, how often).
+- **`becomeWhole({ bring })`** reads back the few frames paged out that keep a window from being whole.
 - **A step of spans that grow gives nothing out twice.** One that took the pages of a step given back, as many pages but laid out otherwise, was read as the old one by a thread that had opened that: some spans had two owners.
 - **Spans whose steps grow.** `run.spans(bytes, { most, step })`: a page first, each step after it as long as all before it together, up to `step`, and each run filled to its last page: a step of 256 KiB took five pages for four of spans.
 - **A wait makes nothing of its own, compiled well or not.** Past what `Atomics.waitAsync` makes, 113 bytes in Chrome, a wait on the event loop made 20 to 170 more, and a blocking one with servers some 500 in Node.

@@ -103,7 +103,9 @@ the calling thread's own section among them), and each frame is flagged until it
 `window: { flags, starts: 'away' }` begins at 1: a `source` answers with its frames flagged and not
 filled, and each is filled at its first fault or by a host's own in the background. `space.becomeWhole()`
 then puts the word to 0 where every frame mapped lies filled on its page, and answers false, with
-nothing changed, where one does not. The word rises after it as before.
+nothing changed, where one does not. The word rises after it as before. `becomeWhole({ bring: n })`
+reads back up to `n` frames paged out first, where they are all that is away and the RAM has 16 MiB
+more free than they take.
 
 `window: { table: true }` is for readers that read the table at every access and gain by their frames
 lying in order: each frame has its home, and trims, page-outs, deferral, lending and `detach` are as in
