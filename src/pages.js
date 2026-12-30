@@ -585,6 +585,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => ({ page: number, length: number } | null)} placeWanted  {@internal} the pages
  *     `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
  * @property {(place: { page: number, length: number }) => void} placeCleared  {@internal}
+ * @property {(length: number, extra: number) => boolean} fitsInside  {@internal} whether a
+ *     run and its lists fit in the memory already reached, in one run or two
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
@@ -2061,13 +2063,17 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 const least = Math.ceil(short / PAGE_BYTES);
                 const left = first + count - lengthOf(memory) / PAGE_BYTES;
+                // In a sparse memory a single page past a segment can cost a full step.
+                // Keep the 1 MiB minimum for views shared by many threads. A larger
+                // request already amortises the cost of refreshing the views.
+                const step = floored && homes.count === 0 ? STEP_LEAST : stepNow();
                 try
                 {
-                    growMemory(memory, Math.max(least, Math.min(stepNow(), left)));
+                    growMemory(memory, Math.max(least, Math.min(step, left)));
                 }
                 catch (e){
                     // No room for the step: what is needed, or refused as that is.
-                    if (least >= Math.min(stepNow(), left))
+                    if (least >= Math.min(step, left))
                     {
                         throw e;
                     }
@@ -3688,6 +3694,29 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 : among ? highestIn(homesLo, edgeNow(), length, unit) : besideRun(length, unit);
             return start < 0 ? null : first + start;
         },
+        fitsInside(length, extra){
+            readKept();
+            // A run kept for a waiting taker must still be claimed whole.
+            if (keptTo > keptFrom)
+            {
+                return false;
+            }
+            let largest = 0;
+            let second = 0;
+            for (let end = reachedNow(); end > 0;)
+            {
+                const from = pastRun(end, 0);
+                const span = end - from;
+                second = Math.max(second, Math.min(largest, span));
+                largest = Math.max(largest, span);
+                if (largest >= length + extra || (largest >= length && second >= extra))
+                {
+                    return true;
+                }
+                end = pastRun(from, -1);
+            }
+            return false;
+        },
         highestRun(length, unit = 1, limit = count){
             check();
             whole('pages', 'a run of', length, 1);
@@ -4888,9 +4917,10 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         let run = null;
         let longest = Infinity;
         const beside = pages.homes > 0;
-        // A cache segment can stop growing and start another one. Try shorter runs
-        // inside memory before growing it for the actual take, never for spare room.
-        const inside = cache && !beside;
+        // The cache with a floor can afford separate lists. Without a floor, keep
+        // the growth room together to avoid using the last pages for new lists.
+        // Try shorter runs before growing memory for spare room.
+        const inside = floored && !beside;
         // What never moves is given no room to grow beside homes: it lies closest there.
         let free = stays && beside ? length : Math.ceil(room / PAGE_BYTES);
         let among = false;
@@ -5047,6 +5077,11 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 pages.give(page);
             }
         },
+        // takeAt cannot extend past the account, even into the memory's reserve.
+        growLimit: (pages.first + pages.count) * PAGE_BYTES,
+        // The extra page of a segment's lists can lie apart from its body.
+        inside: floored && pages.homes === 0 ? (bytes, extra = 0)=>pages.fitsInside(
+            Math.ceil(bytes / PAGE_BYTES), Math.ceil(extra / PAGE_BYTES)) : undefined,
         overFloor: ()=>(cache ? pages.overFloor() : Infinity),
         // Whatever arena of the run a host opens its keeper over: its ranges are the cache's.
         forCache: ()=>(cache || pages.floor === 0 ? self : pageArena(memory, pages, mark, true)),

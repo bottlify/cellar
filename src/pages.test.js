@@ -1492,7 +1492,9 @@ test('the highest free run is found and not taken; an arena\'s range that will g
 
 test('a cache reuses shorter runs before growing memory for optional room', ()=>{
     const memory = memoryOf(256);
-    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 256 });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 256,
+        floored: true });
+    pages.setFloor(1);
     const arena = pageArena(memory, pages, undefined, true);
     pages.takeAt(1, 64);
     const held = memory.buffer.byteLength;
@@ -1512,6 +1514,147 @@ test('a cache reuses shorter runs before growing memory for optional room', ()=>
     assert.equal(memory.buffer.byteLength, held, 'even an exact fit is reused');
     assert.ok(arena.take(2 * PAGE_BYTES, PAGE_BYTES, 64 * PAGE_BYTES) >= held);
     assert.ok(memory.buffer.byteLength > held, 'the actual demand grows memory');
+});
+
+test('a cache tries another segment before growing across the end of memory', async()=>{
+    for (const free of [0, 16, 17, 64])
+    {
+        const memory = new WebAssembly.Memory({ initial: 2048, maximum: 4097, shared: true });
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096,
+            floored: true });
+        pages.setFloor(1);
+        const arena = pageArena(memory, pages, undefined, true);
+        const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 16 << 20, disk: null,
+            memory: arena });
+        const reader = readerOf(keeper);
+        const take = arena.take;
+        // Leave the last 32 pages for the first segment after the keeper's control ranges.
+        arena.take = (...args)=>{
+            if (args[0] === 17 * PAGE_BYTES)
+            {
+                arena.take = take;
+                for (let page = 1; page < 2016; page++)
+                {
+                    if (!pages.taken(page))
+                    {
+                        pages.takeAt(page, 1);
+                    }
+                }
+            }
+            return take(...args);
+        };
+        const first = new Uint8Array(16 * PAGE_BYTES).fill(17);
+        const next = new Uint8Array(16 * PAGE_BYTES).fill(39);
+        assert.ok(reader.put('part1', first));
+        assert.equal(arena.take, take);
+        // 15 pages left at the end. A new segment needs 16 for data, one for lists.
+        for (let page = 128; page < 128 + free; page++)
+        {
+            pages.give(page);
+        }
+        assert.ok(reader.put('part2', next));
+        const growth = memory.buffer.byteLength / PAGE_BYTES - 2048;
+        assert.equal(growth, free === 0 ? 16 : 0, `growth with ${free} free below`);
+        assert.deepEqual(reader.with('part1', view=>view.slice()), first);
+        assert.deepEqual(reader.with('part2', view=>view.slice()), next);
+        keeper.close();
+    }
+});
+
+test('a body and its lists can use separate holes and keep the accounting exact', async()=>{
+    for (const longest of [9, 16, 17])
+    {
+        const memory = new WebAssembly.Memory({ initial: 2048, maximum: 4097, shared: true });
+        const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096,
+            floored: true });
+        pages.setFloor(1);
+        const arena = pageArena(memory, pages, undefined, true);
+        const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 16 << 20, disk: null,
+            memory: arena });
+        const reader = readerOf(keeper);
+        // Warm the index, then put a taker's pages between the holes.
+        assert.ok(reader.put('index', Uint8Array.of(7)));
+        const held = [];
+        for (let page = 1; page < 2048; page++)
+        {
+            if (!pages.taken(page))
+            {
+                assert.ok(pages.takeAt(page, 1));
+                held.push(page);
+            }
+        }
+        for (let left = 1115, page = 128; left > 0; page += longest + 1)
+        {
+            const size = Math.min(left, longest);
+            for (let i = 0; i < size; i++)
+            {
+                assert.ok(held.includes(page + i));
+                pages.give(page + i);
+            }
+            left -= size;
+        }
+        assert.equal(pages.figures().touchedFree, 1115);
+        const body = new Uint8Array(16 * PAGE_BYTES).fill(42);
+        assert.ok(reader.put('body', body));
+        assert.deepEqual(reader.with('body', view=>view.slice()), body);
+        assert.equal(memory.buffer.byteLength / PAGE_BYTES - 2048, longest < 16 ? 17 : 0);
+        const taken = ()=>4096 - pages.free() - (held.length - 1115);
+        const counted = ()=>{
+            const f = keeper.figures();
+            return (f.indexBytes + f.segmentBytes) / PAGE_BYTES;
+        };
+        assert.equal(taken(), counted());
+        keeper.drop('body');
+        keeper.sweep();
+        assert.equal(taken(), counted());
+        assert.deepEqual(reader.with('index', view=>view.slice()), Uint8Array.of(7));
+        keeper.close();
+    }
+});
+
+test('a free segment end joins nine adjacent pages for a larger body', async()=>{
+    const memory = new WebAssembly.Memory({ initial: 2048, maximum: 4097, shared: true });
+    const pages = openPages({ identity: identity(), memory, at: 0, first: 1, count: 4096,
+        floored: true });
+    pages.setFloor(1);
+    const arena = pageArena(memory, pages, undefined, true);
+    const keeper = await openKeeper({ budget: 8 << 20, segmentBytes: 16 << 20, disk: null,
+        memory: arena });
+    const reader = readerOf(keeper);
+    const first = new Uint8Array(8 * PAGE_BYTES).fill(13);
+    const take = arena.take;
+    let base = -1;
+    arena.take = (...args)=>{
+        const offset = take(...args);
+        if (args[0] === 9 * PAGE_BYTES)
+        {
+            base = offset / PAGE_BYTES + 1;
+        }
+        return offset;
+    };
+    assert.ok(reader.put('first', first));
+    assert.ok(reader.put('tail', first));
+    assert.ok(base >= 0);
+    for (let page = 1; page < 2048; page++)
+    {
+        if (!pages.taken(page))
+        {
+            pages.takeAt(page, 1);
+        }
+    }
+    for (let page = base + 16; page < base + 25; page++)
+    {
+        pages.give(page);
+    }
+    pages.give(128);
+    keeper.drop('tail');
+    assert.equal(pages.highestRun(10, 1, 2047), null);
+    const body = new Uint8Array(16 * PAGE_BYTES).fill(37);
+    assert.ok(reader.put('body', body));
+    assert.equal(memory.buffer.byteLength, 2048 * PAGE_BYTES);
+    assert.deepEqual(reader.with('first', view=>view.slice()), first);
+    assert.deepEqual(reader.with('body', view=>view.slice()), body);
+    keeper.close();
 });
 
 test('room for a growing segment does not grow a sparse memory to its limit', ()=>{

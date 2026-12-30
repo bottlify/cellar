@@ -63,6 +63,9 @@ export const RANGE_UNIT = 4096;
  * its user makes it or can make none, and `chooseRun(generation, offset)` that it lies there;
  * `overFloor()` how many pages its user holds past those it keeps whatever is wanted, and
  * `forCache()` the arena whose ranges count to those, which a keeper asks for as it opens;
+ * `growLimit` the byte no extension passes, even where the buffer can grow, and
+ * `inside(bytes, extra)` whether a range, and `extra` bytes apart from it, have room within
+ * the memory's length: a hint, the range is still taken in the usual way;
  * `onWanted(answer, inWait)` runs `answer` on its user's thread's event loop each time that
  * want rises, and `inWait` in that thread's own waits for room, and `wantsAt()` is the word
  * that moves then, for a wait of that thread to watch; `wants()` which want it is by now, and
@@ -89,6 +92,8 @@ export const RANGE_UNIT = 4096;
  *     overFloor?: () => number, forCache?: () => Arena,
  *     homesFrom?: number,
  *     beside?: (bytes: number) => boolean,
+ *     growLimit?: number,
+ *     inside?: (bytes: number, extra?: number) => boolean,
  *     homesEnd?: () => number,
  *     placeWanted?: () => ({ at: number, bytes: number } | null),
  *     placeCleared?: (place: { at: number, bytes: number }) => void,

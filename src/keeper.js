@@ -52,7 +52,8 @@ import { accountBytes, createAccountMemory, openAccount, openCharge } from './ac
 import { UNIT, blockOf, buddyBytes, checkSegmentBytes, createBuddy, grainsOf, watchSegments }
     from './buddy.js';
 import { RANGE_UNIT, createArena } from './arena.js';
-import { bufferReaching, bufferTo, drawNumber, viewReaching, viewsTo, zero } from './bytes.js';
+import { bufferReaching, bufferTo, drawNumber, lengthOf, viewReaching, viewsTo,
+    zero } from './bytes.js';
 import { addToSum, beginSum, bodySum, endSum, newSum, SUM_STEP } from './body-sum.js';
 import { BASE, DELTA, DOUBT, chunkWriter, readIndexFile } from './index-file.js';
 import { isShared } from './memory64.js';
@@ -1999,17 +2000,28 @@ async function keeperOf(options, taking){
         // so a run the spaces make for its refusal is taken whole (a run kept is taken by
         // no other take). Else the lists first, so they leave the pages after the body
         // free for growth: two pages apart, which the spaces' demand gives as any.
-        const together = reaching && whole > holdUnit;
         const stays = list === heldSegments;
         const listsRoom = listsOf(firstCover);
+        // Where only the body fits, take it first. Its lists can use a separate
+        // small hole, just as when they move on widening. Respect a run kept whole.
+        const split = reaching && whole > holdUnit && arena.inside !== undefined
+            && !arena.inside(listsRoom + whole) && arena.inside(whole, listsRoom);
+        const together = reaching && whole > holdUnit && !split;
+        const body = split ? takeSegment(whole, segmentAlign, whole, stays) : -1;
         const lists = together
             ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays)
-            : takeSegment(buddyBytes(firstCover), RANGE_UNIT, undefined, stays);
-        const base = lists < 0 ? -1 : together ? lists + listsRoom
+            : split && body < 0 ? -1 : takeSegment(buddyBytes(firstCover), RANGE_UNIT,
+                undefined, stays);
+        const base = lists < 0 ? -1 : together ? lists + listsRoom : split ? body
             : reaching ? takeSegment(whole, segmentAlign, segmentBytes, stays)
                 : takeSegment(segmentBytes);
         if (base < 0)
         {
+            if (body >= 0)
+            {
+                arena.give(body, whole);
+                sayTaken(-whole);
+            }
             if (!together && lists >= 0)
             {
                 arena.give(lists, buddyBytes(firstCover));
@@ -2247,34 +2259,35 @@ async function keeperOf(options, taking){
     };
 
     /**
-     * Whether shared segment `at` can grow to hold `length` bytes no block within its reach has
-     * room for: the lowest block past those lies in the segment, takes pages the budget has, and
-     * none of them is the one that stopped it last, another's still. Asked before its lists are
-     * tried, as a full cache asks every segment at each put.
+     * End of the first candidate block past the reach of shared segment `at`, rounded to
+     * pages. Returns -1 if it would pass the segment or the budget, or the page that
+     * stopped it last still belongs to another. Asked before trying the lists.
      *
      * @param {number} at @param {number} length
      */
-    const mayGrow = (at, length)=>{
+    const growthEnd = (at, length)=>{
         const one = segmentAt(at);
         const block = blockOf(length);
         let start = Math.max(0, (Math.floor((one.reach - length) / block) + 1) * block);
         // The block its reach lies in, or the one after where a body lies there.
         start += start < one.cover && block <= one.cover && !buddyOf(at).bare(start, block)
             ? block : 0;
-        if (start + length > segmentBytes || (one.stoppedAt >= one.reach
+        const end = one.base + heldOf(start + length);
+        if (start + length > segmentBytes || end > (arena.growLimit ?? Infinity)
+            || (one.stoppedAt >= one.reach
             && start + length > one.stoppedAt
             && Math.floor(start / holdUnit) * holdUnit <= one.stoppedAt
             && arena.taken?.(one.base + one.stoppedAt) === true))
         {
-            return false;
+            return -1;
         }
         const from = Math.max(one.reach, Math.floor(start / holdUnit) * holdUnit);
         if (!reaching || mayTake(heldOf(start + length) - from))
         {
-            return true;
+            return end;
         }
         lacksBudget = true;
-        return false;
+        return -1;
     };
 
     /**
@@ -2343,25 +2356,66 @@ async function keeperOf(options, taking){
                 }
             }
         }
+        // First try the segments that can extend within the current memory. Keep
+        // the others as a fallback if a new segment cannot use the holes below.
+        const inside = reaching && avoidEnd === 0 ? arena.inside : undefined;
+        const limit = inside ? lengthOf(arena.memory) : Infinity;
+        let deferred = false;
         for (let i = 0; i < list.length; i++)
         {
             const at = list[i];
-            const offset = !avoided(at) && mayGrow(at, length) ? placeCovered(at, length) : -1;
-            if (offset < 0)
+            const end = avoided(at) ? -1 : growthEnd(at, length);
+            if (end < 0)
             {
                 continue;
             }
-            if (!grow(at, Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length))), offset))
+            if (end > limit)
             {
-                buddyOf(at).give(offset, length);
+                deferred = true;
                 continue;
             }
-            return at * segmentBytes + offset;
+            const placed = extendFor(at, length);
+            if (placed >= 0)
+            {
+                return placed;
+            }
+        }
+        const need = freshNeed(length);
+        const knownRefusal = believes && need >= noneOver && noneAt === tick();
+        if (inside && !knownRefusal && mayTake(need))
+        {
+            // Release empty pages between bodies before asking for a longer run.
+            if (need > holdUnit && !inside(need))
+            {
+                giveFree(fitsInside, need);
+            }
+            if (deferred && inside(need, listsOf(firstCover)))
+            {
+                const placed = startSegment(list, length, need);
+                if (placed >= 0)
+                {
+                    return placed;
+                }
+            }
+        }
+        if (deferred)
+        {
+            for (let i = 0; i < list.length; i++)
+            {
+                const at = list[i];
+                if (!avoided(at) && growthEnd(at, length) >= 0)
+                {
+                    const placed = extendFor(at, length);
+                    if (placed >= 0)
+                    {
+                        return placed;
+                    }
+                }
+            }
         }
         // One segment more, only where the budget holds what the body takes in
         // it: taken for a body refused, it would hold none.
-        const need = freshNeed(length);
-        if (believes && need >= noneOver && noneAt === tick())
+        if (knownRefusal)
         {
             believed = true;
             return -1;
@@ -2378,6 +2432,29 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
+        return startSegment(list, length, need);
+    };
+
+    /** @param {number} bytes */
+    const fitsInside = bytes=>arena.inside?.(bytes) === true;
+
+    /** @param {number} at @param {number} length */
+    const extendFor = (at, length)=>{
+        const offset = placeCovered(at, length);
+        if (offset < 0)
+        {
+            return -1;
+        }
+        if (!grow(at, Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length))), offset))
+        {
+            buddyOf(at).give(offset, length);
+            return -1;
+        }
+        return at * segmentBytes + offset;
+    };
+
+    /** @param {number[]} list @param {number} length @param {number} need */
+    const startSegment = (list, length, need)=>{
         const made = newShared(list, need);
         if (made < 0)
         {

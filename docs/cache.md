@@ -311,7 +311,9 @@ highest such run (or of half of it, and so on) within the pages already reached
 plus twice the run length, searching at least the first 64 pages where available.
 This leaves the low pages for other takes without growing a sparse memory to its limit.
 In a run with a `cacheFloor` and no window a shorter run inside the memory, down to what the body
-needs, goes before growing the memory for room to grow in.
+needs, goes before growing the memory for room to grow in. A segment whose next pages lie past the
+memory's end waits there too while another segment or a new one has room inside, a new one's room
+lists may lie apart from its body, and the memory grows by 1 MiB, or by what is asked where that is more.
 If no longer run fits there, the lowest run that fits the request is used. Where a
 machine took the next page, the segment grows no more and a body goes to another, so a body of
 512 bytes holds one page of the machine's memory, not a whole segment. An
