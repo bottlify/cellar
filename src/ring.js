@@ -67,6 +67,10 @@ const BELL_AT = 2;
 const ROOM_BELL_AT = 3;
 const ELSEWHERE = -1;
 const CLOSED = 4;
+/** What a thread inside its `close` adds to it, beside one for each close done. */
+const CLOSER = 1 << 16;
+/** How long another is waited for there: one taken off its core for a while was 23 ms late. */
+const CLOSER_MS = 100;
 const LAYOUT = 5;
 const CAPACITY = 6;
 const ROOM_WANTED = 7;
@@ -472,9 +476,14 @@ export function openSides(memory, layout, other = layout, opening, writers = fal
      * Ends the ring for both sides: a writer waiting for room, and every
      * write after, end with `RingClosed`; the reader is rung, reads what
      * was written before, and finds `closed()` true. This opening's end is free again.
+     *
+     * Once it returns nobody that began to close the ring writes there: the other side gives the
+     * memory back as it finds it closed, and closed it first, and this one's bells rang after
+     * that, one more in a word of what another had put there.
      */
     const close = ()=>{
-        Atomics.store(control, CLOSED, 1);
+        // Seen closed from here on, by one who is inside still.
+        Atomics.add(control, CLOSED, CLOSER);
         // Moved, not only notified: a writer that looked at the closed
         // word just before and sleeps just after finds the word moved.
         Atomics.add(control, ROOM, 1);
@@ -482,6 +491,25 @@ export function openSides(memory, layout, other = layout, opening, writers = fal
         bell.ring();
         roomRung?.ring();
         end?.release();
+        // The last this opening writes there.
+        Atomics.add(control, CLOSED, 1 - CLOSER);
+        if (Atomics.load(control, CLOSED) >= CLOSER)
+        {
+            othersClosed();
+        }
+    };
+    /** Waits for another thread inside its `close`, some instructions long, or till it is gone. */
+    const othersClosed = ()=>{
+        for (const until = performance.now() + CLOSER_MS; performance.now() < until;)
+        {
+            for (let looks = 0; looks < 64; looks++)
+            {
+                if (Atomics.load(control, CLOSED) < CLOSER)
+                {
+                    return;
+                }
+            }
+        }
     };
     /**
      * The writer's doorbell, rung as room is freed while the writer wants it.
