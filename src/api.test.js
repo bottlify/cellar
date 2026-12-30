@@ -50,7 +50,8 @@ const ROOT = [
     'WrongLayout',
     'channelBytes', 'doorbellBytes', 'journalBytes', 'linkBytes',
     'WriteUnderWay', 'createSeqlockMemory', 'openSeqlock', 'seqlockBytes',
-    'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ringMemoryAt',
+    'ringBytes', 'tableBytes', 'createMemory', 'openMemory', 'joined', 'RunBroken', 'ThreadRunsOn',
+    'ringMemoryAt',
     'linkMemoryAt',
     'LOCK_FREE', 'LOCK_HELD', 'LOCK_SLEEPERS', 'openWords', 'openWritersRing', 'wordsBytes',
 ];

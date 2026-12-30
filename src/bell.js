@@ -561,6 +561,24 @@ export const tellSleeps = (words, index, sleeps = -1)=>{
     };
 };
 /**
+ * Whether this thread may say where it sleeps in the `bytes` at byte `at` of some memory: asked at
+ * each give of a small range, whose length is looked up only then.
+ *
+ * @param {number} at @param {number} bytes
+ */
+export const tellsIn = (at, bytes)=>{
+    for (let i = 0; i < signs.length; i++)
+    {
+        const sign = signs[i].deref();
+        const place = sign === undefined ? -1 : sign.words.byteOffset + sign.index * 4;
+        if (place >= at && place < at + bytes)
+        {
+            return true;
+        }
+    }
+    return false;
+};
+/**
  * This thread says no more where it sleeps in the `bytes` at byte `at` of `buffer`, about to be
  * given back: a link's bell was served on after its worker's end gave its range, and each wait
  * wrote eight bytes over what another had put there. Who serves by such a word serves on, woken

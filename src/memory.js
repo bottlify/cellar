@@ -60,7 +60,7 @@ import { SPANS_STEP, spansBytes, spansHeadBytes, spansOver, spansWithin, writeSp
 import { GRAIN } from './buddy.js';
 import { NoRoom, createReader } from './reader.js';
 import { readText, writeText } from './text.js';
-import { doorbellBytes, openDoorbell, tellNoMore, whole } from './bell.js';
+import { doorbellBytes, openDoorbell, tellNoMore, tellsIn, whole } from './bell.js';
 import { createLinkMemory, linkBytes, openLink } from './link.js';
 import { WATCH_BYTES } from './left-pages.js';
 import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
@@ -1129,7 +1129,8 @@ function handleOf(memory, directory, identities, identity, pages){
         try
         {
             const spans = smallOf(n);
-            spans.holds(at) && tellNoMore(memory.buffer, at, spans.lengthOf(at));
+            tellsIn(at, PAGE_BYTES) && spans.holds(at)
+                && tellNoMore(memory.buffer, at, spans.lengthOf(at));
             if (!spans.giveIfPlaced(at))
             {
                 return false;
@@ -1250,7 +1251,8 @@ function handleOf(memory, directory, identities, identity, pages){
         // A small range's fence is checked by the spans' give.
         if (at >= smallBase && at < smallBase + small.bytes)
         {
-            smalls.holds(at) && tellNoMore(memory.buffer, at, smalls.lengthOf(at));
+            tellsIn(at, small.bytes) && smalls.holds(at)
+                && tellNoMore(memory.buffer, at, smalls.lengthOf(at));
             if (!smalls.giveIfPlaced(at))
             {
                 throw new RangeError(`memory: no range placed at ${at}`);
