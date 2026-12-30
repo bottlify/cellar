@@ -14,6 +14,9 @@ export default [
             '**/node_modules/**',
             '**/dist/**',
             '**/vendor/**',
+            // One evening's measuring and hunting, kept as it was run.
+            'scripts/hunt/**',
+            'scripts/safari/**',
             'tools/*/reports/**',
             '.ghidra/**',
             '.ghidra-home/**',

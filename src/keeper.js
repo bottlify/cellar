@@ -9057,7 +9057,7 @@ async function keeperOf(options, taking){
             .find(one=>one.buddy !== null && one.reach > one.cover);
         return past === undefined ? null
             : `a segment reaches ${past.reach} bytes, its room lists ${past.cover}`;
-    }, ()=>({ live: [...liveSegments], held: [...heldSegments], segments, get, stateOf: id=>stateOf(stateWordOf(id)), R_SEGMENT, offsetIn, nameOf, holdUnit }));
+    });
     return keeper;
 }
 

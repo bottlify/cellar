@@ -1,7 +1,7 @@
 # A hunt, not finished: who writes into a page it no longer holds
 
-Not for `dev`: the hooks in `src/frames.js` (`TRACE`) and `src/keeper.js` (a third argument of
-`watchSegments.opened`) are for these scripts alone. Each takes the tree to test first.
+The hooks these read by, `TRACE` in `src/frames.js` and a third argument of `watchSegments.opened` in
+`src/keeper.js`, are not in this tree: they are in commit 1bc4801, which is in its history. Each takes the tree to test first.
 
 - `node scripts/hunt/buddyfuzz.mjs <tree> 300` - random steps of the room lists, whole after each.
 - `node scripts/hunt/machine.mjs <tree> 1-100 4000` - one thread: a window, two spaces, a cache; after
