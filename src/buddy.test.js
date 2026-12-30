@@ -441,3 +441,19 @@ test('marks lie in the memory a byte a grain as before, and an offset outside th
     assert.ok(new Uint8Array(buffer, at + buddyBytes(bytes)).every(byte=>byte === 0x20));
     assert.ok(new Uint8Array(buffer, 0, at).every(byte=>byte === 0x20));
 });
+
+test('bodies asked for in a page inside a larger free block are none; the lists are whole', ()=>{
+    const SPAN = 65536;
+    const buddy = createBuddy(8 * SPAN);
+    for (let owner = 0; owner < 8; owner++)
+    {
+        buddy.place(SPAN, 8 * SPAN, owner);
+    }
+    // Twins: one block of two pages, that starts at the page before.
+    buddy.give(2 * SPAN, SPAN);
+    buddy.give(3 * SPAN, SPAN);
+    assert.deepEqual(buddy.ownersWithin(3 * SPAN, SPAN), []);
+    assert.deepEqual(buddy.ownersWithin(2 * SPAN, SPAN), []);
+    assert.deepEqual(buddy.ownersWithin(3 * SPAN + GRAIN, GRAIN), []);
+    assert.deepEqual(buddy.ownersWithin(0, 8 * SPAN), [0, 1, 4, 5, 6, 7]);
+});

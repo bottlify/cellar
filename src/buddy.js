@@ -602,6 +602,12 @@ export function createBuddy(bytes, store){
                         found[count++] = all[OWNERS + start];
                         at = start + all[LENGTHS + start];
                     }
+                    // Inside a larger free block, twins given back joined: no mark lies before
+                    // its end, and the walk begins there.
+                    else if (marks[MARKS + start] === (FREE | order))
+                    {
+                        at = start + (1 << order);
+                    }
                     break;
                 }
             }
