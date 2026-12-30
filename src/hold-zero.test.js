@@ -33,32 +33,49 @@ const zeroIn = (view, said)=>{
 };
 const resident = ()=>Number(/^Rss:\s+(\d+)/m.exec(readFileSync(SMAPS, 'utf8'))?.[1]) / 1024;
 
+/** @param {number[]} of */
+const median = of=>of.sort((a, b)=>a - b)[Math.floor(of.length / 2)];
+
 test('memory held for zero that nobody had costs no resident page till it is written',
     { skip: !existsSync(SMAPS) && 'no smaps_rollup here' }, async()=>{
-        const { run, reader } = await bottle();
-        // The segment, its lists and the code that places, there already.
-        reader.hold('warm', PAGE, { zero: true });
-        resident();
-        // In a segment beside others, in one it begins, and in one of its own.
-        for (const length of [4 * MIB, 2 * MIB, 3 * MIB, 6 * MIB])
+        const lengths = [4 * MIB, 2 * MIB, 3 * MIB, 6 * MIB];
+        /** @type {{ held: number[], written: number[] }[]} */
+        const cost = lengths.map(()=>({ held: [], written: [] }));
+        /** @type {number[]} */
+        const first = [];
+        const runs = [];
+        // What else the process takes meanwhile is counted too, near a MiB at times: the median of
+        // five. Each run stands to the end, or its memory let go of would be counted off.
+        for (let round = 0; round < 5; round++)
         {
+            const { run, reader } = await bottle();
+            runs.push(run);
             const before = resident();
-            const held = reader.hold(`held/${length}`, length, { zero: true });
-            const after = resident();
-            assert.ok(held !== null);
-            assert.ok(after - before < 0.8, `${after - before} MiB for ${length / MIB}`);
-            held.fill(1);
-            assert.ok(resident() - after > length / MIB * 0.8, 'the measure sees what is written');
+            assert.ok(reader.hold('first', 4 * MIB, { zero: true }) !== null);
+            first.push(resident() - before);
+            // The segment, its lists and the code that places, there already.
+            reader.hold('warm', PAGE, { zero: true });
+            // In a segment beside others, in one it begins, and in one of its own.
+            for (const [k, length] of lengths.entries())
+            {
+                const without = resident();
+                const held = reader.hold(`held/${length}`, length, { zero: true });
+                const after = resident();
+                assert.ok(held !== null);
+                cost[k].held.push(after - without);
+                held.fill(1);
+                cost[k].written.push(resident() - after);
+            }
         }
-        run.close();
+        for (const [k, { held, written }] of cost.entries())
+        {
+            const mib = lengths[k] / MIB;
+            assert.ok(median(held) < 0.8, `${held} MiB for ${mib}`);
+            assert.ok(median(written) > mib * 0.8, 'the measure sees what is written');
+        }
         // The first of a run: its segment is taken for it.
-        const fresh = await bottle();
-        const before = resident();
-        assert.ok(fresh.reader.hold('first', 4 * MIB, { zero: true }) !== null);
-        // What else the process takes meanwhile is counted too, near a MiB at times.
-        const grew = resident() - before;
-        assert.ok(grew < 2, `${grew} MiB for the first, of 4 held`);
-        fresh.run.close();
+        assert.ok(median(first) < 2, `${first} MiB for the first, of 4 held`);
+        runs.forEach(run=>run.close());
     });
 
 test('memory held for zero over pages others had: every byte is zero', async()=>{
