@@ -2336,8 +2336,8 @@ function handleOf(memory, directory, identities, identity, pages){
          * Terminates a worker attached here and says it gone, as its end does: in a
          * browser, the one way to know a worker ended.
          *
-         * Throws `ThreadRunsOn` where a browser's thread runs on after `withinMs`, as one in an endless loop of
-         * wasm does in WebKit: it writes on, so what it has stays its own till it ends.
+         * Throws `ThreadRunsOn` where a browser's thread runs on after `withinMs`, as one in an
+         * endless loop of wasm does in WebKit: what it has stays its own till it ends.
          *
          * @param {AttachedWorker} worker @param {{ withinMs?: number }} [options]
          */
