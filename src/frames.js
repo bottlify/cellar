@@ -687,7 +687,8 @@ const givers = new WeakMap();
  *
  * @param {FramesByPlace} options @returns {Frames | null}
  */
-const openByPlace = ({ pages, space: place, pageFile = null, debug = false })=>{
+const openByPlace = ({ pages, space: place, pageFile = null, debug = false,
+    deferWrites = false })=>{
     const found = pages.spaceAt(place);
     if (found === null)
     {
@@ -717,7 +718,8 @@ const openByPlace = ({ pages, space: place, pageFile = null, debug = false })=>{
     try
     {
         return framesOf({ memory, table, at: found.at, nullFrame: Atomics.load(head, H_NULL)
-            * FRAME_BYTES, base, pages, quiet, pageFile, prefix: prefixIn(head), debug }, quiet);
+            * FRAME_BYTES, base, pages, quiet, pageFile, prefix: prefixIn(head), debug }, quiet,
+        deferWrites);
     }
     catch (e){
         quiet.close();
@@ -731,7 +733,9 @@ const openByPlace = ({ pages, space: place, pageFile = null, debug = false })=>{
  * rest read from the space's head.
  *
  * @typedef {{ pages: import('./pages.js').Pages, space: number,
- *     pageFile?: PageFile | null, debug?: boolean }} FramesByPlace
+ *     pageFile?: PageFile | null, debug?: boolean, deferWrites?: boolean }} FramesByPlace
+ * `deferWrites`: a scanner without a file may queue evictions for a peer that has
+ * one. The peer's normal settle writes only after the space is quiet.
  */
 
 /**
@@ -839,10 +843,11 @@ export function giveOver(pages, pageFile){
  * (closed with it), null where its host gave it.
  *
  * @param {FramesWhere} options @param {import('./quiet.js').Quiet | null} opened
+ * @param {boolean} [deferWrites]  only a scanner opening by place may opt in
  */
 function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     pageFile = null, cache = null, prefix = 'frames/', debug = false, most = Infinity,
-    window = false }, opened)
+    window = false }, opened, deferWrites = false)
 {
     sharedOnly(memory.buffer, 'frames');
     const count = table.length;
@@ -2482,7 +2487,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      */
     const beginEvict = (frame, write = true)=>{
         write &&= !clean(stateOf(frame));
-        if (flagless(frame) !== RESIDENT || (write && pageFile === null) || windowWhole())
+        if (flagless(frame) !== RESIDENT || windowWhole()
+            || (write && pageFile === null && !(deferWrites && pages.filed())))
         {
             return false;
         }
@@ -7798,7 +7804,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 }
                 started += evictOne(frame, write, dropped) ? 1 : 0;
             }
-            settle();
+            if (!deferWrites || !write)
+            {
+                settle();
+            }
             dropAll(dropped);
             return started;
         },
@@ -7966,7 +7975,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 begun += evictOne(chosen[i]) ? 1 : 0;
             }
-            settle();
+            if (!deferWrites)
+            {
+                settle();
+            }
             return begun;
         },
 

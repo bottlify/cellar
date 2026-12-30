@@ -3126,3 +3126,31 @@ test('a page file by numbers: put out, read back and dropped with no call by nam
     numbers.space.close();
     s.keeper.close();
 });
+
+test('a scanner schedules a cold write for the page file owner without a call', async()=>{
+    const s = await spaceOf(8, 8);
+    assert.equal(s.space.map(0, 3 * F), 'ok');
+    s.write(0, 27);
+    s.write(F, 43);
+    s.write(2 * F, 82);
+    const scanner = openFrames({ pages: s.pages, space: 0, deferWrites: true });
+    try
+    {
+        assert.equal(scanner.evictNow(0, F), 1);
+        assert.equal(s.space.figures().evicting, 1);
+        assert.equal(s.onDisk(), 0);
+        scanner.trim(s.pages.count);
+        scanner.trim(0);
+        assert.equal(scanner.evictCold(1), 1);
+        assert.equal(s.onDisk(), 0);
+        s.space.settle();
+        assert.equal(s.onDisk(), 2);
+        assert.equal(s.read(0), 27);
+        assert.equal(s.read(F), 43);
+        assert.equal(s.read(2 * F), 82);
+    }
+    finally
+    {
+        scanner.close();
+    }
+});

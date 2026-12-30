@@ -33,6 +33,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **`sameRun(a, b)`** says whether two buffers are one run's memory.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **A loop that waits and makes nothing of its own.** `bell.waitOver(seen, timeoutMs, quit)`, `bell.turnThen(then)` and a ring's `waitBellThen(seen, timeoutMs, then, fail)` and a link's `idleThen(ready, then, fail, timeoutMs)` go on with a function the caller keeps, where `waitAsync`, `turn` and `waitBellAsync` answer a promise ([Bell](docs/bell.md)).
+- **A scan on a thread with no page file.** `openFrames({ pages, space, deferWrites: true })` lets it begin putting cold frames out; the thread that has the page file writes them at its next `settle`.
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
 ### New: the cache
