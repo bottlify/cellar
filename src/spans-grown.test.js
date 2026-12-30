@@ -328,7 +328,7 @@ test('with `step`, a page at first, each run as long as all before it up to the 
     other.close();
 });
 
-test('a step where another lay before, as many pages but laid out otherwise, gives nothing out twice',
+test('a step where another lay before, of as many pages laid out otherwise, gives nothing twice',
     async()=>{
         let now = 1_000_000;
         const real = Date.now;
