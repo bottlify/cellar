@@ -1061,6 +1061,12 @@ test('a home in memory held in the cache is waited for no longer than one ask: i
             one.byteOffset <= s.home + k * F
                 && one.byteOffset + one.length >= s.home + (k + 1) * F)) ?? -1;
         assert.ok(frame >= 0);
+        space.map(0, F);
+        const on = keeper.onHomes(1000).filter(one=>one.at <= s.home + frame * F
+            && one.at + one.length >= s.home + (frame + 1) * F);
+        assert.deepEqual(on.map(({ by, length, readers })=>[by, length, readers]),
+            [['held', 700_000, 0]]);
+        assert.match(on[0].name, /^h\/\d+$/);
         const asked = performance.now();
         let said = space.map(frame * F, F);
         for (let asks = 1; said === 'later' && asks < 3; asks++)

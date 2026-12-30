@@ -56,6 +56,29 @@ test('a view kept past its hold and written is told, by whose it was and where',
     keeper.close();
 });
 
+test('room given again as zeros is no write of who had it: a view written after is told still',
+    async()=>{
+        const { keeper, reader, told, step } = await watched();
+        const said = ()=>told.map(one=>[one.name, one.at, one.length]);
+        reader.put('other', bodyOf(5000, 1));
+        for (let n = 0; n < 30; n++)
+        {
+            const view = reader.hold(`scratch/${n}`, 8192, { zero: true });
+            assert.ok(view?.every((/** @type {number} */ byte)=>byte === 0));
+            view?.fill(1);
+            reader.abandon(`scratch/${n}`);
+        }
+        step(10);
+        assert.deepEqual(said(), []);
+        const late = reader.hold('late', 8192, { zero: true });
+        reader.abandon('late');
+        step(10);
+        late?.set([0, 0, 0, 0], 40);
+        reader.hold('next', 8192, { zero: true });
+        assert.deepEqual(said(), [['late', 40, 4]]);
+        keeper.close();
+    });
+
 test('nothing is told of a random run whose writers write only what is theirs', async()=>{
     const { keeper, reader, told, step } = await watched({ disk: memoryDisk(), coldAfterMs: 100 });
     let s = 3;

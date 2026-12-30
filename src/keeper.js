@@ -263,6 +263,12 @@ const IO_PIECE = 1 << 20;
  */
 
 /**
+ * A body on the homes of a program's frames (`Keeper.onHomes`).
+ *
+ * @typedef {{ name: string, at: number, length: number, readers: number,
+ *     by: 'held' | 'read' | 'written' | 'alone' | 'free' }} BodyOnHomes
+ */
+/**
  * @typedef {Object} KeeperOptions
  * @property {number} [budget]  bytes of segments at most, in an account of the
  *     keeper's own; with `account`, the account's bound on its kind
@@ -8084,7 +8090,13 @@ async function keeperOf(options, taking){
             {
                 return refusedRoom(id, held, place, diskWas, notOpenWas, heldWas);
             }
-            zeroed && clearHeld(found, length);
+            if (zeroed)
+            {
+                // Watched no more before the zeros go there, which were told as another's write.
+                const at = segmentAt(segmentOf(found)).base + offsetOf(found);
+                leftRooms?.granted(at, at + grainsOf(length));
+                clearHeld(found, length);
+            }
             return placeReserved(id, word, held, ownClaim, found, length, flags, place, owner,
                 writer);
         },
@@ -8451,6 +8463,46 @@ async function keeperOf(options, taking){
                 space.stay += (flags & F_FOR_ROOM) !== 0 ? bytes : 0;
             }
             return spaces;
+        },
+
+        /**
+         * The bodies that lie on the homes of a program's frames now, the largest first, `most` of
+         * them: each one's name, its first byte, its length, and what keeps it there - `held` for
+         * its writer (`Reader.hold`), `read` by as many as `readers` says (a `keep` and a lend are
+         * reads), `written` now, `alone` with no copy to come back from, or `free` to leave. For a
+         * report: a walk of every record.
+         *
+         * @param {number} [most]
+         * @returns {BodyOnHomes[]}
+         */
+        onHomes(most = 16){
+            const from = arena.homesFrom ?? 0;
+            const end = arena.homesEnd?.() ?? 0;
+            /** @type {BodyOnHomes[]} */
+            const found = [];
+            const count = end > from ? header[H_COUNT] : 0;
+            for (let id = 0; id < count; id++)
+            {
+                const word = stateWordOf(id);
+                const state = stateOf(word);
+                if (state === GONE || claimOnly(id, state) || get(id, R_SEGMENT) < 0)
+                {
+                    continue;
+                }
+                const at = bodyAt(id);
+                const length = get(id, R_LENGTH);
+                if (at >= end || at + length <= from)
+                {
+                    continue;
+                }
+                const flags = get(id, R_FLAGS);
+                const writes = state === WRITING || state === RETIRED_WRITING;
+                const inside = writes ? 0 : readersOf(word);
+                found.push({ name: nameOf(id), at, length, readers: inside,
+                    by: writes ? (flags & F_HELD) !== 0 ? 'held' : 'written'
+                        : inside > 0 ? 'read' : mustStay(id, flags) ? 'alone' : 'free' });
+            }
+            return found.sort((a, b)=>b.length - a.length).slice(0, most);
         },
 
         /**
