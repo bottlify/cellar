@@ -342,9 +342,10 @@ const HOME_MS = 8;
 /**
  * How long a frame whose home has a body of the cache's that cannot leave yet - read or lent - is
  * answered `later` before it lies elsewhere, while every frame is at home: one away has all the
- * code of its program made again, a game's 60 MB of it. Once one is, no other waits so.
+ * code of its program made again, a game's 60 MB of it. Three pictures at the most, as a program
+ * is not to be seen standing. Once one is away no other waits so, nor for memory held there.
  */
-const HOME_PATIENCE_MS = 1000;
+const HOME_PATIENCE_MS = 50;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
 const STRAY_MS = 20;
 const STRAYS_AT_ONCE = 16;
@@ -2229,7 +2230,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * @param {number} page
      */
     const waitedYet = page=>{
-        if (byTable || !pages.movable(page)
+        if (byTable || !pages.movable(page) || pages.homeStays(page)
             || Atomics.load(words, WINDOW_AT + W_STATE) !== WINDOW_WHOLE)
         {
             return false;

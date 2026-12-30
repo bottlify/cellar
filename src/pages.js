@@ -218,6 +218,8 @@ const H_REFUSALS = 37;
  */
 const H_EDGE = 38;
 const H_CLEARED = 39;
+/** The place last asked for that the keeper said holds what never moves (`homeStays`), 1 more. */
+const H_STAYS = 40;
 /**
  * How many threads may each have homes wanted now that the cache has a page of (`clearHomes`), a
  * word each: a page, 1 more, and a length above it. One more thread waits for a word.
@@ -583,7 +585,11 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     0 in an account without
  * @property {() => ({ page: number, length: number } | null)} placeWanted  {@internal} the pages
  *     `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
- * @property {(place: { page: number, length: number }) => void} placeCleared  {@internal}
+ * @property {(page: number) => boolean} homeStays  {@internal} whether the keeper said of page
+ *     `page`, asked for last (`clearHomes`), that it holds memory there (`Reader.hold`), which
+ *     never moves
+ * @property {(place: { page: number, length: number }, stays?: boolean) => void} placeCleared
+ *     {@internal}
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
@@ -3475,7 +3481,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return null;
         },
         homesEnd: ()=>(homes.count > 0 ? first + edgeNow() : 0),
-        placeCleared({ page, length }){
+        homeStays: page=>Atomics.load(head, H_STAYS) === page + 1,
+        placeCleared({ page, length }, stays = false){
+            stays && Atomics.store(head, H_STAYS, page + 1);
             const slot = placeOfWord(placeAsked(page - first, length));
             if (slot >= 0 && Atomics.exchange(head, slot, 0) !== 0)
             {
@@ -5068,8 +5076,8 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         homesFrom: pages.homesAt * PAGE_BYTES,
         beside: bytes=>pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES))),
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
-        placeCleared: ({ at, bytes })=>pages.placeCleared({ page: at / PAGE_BYTES,
-            length: bytes / PAGE_BYTES }),
+        placeCleared: ({ at, bytes }, stays)=>pages.placeCleared({ page: at / PAGE_BYTES,
+            length: bytes / PAGE_BYTES }, stays),
         keeperRun: (generation, says, free, most)=>pages.keeperRun(generation, says, free, most),
         chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES,
             true) >= 0,

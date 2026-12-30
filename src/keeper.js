@@ -3725,6 +3725,15 @@ async function keeperOf(options, taking){
         }
         letGoEmpty(0);
     };
+    /**
+     * Whether byte `at` lies in memory held (`F_HELD`), which its writer keeps where it is: in a
+     * segment of such, or in one of its own.
+     *
+     * @param {number} at
+     */
+    const holdsAt = at=>segments.some((one, k)=>one !== null && one !== undefined
+        && at >= one.base && at < one.base + one.reach && (one.buddy === null
+        ? (get(one.owner, R_FLAGS) & F_HELD) !== 0 : heldSegments.includes(k)));
     /** How many bodies found no place to move to, before the rest of a place not must go stay too. */
     const UNMOVED_MOST = 4;
     /**
@@ -4355,7 +4364,7 @@ async function keeperOf(options, taking){
             k++, place = arena.placeWanted?.() ?? null)
         {
             clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
-            arena.placeCleared?.(place);
+            arena.placeCleared?.(place, holdsAt(place.at));
         }
         const ahead = arena.homesAhead?.() ?? null;
         if (ahead !== null)

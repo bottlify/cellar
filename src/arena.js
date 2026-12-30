@@ -91,7 +91,7 @@ export const RANGE_UNIT = 4096;
  *     beside?: (bytes: number) => boolean,
  *     homesEnd?: () => number,
  *     placeWanted?: () => ({ at: number, bytes: number } | null),
- *     placeCleared?: (place: { at: number, bytes: number }) => void,
+ *     placeCleared?: (place: { at: number, bytes: number }, stays?: boolean) => void,
  *     keeperRun?: (generation: number, says: 'making' | 'none' | 'done', free?: number,
  *         most?: number) => void,
  *     chooseRun?: (generation: number, offset: number) => boolean,

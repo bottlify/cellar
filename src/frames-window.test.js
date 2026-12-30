@@ -968,7 +968,7 @@ test('frames moved out of a run\'s way lie away from their homes, their readers 
 });
 
 test('a home the cache has a body on: the body moves, and the frame is at home as the map answers;'
-    + ' one being read is waited for, and read on for a second the frame lies elsewhere till then',
+    + ' one being read is waited for, and read on for 50 ms the frame lies elsewhere till then',
 async()=>{
     const s = await windowed({ hot: 48 * MIB, flagged: true });
     const { run, space, table } = s;
@@ -1006,11 +1006,7 @@ async()=>{
     // Read a moment: every map of its home is answered later, and the window stays whole.
     const soon = frames.find(frame=>frame > first + 2 && over(frame) >= 0) ?? -1;
     reader.with(`b/${over(soon)}`, ()=>{
-        for (let asks = 0; asks < 5; asks++)
-        {
-            assert.equal(space.map(soon * F, F), 'later');
-            space.settle();
-        }
+        assert.equal(space.map(soon * F, F), 'later');
     });
     assert.equal(space.map(soon * F, F), 'ok');
     assert.deepEqual([frameAt(table, soon), s.state()], [s.home + soon * F, 0]);
@@ -1025,7 +1021,8 @@ async()=>{
             said = space.map(next * F, F);
         }
         assert.equal(said, 'ok');
-        assert.ok(performance.now() - asked > 900, 'its home waited for');
+        const ms = performance.now() - asked;
+        assert.ok(ms > 40 && ms < 500, `its home waited for ${ms} ms`);
         assert.deepEqual(b.slice(), bodyOf(b.length, n));
     });
     assert.deepEqual([s.state(), flags[next * 16] & AWAY], [1, AWAY]);
@@ -1046,6 +1043,38 @@ async()=>{
     await keeper.close();
     run.close();
 });
+
+test('a home in memory held in the cache is waited for no longer than one ask: it never moves',
+    async()=>{
+        const s = await windowed({ hot: 48 * MIB, flagged: true });
+        const { run, space, table } = s;
+        const keeper = await run.openKeeper({ segmentBytes: MIB, disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        /** @type {Uint8Array[]} */
+        const held = [];
+        for (let one = reader.hold('h/0', 700_000); one !== null && run.pages.free() > 60;
+            one = reader.hold(`h/${held.length}`, 700_000))
+        {
+            held.push(one);
+        }
+        const frame = Array.from({ length: 700 }, (_, k)=>k).find(k=>held.some(one=>
+            one.byteOffset <= s.home + k * F
+                && one.byteOffset + one.length >= s.home + (k + 1) * F)) ?? -1;
+        assert.ok(frame >= 0);
+        const asked = performance.now();
+        let said = space.map(frame * F, F);
+        for (let asks = 1; said === 'later' && asks < 3; asks++)
+        {
+            space.settle();
+            said = space.map(frame * F, F);
+        }
+        assert.equal(said, 'ok');
+        const ms = performance.now() - asked;
+        assert.ok(ms < 40, `${ms} ms`);
+        assert.notEqual(frameAt(table, frame), s.home + frame * F);
+        await keeper.close();
+        run.close();
+    });
 
 test('a cache filled before the program is there, and the run\'s own ranges: the first homes are'
     + ' free as it starts, and its maps wait for none', async()=>{
