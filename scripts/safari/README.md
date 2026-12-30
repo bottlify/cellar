@@ -61,3 +61,26 @@ Standing: 11.4 bytes a page of the account, and 3.7 and the table's 4 a frame.
 
 `wasmend.mjs`: one in an endless loop of wasm was not stopped at all in WebKitGTK, 15 s after, and
 held its lock meanwhile.
+
+## The engine itself: a page that holds none of the run's memory
+
+`iso.mjs <core tree> plain|iso`: core's dev 40c32866c9 with c19a462a6 on it, a program that wrote
+400 MiB and sleeps, a stand-in for the GPU; the page makes 30 million small objects of its own.
+
+| | the process grew by |
+| --- | --- |
+| `isolatePage: false` | 913 and 914 MiB |
+| `isolatePage: true` | 34 and 35 MiB |
+
+`held.mjs`: what each thread of that run held after a collection, in Chromium (WebKit has no way to
+ask). One run each. No executor and no sound output stood in it.
+
+| thread | `Memory` | buffers, plain | buffers, `isolatePage` | by |
+| --- | --- | --- | --- | --- |
+| page | 1, then 0 | 2 | 0 | its link, the journal's places |
+| journal's keeper (`log.worker.js`) | 1 | 1 | 1 | its link or the journal's places |
+| engine | 1 | 9 | 6 | doorbells, journal, dictionary, tables; `cork-host.js` `reaching`; frames' `isBufferOf` and `topOver` |
+| graphics | 1, then 0 | 1 | 0 | `openMemory` |
+| translator | 2 | 2 | 2 | `receivePort`'s `openWords`; `batchWords` of a second `Memory` that came with the port |
+
+The graphics worker's 0 is not explained by the change and may be of the moment it was asked at.
