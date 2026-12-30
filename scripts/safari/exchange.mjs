@@ -1,0 +1,10 @@
+// node exchange.mjs <tree>: garbage of one exchange by layers, exact in node, by the collector's log in WebKitGTK
+import { readFileSync } from 'node:fs'; import { run } from './wk.mjs'; const T = process.argv[2]; const src = readFileSync(new URL('./exchange.js.txt', import.meta.url), 'utf8');
+const layers = new Function(src + 'return layers;')(); const { bytesPerCall, allocatedWhere } = await import(T + '/src/allocation.fixture.js');
+const l = await layers(n=>import(T + '/src/' + n)); console.log('standing', JSON.stringify(l.still)); const node = {};
+for (const [name, op] of Object.entries(l.ops)) { for (let k = 0; k < 3000; k++) op(); node[name] = await bytesPerCall(op, { calls: 1000, empty: ()=>{} }); console.log(`node | ${name} | ${node[name].toFixed(1)} B | ${allocatedWhere(5)}`); } console.log('exchanges', l.back(), 'right', l.right());
+const only = process.argv.slice(3); for (const [k, name] of Object.keys(l.ops).entries()) { const N = [2e6, 1e6, 2e6, 2e5, 1e5][k];
+  const w = `${src}; const say = v=>fetch('/said', { method: 'POST', body: JSON.stringify(v) }).then(r=>r.json()); try { const l = await layers(n=>import('/src/' + n)); const op = l.ops[${JSON.stringify(name)}]; for (let k = 0; k < 3000; k++) op(); await say({ ready: 1 }); const t = performance.now(); for (let k = 0; k < ${N}; k++) op(); const ms = performance.now() - t; await say({ ms, back: l.back(), right: l.right() }); } catch (e) { await say({ error: String(e.stack ?? e) }); } await say('end');`;
+  const r = await run(T, w, { env: { JSC_logGC: '2' }, seconds: 100 }); const last = r.lines.at(-1) ?? {}; const asked = [...r.err.matchAll(/bytes allocated this cycle: (\d+)/g)].map(m=>+m[1]); const n = (r.err.match(/START M/g) ?? []).length;
+  console.log(`WebKitGTK | ${name} | ${N} times | collections ${n} | allocated before them ${(asked.reduce((a, b)=>a + b, 0) / 2 ** 20).toFixed(1)} MiB, ${(asked.reduce((a, b)=>a + b, 0) / N).toFixed(1)} B each | ${(last.ms * 1e6 / N).toFixed(0)} ns | grew ${(((last.mem?.dirty ?? 0) - (r.lines[0]?.mem?.dirty ?? 0)) / 2 ** 20).toFixed(1)} MiB | right ${last.right} back ${last.back} ${last.error ?? ''} ${r.why}`); }
+process.exit(0);

@@ -1,0 +1,16 @@
+function callRows(){
+  // f0(x)=x; f1(at,n)=sum of n words; f2(at,n)= n atomic adds of 0; f3(at)= one cmpxchg pair (lock, unlock)
+  const L = v=>{ const o = []; do { let b = v & 127; v >>>= 7; o.push(v ? b | 128 : b); } while (v); return o; }; const vec = a=>[...L(a.length), ...a.flat()]; const sec = (id, b)=>[id, ...L(b.length), ...b]; const body = (loc, c)=>{ const b = [...loc, ...c, 11]; return [...L(b.length), ...b]; };
+  const loop = op=>body([1, 1, 127], [2, 64, 3, 64, 32, 1, 69, 13, 1, ...op, 32, 0, 65, 4, 106, 33, 0, 32, 1, 65, 1, 107, 33, 1, 12, 0, 11, 11, 32, 2]);
+  const bytes = Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0, ...sec(1, vec([[96, 1, 127, 1, 127], [96, 2, 127, 127, 1, 127]])), ...sec(2, vec([[1, 109, 1, 97, 2, 3, 1, ...L(1024)]])), ...sec(3, vec([[0], [1], [1], [0]])), ...sec(7, vec([0, 1, 2, 3].map(k=>[2, 102, 48 + k, 0, k]))),
+    ...sec(10, vec([body([0], [32, 0]), loop([32, 2, 32, 0, 40, 2, 0, 106, 33, 2]), loop([32, 2, 32, 0, 65, 0, 254, 30, 2, 0, 106, 33, 2]), body([0], [32, 0, 65, 0, 65, 1, 254, 72, 2, 0, 26, 32, 0, 65, 1, 65, 0, 254, 72, 2, 0])]))]);
+  const m = new WebAssembly.Memory({ initial: 64, maximum: 1024, shared: true }); const x = new WebAssembly.Instance(new WebAssembly.Module(bytes), { m: { a: m } }).exports; const w = new Int32Array(m.buffer); let sink = 0;
+  const sum = (at, n)=>{ let s = 0; for (let k = 0; k < n; k++) s = s + w[(at >> 2) + k] | 0; return s; }, atom = (at, n)=>{ let s = 0; for (let k = 0; k < n; k++) s = s + Atomics.add(w, (at >> 2) + k, 0) | 0; return s; }, id = v=>v, lock = at=>{ Atomics.compareExchange(w, at >> 2, 0, 1); return Atomics.compareExchange(w, at >> 2, 1, 0); };
+  const time = (N, f)=>{ const t = []; for (let r = 0; r < 9; r++) { const a = performance.now(); f(N); t.push((performance.now() - a) * 1e6 / N); } return +t.sort((p, q)=>p - q)[4].toFixed(2); };
+  const rows = {}; const both = (name, N, js, wa)=>{ rows[name] = { js: time(N, js), wasm: time(N, wa) }; };
+  both('an empty call', 5e6, n=>{ for (let i = 0; i < n; i++) sink += id(i & 7); }, n=>{ for (let i = 0; i < n; i++) sink += x.f0(i & 7); });
+  both('a lock taken and let go', 2e6, n=>{ for (let i = 0; i < n; i++) sink += lock((i & 63) * 64); }, n=>{ for (let i = 0; i < n; i++) sink += x.f3((i & 63) * 64); });
+  for (const k of [1, 16, 256, 4096]) { const N = Math.ceil(4e6 / (k + 8)); both(`${k} words summed`, N, n=>{ for (let i = 0; i < n; i++) sink += sum((i & 7) * 4, k); }, n=>{ for (let i = 0; i < n; i++) sink += x.f1((i & 7) * 4, k); }); }
+  both('256 atomic adds', 2e4, n=>{ for (let i = 0; i < n; i++) sink += atom(0, 256); }, n=>{ for (let i = 0; i < n; i++) sink += x.f2(0, 256); });
+  if (x.f1(0, 100) !== sum(0, 100)) throw new Error('differs'); globalThis.sink = sink; return rows;
+}

@@ -1,0 +1,69 @@
+function memoryDisk({ remove = true } = {}){
+    /** @type {Map<string, Uint8Array>} */
+    const files = new Map();
+    return {
+        files,
+        ...remove ? { remove: (/** @type {string} */ name)=>{
+            files.delete(name);
+        } } : {},
+        names: ()=>files.keys(),
+        async open(name){
+            if (!files.has(name))
+            {
+                files.set(name, new Uint8Array(0));
+            }
+            // Room grows by doubling; the file's size is kept apart from it.
+            let room = /** @type {Uint8Array} */ (files.get(name));
+            let size = room.length;
+            const keep = ()=>files.set(name, room.subarray(0, size));
+            return {
+                read(view, { at }){
+                    const part = room.subarray(at, Math.min(size, at + view.length));
+                    view.set(part);
+                    return part.length;
+                },
+                write(view, { at }){
+                    if (at + view.length > room.length)
+                    {
+                        const larger = new Uint8Array(Math.max(at + view.length, room.length * 2));
+                        larger.set(room.subarray(0, size));
+                        room = larger;
+                    }
+                    room.set(view, at);
+                    size = Math.max(size, at + view.length);
+                    keep();
+                    return view.length;
+                },
+                flush(){},
+                getSize: ()=>size,
+                truncate(length){
+                    size = Math.min(size, length);
+                    keep();
+                },
+                close(){},
+            };
+        },
+    };
+}
+
+async function layers(load, HOT = 32 << 20, COUNT = 4096){
+  const lib = await load('index.js'); const F = 65536;
+  const run = await lib.createMemory({ memory: { hot: HOT, limit: HOT * 3 }, threads: 4, diskRoom: 16 * HOT });
+  const keeper = await run.openKeeper({ segmentBytes: 4 << 20, disk: memoryDisk(), diskBytes: 8 * HOT }); await keeper.ready();
+  const nullFrame = run.place(F), at = run.place(lib.framesBytes({ count: COUNT, pageCount: run.pages.count }));
+  const table = new Uint32Array(run.memory.buffer, run.place(COUNT * 4), COUNT); for (let f = 0; f < COUNT; f++) lib.mapFrame(table, nullFrame, f, -1);
+  const pageFile = await keeper.openPageFile();
+  const space = lib.openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, at, quiet: lib.openQuiet({ memory: run.memory, at: run.place(lib.quietBytes({ slots: 8 })), slots: 8, identity: run.identity }), pageFile });
+  space.map(0, 16 * F); const u8 = new Uint8Array(run.memory.buffer); for (let f = 0; f < 16; f++) u8.fill(f + 1, lib.frameAt(table, f), lib.frameAt(table, f) + F);
+  const other = new Uint8Array(F); let back = 0, i = 0;
+  const ops = {
+    'a loop that does nothing': ()=>{ i++; },
+    'a page taken and given': ()=>run.pages.give(run.pages.take().page),
+    'a frame faulted, in its page': ()=>{ space.fault(i++ & 15); },
+    '64 KiB copied by set over a new view each': ()=>{ const a = lib.frameAt(table, i++ & 15); other.set(u8.subarray(a, a + F)); },
+    'a frame put out and faulted back, page file over memory': ()=>{ const f = i++ & 15; back += space.evictNow(f * F, F) === 1 && space.fault(f) === 'ok' ? 1 : 0; },
+  };
+  const right = ()=>{ for (let f = 0; f < 16; f++) if (u8[lib.frameAt(table, f)] !== f + 1 || u8[lib.frameAt(table, f) + F - 1] !== f + 1) return false; return true; };
+  const still = { frames: lib.framesBytes({ count: COUNT, pageCount: run.pages.count }) / COUNT, pageCount: run.pages.count, account: lib.pagesAccountBytes({ count: run.pages.count }) / run.pages.count, firstPage: run.pages.first ?? null, nullFrame };
+  return { ops, back: ()=>back, right, still };
+}

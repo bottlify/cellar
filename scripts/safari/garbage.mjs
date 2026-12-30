@@ -1,0 +1,12 @@
+// one amount of garbage, a shared memory of M MiB that grew in G steps with a view kept at each: when does WebKit collect, what does it count
+import { run } from './wk.mjs';
+const rows = [];
+for (const [M, G, way] of [[0, 1, 'none'], [64, 1, 'buffer'], [256, 1, 'buffer'], [858, 1, 'buffer'], [858, 40, 'buffer'], [0, 1, 'none'], [256, 1, 'buffer'], [858, 1, 'buffer'], [858, 40, 'buffer']]) {
+  const w = `const say = v=>fetch('/said', { method: 'POST', body: JSON.stringify(v) }).then(r=>r.json()); const M = ${M}, G = ${G}, way = '${way}'; const held = [];
+  if (M) { const step = M * 16 / G | 0, m = new WebAssembly.Memory({ initial: step, maximum: 32768, shared: true }); if (way === 'growable') m.toResizableBuffer(); held.push(m); let views = []; for (let g = 0; g < G; g++) { if (g) m.grow(step); if (way === 'latest') views = [new Int32Array(m.buffer)]; else views.push(way === 'growable' ? new Int32Array(m.buffer, 0, 1024) : new Int32Array(m.buffer)); } held.push(views); }
+  await say({ ready: 1 }); let max = 0; const keep = new Array(1000); const began = performance.now(); for (let r = 0; r < 3000; r++) { for (let k = 0; k < 10000; k++) keep[k % 1000] = { a: k, b: [k, r] }; if (r % 100 === 99) { const x = await say({ r }); max = Math.max(max, x.dirty ?? 0); } } globalThis.held = held; await say({ max, ms: performance.now() - began, held: held.length }); await say('end');`;
+  const r = await run(process.argv[2], w, { env: { JSC_logGC: '2' }, seconds: 100 });
+  const heaps = new Map(); for (const l of r.err.split('\n')) { const s = /GC<(0x[0-9a-f]+)>: START M (\d+)kb => (\w+)/.exec(l); if (s) { const h = heaps.get(s[1]) ?? { n: 0, full: 0, start: 0 }; h.n++; h.full += s[3] === 'FullCollection' ? 1 : 0; h.start = Math.max(h.start, +s[2]); heaps.set(s[1], h); } }
+  const allowed = [...r.err.matchAll(/exceed bytes allowed: (\d+)/g)].map(m=>+m[1]); const worker = [...heaps.values()].sort((a, b)=>b.n - a.n)[0]; const ready = r.lines.find(l=>l.ready)?.mem.dirty ?? 0, last = r.lines.find(l=>l.max !== undefined);
+  console.log(`${String(M).padStart(4)} MiB, ${String(G).padStart(2)} growths, ${way.padEnd(9)} | most the heap was counted ${((worker?.start ?? 0) / 1024).toFixed(0)} MiB | largest allowance ${(Math.max(0, ...allowed) / 2 ** 20).toFixed(0)} MiB | collections of the busiest heap ${worker?.n} (full ${worker?.full}) | process grew by ${(((last?.max ?? 0) - ready) / 2 ** 20).toFixed(0)} MiB at the most | ${r.why}`); }
+process.exit(0);
