@@ -456,4 +456,14 @@ test('bodies asked for in a page inside a larger free block are none; the lists 
     assert.deepEqual(buddy.ownersWithin(2 * SPAN, SPAN), []);
     assert.deepEqual(buddy.ownersWithin(3 * SPAN + GRAIN, GRAIN), []);
     assert.deepEqual(buddy.ownersWithin(0, 8 * SPAN), [0, 1, 4, 5, 6, 7]);
+    // Of four pages, the last of them asked for, and with the page after it given away.
+    buddy.give(0, SPAN);
+    buddy.give(SPAN, SPAN);
+    buddy.give(4 * SPAN, SPAN);
+    assert.equal(buddy.withdrawAt(4 * SPAN, SPAN), true);
+    for (let page = 0; page < 5; page++)
+    {
+        assert.deepEqual(buddy.ownersWithin(page * SPAN, SPAN), [], `page ${page}`);
+    }
+    assert.deepEqual(buddy.ownersWithin(4 * SPAN, 4 * SPAN), [5, 6, 7]);
 });

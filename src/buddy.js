@@ -604,9 +604,9 @@ export function createBuddy(bytes, store){
                     }
                     // Inside a larger free block, twins given back joined: no mark lies before
                     // its end, and the walk begins there.
-                    else if (marks[MARKS + start] === (FREE | order))
+                    else if ((marks[MARKS + start] & FREE) !== 0)
                     {
-                        at = start + (1 << order);
+                        at = Math.max(at, start + (1 << (marks[MARKS + start] & ORDER)));
                     }
                     break;
                 }
