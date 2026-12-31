@@ -114,8 +114,8 @@ test('a body with no room among pinned frames has pages held back', async()=>{
 });
 
 /** `mib` in use over and over, 24 in memory: `rounds` of them, `seconds` of a clock each. */
-const overAndOver = async(/** @type {any} */ t, { rounds = 1, seconds = 1, from = 0,
-    mib = 30 })=>{
+const overAndOver = async(/** @type {any} */ t, /** @type {any} */ how)=>{
+    const { rounds = 1, seconds = 1, from = 0, mib = 30 } = how;
     const s = await bottle();
     // From one second of the clock's ten, whichever it is.
     let clock = 1_800_000_000_000 + from * 1000;
@@ -153,7 +153,8 @@ test('a burst of them, as a load makes, has it grow by 4 MiB each ten seconds an
     async t=>{
         for (const from of [0, 4, 9])
         {
-            const { came, letOut } = await overAndOver(t, { rounds: 18, seconds: 1, from, mib: 40 });
+            const { came, letOut } = await overAndOver(t,
+                { rounds: 18, seconds: 1, from, mib: 40 });
             assert.ok(came > 0, 'they come back');
             assert.equal(letOut, 128, `from second ${from}`);
             t.mock.restoreAll();
