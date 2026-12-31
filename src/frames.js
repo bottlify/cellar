@@ -239,9 +239,16 @@ const NO_PAGE = PAGE_MASK;
 const F_TICKET = 3;
 /** The bits of the second a frame went out at (`wentNow`). */
 const SECONDS = 0xfffffff;
-/** A frame wanted again within so many seconds was not cold; so many of them have the memory grow. */
+/**
+ * A frame wanted again within so many seconds was not cold. So many of them in a stretch as long
+ * make it a short one, and so many short ones in a row have the memory grow: by `SOON_PAGES`,
+ * and twice as many at each after, `SOON_DOUBLED` times at the most.
+ */
 const SOON_S = 10;
 const SOON_MOST = 16;
+const SOON_STRETCHES = 3;
+const SOON_PAGES = 64;
+const SOON_DOUBLED = 4;
 
 /**
  * The pass its frame was trimmed at: a page's, as a stamp means something only
@@ -4513,11 +4520,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /** The second it is, as a frame that goes out says it: below 0, where no id or ticket is. */
     const wentNow = ()=>-1 - (Math.floor(Date.now() / 1000) & SECONDS);
-    /** How many frames of late came back soon after they went. */
+    /** The stretch of `SOON_S` seconds it is, how many came back soon in it, how many such in a row. */
+    let stretch = 0;
     let soon = 0;
+    let short = 0;
     /**
-     * A frame that went at `went` is wanted again. Many of them wanted at once were no cold ones:
-     * what the program uses is more than may lie in memory, and pages held back are let out.
+     * A frame that went at `went` is wanted again. Many of them soon after they went, stretch
+     * after stretch, were no cold ones: what the program uses is more than may lie in memory, and
+     * pages held back are let out, each time twice as many. A load goes by and leaves no use for
+     * what it was let have, so a burst of them lets out none.
      *
      * @param {number} went
      */
@@ -4527,12 +4538,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return;
         }
-        const age = went - wentNow();
-        soon = age >= 0 && age <= SOON_S ? soon + 1 : Math.max(0, soon - 1);
-        if (soon >= SOON_MOST)
+        const second = wentNow();
+        const age = went - second;
+        if (age < 0 || age > SOON_S)
         {
+            return;
+        }
+        const now = Math.floor((-1 - second) / SOON_S);
+        if (now !== stretch)
+        {
+            short = now === stretch + 1 && soon >= SOON_MOST ? short : 0;
+            stretch = now;
             soon = 0;
-            pages.more(1, 'soon');
+        }
+        if (++soon === SOON_MOST && ++short >= SOON_STRETCHES)
+        {
+            pages.more(SOON_PAGES << Math.min(short - SOON_STRETCHES, SOON_DOUBLED), 'soon');
         }
     };
 

@@ -113,27 +113,44 @@ test('a body with no room among pinned frames has pages held back', async()=>{
     s.run.close();
 });
 
-test('frames that come straight back after they went have the memory grow till they fit', async()=>{
+/** 30 MiB in use over and over, 24 in memory: `rounds` of them, `seconds` of a clock each. */
+const overAndOver = async(/** @type {any} */ t, { rounds = 1, seconds = 1 })=>{
     const s = await bottle();
-    // 30 MiB in use over and over, 24 in memory.
+    let clock = Date.now();
+    t.mock.method(Date, 'now', ()=>clock);
     const used = 30 * PAGES;
     for (let frame = 0; frame < used; frame++)
     {
         s.map(frame);
     }
+    const began = s.run.pages.heldBack;
     let came = 0;
-    for (let round = 0; round < 12; round++)
+    for (let round = 0; round < rounds; round++)
     {
         const was = s.space.figures().pagesIn;
+        clock += seconds * 1000;
         for (let frame = 0; frame < used; frame++)
         {
             assert.equal(s.read(frame), frame + 1);
         }
         came = s.space.figures().pagesIn - was;
     }
-    assert.equal(came, 0, 'none comes back at the last round');
-    assert.ok(s.run.pages.heldBack > 0, 'no more than it needs');
+    const letOut = began - s.run.pages.heldBack;
     s.close();
+    return { came, letOut, left: s.run.pages.heldBack };
+};
+
+test('frames that come straight back for half a minute have the memory grow till they fit',
+    async t=>{
+        const { came, left } = await overAndOver(t, { rounds: 14, seconds: 5 });
+        assert.equal(came, 0, 'none comes back at the last round');
+        assert.ok(left > 0, 'no more than it needs');
+    });
+
+test('a burst of them, as a load makes, has it grow by nothing', async t=>{
+    const { came, letOut } = await overAndOver(t, { rounds: 12, seconds: 1 });
+    assert.ok(came > 0, 'they come back');
+    assert.equal(letOut, 0);
 });
 
 test('every thread sees what is held back, a gone one takes none with it, and it is within the RAM',
