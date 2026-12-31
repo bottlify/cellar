@@ -1,0 +1,161 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * What lies in memory at once below the hot RAM (`createMemory`'s `resident`): the pages past it
+ * are held back while cold frames can go for a want, and let out where none can, where what went
+ * comes straight back, and for a body that found no room.
+ */
+
+import assert from 'node:assert/strict';
+import { test } from './test.fixture.js';
+import { bodyOf } from './cache.fixture.js';
+import { memoryDisk } from './disk.fixture.js';
+import { FRAME_BYTES as F, frameAt, mapFrame } from './frame-table.js';
+import { framesBytes, openFrames } from './frames.js';
+import { createMemory, openMemory } from './memory.js';
+import { openQuiet, quietBytes } from './quiet.js';
+
+const MIB = 1 << 20;
+const COUNT = 4096;
+const PAGES = 16;
+
+const bottle = async({ hot = 64 * MIB, resident = 24 * MIB, filed = true } = {})=>{
+    const run = await createMemory({ memory: { hot, resident, limit: filed ? 3 * hot : hot },
+        threads: 4, diskRoom: filed ? 16 * hot : 0 });
+    const keeper = await run.openKeeper({ segmentBytes: 4 * MIB, disk: filed ? memoryDisk() : null,
+        diskBytes: 8 * hot });
+    await keeper.ready();
+    const nullFrame = run.place(F);
+    const at = run.place(framesBytes({ count: COUNT, pageCount: run.pages.count }));
+    const table = new Uint32Array(run.memory.buffer, run.place(COUNT * 4), COUNT);
+    for (let frame = 0; frame < COUNT; frame++)
+    {
+        mapFrame(table, nullFrame, frame, -1);
+    }
+    const space = openFrames({ memory: run.memory, table, nullFrame, pages: run.pages, at,
+        quiet: openQuiet({ memory: run.memory, at: run.place(quietBytes({ slots: 8 })), slots: 8,
+            identity: run.identity }), pageFile: filed ? await keeper.openPageFile() : null });
+    const words = ()=>new Int32Array(run.memory.buffer);
+    return { run, keeper, space, reader: run.reader({ ...keeper.calls }),
+        /** Frame `frame` mapped, its number written in it. */
+        map(/** @type {number} */ frame){
+            const answer = run.pages.withRoom(1, ()=>{
+                const said = space.map(frame * F, F);
+                return said === 'later' || said === 'failed' ? null : said;
+            }, ()=>`frame ${frame}`);
+            assert.equal(answer, 'ok');
+            Atomics.store(words(), frameAt(table, frame) / 4, frame + 1);
+        },
+        /** What frame `frame` holds, brought back where it is out. */
+        read(/** @type {number} */ frame){
+            const answer = run.pages.withRoom(1, ()=>{
+                const said = space.pin(frame * F, F);
+                return said === 'later' || said === 'failed' ? null : said;
+            }, ()=>`frame ${frame}`);
+            assert.equal(answer, 'ok');
+            const held = Atomics.load(words(), frameAt(table, frame) / 4);
+            space.release(frame * F, F);
+            return held;
+        },
+        touched: ()=>run.pages.figures().touched / PAGES,
+        close(){
+            space.close({ end: true });
+            keeper.close();
+            run.close();
+        } };
+};
+
+test('a program past what may lie in memory has its cold frames put out, and touches no more',
+    async()=>{
+        const s = await bottle();
+        assert.equal(s.run.pages.heldBack, 40 * PAGES);
+        for (let frame = 0; frame < 40 * PAGES; frame++)
+        {
+            s.map(frame);
+        }
+        assert.equal(s.run.pages.heldBack, 40 * PAGES, 'none let out');
+        assert.ok(s.touched() <= 24, `${s.touched()} MiB touched of 24`);
+        assert.ok(s.space.figures().pagesOut > 16 * PAGES);
+        s.close();
+    });
+
+test('where no frame can go the pages held back are let out, and only then is a want refused',
+    async()=>{
+        const s = await bottle({ filed: false });
+        let mapped = 0;
+        assert.throws(()=>{
+            for (; mapped < 100 * PAGES; mapped++)
+            {
+                s.map(mapped);
+            }
+        });
+        assert.ok(mapped > 50 * PAGES, `${mapped / PAGES} MiB of 64`);
+        assert.equal(s.run.pages.heldBack, 0);
+        s.close();
+    });
+
+test('a body with no room among pinned frames has pages held back', async()=>{
+    const s = await bottle();
+    for (let frame = 0; s.run.pages.free() > 4; frame++)
+    {
+        s.map(frame);
+        assert.equal(s.space.pin(frame * F, F), 'ok');
+    }
+    const was = s.run.pages.heldBack;
+    assert.equal(s.reader.put('large', bodyOf(2 * MIB, 5)), true);
+    assert.equal(s.reader.with('large', bytes=>bytes[7]), bodyOf(8, 5)[7]);
+    const { heldBack } = s.run.pages;
+    assert.ok(heldBack < was && heldBack >= was - 128, 'as many as it takes');
+    s.run.close();
+});
+
+test('frames that come straight back after they went have the memory grow till they fit', async()=>{
+    const s = await bottle();
+    // 30 MiB in use over and over, 24 in memory.
+    const used = 30 * PAGES;
+    for (let frame = 0; frame < used; frame++)
+    {
+        s.map(frame);
+    }
+    let came = 0;
+    for (let round = 0; round < 12; round++)
+    {
+        const was = s.space.figures().pagesIn;
+        for (let frame = 0; frame < used; frame++)
+        {
+            assert.equal(s.read(frame), frame + 1);
+        }
+        came = s.space.figures().pagesIn - was;
+    }
+    assert.equal(came, 0, 'none comes back at the last round');
+    assert.ok(s.run.pages.heldBack > 0, 'no more than it needs');
+    s.close();
+});
+
+test('every thread sees what is held back, a gone one takes none with it, and it is within the RAM',
+    async()=>{
+        const run = await createMemory({ memory: { hot: 32 * MIB, resident: 16 * MIB },
+            threads: 4 });
+        const other = openMemory(run.memory);
+        assert.equal(other.pages.heldBack, 16 * PAGES);
+        assert.equal(run.pages.free() < 16 * PAGES, true);
+        assert.equal(other.pages.more(1), true);
+        other.pages.take();
+        run.identity.identities.gone(other.identity.id);
+        assert.equal(run.pages.heldBack, 12 * PAGES, 'a repair counts them again');
+        while (run.pages.more(64))
+        {
+            // Until none is.
+        }
+        assert.deepEqual([run.pages.heldBack, run.pages.more(1)], [0, false]);
+        run.close();
+        await assert.rejects(createMemory({ memory: { hot: 32 * MIB, resident: 33 * MIB },
+            threads: 4 }), RangeError);
+        const all = await createMemory({ memory: { hot: 32 * MIB }, threads: 4 });
+        assert.deepEqual([all.pages.heldBack, all.pages.more(1)], [0, false]);
+        all.close();
+    });

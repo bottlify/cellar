@@ -237,6 +237,11 @@ const NO_PAGE = PAGE_MASK;
  * word, so a frame made busy names its owner in that step, page or not.
  */
 const F_TICKET = 3;
+/** The bits of the second a frame went out at (`wentNow`). */
+const SECONDS = 0xfffffff;
+/** A frame wanted again within so many seconds was not cold; so many of them have the memory grow. */
+const SOON_S = 10;
+const SOON_MOST = 16;
 
 /**
  * The pass its frame was trimmed at: a page's, as a stamp means something only
@@ -2740,6 +2745,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (!stale && written)
         {
             kindTo(frame, ON_DISK);
+            // When it went: no thread's id there any more.
+            put(frame, F_TICKET, wentNow());
             Atomics.store(words, REFUSED_AT, 0);
             count1('pagesOut');
         }
@@ -4504,8 +4511,34 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             && sameGeneration(frame, generation) && get(frame, F_TICKET) === id ? state : 0;
     };
 
+    /** The second it is, as a frame that goes out says it: below 0, where no id or ticket is. */
+    const wentNow = ()=>-1 - (Math.floor(Date.now() / 1000) & SECONDS);
+    /** How many frames of late came back soon after they went. */
+    let soon = 0;
+    /**
+     * A frame that went at `went` is wanted again. Many of them wanted at once were no cold ones:
+     * what the program uses is more than may lie in memory, and pages held back are let out.
+     *
+     * @param {number} went
+     */
+    const cameBack = went=>{
+        // Claimed before and left unread for want of a page: counted then.
+        if (went >= 0)
+        {
+            return;
+        }
+        const age = went - wentNow();
+        soon = age >= 0 && age <= SOON_S ? soon + 1 : Math.max(0, soon - 1);
+        if (soon >= SOON_MOST)
+        {
+            soon = 0;
+            pages.more(1);
+        }
+    };
+
     /** @param {number} frame @param {number} state */
     const claimRead = (frame, state)=>{
+        (state & KIND) === ON_DISK && !clean(state) && cameBack(get(frame, F_TICKET));
         put(frame, F_TICKET, id);
         setPage(frame, NO_PAGE);
         setState(frame, (state & ~KIND) | RESTORING);

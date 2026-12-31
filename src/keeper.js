@@ -558,7 +558,11 @@ async function keeperOf(options, taking){
      */
     const takeRange = bytes=>{
         // On a unit of ranges whatever the arena: the root names each by its place word.
-        const at = arena.take(bytes, RANGE_UNIT, bytes, true);
+        let at = arena.take(bytes, RANGE_UNIT, bytes, true);
+        if (at < 0 && arena.more?.(bytes) === true)
+        {
+            at = arena.take(bytes, RANGE_UNIT, bytes, true);
+        }
         if (at < 0)
         {
             memoryRefused(bytes);
@@ -3119,6 +3123,19 @@ async function keeperOf(options, taking){
      * @param {number} [flags]  the body's: held memory (`F_HELD`)
      */
     const room = (length, spare = -1, flags = 0)=>{
+        const refusedWas = rangesRefused;
+        const found = roomAsItIs(length, spare, flags);
+        // Refused by the memory, which holds pages back: those, before the body is.
+        return found < 0 && rangesRefused !== refusedWas
+            && arena.more?.(ownsSegment(length) ? ownNeed(length) : freshNeed(length)) === true
+            ? placeNow(length, flags) : found;
+    };
+    /**
+     * `room`'s, of the pages the memory gives now.
+     *
+     * @param {number} length @param {number} spare @param {number} flags
+     */
+    const roomAsItIs = (length, spare, flags)=>{
         believes = true;
         believed = false;
         lacksBudget = ownsSegment(length) || (flags & F_HELD) !== 0;

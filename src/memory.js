@@ -148,7 +148,7 @@ const SMALL_LOOKS = 16;
  *
  * @typedef {Object} MemoryOptions
  * @property {{ hot: number, limit?: number, reserve?: number, window?: number, whole?: boolean,
- *     cacheFloor?: number }} memory  hot: the
+ *     cacheFloor?: number, resident?: number }} memory  hot: the
  *     RAM, the shared memory's bytes, up to what the engine makes; limit: the commit limit, hot and
  *     the page file's room on the disk, `hot` to `hot + min(2 * hot, half the disk's room)`, that
  *     most by default; one out of it is switched to the nearest allowed, said on the console;
@@ -353,9 +353,11 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
         throw new RangeError(`memory: a cache's floor of ${floor * PAGE_BYTES} bytes, more than`
             + ` half of the hot RAM of ${hot}`);
     }
-    if (headPages + small / PAGE_BYTES >= hotPages)
+    const resident = Math.ceil(whole('memory', 'the bytes in memory at once',
+        options.memory.resident ?? hot, 1, hot) / PAGE_BYTES);
+    if (headPages + small / PAGE_BYTES >= resident)
     {
-        throw new RangeError(`memory: hot RAM of ${hot} bytes leaves no pages past its head`
+        throw new RangeError(`memory: ${resident * PAGE_BYTES} bytes leave no pages past its head`
             + ` (${headPages} pages) and its small ranges (${small} bytes)`);
     }
     // The homes begin at one page whatever the head's length, as generated code keeps the place.
@@ -373,7 +375,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const directory = { identities: { at: identitiesAt, count: threads },
         pages: { at: pagesAt, first: headPages, count: hotPages - headPages, spaces,
             room: roomPages, homes, ...watchAt > 0 ? { watchLeft: watchAt } : {},
-            ...floor > 0 ? { floored: true } : {} },
+            ...floor > 0 ? { floored: true } : {},
+            ...resident < hotPages ? { keepsBack: true } : {} },
         readers: { slots }, accounts, small: { at: smallAt, bytes: small, page: -1 },
         runs: { at: runsAt, count: runPages }, bells: { at: bellsAt } };
     const head = new Int32Array(bufferReaching(memory, PARTS_AT), 0, PARTS_AT / 4);
@@ -382,7 +385,8 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     const identities = openIdentities({ memory, at: identitiesAt, count: threads });
     const identity = identities.join();
     const pages = openPages({ memory, at: pagesAt, first: headPages, count: hotPages - headPages,
-        identity, spaces, room: roomPages, homes, watchLeft: watchAt, floored: floor > 0 });
+        identity, spaces, room: roomPages, homes, watchLeft: watchAt, floored: floor > 0,
+        keepsBack: resident < hotPages });
     const run = pages.takeRun(small / PAGE_BYTES);
     if (run === null)
     {
@@ -394,6 +398,7 @@ function makeRun(options, { hot, reserve, limit, threads, spaces, slots, small, 
     // The commit limit the frames charge against, in pages: no frame lies in the head's.
     pages.setLimit(limit / PAGE_BYTES - headPages);
     floor > 0 && pages.setFloor(floor);
+    resident < hotPages && pages.setHeldBack(hotPages - resident);
     directory.small.page = run.page;
     const text = JSON.stringify(directory);
     const written = writeText(new Uint8Array(memory.buffer), DIRECTORY_AT, text, PARTS_AT,
@@ -461,7 +466,8 @@ export function openMemory(memory, { id } = {}){
             count: directory.pages.count, identity, spaces: directory.pages.spaces,
             room: directory.pages.room, homes: directory.pages.homes,
             watchLeft: directory.pages.watchLeft ?? 0,
-            floored: directory.pages.floored ?? false });
+            floored: directory.pages.floored ?? false,
+            keepsBack: directory.pages.keepsBack ?? false });
         return handleOf(memory, directory, identities, identity, pages);
     }
     catch (e){

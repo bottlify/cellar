@@ -42,6 +42,13 @@ Four sizes, each saying one thing:
   is less by it from the start. Without a page file a program has that much less for good, and nothing it holds
   can go to the disk for it, so a host gives a floor where there is a disk. `pages.figures()` says the `floor`,
   the pages `cached`, those it lacks (`floorLacks`), and how many takes had none for it (`floorStops`).
+- **`resident`** - how much of the hot RAM lies in memory at once, all of it by default. A `WebAssembly.Memory`
+  never gives a page back, so what a run held once its process holds till the end: below `resident` pages are
+  taken as they come, past it a want puts out the coldest frames first. It is no wall. The rest of the RAM is let
+  out, 4 MiB at a time and for good, where that costs less than waiting: where nothing can go, where a take has
+  waited 8 ms, where sixteen frames in a row were wanted within 10 seconds of going out, and for a body that found
+  no room. So a program whose working set is larger has the memory grow to it, up to `hot`. `pages.heldBack` is
+  how many pages are held back still, `pages.more(count)` lets some out. The limit is as without it.
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every

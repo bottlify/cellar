@@ -74,7 +74,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b40000;
+const PAGES_LAYOUT = -0x50b50000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -268,7 +268,7 @@ const WORDS_SAID = ['not asked', 'no answer', 'answered'];
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 67;
+const H_SPACE_AT = 68;
 /**
  * The floor of the cache, in pages (`setFloor`), and how many pages its keeper holds: while it
  * holds fewer, the pages it lacks are counted with those charged (`H_CHARGED`), so no take but
@@ -278,6 +278,15 @@ const H_FLOOR = 64;
 const H_CACHED = 65;
 /** The takes there were pages for but for the floor, and which had none. */
 const H_FLOOR_STOPS = 66;
+/**
+ * The pages held back (`setHeldBack`), charged as those the cache lacks are: any page may be
+ * taken, only not so many at once. Let out for good (`more`), changed under the account's lock.
+ */
+const H_BACK = 67;
+/** How many pages held back are let out at once, at least: 4 MiB. */
+const MORE = 64;
+/** A thread that stood for room so long has pages held back instead: half a picture. */
+const STOOD_MS = 8;
 /**
  * How many pages of the room are charged: as many of the account's may not be taken, whichever
  * they are, so a charge stands in no run's way. Changed with the room pages' words under the
@@ -866,6 +875,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => void} cachedNone  {@internal} the keeper ended: none are
  * @property {() => number} overFloor  {@internal} the pages the keeper holds past its floor, all it
  *     gives for a demand: Infinity with no floor
+ * @property {number} heldBack  the pages of the RAM no take has yet (`createMemory`'s `resident`)
+ * @property {(pages: number) => void} setHeldBack  how many are, set by the account's maker
+ * @property {(pages: number) => boolean} more  `pages` of them and more let out, for good: whether
+ *     any were held back. For a want nothing else can give for
  * @property {(space: number) => number} heldBy  the pages space `space`'s frames hold
  * @property {(space: number) => number} heldByOthers  {@internal} the pages every other space's
  *     frames hold: a walk of the spaces' words, on a slow path only
@@ -889,7 +902,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
  *     limit: number, floor: number, cached: number,
- *     floorLacks: number, floorStops: number, runsGaveWay: number, runsOverdue: number,
+ *     heldBack: number, floorLacks: number, floorStops: number,
+ *     runsGaveWay: number, runsOverdue: number,
  *     longWaits: { times: number, ms: number, longest: { ms: number, wanted: number,
  *     thread: number, heldBy: number } | null },
  *     refused: { times: number, by: string, wanted: number, committed: number, limit: number,
@@ -943,7 +957,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *
  * @param {{ memory: WebAssembly.Memory, at: number, first?: number, count: number,
  *     identity: import('./identity.js').Identity, spaces?: number, room?: number,
- *     homes?: { at: number, count: number }, watchLeft?: number, floored?: boolean }} where
+ *     homes?: { at: number, count: number }, watchLeft?: number, floored?: boolean,
+ *     keepsBack?: boolean }} where
  *     `identity`: this thread's, whose fence every change checks; `spaces`: the spaces of
  *     frames (a process each) it keeps a word for, 64 by default, `room`: the pages of
  *     address room after its pages (0 by default), `homes`: which of
@@ -953,7 +968,7 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @returns {Pages}
  */
 export function openPages({ memory, at, first = 0, count, identity, spaces = SPACES, room = 0,
-    homes = NO_HOMES, watchLeft = 0, floored = false })
+    homes = NO_HOMES, watchLeft = 0, floored = false, keepsBack = false })
 {
     if (typeof identity?.check !== 'function')
     {
@@ -1126,7 +1141,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         room);
     const id = identity.id;
     /** Whether pages free by their words may be owed to charges. */
-    const owing = room > 0 || floored;
+    const owing = room > 0 || floored || keepsBack;
     let closed = false;
     /**
      * This opening's way to put out frames of any space for a take refused (`giveBy`):
@@ -1696,8 +1711,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     /** The pages the cache lacks of its floor. */
     const lackNow = ()=>Math.max(0, Atomics.load(head, H_FLOOR) - Atomics.load(head, H_CACHED));
     /**
-     * `H_FLOOR` or `H_CACHED` changed by `by`, and what is charged for the pages the cache lacks
-     * with it.
+     * `H_FLOOR`, `H_CACHED` or `H_BACK` changed by `by`, and what is charged for the pages the
+     * cache lacks and those held back with it.
      *
      * @param {number} word @param {number} by
      */
@@ -1705,9 +1720,9 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         lockAccount();
         try
         {
-            const was = lackNow();
+            const was = lackNow() + Atomics.load(head, H_BACK);
             Atomics.store(head, word, Math.max(0, Atomics.load(head, word) + by));
-            const lacks = lackNow() - was;
+            const lacks = lackNow() + Atomics.load(head, H_BACK) - was;
             if (lacks !== 0)
             {
                 Atomics.add(head, H_CHARGED, lacks);
@@ -1813,7 +1828,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
      *     default, which count those a space gave back that wait for its readers for the run's
      */
     const framesMost = (limitNow, taking, taken = takenNow() - self.heldByOthers(-1))=>{
-        const own = taken - self.spare() - taking;
+        // Those held back are the frames' when they need them.
+        const own = taken - Atomics.load(head, H_BACK) - self.spare() - taking;
         return Math.max(0, limitNow - Math.max(0, own) - (limitNow > count ? SWAPPED : 0));
     };
     /**
@@ -2233,7 +2249,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             // The keeper's own thread gone, none of the cache's are held for it.
             wasGiver && Atomics.store(head, H_CACHED, 0);
-            charged += lackNow();
+            charged += lackNow() + Atomics.load(head, H_BACK);
             Atomics.store(head, H_CHARGED, charged);
             charged > 0 && countLeft();
             unlockOwned(head, H_LOCK, identity);
@@ -3001,6 +3017,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const ticket = place < 0 ? 0 : Atomics.load(head, hereAt(place) + 1);
                 ticketed ||= ticket;
                 const out = outStill();
+                // It stands for cold frames no longer than a picture has.
+                looks > 0 && performance.now() - asked >= STOOD_MS && self.more(wanted);
                 if (holder < 0 && performance.now() - asked >= LONG_MS)
                 {
                     holder = holdsBack();
@@ -4114,13 +4132,28 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             {
                 return got;
             }
-            try
+            for (;;)
             {
-                return waitRoomFor(wanted, take, refused, a, b, until);
-            }
-            catch (e){
-                e instanceof RoomRefused && noteRefused(2, wanted);
-                throw e;
+                try
+                {
+                    return waitRoomFor(wanted, take, refused, a, b, until);
+                }
+                catch (e){
+                    if (!(e instanceof RoomRefused))
+                    {
+                        throw e;
+                    }
+                    if (!self.more(wanted))
+                    {
+                        noteRefused(2, wanted);
+                        throw e;
+                    }
+                }
+                const now = take(a, b);
+                if (now !== null)
+                {
+                    return now;
+                }
             }
         },
         askRun(length){
@@ -4407,6 +4440,27 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
         get floor(){
             return Atomics.load(head, H_FLOOR);
         },
+        get heldBack(){
+            return Atomics.load(head, H_BACK);
+        },
+        setHeldBack(pagesBack){
+            whole('pages', 'a count of pages held back', pagesBack, 0, count);
+            if (!keepsBack && pagesBack > 0)
+            {
+                throw new Error('pages: an account opened to hold none back is told to');
+            }
+            refloor(H_BACK, pagesBack - Atomics.load(head, H_BACK));
+        },
+        more(wanted){
+            const back = Atomics.load(head, H_BACK);
+            if (back === 0)
+            {
+                return false;
+            }
+            refloor(H_BACK, -Math.min(back, Math.max(wanted, MORE)));
+            self.ringRoom();
+            return true;
+        },
         setFloor(pagesKept){
             whole('pages', 'a floor of the cache', pagesKept, 0, count);
             if (!floored && pagesKept > 0)
@@ -4508,6 +4562,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 spaces: open, held, committed: committed(),
                 limit: Atomics.load(head, H_COMMIT_LIMIT),
                 floor: Atomics.load(head, H_FLOOR), cached: Atomics.load(head, H_CACHED),
+                heldBack: Atomics.load(head, H_BACK),
                 floorLacks: lackNow(), floorStops: Atomics.load(head, H_FLOOR_STOPS),
                 runsGaveWay: Atomics.load(head, H_GAVE_WAY),
                 runsOverdue: Atomics.load(head, H_OVERDUE), longWaits: longNow() };
@@ -4785,6 +4840,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
  * @param {number} [mark]  what its pages are placed with (`placed`): -2 or less, an
  *     owner's own, where `end` is to find them; -1 (placed, no one's) by default
  * @returns {import('./arena.js').Arena & { end: () => void,
+ *     more: (bytes: number) => boolean,
  *     extend: (offset: number, from: number, to: number) => boolean }}
  *     `ask(bytes)`: a range `take` refused asked of the spaces of frames as a run of
  *     pages (`askRun`), not waited for: a later take finds it made. Null while it is
@@ -4977,6 +5033,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 pages.cacheTakes(false);
             }
         },
+        more: bytes=>pages.more(Math.ceil(bytes / PAGE_BYTES)),
         extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
             const length = (to - from) / PAGE_BYTES;
