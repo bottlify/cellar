@@ -114,9 +114,10 @@ test('a body with no room among pinned frames has pages held back', async()=>{
 });
 
 /** 30 MiB in use over and over, 24 in memory: `rounds` of them, `seconds` of a clock each. */
-const overAndOver = async(/** @type {any} */ t, { rounds = 1, seconds = 1 })=>{
+const overAndOver = async(/** @type {any} */ t, { rounds = 1, seconds = 1, from = 0 })=>{
     const s = await bottle();
-    let clock = Date.now();
+    // From one second of the clock's ten, whichever it is.
+    let clock = 1_800_000_000_000 + from * 1000;
     t.mock.method(Date, 'now', ()=>clock);
     const used = 30 * PAGES;
     for (let frame = 0; frame < used; frame++)
@@ -148,9 +149,13 @@ test('frames that come straight back for half a minute have the memory grow till
     });
 
 test('a burst of them, as a load makes, has it grow by nothing', async t=>{
-    const { came, letOut } = await overAndOver(t, { rounds: 12, seconds: 1 });
-    assert.ok(came > 0, 'they come back');
-    assert.equal(letOut, 0);
+    for (const from of [0, 4, 9])
+    {
+        const { came, letOut } = await overAndOver(t, { rounds: 18, seconds: 1, from });
+        assert.ok(came > 0, 'they come back');
+        assert.equal(letOut, 0, `from second ${from}`);
+        t.mock.restoreAll();
+    }
 });
 
 test('every thread sees what is held back, a gone one takes none with it, and it is within the RAM',

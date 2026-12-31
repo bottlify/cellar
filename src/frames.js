@@ -4520,7 +4520,8 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /** The second it is, as a frame that goes out says it: below 0, where no id or ticket is. */
     const wentNow = ()=>-1 - (Math.floor(Date.now() / 1000) & SECONDS);
-    /** The stretch of `SOON_S` seconds it is, how many came back soon in it, how many such in a row. */
+    /** The second the stretch under way began, by the first that came back soon; how many did in
+     * it; how many such in a row. */
     let stretch = 0;
     let soon = 0;
     let short = 0;
@@ -4544,10 +4545,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return;
         }
-        const now = Math.floor((-1 - second) / SOON_S);
-        if (now !== stretch)
+        const now = -1 - second;
+        const past = now - stretch;
+        if (past < 0 || past >= SOON_S)
         {
-            short = now === stretch + 1 && soon >= SOON_MOST ? short : 0;
+            short = past >= 0 && past < 2 * SOON_S && soon >= SOON_MOST ? short : 0;
             stretch = now;
             soon = 0;
         }
