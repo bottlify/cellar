@@ -4532,7 +4532,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         if (soon >= SOON_MOST)
         {
             soon = 0;
-            pages.more(1);
+            pages.more(1, 'soon');
         }
     };
 

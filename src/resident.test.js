@@ -181,3 +181,27 @@ test('a body refused a run in a memory full of frames has one made, and the next
         assert.ok(tries < 5, `${tries} pictures lost`);
         s.close();
     });
+
+test('a wait lets out pages once, however long it stands, and a report says why', async()=>{
+    const run = await createMemory({ memory: { hot: 64 * MIB, resident: 16 * MIB }, threads: 4 });
+    const { pages } = run;
+    const held = /** @type {number[]} */ ([]);
+    for (let one = pages.take(); one; one = pages.take())
+    {
+        pages.placed(one.page);
+        held.push(one.page);
+    }
+    // The keeper of nobody may give, so a want is waited for; it is met 60 ms on.
+    pages.setSpare(100);
+    const was = pages.heldBack;
+    const until = performance.now() + 60;
+    const got = pages.withRoom(1, ()=>(performance.now() < until ? null : pages.take()),
+        ()=>'one');
+    assert.ok(got);
+    assert.equal(was - pages.heldBack, 64);
+    assert.deepEqual(pages.figures().letOut, [{ cause: 'stood', fromS: 0, pages: 64 }]);
+    assert.equal(pages.more(100, 'body'), true);
+    assert.equal(openMemory(run.memory).pages.more(1, 'body'), true);
+    assert.deepEqual(pages.figures().letOut.slice(1), [{ cause: 'body', fromS: 0, pages: 164 }]);
+    run.close();
+});

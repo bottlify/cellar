@@ -74,7 +74,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b50000;
+const PAGES_LAYOUT = -0x50b60000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -268,7 +268,7 @@ const WORDS_SAID = ['not asked', 'no answer', 'answered'];
  * Then four words a space: the pages its frames hold, its charge, its word's epoch, and
  * where its head lies (`joined`), so any thread opens any space by its place alone.
  */
-const H_SPACE_AT = 68;
+const H_SPACE_AT = 118;
 /**
  * The floor of the cache, in pages (`setFloor`), and how many pages its keeper holds: while it
  * holds fewer, the pages it lacks are counted with those charged (`H_CHARGED`), so no take but
@@ -283,6 +283,18 @@ const H_FLOOR_STOPS = 66;
  * taken, only not so many at once. Let out for good (`more`), changed under the account's lock.
  */
 const H_BACK = 67;
+/**
+ * What was let out of them, for a report: how many entries there are, then `LET_OUT_MOST` of two
+ * words, the cause and the half minute since the account was made, and the pages. One entry for a
+ * cause in a half minute; once all are there the last goes on counting.
+ */
+const H_LET_OUT = 68;
+const LET_OUT_MOST = 24;
+/** When the account was made, `Date.now()`'s low 32 bits. */
+const H_MADE = 117;
+/** What had pages held back let out: nothing could go for a want; a wait stood too long; frames
+ * came straight back; a body or the index found no room. */
+export const LET_OUT = /** @type {const} */ (['refused', 'stood', 'soon', 'body']);
 /** How many pages held back are let out at once, at least: 4 MiB. */
 const MORE = 64;
 /** A thread that stood for room so long has pages held back instead: half a picture. */
@@ -877,7 +889,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     gives for a demand: Infinity with no floor
  * @property {number} heldBack  the pages of the RAM no take has yet (`createMemory`'s `resident`)
  * @property {(pages: number) => void} setHeldBack  how many are, set by the account's maker
- * @property {(pages: number) => boolean} more  `pages` of them and more let out, for good: whether
+ * @property {(pages: number, cause?: typeof LET_OUT[number]) => boolean} more
+ *      `pages` of them and more let out, for good: whether
  *     any were held back. For a want nothing else can give for
  * @property {(space: number) => number} heldBy  the pages space `space`'s frames hold
  * @property {(space: number) => number} heldByOthers  {@internal} the pages every other space's
@@ -902,7 +915,9 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     lockedBy: number, locksBroken: number, reclaimed: number,
  *     unplaced: number, demand: number, spaces: number, held: number, committed: number,
  *     limit: number, floor: number, cached: number,
- *     heldBack: number, floorLacks: number, floorStops: number,
+ *     heldBack: number,
+ *     letOut: { cause: typeof LET_OUT[number], fromS: number, pages: number }[],
+ *     floorLacks: number, floorStops: number,
  *     runsGaveWay: number, runsOverdue: number,
  *     longWaits: { times: number, ms: number, longest: { ms: number, wanted: number,
  *     thread: number, heldBy: number } | null },
@@ -1708,6 +1723,31 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
     };
+    /** `pages` held back let out for cause `cause`, noted. @param {number} cause @param {number} pages */
+    const noteOut = (cause, pages)=>{
+        const half = Math.floor(((Date.now() | 0) - Atomics.load(head, H_MADE) >>> 0) / 30_000);
+        lockAccount();
+        const held = Atomics.load(head, H_LET_OUT);
+        const word = half * 4 + cause;
+        let entry = 0;
+        while (entry < held && Atomics.load(head, H_LET_OUT + 1 + 2 * entry) !== word)
+        {
+            entry++;
+        }
+        entry = Math.min(entry, LET_OUT_MOST - 1);
+        if (entry === held)
+        {
+            Atomics.store(head, H_LET_OUT + 1 + 2 * entry, word);
+            Atomics.store(head, H_LET_OUT, held + 1);
+        }
+        Atomics.add(head, H_LET_OUT + 2 + 2 * entry, pages);
+        unlockOwned(head, H_LOCK, identity);
+    };
+    const letOutNow = ()=>Array.from({ length: Atomics.load(head, H_LET_OUT) }, (_, entry)=>{
+        const word = Atomics.load(head, H_LET_OUT + 1 + 2 * entry);
+        return { cause: LET_OUT[word & 3], fromS: (word >>> 2) * 30,
+            pages: Atomics.load(head, H_LET_OUT + 2 + 2 * entry) };
+    });
     /** The pages the cache lacks of its floor. */
     const lackNow = ()=>Math.max(0, Atomics.load(head, H_FLOOR) - Atomics.load(head, H_CACHED));
     /**
@@ -3017,8 +3057,10 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const ticket = place < 0 ? 0 : Atomics.load(head, hereAt(place) + 1);
                 ticketed ||= ticket;
                 const out = outStill();
-                // It stands for cold frames no longer than a picture has.
-                looks > 0 && performance.now() - asked >= STOOD_MS && self.more(wanted);
+                // It stands for cold frames no longer than a picture has. Once: what is let out
+                // is there for its next look.
+                looks > 0 && performance.now() - asked >= STOOD_MS && freeNow() < wanted
+                    && self.more(wanted, 'stood');
                 if (holder < 0 && performance.now() - asked >= LONG_MS)
                 {
                     holder = holdsBack();
@@ -4143,7 +4185,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                     {
                         throw e;
                     }
-                    if (!self.more(wanted))
+                    if (!self.more(wanted, 'refused'))
                     {
                         noteRefused(2, wanted);
                         throw e;
@@ -4450,14 +4492,17 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 throw new Error('pages: an account opened to hold none back is told to');
             }
             refloor(H_BACK, pagesBack - Atomics.load(head, H_BACK));
+            Atomics.store(head, H_MADE, Date.now() | 0);
         },
-        more(wanted){
+        more(wanted, cause = 'refused'){
             const back = Atomics.load(head, H_BACK);
             if (back === 0)
             {
                 return false;
             }
-            refloor(H_BACK, -Math.min(back, Math.max(wanted, MORE)));
+            const out = Math.min(back, Math.max(wanted, MORE));
+            refloor(H_BACK, -out);
+            noteOut(LET_OUT.indexOf(cause), out);
             self.ringRoom();
             return true;
         },
@@ -4562,7 +4607,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 spaces: open, held, committed: committed(),
                 limit: Atomics.load(head, H_COMMIT_LIMIT),
                 floor: Atomics.load(head, H_FLOOR), cached: Atomics.load(head, H_CACHED),
-                heldBack: Atomics.load(head, H_BACK),
+                heldBack: Atomics.load(head, H_BACK), letOut: letOutNow(),
                 floorLacks: lackNow(), floorStops: Atomics.load(head, H_FLOOR_STOPS),
                 runsGaveWay: Atomics.load(head, H_GAVE_WAY),
                 runsOverdue: Atomics.load(head, H_OVERDUE), longWaits: longNow() };
@@ -5034,7 +5079,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
             }
         },
         framed: ()=>pages.heldByOthers(-1) > 0,
-        more: bytes=>pages.more(Math.ceil(bytes / PAGE_BYTES)),
+        more: bytes=>pages.more(Math.ceil(bytes / PAGE_BYTES), 'body'),
         extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
             const length = (to - from) / PAGE_BYTES;

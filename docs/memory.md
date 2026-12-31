@@ -48,7 +48,8 @@ Four sizes, each saying one thing:
   out, 4 MiB at a time and for good, where that costs less than waiting: where nothing can go, where a take has
   waited 8 ms, where sixteen frames in a row were wanted within 10 seconds of going out, and for a body that found
   no room. So a program whose working set is larger has the memory grow to it, up to `hot`. `pages.heldBack` is
-  how many pages are held back still, `pages.more(count)` lets some out. The limit is as without it.
+  how many pages are held back still, `pages.more(count)` lets some out. `pages.figures().letOut`
+  says why they were, in that order (`refused`, `stood`, `soon`, `body`), in which half minute of the run and how many. The limit is as without it.
 - **`window`** - how many bytes of one space's frames have each a place of their own in the RAM, 0 by
   default: `run.window.at` plus the guest address, so code that reads that space adds a constant and looks
   nothing up. The places begin 128 MiB up the RAM (a quarter up one smaller than 512 MiB), the same for every
