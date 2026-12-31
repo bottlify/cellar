@@ -1740,6 +1740,30 @@ test('homes wanted that the cache has a page of: asked of the keeper, a word for
     assert.deepEqual(stood, [30, 31, 32, 33, 34, 35, 36, 37]);
 });
 
+test('room below the homes that is free already is found with nothing asked of a body', ()=>{
+    const memory = memoryOf(601);
+    const pages = openPages({ memory, at: 0, first: 1, count: 600, homes: { at: 301, count: 300 },
+        identity: identity() });
+    const space = pages.joinSpace();
+    pages.joined(space);
+    pages.holdHomes(space);
+    pages.homesFor(64);
+    const arena = pageArena(memory, pages);
+    let asked = 0;
+    const stays = ()=>++asked < 0;
+    /** @type {number[]} */
+    const below = [];
+    while (below.length < 200)
+    {
+        const page = arena.take(PAGE_BYTES, PAGE_BYTES, PAGE_BYTES) / PAGE_BYTES;
+        page < 301 && below.push(page);
+    }
+    assert.equal(arena.clearableLow?.(4, stays), -1);
+    assert.equal(asked, 0, 'a garbage of 100 bytes a page, once a second as a game is played');
+    const from = arena.clearableLow?.(150, stays) ?? -1;
+    assert.ok(from >= 0 && asked > 0, 'one with the arena\'s own pages in it');
+});
+
 test('a range that grows is laid over pages given before, those the fewest of which are new; with'
     + ' homes held, beside the program', ()=>{
     for (const homes of [undefined, { at: 21, count: 580 }])

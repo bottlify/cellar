@@ -5239,6 +5239,15 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
          * are none, or where they are all free and nothing is to move.
          */
         clearableLow(length, /** @type {(at: number) => boolean} */ stays){
+            // Free already is what is nearly always found: told without a word asked of a body.
+            for (let page = pages.first, free = 0; page < pages.homesAt; page++)
+            {
+                free = pages.taken(page) || pages.placedAs(page) === mark ? 0 : free + 1;
+                if (free === length)
+                {
+                    return -1;
+                }
+            }
             let best = -1;
             let least = Infinity;
             let its = 0;
