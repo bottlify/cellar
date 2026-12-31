@@ -154,6 +154,33 @@ test('a turn of WebKit\'s is made once for each asked, by its wake, and once in 
     assert.equal(made, asked);
 });
 
+test('a thread that turns once a picture is sent a message now and then, one that turns on and on'
+    + ' once in 8 ms', async()=>{
+    let now = 0;
+    let sent = 0;
+    /** @type {(() => void)[]} */
+    let timers = [];
+    const turn = createWakeTurns(()=>{}, { woken: ()=>Promise.resolve(),
+        later: then=>timers.push(then), inRow: ()=>sent++, now: ()=>now });
+    /** Turns `every` ms apart for a second: the messages sent. */
+    const second = async(/** @type {number} */ every)=>{
+        sent = 0;
+        for (const end = now + 1000; now < end; now += every)
+        {
+            turn();
+            await Promise.resolve();
+            const due = timers;
+            timers = [];
+            due.forEach(then=>then());
+        }
+        return sent;
+    };
+    const pictures = await second(16);
+    assert.ok(pictures >= 8 && pictures <= 12, `${pictures} messages for 60 pictures`);
+    const flood = await second(1);
+    assert.ok(flood > 100, `${flood} for a thousand turns`);
+});
+
 test('a turn where no wait can be made is a timer\'s', ()=>{
     let made = 0;
     const turn = createWakeTurns(()=>made++, { woken: ()=>null, later: then=>then(),

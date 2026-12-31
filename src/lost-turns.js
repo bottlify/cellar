@@ -74,6 +74,8 @@ export function createTurns(asleep, later = setTimeout, told = ()=>{}){
 
 /** How often a turn is a timer's in WebKit. */
 const TIMED_MS = 8;
+/** And where the thread stood as long between its turns, as one that turns once a picture. */
+const RARE_MS = 100;
 /**
  * A turn of WebKit's, where a wake runs before every timer and message, and a timer only once no
  * message is left to be read: the function answered calls `goOn` once for each call of it, by the
@@ -84,6 +86,9 @@ const TIMED_MS = 8;
  * message was the row's last, and with one in it at every turn no timer of the thread came, in a
  * minute of such a flood in Safari. Not a wait with an end of its own: while one stood, other
  * threads' wakes came some 10 ms late (measured, 2.52.6).
+ *
+ * Each message is an event the engine makes and collects late: a thread that turns once a picture
+ * made one for each. It stood between, and its timers had their time then, so it needs few.
  *
  * @param {() => void} goOn
  * @param {{ woken: () => Promise<unknown> | null, later: (then: () => void) => unknown,
@@ -96,11 +101,17 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
     let timedAt = -Infinity;
     /** Whether a message made the last timed turn, the timer of it to come still. */
     let byMessage = false;
+    /** When the last turn was over. */
+    let overAt = -Infinity;
+    const go = ()=>{
+        goOn();
+        overAt = now();
+    };
     const first = ()=>{
         if (due)
         {
             due = false;
-            goOn();
+            go();
         }
     };
     const read = ()=>{
@@ -110,7 +121,8 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
     return ()=>{
         const at = now();
         // While one waits so already, the next go on by their wakes.
-        if (!due && !byMessage && at - timedAt >= TIMED_MS)
+        if (!due && !byMessage
+            && at - timedAt >= (at - overAt >= TIMED_MS ? RARE_MS : TIMED_MS))
         {
             timedAt = at;
             due = true;
@@ -121,7 +133,7 @@ export function createWakeTurns(goOn, { woken, later, inRow, now }){
         byMessage = false;
         const wakes = woken();
         // No waitAsync here: a turn by a timer, as such a wait's.
-        wakes === null ? void later(goOn) : void wakes.then(goOn);
+        wakes === null ? void later(go) : void wakes.then(go);
     };
 }
 
