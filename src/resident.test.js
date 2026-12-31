@@ -159,3 +159,25 @@ test('every thread sees what is held back, a gone one takes none with it, and it
         assert.deepEqual([all.pages.heldBack, all.pages.more(1)], [0, false]);
         all.close();
     });
+
+test('a body refused a run in a memory full of frames has one made, and the next finds it',
+    async()=>{
+        // All of the RAM at once: none is held back.
+        const s = await bottle({ hot: 32 * MIB, resident: 32 * MIB });
+        let frame = 0;
+        for (; frame < 40 * PAGES; frame++)
+        {
+            s.map(frame);
+        }
+        const body = bodyOf(2 * MIB, 5);
+        let tries = 0;
+        while (!s.reader.put(`picture ${tries}`, body) && tries < 20)
+        {
+            tries++;
+            // What the program's thread does between two pictures: a page of its own, a settle.
+            s.read(tries);
+            s.space.settle();
+        }
+        assert.ok(tries < 5, `${tries} pictures lost`);
+        s.close();
+    });
