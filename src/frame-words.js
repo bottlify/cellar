@@ -60,6 +60,12 @@ export const KIND = 15;
 export const SOURCE = 64;
 /** A source's frame its program may write, filled: its own from then on, a frame like any. */
 export const DIRTY = 128;
+/**
+ * A source's frame its program made its own (`own`): DIRTY from its fill on, whatever
+ * the source's `writable` says - one not filled yet, or being filled, as one filled
+ * again after its contents were let go of (`discard`). Until it is unmapped.
+ */
+export const OWN = 256;
 /** One pin; the pins on a frame are its state word from this bit up. */
 export const PIN = 512;
 

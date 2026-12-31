@@ -52,6 +52,7 @@ export { frameName };
 import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM_ASKED,
     ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, namedMark, pagesAccountBytes } from './pages.js';
+import { coreOver } from './core.js';
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
@@ -66,7 +67,7 @@ import { openQuiet } from './quiet.js';
 // one at each use, a fifth more of a map's time.
 const { CHUNK_FRAMES, CHUNK_SHIFT, COUNTERS, C_AT, DIRTY, D_AT, ENDED, ENDING, END_STEP,
     FRAME_LAYOUT, FRAME_WORDS, F_STATE, H_COUNT, H_ENDING, KIND, K_AT, LENT, PAGE_WORDS, PIN,
-    P_GIVE, P_OWNER, RESIDENT, SOURCE,
+    OWN, P_GIVE, P_OWNER, RESIDENT, SOURCE,
     chunksOf, frameCount, runFor } = frameWords;
 
 /**
@@ -106,12 +107,6 @@ const ALIAS = 7;
 /** Offered (`offer`), and lost once its contents went while offered: in the state word. */
 const OFFERED = 16;
 const LOST = 32;
-/**
- * A source's frame its program made its own (`own`): DIRTY from its fill on, whatever
- * the source's `writable` says - one not filled yet, or being filled, as one filled
- * again after its contents were let go of (`discard`). Until it is unmapped.
- */
-const OWN = 256;
 const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
 const PIN_SHIFT = 9;
 /** The most pins a frame holds: one more would reach the word's sign. */
@@ -4310,7 +4305,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      *
      * @param {number} frame @param {number} end
      */
-    const toOwn = (frame, end)=>{
+    const toOwnHere = (frame, end)=>{
         for (; frame < end; frame++)
         {
             const index = fw(frame, F_STATE);
@@ -4327,6 +4322,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         return end;
     };
+    const compiled = coreOver(memory);
+    const directory = at + DIR * 4;
+    const toOwn = compiled === null ? toOwnHere
+        : (/** @type {number} */ frame, /** @type {number} */ end)=>
+            compiled.to_own(directory, frame, end);
     /**
      * `own`'s work under the lock, from frame `first` (the first found to change with
      * none held) to `end`: each frame to change looked at again. How many it made so.

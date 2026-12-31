@@ -15,6 +15,10 @@
 import { afterEach, test as nodeTest } from 'node:test';
 
 import { watchSegments } from './buddy.js';
+import { useCore } from './core.js';
+
+// `CELLAR_CORE=1`: every test over the walks written in Rust (`core.js`).
+useCore(process.env.CELLAR_CORE === '1');
 
 /**
  * Every keeper a test opened, looked at as the test ends: a segment that reaches past its room
