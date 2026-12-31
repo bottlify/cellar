@@ -205,3 +205,36 @@ test('a wait lets out pages once, however long it stands, and a report says why'
     assert.deepEqual(pages.figures().letOut.slice(1), [{ cause: 'body', fromS: 0, pages: 164 }]);
     run.close();
 });
+
+test('a keeper refused on a thread that waits for a run asks for none over it', async()=>{
+    const s = await bottle({ hot: 32 * MIB, resident: 32 * MIB });
+    // Every frame lent out for a while: none can go, so the wait goes on.
+    let pinned = 0;
+    for (; s.run.pages.free() > 4; pinned++)
+    {
+        s.map(pinned);
+        assert.equal(s.space.pin(pinned * F, F), 'ok');
+    }
+    const { pages } = s.run;
+    const asked = ()=>pages.run()?.generation ?? 0;
+    const body = bodyOf(2 * MIB, 5);
+    let looks = 0;
+    let replaced = 0;
+    // As an urgent reserve: at each look of its wait the keeper is asked again, and refuses.
+    const got = pages.withRoom(32, ()=>{
+        const was = asked();
+        const had = s.reader.put(`look ${looks}`, body);
+        replaced += !had && was !== 0 && asked() !== was ? 1 : 0;
+        if (++looks === 5)
+        {
+            while (pinned > 0)
+            {
+                s.space.release(--pinned * F, F);
+            }
+        }
+        return had || looks > 200 ? { had } : null;
+    }, ()=>'32 pages');
+    assert.equal(replaced, 0, `the run asked for was let go of ${replaced} times`);
+    assert.equal(got.had, true);
+    s.close();
+});

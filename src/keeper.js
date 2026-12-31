@@ -3134,7 +3134,7 @@ async function keeperOf(options, taking){
         const there = arena.more?.(need) === true ? placeNow(length, flags) : -1;
         // None: a run asked of the frames in its way, which stand there for ever else. Not waited
         // for, as the index's is not; the next body as long finds it made.
-        there < 0 && need > holdUnit && arena.framed?.() === true && arena.ask?.(need);
+        there < 0 && need > holdUnit && arena.mayAsk?.() === true && arena.ask?.(need);
         return there;
     };
     /**

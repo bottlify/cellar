@@ -40,7 +40,8 @@ export const RANGE_UNIT = 4096;
  * places it where that much is free after it, as far as it can. `holds`: the
  * unit a range holds memory in from its take, whole (a machine's 64 KiB pages: a
  * 4 KiB range holds one); absent or 0, a range holds its pages as they are written,
- * as a fresh memory's do. `framed()` says whether frames hold any of its pages.
+ * as a fresh memory's do. `mayAsk()` says whether frames hold any of its pages,
+ * and no run is asked of them: one asked by a thread that waits is not to be asked anew over it.
  * `more(bytes)`, where one holds pages back, lets out as many and says
  * whether it had any. `extend(offset, from, to)`, where an arena that holds ranges
  * from their take has it, holds `[offset + from, offset + to)` more (zeroed, unless
@@ -73,7 +74,7 @@ export const RANGE_UNIT = 4096;
  * @typedef {{ memory: WebAssembly.Memory,
  *     take: (bytes: number, align?: number, room?: number, stays?: boolean) => number,
  *     give: (offset: number, bytes: number) => void, holds?: number,
- *     framed?: () => boolean, more?: (bytes: number) => boolean,
+ *     mayAsk?: () => boolean, more?: (bytes: number) => boolean,
  *     extend?: (offset: number, from: number, to: number, asIs?: boolean,
  *         zeroAt?: number[]) => boolean, takesZero?: boolean,
  *     ask?: (bytes: number) => string | null, wanted?: () => number,

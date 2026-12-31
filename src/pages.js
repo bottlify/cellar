@@ -4885,7 +4885,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
  * @param {number} [mark]  what its pages are placed with (`placed`): -2 or less, an
  *     owner's own, where `end` is to find them; -1 (placed, no one's) by default
  * @returns {import('./arena.js').Arena & { end: () => void,
- *     framed: () => boolean, more: (bytes: number) => boolean,
+ *     mayAsk: () => boolean, more: (bytes: number) => boolean,
  *     extend: (offset: number, from: number, to: number) => boolean }}
  *     `ask(bytes)`: a range `take` refused asked of the spaces of frames as a run of
  *     pages (`askRun`), not waited for: a later take finds it made. Null while it is
@@ -5078,7 +5078,7 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 pages.cacheTakes(false);
             }
         },
-        framed: ()=>pages.heldByOthers(-1) > 0,
+        mayAsk: ()=>pages.run() === null && pages.heldByOthers(-1) > 0,
         more: bytes=>pages.more(Math.ceil(bytes / PAGE_BYTES), 'body'),
         extend(offset, from, to, asIs = false, /** @type {number[]} */ zeroAt = NOT_ASKED){
             const page = (offset + from) / PAGE_BYTES;
