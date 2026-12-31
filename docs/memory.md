@@ -47,7 +47,7 @@ Four sizes, each saying one thing:
   taken as they come, past it a want puts out the coldest frames first. It is no wall. The rest of the RAM is let
   out, 4 MiB at a time and for good, where that costs less than waiting: where nothing can go, where a take has
   waited 8 ms, where sixteen frames were wanted within 10 seconds of going out in each of three stretches of 10
-  seconds in a row (twice as much at each stretch after, up to 64 MiB; a load's burst lets out none), and for a body
+  seconds in a row (twice as much at each stretch after, up to 16 MiB; a load's burst lets out none), and for a body
   that found no room. So a program whose working set is larger has the memory grow to it, up to `hot`. `pages.heldBack` is
   how many pages are held back still, `pages.more(count)` lets some out. `pages.figures().letOut`
   says why they were, in that order (`refused`, `stood`, `soon`, `body`), in which half minute of the run and how many. The limit is as without it.

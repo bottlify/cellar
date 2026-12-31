@@ -248,7 +248,7 @@ const SOON_S = 10;
 const SOON_MOST = 16;
 const SOON_STRETCHES = 3;
 const SOON_PAGES = 64;
-const SOON_DOUBLED = 4;
+const SOON_DOUBLED = 2;
 
 /**
  * The pass its frame was trimmed at: a page's, as a stamp means something only
