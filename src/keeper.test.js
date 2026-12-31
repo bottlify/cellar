@@ -3669,13 +3669,15 @@ test('the longest hold of the keeper\'s thread is said by kind: a save and a swe
             more = keeper.sweepPart();
         }
         inParts || keeper.sweep();
-        const { holdMsPeak, holdDiskPeak, savePartStep } = keeper.figures();
-        return { ...holdMsPeak, disk: holdDiskPeak, step: savePartStep };
+        const { holdMsPeak, holdMsTotal, holdDiskPeak, savePartStep } = keeper.figures();
+        return { ...holdMsPeak, total: holdMsTotal, disk: holdDiskPeak, step: savePartStep };
     };
     const parts = await peaks(true);
     assert.ok(parts.savePart > 0 && parts.savePart <= 1 && parts.sweepPart <= 1
         && parts.save === 0 && parts.sweep === 0 && parts.bound > 0 && parts.bound < 2,
     JSON.stringify(parts));
+    assert.ok(parts.total.savePart > parts.savePart && parts.total.sweepPart >= parts.sweepPart
+        && parts.total.save === 0, 'and all of a kind together');
     const { savePart, sweepPart, save } = parts.disk;
     assert.ok(savePart !== null && savePart.ms <= parts.savePart && savePart.bytes <= 256 * KIB
         && savePart.call === 'write' && savePart.file === 'pack', 'no flush in play');

@@ -868,6 +868,8 @@ async function keeperOf(options, taking){
     /** The longest each kind of the keeper's work held its thread, in ms of its clock. */
     const holdPeak = { save: 0, savePart: 0, sweep: 0, sweepPart: 0, bound: 0, raise: 0,
         room: 0 };
+    /** And all of a kind together: one within another is in both. */
+    const holdTotal = { ...holdPeak };
     /**
      * Of each of those, the longest call of the disk within it: which, its ms and its bytes, for
      * a flush those written to the file since the one before; null where it made none. And the
@@ -926,6 +928,7 @@ async function keeperOf(options, taking){
      */
     const noteHold = (what, began)=>{
         const took = now() - began;
+        holdTotal[what] += took;
         if (took > holdPeak[what])
         {
             holdPeak[what] = took;
@@ -9037,6 +9040,7 @@ async function keeperOf(options, taking){
                 // a part of one, a sweep whole or a part, a prefix's bodies cooled for its bound, a
                 // body brought back, bodies cooled for room.
                 holdMsPeak: { ...holdPeak },
+                holdMsTotal: { ...holdTotal },
                 // And the longest call of the disk within each: which, on what, its ms and bytes.
                 holdDiskPeak: { ...holdCalls },
                 slowDiskCalls: { overMs: [...CALL_MS], read: [...slowCalls.read],

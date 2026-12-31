@@ -18,7 +18,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### New: a run's memory
 
-- **`resident`: less of the hot RAM in memory at once.** `createMemory({ memory: { hot, resident } })` has cold frames go to the page file past `resident`, and lets the rest of the RAM out, for good, only where a program's working set needs it ([Memory](docs/memory.md#hot-limit-and-space)).
+- **`resident`: less of the hot RAM in memory at once.** `createMemory({ memory: { hot, resident } })` has cold frames go to the page file past `resident`, and lets the rest of the RAM out, for good, only where a program's working set needs it; frames that come straight back let 4 MiB out once in ten seconds, more only where they go on ([Memory](docs/memory.md#hot-limit-and-space)).
+- **How long the keeper's thread was held in all.** `figures().holdMsTotal` beside `holdMsPeak`, by the same kinds ([Cache](docs/cache.md)).
 - **A program's frames at one constant.** `createMemory({ memory: { window } })` sets places aside for one space's frames, and `openFrames({ window: true })` puts each at its guest address plus `space.window.at`. Generated code adds a constant and looks nothing up. `space.windowStateAt` names the word that says while that holds ([Frames](docs/frames.md#a-window-every-frame-at-one-constant)).
 - **A worker leaves a run and lives on.** `run.leave(worker)` closes the worker's part and keeps its thread for another run. It answers what the worker still had open, if anything. In the worker, `joined({ left })` is told first.
 - **The memory of a process that was killed.** `run.spaceOf(at)` names a space of frames, and `await run.endSpace(space, { threads, pageFile })` ends it from outside once its threads have ended.
