@@ -113,53 +113,28 @@ test('a body with no room among pinned frames has pages held back', async()=>{
     s.run.close();
 });
 
-/** `mib` in use over and over, 24 in memory: `rounds` of them, `seconds` of a clock each. */
-const overAndOver = async(/** @type {any} */ t, /** @type {any} */ how)=>{
-    const { rounds = 1, seconds = 1, from = 0, mib = 30 } = how;
+test('frames that come straight back after they went have the memory grow till they fit', async()=>{
     const s = await bottle();
-    // From one second of the clock's ten, whichever it is.
-    let clock = 1_800_000_000_000 + from * 1000;
-    t.mock.method(Date, 'now', ()=>clock);
-    const used = mib * PAGES;
+    // 30 MiB in use over and over, 24 in memory.
+    const used = 30 * PAGES;
     for (let frame = 0; frame < used; frame++)
     {
         s.map(frame);
     }
-    const began = s.run.pages.heldBack;
     let came = 0;
-    for (let round = 0; round < rounds; round++)
+    for (let round = 0; round < 12; round++)
     {
         const was = s.space.figures().pagesIn;
-        clock += seconds * 1000;
         for (let frame = 0; frame < used; frame++)
         {
             assert.equal(s.read(frame), frame + 1);
         }
         came = s.space.figures().pagesIn - was;
     }
-    const letOut = began - s.run.pages.heldBack;
+    assert.equal(came, 0, 'none comes back at the last round');
+    assert.ok(s.run.pages.heldBack > 0, 'no more than it needs');
     s.close();
-    return { came, letOut, left: s.run.pages.heldBack };
-};
-
-test('frames that come straight back for half a minute have the memory grow till they fit',
-    async t=>{
-        const { came, left } = await overAndOver(t, { rounds: 14, seconds: 5 });
-        assert.equal(came, 0, 'none comes back at the last round');
-        assert.ok(left > 0, 'no more than it needs');
-    });
-
-test('a burst of them, as a load makes, has it grow by 4 MiB each ten seconds and no more',
-    async t=>{
-        for (const from of [0, 4, 9])
-        {
-            const { came, letOut } = await overAndOver(t,
-                { rounds: 18, seconds: 1, from, mib: 40 });
-            assert.ok(came > 0, 'they come back');
-            assert.equal(letOut, 128, `from second ${from}`);
-            t.mock.restoreAll();
-        }
-    });
+});
 
 test('every thread sees what is held back, a gone one takes none with it, and it is within the RAM',
     async()=>{

@@ -239,16 +239,9 @@ const NO_PAGE = PAGE_MASK;
 const F_TICKET = 3;
 /** The bits of the second a frame went out at (`wentNow`). */
 const SECONDS = 0xfffffff;
-/**
- * A frame wanted again within so many seconds was not cold. So many of them in a stretch as long
- * make it a short one, and each has the memory grow by `SOON_PAGES`: from the `SOON_STRETCHES`th
- * in a row on by twice as many as the one before, `SOON_DOUBLED` times at the most.
- */
+/** A frame wanted again within so many seconds was not cold; so many of them have the memory grow. */
 const SOON_S = 10;
 const SOON_MOST = 16;
-const SOON_STRETCHES = 3;
-const SOON_PAGES = 64;
-const SOON_DOUBLED = 2;
 
 /**
  * The pass its frame was trimmed at: a page's, as a stamp means something only
@@ -4520,17 +4513,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
 
     /** The second it is, as a frame that goes out says it: below 0, where no id or ticket is. */
     const wentNow = ()=>-1 - (Math.floor(Date.now() / 1000) & SECONDS);
-    /** The second the stretch under way began, by the first that came back soon; how many did in
-     * it; how many such in a row. */
-    let stretch = 0;
+    /** How many frames of late came back soon after they went. */
     let soon = 0;
-    let short = 0;
     /**
-     * A frame that went at `went` is wanted again. Many of them soon after they went were no cold
-     * ones: what the program uses is more than may lie in memory, and pages held back are let out,
-     * once a stretch however many come, as a load goes by and leaves no use for what it was let
-     * have. A want that lasts is let have more each time. With none let out before the third
-     * stretch, waits were twice as many and the memory ended no smaller.
+     * A frame that went at `went` is wanted again. Many of them wanted at once were no cold ones:
+     * what the program uses is more than may lie in memory, and pages held back are let out.
      *
      * @param {number} went
      */
@@ -4540,24 +4527,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         {
             return;
         }
-        const second = wentNow();
-        const age = went - second;
-        if (age < 0 || age > SOON_S)
+        const age = went - wentNow();
+        soon = age >= 0 && age <= SOON_S ? soon + 1 : Math.max(0, soon - 1);
+        if (soon >= SOON_MOST)
         {
-            return;
-        }
-        const now = -1 - second;
-        const past = now - stretch;
-        if (past < 0 || past >= SOON_S)
-        {
-            short = past >= 0 && past < 2 * SOON_S && soon >= SOON_MOST ? short : 0;
-            stretch = now;
             soon = 0;
-        }
-        if (++soon === SOON_MOST)
-        {
-            const doubled = Math.max(0, ++short - SOON_STRETCHES + 1);
-            pages.more(SOON_PAGES << Math.min(doubled, SOON_DOUBLED), 'soon');
+            pages.more(1, 'soon');
         }
     };
 
