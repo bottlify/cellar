@@ -241,8 +241,8 @@ const F_TICKET = 3;
 const SECONDS = 0xfffffff;
 /**
  * A frame wanted again within so many seconds was not cold. So many of them in a stretch as long
- * make it a short one, and so many short ones in a row have the memory grow: by `SOON_PAGES`,
- * and twice as many at each after, `SOON_DOUBLED` times at the most.
+ * make it a short one, and each has the memory grow by `SOON_PAGES`: from the `SOON_STRETCHES`th
+ * in a row on by twice as many as the one before, `SOON_DOUBLED` times at the most.
  */
 const SOON_S = 10;
 const SOON_MOST = 16;
@@ -4526,10 +4526,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     let soon = 0;
     let short = 0;
     /**
-     * A frame that went at `went` is wanted again. Many of them soon after they went, stretch
-     * after stretch, were no cold ones: what the program uses is more than may lie in memory, and
-     * pages held back are let out, each time twice as many. A load goes by and leaves no use for
-     * what it was let have, so a burst of them lets out none.
+     * A frame that went at `went` is wanted again. Many of them soon after they went were no cold
+     * ones: what the program uses is more than may lie in memory, and pages held back are let out,
+     * once a stretch however many come, as a load goes by and leaves no use for what it was let
+     * have. A want that lasts is let have more each time. With none let out before the third
+     * stretch, waits were twice as many and the memory ended no smaller.
      *
      * @param {number} went
      */
@@ -4553,9 +4554,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             stretch = now;
             soon = 0;
         }
-        if (++soon === SOON_MOST && ++short >= SOON_STRETCHES)
+        if (++soon === SOON_MOST)
         {
-            pages.more(SOON_PAGES << Math.min(short - SOON_STRETCHES, SOON_DOUBLED), 'soon');
+            const doubled = Math.max(0, ++short - SOON_STRETCHES + 1);
+            pages.more(SOON_PAGES << Math.min(doubled, SOON_DOUBLED), 'soon');
         }
     };
 
