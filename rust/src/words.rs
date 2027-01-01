@@ -38,6 +38,11 @@ pub unsafe fn set_byte(at: u32, offset: u32, value: i32) {
     write(place(at, offset), value as i8)
 }
 
+/// The UTF-16 unit `offset` units past word `at`.
+pub unsafe fn unit(at: u32, offset: u32) -> u32 {
+    read((at as usize * 4 + offset as usize * 2) as *const u16) as u32
+}
+
 pub unsafe fn copy_words(from: u32, to: u32, count: u32) {
     copy_nonoverlapping(word(from), word(to), count as usize)
 }
@@ -61,10 +66,20 @@ pub unsafe fn add(at: u32, value: i32) -> i32 {
 }
 
 /// What the word was.
+pub unsafe fn or(at: u32, bits: i32) -> i32 {
+    shared(at).fetch_or(bits, SeqCst)
+}
+
+/// What the word was.
 pub unsafe fn compare_exchange(at: u32, seen: i32, value: i32) -> i32 {
     match shared(at).compare_exchange(seen, value, SeqCst, SeqCst) {
         Ok(was) | Err(was) => was,
     }
+}
+
+/// Whether the memory holds `count` words from word `at` on, as long as it is now.
+pub fn reaches(at: u32, count: u32) -> bool {
+    at as u64 + count as u64 <= wasm::memory_size::<0>() as u64 * 16384
 }
 
 /// Between two looks at a word another thread is about to change.

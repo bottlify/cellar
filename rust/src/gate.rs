@@ -7,6 +7,7 @@
 //! What is called from Rust alone, called by the tests: a side of a ring as a module of Rust has
 //! it. A record's bytes are `seed`, then one more each.
 
+use super::cache::Index;
 use super::ring::{Record, Refusal, Ring};
 use super::space::{self, Space};
 use super::words::{byte, get, set, set_byte};
@@ -259,4 +260,66 @@ pub unsafe extern "C" fn gate_holder(told: u32, count: i32, spread: u32, asked: 
         }
     }
     held_ever
+}
+
+/// The name of `length` units from word `name` on found and its body held, told at `out` - its
+/// grain, its length, its record - and let go of where `lets_go`: its first byte, or below zero
+/// why there is none.
+#[no_mangle]
+pub unsafe extern "C" fn gate_body(
+    root: u32,
+    name: u32,
+    length: u32,
+    out: u32,
+    lets_go: i32,
+) -> i32 {
+    let Some(index) = Index::at(root) else {
+        return -9;
+    };
+    let Some(found) = index.find(name, length) else {
+        return -1;
+    };
+    match index.enter(found) {
+        Err(refusal) => -1 - refusal as i32,
+        Ok(body) => {
+            set(out, body.grain as i32);
+            set(out + 1, body.length as i32);
+            set(out + 2, found.id as i32);
+            let first = byte(body.word(), 0) & 0xff;
+            if lets_go != 0 {
+                index.leave(body);
+            }
+            first
+        }
+    }
+}
+
+/// A thread that reads `count` of `names` names of `length` units, one after another from word
+/// `name` on, `words` apart: each body's every byte is its name's number. How many it read, or -8
+/// at another's byte.
+#[no_mangle]
+pub unsafe extern "C" fn gate_bodies(
+    root: u32,
+    name: u32,
+    names: u32,
+    words: u32,
+    length: u32,
+    count: i32,
+) -> i32 {
+    let index = Index::known(root);
+    let mut read = 0;
+    for n in 0..count as u32 {
+        let which = n * 7 % names;
+        if let Some(found) = index.find(name + which * words, length) {
+            if let Ok(body) = index.enter(found) {
+                let right = (0..body.length).all(|at| byte(body.word(), at) & 0xff == which as i32);
+                index.leave(body);
+                if !right {
+                    return -8;
+                }
+                read += 1;
+            }
+        }
+    }
+    read
 }

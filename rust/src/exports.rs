@@ -7,6 +7,7 @@
 //! The crate as a module of its own: what JavaScript calls by name.
 
 use super::buddy::Lists;
+use super::cache::{Found, Index};
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;
 #[cfg(target_arch = "wasm64")]
@@ -55,4 +56,31 @@ buddy! {
     buddy_asked = bytes_asked() -> i32;
     buddy_freed = freed_most() -> i32;
     buddy_weighed = weighed();
+}
+
+/// A body entered (`Index::enter`), of the index whose root begins at word `root`: 0 where it was,
+/// else why not, by the numbers `reader.js` has for it.
+#[no_mangle]
+pub unsafe extern "C" fn cache_enter(
+    root: u32,
+    id: u32,
+    name_at: i32,
+    name_length: u32,
+    epoch: i32,
+) -> i32 {
+    let found = Found {
+        id,
+        name_at,
+        name_length,
+        epoch,
+    };
+    match Index::known(root).enter(found) {
+        Ok(_) => 0,
+        Err(refusal) => refusal as i32,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn cache_leave(root: u32, id: u32) {
+    Index::known(root).leave_record(id)
 }

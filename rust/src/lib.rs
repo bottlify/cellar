@@ -22,6 +22,7 @@
 
 pub mod bell;
 pub mod buddy;
+pub mod cache;
 pub mod ring;
 pub mod space;
 pub mod words;

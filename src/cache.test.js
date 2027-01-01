@@ -9,7 +9,6 @@
  * segments, and what a reader reads while the keeper moves things.
  */
 
-import { isBufferOf } from './bytes.js';
 import { asOnAPage, replacing, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { UNIT, grainsOf } from './buddy.js';
@@ -20,7 +19,7 @@ import { createReader } from './reader.js';
 import { CannotWait } from './bell.js';
 import {
     F_FOR_ROOM, F_HELD, F_NO_DISK, F_ONLY_COPY, F_THIS_RUN, GONE, HOT, H_COMMITS,
-    H_COMMIT_SLEEPS, H_LET_GO, H_NAMES,
+    H_COMMIT_SLEEPS, H_LET_GO, H_NAMES, H_NAMES_EPOCH,
     H_TABLE_GENERATION,
     H_TICK, MOVING, R_STATE, reserveFlags, stateWord, viewIndex,
 } from './shared.js';
@@ -252,26 +251,22 @@ test('a record given to another name between a reader\'s lookup and its entering
     const fresh = createReader({ shared: keeper.shared,
         keeper: { ownThread: true, reserve: ()=>false, raise: ()=>false, raiseLater: ()=>{},
             drop: ()=>{} } });
-    const { at } = stateIndex(keeper, first);
-    const compareExchange = Atomics.compareExchange;
-    let armed = true;
-    // The reader has found x's record and is about to enter it: meanwhile, in
-    // other threads, x is written anew while read, the record it left goes
-    // back, and y takes it.
-    Atomics.compareExchange = /** @type {any} */ ((/** @type {any} */ array, /** @type {number} */ index,
-        /** @type {number} */ expected, /** @type {number} */ value)=>
-    {
-        if (armed && isBufferOf(keeper.shared.memory, array.buffer) && index === at
-            && expected === stateWord(HOT))
+    const { load } = Atomics;
+    let looks = 0;
+    // The reader's last look before it enters: that the names were not packed while it looked x up.
+    // Meanwhile, in other threads, x is written anew while read, the record it left goes back, and
+    // y takes it.
+    Atomics.load = /** @type {any} */ ((/** @type {any} */ array, /** @type {number} */ index)=>{
+        const was = load(array, index);
+        if (array.byteOffset === keeper.shared.root && index === H_NAMES_EPOCH && ++looks === 2)
         {
-            armed = false;
             reader.with('x', ()=>{
                 reader.put('x', bodyOf(200, 2));
             });
             step(1);
             reader.put('y', bodyOf(100, 3));
         }
-        return compareExchange(array, index, expected, value);
+        return was;
     });
     /** @type {number[] | undefined} */
     let read;
@@ -281,9 +276,9 @@ test('a record given to another name between a reader\'s lookup and its entering
     }
     finally
     {
-        Atomics.compareExchange = compareExchange;
+        Atomics.load = load;
     }
-    assert.equal(armed, false, 'the reader entered the record after it changed hands');
+    assert.ok(looks >= 2, 'the reader entered the record after it changed hands');
     assert.equal(recordOf(keeper, 'y'), first, 'y took the record x had');
     assert.equal(read, undefined, 'a miss, not y\'s body');
     assert.deepEqual(fresh.with('x', body=>[...body]), [...bodyOf(200, 2)]);
@@ -1404,25 +1399,16 @@ function staleMemory(memory, refresh = true){
     // As V8 hands a thread a shared memory another grew: its old buffer, until
     // the thread is interrupted or grows it itself (`grow(0)`).
     let seen = memory.buffer;
-    return new Proxy(memory, { get(target, key){
-        if (key === 'buffer')
-        {
-            return seen;
-        }
-        if (key === 'grow')
-        {
-            return (/** @type {number} */ pages)=>{
-                const was = target.grow(pages);
-                if (refresh)
-                {
-                    seen = target.buffer;
-                }
-                return was;
-            };
-        }
-        const value = Reflect.get(target, key, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-    } });
+    // Another object over the same memory, as a thread it was sent to has: WebAssembly links it.
+    return Object.defineProperties(structuredClone(memory), { buffer: { get: ()=>seen },
+        grow: { value(/** @type {number} */ pages){
+            const was = memory.grow(pages);
+            if (refresh)
+            {
+                seen = memory.buffer;
+            }
+            return was;
+        } } });
 }
 
 test('lend reaches a body another thread placed past the old buffer and leaves on failure',

@@ -36,6 +36,8 @@ import {
 } from './shared.js';
 import { bufferTo, buffersOf, bytesKept, bytesOf, keptEnd, viewReaching } from './bytes.js';
 import { byName } from './by-name.js';
+import { DONE, MOVED_NOW, NOT_HERE_COLD, NOT_HOT, STALE } from './cache-codes.js';
+import { enteringOf } from './entering.js';
 import { readUnits } from './text.js';
 import { readerEntries } from './entered.js';
 import { checkTimeout, deadlineOf, mayBlock, waitUntil, waitUntilAsync } from './bell.js';
@@ -195,17 +197,6 @@ const leaveHolds = (keeper, heldHere)=>{
 /** How many times `keep` brings a body back that left again before it was entered. */
 const KEEP_TRIES = 8;
 
-/** What a read of a hot body came to. */
-const DONE = 0;
-/** The body is cold: on the disk, not in a segment. */
-const NOT_HERE_COLD = 1;
-/** The body is in no state to be read (written, retired, gone). */
-const NOT_HOT = 2;
-/** The keeper is moving the body: it is there, hot or cold once the move is over. */
-const MOVED_NOW = 3;
-/** The record is not the name's any more: it went back for another name. */
-const STALE = 4;
-
 /**
  * Names in each of the two generations a reader remembers the records of: half a megabyte for
  * both. As many read round and round are all remembered; past that each read looks its name up,
@@ -250,6 +241,7 @@ const ROOM_LATE = 3;
  */
 export function createReader({ shared, keeper, identity, pages }){
     const index = viewIndex(shared);
+    const entering = enteringOf(shared, index);
     /** The long holds' entries: reads held until a promise settles, and keeps. */
     const entries = readerEntries(index, identity);
     const memory = shared.memory;
@@ -486,29 +478,18 @@ export function createReader({ shared, keeper, identity, pages }){
      */
     const readHot = (found, length, read)=>{
         let id = found.id;
-        if (!index.enter(id))
+        const entered = entering.enter(id, found.nameAt, length, found.epoch);
+        if (entered !== DONE)
         {
-            // The state first, then whose it is: a record taken for another
-            // name since had that name written before its state.
-            const state = index.state(id);
-            if (!index.holds(id, found.nameAt, length, found.epoch))
-            {
-                return STALE;
-            }
-            return state === COLD ? NOT_HERE_COLD : state === MOVING ? MOVED_NOW : NOT_HOT;
+            return entered;
         }
         held(1);
         try
         {
-            if (!index.holds(id, found.nameAt, length, found.epoch))
-            {
-                return STALE;
-            }
-            const words = index.words;
+            const words = index.cover(id);
             const base = index.at(id);
             readValue = read(viewOf(found, wordPlace(words[base + R_OFFSET]),
                 words[base + R_LENGTH]));
-            index.stamp(id);
             if (typeof readValue?.then === 'function')
             {
                 readValue = holdUntil(id, readValue);
@@ -520,7 +501,7 @@ export function createReader({ shared, keeper, identity, pages }){
             held(-1);
             if (id >= 0)
             {
-                index.leave(id);
+                entering.leave(id);
             }
         }
     };

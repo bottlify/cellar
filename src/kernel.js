@@ -50,6 +50,9 @@ import { isShared, memoryKind } from './memory64.js';
  * @property {(at: number, top: number) => number} buddy_asked
  * @property {(at: number, top: number) => number} buddy_freed
  * @property {(at: number, top: number) => void} buddy_weighed
+ * @property {(root: number, id: number, nameAt: number, nameLength: number,
+ *     epoch: number) => number} cache_enter
+ * @property {(root: number, id: number) => void} cache_leave
  */
 
 /**
