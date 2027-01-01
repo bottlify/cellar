@@ -26,6 +26,8 @@ import { memoryKind } from './memory64.js';
  *     letsGo: number) => number} gate_body
  * @property {(root: number, name: number, names: number, words: number, length: number,
  *     count: number) => number} gate_bodies
+ * @property {(root: number, name: number, names: number, words: number, length: number,
+ *     count: number) => number} gate_names
  */
 
 /** @param {WebAssembly.Memory} memory @returns {Gate} */

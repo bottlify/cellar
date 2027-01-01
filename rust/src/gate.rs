@@ -323,3 +323,23 @@ pub unsafe extern "C" fn gate_bodies(
     }
     read
 }
+
+/// A thread that looks up `count` names as `gate_bodies` has them, each always there: how many, or
+/// -7 at one not found, which the table or the names as they move would hide.
+#[no_mangle]
+pub unsafe extern "C" fn gate_names(
+    root: u32,
+    name: u32,
+    names: u32,
+    words: u32,
+    length: u32,
+    count: i32,
+) -> i32 {
+    let index = Index::known(root);
+    for n in 0..count as u32 {
+        if index.find(name + n % names * words, length).is_none() {
+            return -7;
+        }
+    }
+    count
+}
