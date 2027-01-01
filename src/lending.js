@@ -2038,17 +2038,10 @@ export function openLender(lending, source, { identity, waitLimitMs = 10_000,
             {
                 const where = pieceOf(from + done, from + length, stashPiece.epoch);
                 const run = lastPiece.length;
-                if (lastPiece.bytes.byteOffset > 0)
-                {
-                    copyFrom(lastPiece.bytes, where, run, bytesNow(into + length), into + done);
-                }
-                else
-                {
-                    // The one memory, seen as far as the room, which may lie past the bytes, and
-                    // a copy past a view's end is cut short without a word.
-                    bytesNow(Math.max(into + length, where + run))
-                        .copyWithin(into + done, where, where + run);
-                }
+                // Of the window its own view; else the one memory's, as far as both lie in it.
+                const reach = bytesNow(Math.max(into + length, where + run));
+                copyFrom(lastPiece.bytes.byteOffset > 0 ? lastPiece.bytes : reach, where, run,
+                    reach, into + done);
                 done += run;
             }
         },

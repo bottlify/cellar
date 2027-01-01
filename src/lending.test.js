@@ -13,7 +13,7 @@
  * done.
  */
 
-import { isBufferOf } from './bytes.js';
+import { isBufferOf, movedBy } from './bytes.js';
 import { asOnAPage, test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
@@ -24,6 +24,7 @@ import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { buddyBytes } from './buddy.js';
 import { CannotWait, serveWhileWaiting } from './bell.js';
 import { Fenced, identitiesBytes, openIdentities } from './identity.js';
+import { kernelOver } from './kernel.js';
 import { spaceOf, whole as spaceWhole } from './frames.fixture.js';
 import { tableOf } from './identity.fixture.js';
 
@@ -107,6 +108,28 @@ const named = (opening, id)=>{
 };
 /** An opening's identity. @param {object} opening */
 const idOf = opening=>/** @type {number} */ (openings.get(opening));
+
+/**
+ * `body` run with `during` called as bytes of `memory` are about to be copied within it, which
+ * the crate does.
+ *
+ * @param {WebAssembly.Memory} memory @param {() => void} during @param {() => void} body
+ */
+const atACopy = (memory, during, body)=>{
+    const crate = /** @type {import('./kernel.js').Kernel} */ (kernelOver(memory));
+    movedBy(memory, { memory_zero: crate.memory_zero, memory_copy: (to, from, fours, odd)=>{
+        during();
+        return crate.memory_copy(to, from, fours, odd);
+    } });
+    try
+    {
+        body();
+    }
+    finally
+    {
+        movedBy(memory, crate);
+    }
+};
 
 /** @param {Uint8Array} bytes @param {number} at @param {number} length @param {number} seed */
 const fill = (bytes, at, length, seed)=>{
@@ -2607,26 +2630,17 @@ test('a borrower that begins while the claim takes a room and copies reads in pl
     const { from, bytes, lender, borrower, arena } = lendingOf(8, 4096);
     fill(bytes(), from, 4096, 2);
     const first = lender.lend(from, 4096);
-    const copyWithin = Uint8Array.prototype.copyWithin;
     let begun = -2;
-    /** @param {[number, number, number?]} args @this {Uint8Array} */
-    Uint8Array.prototype.copyWithin = function(...args){
-        // The claim's copy into its room: the borrower begins before the state moves.
-        if (begun === -2 && isBufferOf(arena.memory, this.buffer))
-        {
-            begun = borrower.begin(first);
-        }
-        return copyWithin.apply(this, args);
-    };
-    let unserve = ()=>{};
+    const unserve = serveWhileWaiting(()=>borrower.done(first));
     try
     {
-        unserve = serveWhileWaiting(()=>borrower.done(first));
-        lender.claim(from, 4096);
+        // The claim's copy into its room: the borrower begins before the state moves.
+        atACopy(arena.memory, ()=>{
+            begun = begun === -2 ? borrower.begin(first) : begun;
+        }, ()=>lender.claim(from, 4096));
     }
     finally
     {
-        Uint8Array.prototype.copyWithin = copyWithin;
         unserve();
     }
     assert.equal(begun, IN_PLACE, 'read in place');
@@ -2740,25 +2754,16 @@ test('a room goes idle and the next claim with no room walks for it: a copy with
         next.borrow(lends[0], ()=>{});
         const probe = l.lender.lend(l.from + 12_000, 64);
         const raced = l.lender.lend(l.from + 4096, 4096);
-        const copyWithin = Uint8Array.prototype.copyWithin;
         let begun = false;
-        /** @param {[number, number, number?]} args @this {Uint8Array} */
-        Uint8Array.prototype.copyWithin = function(...args){
-            if (!begun && isBufferOf(l.arena.memory, this.buffer))
-            {
-                begun = next.begin(raced) === IN_PLACE;
-            }
-            return copyWithin.apply(this, args);
-        };
-        let unserve = ()=>{};
+        const unserve = serveWhileWaiting(()=>next.done(raced));
         try
         {
-            unserve = serveWhileWaiting(()=>next.done(raced));
-            l.lender.claim(l.from + 4096, 4096);
+            atACopy(l.arena.memory, ()=>{
+                begun ||= next.begin(raced) === IN_PLACE;
+            }, ()=>l.lender.claim(l.from + 4096, 4096));
         }
         finally
         {
-            Uint8Array.prototype.copyWithin = copyWithin;
             unserve();
         }
         assert.equal(begun, true);

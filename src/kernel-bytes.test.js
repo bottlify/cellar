@@ -13,8 +13,9 @@ import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { bytesPerCall } from './allocation.fixture.js';
 import { randomOf } from './buddy-work.fixture.js';
-import { bufferReaching, moverOf, zero } from './bytes.js';
+import { bufferReaching, movedBy, moverOf, zero } from './bytes.js';
 import { kernelOver } from './kernel.js';
+import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { newMemory } from './memory64.js';
 import { copyWithinRun } from './same-memory.js';
 
@@ -132,4 +133,37 @@ test('a copy and a zeroing by the crate make nothing', async()=>{
         const bytes = await bytesPerCall(body, { calls: 4000 });
         assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a ${what}`);
     }
+});
+
+test('a lend written over before it is read is copied aside by the crate', ()=>{
+    const stash = 1 << 20;
+    const from = Math.ceil(lendingBytes({ slots: 8, stash }) / PAGE) * PAGE;
+    const length = 3 * PAGE + 5;
+    const pages = from / PAGE + 4;
+    const { memory } = newMemory({ bytes: pages * PAGE, most: pages * PAGE });
+    const bytes = new Uint8Array(bufferReaching(memory, pages * PAGE));
+    /** @type {number[]} */
+    const moved = [];
+    const crate = kernelOver(memory);
+    assert.ok(crate);
+    movedBy(memory, { memory_zero: crate.memory_zero, memory_copy: (to, source, fours, odd)=>{
+        moved.push(fours * 4 + (odd >>> 4));
+        return crate.memory_copy(to, source, fours, odd);
+    } });
+    const lending = createLendingMemory({ memory, slots: 8, stash, at: 0 });
+    const lender = openLender(lending, { base: 0 }, { identity: undefined });
+    const borrower = openBorrower(lending, {}, { identity: undefined });
+    for (let k = 0; k < length; k++)
+    {
+        bytes[from + 3 + k] = k * 7 + 1;
+    }
+    const lent = bytes.slice(from + 3, from + 3 + length);
+    const slot = lender.lend(from + 3, length);
+    lender.claim(from + 3, length);
+    assert.deepEqual(moved, [length], 'the claim\'s copy, the whole of it at once');
+    bytes.fill(0, from);
+    assert.equal(borrower.borrow(slot, (there, at, count)=>{
+        assert.equal(Buffer.compare(there.subarray(at, at + count), lent), 0);
+        assert.equal(count, length);
+    }), true);
 });
