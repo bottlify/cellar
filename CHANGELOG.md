@@ -54,6 +54,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### For finding a fault
 
+- **How much of its memory a program uses.** `frames.markUse()` marks a space's frames and `frames.usedSince(frame, mark)` says later which of them were read or written since ([Frames](docs/frames.md)).
 - `createMemory({ watchLeft: true })` and `openKeeper({ watchLeft })` find a thread that writes into memory after it gave it back: the memory given back is filled with a pattern, and a write there is reported with whose it was. Each page and room is written and read once more, so keep it for a hunt.
 - Refusals say more. `RoomRefused` and `NoRoom` name what was free, how long the wait was and what stood in the way, `pages.figures().refused` has how things stood at the last take or charge refused, for any thread to read, and `keeper.figures()` has the cache's last refusal (`roomRefusal`) and why bodies went (`goneWhy`).
 

@@ -8114,6 +8114,59 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             return Atomics.load(words, C('trimmed')) - before;
         },
 
+        /** The frames of the space, mapped or not: their numbers are below it. */
+        count,
+
+        /**
+         * Every frame on its page marked as a trim marks it, for `usedSince` to say which the
+         * program used from now on: the mark it is asked by, or 0 where the program reads no
+         * table and so would clear none. Each marked frame's next access is a `fault`, so this is
+         * for an instrument, asked seldom. Frames pinned are marked too.
+         *
+         * @returns {number}
+         */
+        markUse(){
+            check();
+            if (homes() > 0 && !byTable)
+            {
+                return 0;
+            }
+            const mark = Atomics.add(words, H_PASS, 1) + 1;
+            clock(0, ram);
+            // What the clock trims after is not of this mark.
+            Atomics.add(words, H_PASS, 1);
+            return mark;
+        },
+
+        /**
+         * What became of frame `frame` since `markUse` answered `mark`: `'unused'` - on its page,
+         * not read or written; `'used'`, or come since; `'out'` of memory; `'pinned'`, which a
+         * host may use and nothing shows; `'none'` with nothing there.
+         *
+         * @param {number} frame @param {number} mark
+         * @returns {'unused' | 'used' | 'out' | 'pinned' | 'none'}
+         */
+        usedSince(frame, mark){
+            const state = stateOf(frame);
+            const kind = state & KIND;
+            if (kind === FREE || kind === ZERO)
+            {
+                return 'none';
+            }
+            if (elsewhere(state) || kind === WRITING || kind === RESTORING)
+            {
+                return 'out';
+            }
+            if (state >= PIN)
+            {
+                return 'pinned';
+            }
+            // A lent frame's page is the cache's and says no pass.
+            return (frameBits(table, frame) & FRAME_TRIMMED) !== 0 && (kind !== RESIDENT
+                || (Atomics.load(words, pw(pageOf(frame), P_STAMP)) - mark | 0) <= 0)
+                ? 'unused' : 'used';
+        },
+
         /**
          * Up to `limit` frames trimmed at an earlier pass and not used since evicted,
          * oldest first: how many began (written out once quiet). Looks at the RAM's

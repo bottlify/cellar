@@ -3126,3 +3126,29 @@ test('a page file by numbers: put out, read back and dropped with no call by nam
     numbers.space.close();
     s.keeper.close();
 });
+
+test('the frames a program used since a mark are told from those it did not, those that left and'
+    + ' those that came, whatever the clock trims meanwhile', async()=>{
+    const s = await spaceOf(8, 8);
+    assert.equal(s.space.map(0, 6 * F), 'ok');
+    // Trimmed before the mark already: not used since either.
+    s.space.trim(1);
+    assert.equal(s.space.pin(5 * F, F), 'ok');
+    const mark = s.space.markUse();
+    assert.ok(mark > 0);
+    const told = ()=>Array.from({ length: 8 }, (_, frame)=>s.space.usedSince(frame, mark));
+    assert.deepEqual(told(), ['unused', 'unused', 'unused', 'unused', 'unused', 'pinned', 'none',
+        'none']);
+    s.read(F);
+    s.write(2 * F, 1);
+    s.space.evictNow(3 * F, F);
+    s.space.map(6 * F, F);
+    const after = ['unused', 'used', 'used', 'out', 'unused', 'pinned', 'used', 'none'];
+    assert.deepEqual(told(), after);
+    // The clock marks the used ones anew, by a pass of its own.
+    s.space.trim(8);
+    assert.deepEqual(told(), after);
+    s.space.release(5 * F, F);
+    const next = s.space.markUse();
+    assert.equal(s.space.usedSince(1, next), 'unused');
+});
