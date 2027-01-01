@@ -10,6 +10,7 @@
 //! it wrote, as one of JavaScript that throws does.
 
 #![no_std]
+#![feature(stdarch_wasm_atomic_wait)]
 // For the trap alone, whose place in the library is not settled for 64-bit addresses.
 #![cfg_attr(all(feature = "module", target_arch = "wasm64"), feature(simd_wasm64))]
 // A length that is no number is refused by the comparison it fails.
@@ -19,8 +20,12 @@
     clippy::neg_cmp_op_on_partial_ord
 )]
 
+pub mod bell;
 pub mod buddy;
+pub mod ring;
 pub mod words;
 
 #[cfg(feature = "module")]
 mod exports;
+#[cfg(feature = "gate")]
+mod gate;

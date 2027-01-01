@@ -6,7 +6,12 @@
 
 //! The run's memory as 32-bit words told by number, which reach 16 GiB whatever an address is.
 
+#[cfg(target_arch = "wasm32")]
+use core::arch::wasm32 as wasm;
+#[cfg(target_arch = "wasm64")]
+use core::arch::wasm64 as wasm;
 use core::ptr::{copy_nonoverlapping, read, write};
+use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 fn word(at: u32) -> *mut i32 {
     (at as usize * 4) as *mut i32
@@ -35,4 +40,53 @@ pub unsafe fn set_byte(at: u32, offset: u32, value: i32) {
 
 pub unsafe fn copy_words(from: u32, to: u32, count: u32) {
     copy_nonoverlapping(word(from), word(to), count as usize)
+}
+
+fn shared<'a>(at: u32) -> &'a AtomicI32 {
+    unsafe { AtomicI32::from_ptr(word(at)) }
+}
+
+/// `Atomics.load`, and below it the others, as JavaScript has them over the same words.
+pub unsafe fn load(at: u32) -> i32 {
+    shared(at).load(SeqCst)
+}
+
+pub unsafe fn store(at: u32, value: i32) {
+    shared(at).store(value, SeqCst)
+}
+
+/// What the word was.
+pub unsafe fn add(at: u32, value: i32) -> i32 {
+    shared(at).fetch_add(value, SeqCst)
+}
+
+/// What the word was.
+pub unsafe fn compare_exchange(at: u32, seen: i32, value: i32) -> i32 {
+    match shared(at).compare_exchange(seen, value, SeqCst, SeqCst) {
+        Ok(was) | Err(was) => was,
+    }
+}
+
+/// Wakes every wait on the word, in wasm or in JavaScript, asleep or on an event loop: how many.
+pub unsafe fn notify(at: u32) -> u32 {
+    wasm::memory_atomic_notify(word(at), u32::MAX)
+}
+
+/// How a sleep ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Woken {
+    Rung,
+    /// The word was another value already.
+    Moved,
+    TimedOut,
+}
+
+/// Sleeps while the word is `seen`, at most `nanoseconds`, for ever below zero. A trap on a thread
+/// that may not sleep: a page's own.
+pub unsafe fn sleep(at: u32, seen: i32, nanoseconds: i64) -> Woken {
+    match wasm::memory_atomic_wait32(word(at), seen, nanoseconds) {
+        0 => Woken::Rung,
+        1 => Woken::Moved,
+        _ => Woken::TimedOut,
+    }
 }

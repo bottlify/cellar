@@ -9,3 +9,5 @@ publish = false
 
 [features]
 module = []
+# What only the tests call, with `module`.
+gate = []

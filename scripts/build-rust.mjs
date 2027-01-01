@@ -5,7 +5,8 @@
  */
 
 /**
- * Builds the crate in `rust/` into `src/kernel-wasm.js`, for a memory of 32-bit addresses and of
+ * Builds the crate in `rust/` into `src/kernel-wasm.js`, and with what only the tests call into
+ * `src/kernel-gate.fixture.js`, for a memory of 32-bit addresses and of
  * 64-bit ones. The bytes are kept in the tree, so only who changes `rust/` needs a compiler;
  * `kernel.test.js` says where they are behind.
  *
@@ -80,14 +81,14 @@ function sectionsOf(bytes){
 }
 const [GLOBALS, DATA] = [6, 11];
 
-/** @param {string} directory @param {string} target @param {number} most */
-function compile(directory, target, most){
+/** @param {string} directory @param {string} target @param {number} most @param {string} features */
+function compile(directory, target, most, features){
     const flags = ['-Ctarget-feature=+atomics,+bulk-memory,+mutable-globals',
         '-Clink-arg=--import-memory', '-Clink-arg=--shared-memory',
         `-Clink-arg=--max-memory=${most}`, '-Clink-arg=-zstack-size=0', '-Clink-arg=--no-entry',
         `--remap-path-prefix=${directory}=cellar`];
     execFileSync('cargo', [`+${RUSTC}`, 'rustc', '--quiet', '--release', '-Zbuild-std=core',
-        '--features', 'module', '--crate-type', 'cdylib', '--target', target, '--',
+        '--features', features, '--crate-type', 'cdylib', '--target', target, '--',
         '-D', 'warnings'],
     { cwd: directory, stdio: 'inherit', env: { ...process.env, RUSTC_BOOTSTRAP: '1',
         CARGO_TARGET_DIR: join(directory, 'target'), CARGO_PROFILE_RELEASE_OPT_LEVEL: '3',
@@ -105,24 +106,30 @@ function compile(directory, target, most){
     return bytes;
 }
 
+/** What is built: a file of `src/`, by the features of the crate. */
+const FILES = Object.freeze({ 'kernel-wasm.js': 'module',
+    'kernel-gate.fixture.js': 'module,gate' });
+
 function build(){
     const directory = mkdtempSync(join(tmpdir(), 'cellar-rust-'));
     try
     {
         cpSync(join(ROOT, 'rust/src'), join(directory, 'src'), { recursive: true });
         cpSync(join(ROOT, 'rust/Cargo.toml'), join(directory, 'Cargo.toml'));
-        const made = TARGETS.map(([width, target, most])=>{
-            const bytes = compile(directory, target, most);
-            console.log(`kernel: ${target} ${bytes.length} bytes`);
-            return `
+        for (const [file, features] of Object.entries(FILES))
+        {
+            const made = TARGETS.map(([width, target, most])=>{
+                const bytes = compile(directory, target, most, features);
+                console.log(`${file}: ${target} ${bytes.length} bytes`);
+                return `
 /** For a memory of ${width}-bit addresses, base64. */
 export const KERNEL_${width} = [
 ${/** @type {string[]} */ (bytes.toString('base64').match(/.{1,92}/g))
         .map(line=>`    '${line}',`).join('\n')}
 ].join('');
 `;
-        });
-        writeFileSync(join(ROOT, 'src/kernel-wasm.js'), `/*
+            });
+            writeFileSync(join(ROOT, 'src', file), `/*
  * Copyright © 2026 Bottlify Project
  * Licensed under the Mozilla Public License, version 2.0
  * See LICENSE for details
@@ -133,6 +140,7 @@ ${/** @type {string[]} */ (bytes.toString('base64').match(/.{1,92}/g))
 /** The SHA-256 of the sources it was built from. */
 export const SOURCE_SHA256 = '${sourceDigest()}';
 ${made.join('')}`);
+        }
     }
     finally
     {
