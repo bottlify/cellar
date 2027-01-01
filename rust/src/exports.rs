@@ -8,6 +8,7 @@
 
 use super::buddy::Lists;
 use super::cache::{Found, Index};
+use super::space::Space;
 use super::words;
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;
@@ -98,4 +99,16 @@ pub unsafe extern "C" fn memory_copy(to: u32, from: u32, count: u32, past: u32) 
 #[no_mangle]
 pub unsafe extern "C" fn memory_zero(at: u32, count: u32, past: u32) {
     words::zero_bytes(at, past & 3, count, past >> 2 & 3)
+}
+
+/// A space's frames held (`Frames.pin`) and let go of, told of at word `told`: 1, or 0 where they
+/// are JavaScript's to hold or let go of, nothing changed.
+#[no_mangle]
+pub unsafe extern "C" fn space_pin(told: u32, first: u32, count: u32) -> i32 {
+    Space::at(told).pin_all(first, count).is_ok() as i32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn space_unpin(told: u32, first: u32, count: u32, epoch: i32) -> i32 {
+    Space::at(told).unpin_all(first, count, epoch).is_ok() as i32
 }

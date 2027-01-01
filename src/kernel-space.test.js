@@ -13,6 +13,7 @@
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
+import { bytesPerCall } from './allocation.fixture.js';
 import { randomOf } from './buddy-work.fixture.js';
 import { FRAME_BYTES as F, FRAME_CLOSED, FRAME_TRIMMED, frameBits, markFrameClosed }
     from './frame-table.js';
@@ -21,6 +22,7 @@ import { FIRST_PAGE, NULL_FRAME, SLOTS, closeTable, layoutOf, spaceOf } from './
 import { lentRun } from './frames-lent.fixture.js';
 import { CHUNK_FRAMES, FRAME_WORDS, KIND, LENT, RESIDENT } from './frame-words.js';
 import { fenceOf, openIdentities } from './identity.js';
+import { kernelOver } from './kernel.js';
 import { gateOver } from './kernel-ring.fixture.js';
 import { newMemory } from './memory64.js';
 import { openPages } from './pages.js';
@@ -271,6 +273,119 @@ const touched = ({ space, table, gate, told }, parts, FRAMES, steps, also = ()=>
     }
     return seen;
 };
+
+/**
+ * Random work on a space, and ranges of it pinned and let go of by either side: the same words, or
+ * nothing changed where the crate leaves it to JavaScript.
+ *
+ * @param {{ space: import('./frames.js').Frames, table: import('./frame-table.js').FrameTable,
+ *     memory: WebAssembly.Memory, told: number }} s
+ * @param {Uint8Array[]} parts  the memory that is compared @param {number} FRAMES
+ */
+const pinned = ({ space, table, memory, told }, parts, FRAMES)=>{
+    const kernel = /** @type {import('./kernel.js').Kernel} */ (kernelOver(memory));
+    const copy = ()=>parts.map(part=>part.slice());
+    const same = (/** @type {Uint8Array[]} */ was)=>parts.every((part, k)=>
+        Buffer.compare(part, was[k]) === 0);
+    const back = (/** @type {Uint8Array[]} */ was)=>parts.forEach((part, k)=>part.set(was[k]));
+    const random = randomOf(11);
+    const seen = { held: 0, left: 0 };
+    for (let step = 0; step < 2500; step++)
+    {
+        const first = random(FRAMES);
+        const count = Math.min(1 + random(3), FRAMES - first);
+        switch (random(8))
+        {
+            case 0: case 1: case 2: case 3: space.map(first * F, count * F); break;
+            case 4: space.trim(1 + random(2)); break;
+            case 5: space.evictNow(first * F, F); break;
+            case 6: space.unmap(first * F, F); break;
+            default: space.offer(first * F, F);
+        }
+        space.settle();
+        const from = random(FRAMES);
+        const many = Math.min(1 + random(3), FRAMES - from);
+        const before = copy();
+        const epoch = space.epoch();
+        if (kernel.space_pin(told, from, many) !== 1)
+        {
+            assert.ok(same(before), `${step}: changed by a refusal`);
+            const trimmed = Array.from({ length: many }, (_, k)=>frameBits(table, from + k))
+                .some(bits=>(bits & FRAME_TRIMMED) !== 0);
+            // What is on its page and was used is never left: a pin here would change no more.
+            if (!trimmed && space.pin(from * F, many * F) === 'ok')
+            {
+                space.release(from * F, many * F);
+            }
+            assert.equal(kernel.space_unpin(told, from, many, epoch), 0, 'none held');
+            seen.left++;
+            continue;
+        }
+        const pins = copy();
+        back(before);
+        assert.equal(space.pin(from * F, many * F), 'ok');
+        assert.ok(same(pins), `${step}: ${many} from ${from} held`);
+        assert.equal(space.release(from * F, many * F), true);
+        const after = copy();
+        back(pins);
+        assert.equal(kernel.space_unpin(told, from, many, epoch + 1), 0, 'of another epoch');
+        assert.ok(same(pins));
+        assert.equal(kernel.space_unpin(told, from, many, epoch), 1);
+        assert.ok(same(after), `${step}: let go of`);
+        seen.held++;
+    }
+    return seen;
+};
+
+test('a range pinned and let go of by the crate is as by JavaScript: the same words', async t=>{
+    const s = await toldSpace(24, 16);
+    const narrow = pinned(s, [new Uint8Array(s.memory.buffer)], 24);
+    assert.ok(narrow.held > 200 && narrow.left > 200, JSON.stringify(narrow));
+    /** @type {ReturnType<typeof wideSpace>} */
+    let w;
+    try
+    {
+        w = wideSpace(24, 16);
+    }
+    catch (e){
+        t.diagnostic(String(e));
+        return;
+    }
+    const wide = pinned(w, w.parts, 24);
+    assert.ok(wide.held > 200 && wide.left > 200, JSON.stringify(wide));
+});
+
+test('an opening that pins by the crate pins what it has not on its page too, and makes nothing',
+    async()=>{
+        const s = await toldSpace(8, 8);
+        const { space } = s;
+        space.pinByCrate(s.told * 4);
+        assert.equal(space.map(0, 4 * F), 'ok');
+        s.write(F, 7);
+        space.evictNow(F, F);
+        assert.equal(space.pin(0, 3 * F), 'ok', 'one of them on the disk');
+        assert.equal(space.figures().pinsNow, 3);
+        assert.equal(new Uint8Array(s.memory.buffer)[space.where(F)], 7);
+        // Moved since: let go of where it went.
+        const epoch = space.epoch();
+        assert.equal(space.detach(0, F, 5 * F), 'ok');
+        assert.equal(space.release(0, 3 * F, epoch), true);
+        assert.equal(space.figures().pinsNow, 0);
+        assert.equal(space.release(F, F), false, 'held by nobody');
+        assert.equal(space.figures().badReleases, 1);
+        const body = ()=>{
+            space.pin(F, 2 * F);
+            space.release(F, 2 * F);
+            return undefined;
+        };
+        for (let call = 0; call < 20_000; call++)
+        {
+            body();
+        }
+        const bytes = await bytesPerCall(body, { calls: 4000 });
+        assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a pin and its release`);
+        assert.equal(space.audit().wrong, 0);
+    });
 
 const TOUCHED = 'a trimmed frame said used by the crate is as one faulted: the same words after, ';
 

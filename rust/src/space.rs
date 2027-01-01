@@ -245,6 +245,47 @@ impl Space {
         Ok(())
     }
 
+    /// Every frame of `count` from `first` on held once more where each is on its page, used since the
+    /// clock's last look and held fewer times than its word holds: all of them, or none.
+    #[inline(always)]
+    pub unsafe fn pin_all(self, first: u32, count: u32) -> Result<(), Refusal> {
+        self.lock()?;
+        let frames = first..first + count;
+        let here = frames.clone().all(|frame| {
+            let at = self.frame(frame);
+            let state = if at == 0 { 0 } else { load(at) };
+            let kind = state & KIND;
+            (kind == RESIDENT || kind == LENT)
+                && state >> PIN_SHIFT < MOST_PINS
+                && load(self.word(TABLE) + frame * self.word(ENTRY)) & TRIMMED == 0
+        });
+        if here {
+            for frame in frames {
+                self.pin(self.frame(frame), 1);
+            }
+        }
+        self.unlock();
+        if !here {
+            return Err(Refusal::NotHere);
+        }
+        add(self.word(COUNTED_PINS), count as i32);
+        Ok(())
+    }
+
+    /// Lets go of one hold of each of them, where every one has one and none was moved since
+    /// `epoch`.
+    #[inline(always)]
+    pub unsafe fn unpin_all(self, first: u32, count: u32, epoch: i32) -> Result<(), Refusal> {
+        self.release(Held {
+            first,
+            frames: count,
+            epoch,
+            page: 0,
+            offset: 0,
+            bytes: 0,
+        })
+    }
+
     /// The entry of `frame`: whether the next frame does not follow it, said again (`markSeams`).
     #[inline(always)]
     unsafe fn seam(self, frame: u32) {

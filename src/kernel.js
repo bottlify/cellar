@@ -56,6 +56,8 @@ import { isShared, memoryKind } from './memory64.js';
  * @property {(root: number, id: number) => void} cache_leave
  * @property {(to: number, from: number, count: number, past: number) => void} memory_copy
  * @property {(at: number, count: number, past: number) => void} memory_zero
+ * @property {(told: number, first: number, count: number) => number} space_pin
+ * @property {(told: number, first: number, count: number, epoch: number) => number} space_unpin
  */
 
 /**

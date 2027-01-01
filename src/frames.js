@@ -53,6 +53,7 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
     ROOM_COMING, ROOM_PINNED, RUN_APART, RUN_PINNED, RUN_WAITED, SETTLE_MS, SPACE_GIVING,
     bindingJournal, framedBy, namedMark, pagesAccountBytes } from './pages.js';
 import * as frameWords from './frame-words.js';
+import { kernelOver } from './kernel.js';
 import { isShared, memoryKind } from './memory64.js';
 import { GONE_BOUND_MS, LockHeld, fenceOf, lockForRepair, lockOwned, unlockOwned }
     from './identity.js';
@@ -5654,6 +5655,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         count1('detached', pinned);
         return 'ok';
     };
+    /** The crate, where this opening pins by it, and the word its space is told of at.
+     * @type {import('./kernel.js').Kernel | null} */
+    let crate = null;
+    let toldWord = 0;
     // What `pinLook` is told and tells beside its answer: no closure a pin.
     let pinLater = false;
     let pinBlockedState = 0;
@@ -7717,7 +7722,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 return 'later';
             }
             rangeOf(from, length);
-            return pinFrames(rangeFirst, rangeCount);
+            // On their pages, as nearly always; all else is for the look here.
+            return crate !== null && crate.space_pin(toldWord, rangeFirst, rangeCount) === 1 ? 'ok'
+                : pinFrames(rangeFirst, rangeCount);
         },
 
         /**
@@ -7735,6 +7742,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         release(from, length, epoch){
             rangeOf(from, length);
             const end = rangeFirst + rangeCount;
+            if (crate !== null && !debug && crate.space_unpin(toldWord, rangeFirst, rangeCount,
+                epoch ?? Atomics.load(words, EPOCH_AT)) === 1)
+            {
+                return true;
+            }
             movedFreed = 0;
             const released = epoch === undefined || epoch === Atomics.load(words, EPOCH_AT)
                 ? locked(unpin, rangeFirst, end) : locked(unpinSince, rangeFirst, end, epoch);
@@ -7883,6 +7895,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 HEAD + LAYOUT,
                 HEAD + WINDOW_AT, (pageFlags?.byteOffset ?? 0) / 4, Math.imul(awayBit, 0x01010101),
                 pages.homesAt]);
+        },
+        /**
+         * `tell`, and this opening's pins are the crate's from then on (`pin`, `release`), where it
+         * reaches: the frames that are on their pages, as nearly all are. The place is this
+         * opening's for as long as it lives.
+         *
+         * @param {number} to
+         */
+        pinByCrate(to){
+            this.tell(to);
+            toldWord = to / 4;
+            crate = kernelOver(memory);
         },
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),

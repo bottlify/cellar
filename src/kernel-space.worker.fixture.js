@@ -24,7 +24,8 @@ else
     words.copyWithin(own, told, told + TOLD_BYTES / 4);
     words.set([lockAs, fence.word, fence.mine], own + 8);
     let held = 0;
-    while (held >= 0 && Atomics.load(words, stop) === 0)
+    // Till it is told to stop, and not before it held enough: it may begin after all was put out.
+    while (held >= 0 && (held <= 1000 || Atomics.load(words, stop) === 0))
     {
         const more = gate.gate_holder(own, 1000, spread, 2);
         held = more < 0 ? more : held + more;
