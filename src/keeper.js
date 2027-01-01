@@ -1018,7 +1018,7 @@ async function keeperOf(options, taking){
         gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0, clearedLow: 0,
         // Homes that frames wait for and the cache has: asked for, and its still after; and how
         // often what it holds for good was weighed.
-        placesAsked: 0, placesStayed: 0, heldWeighed: 0,
+        placesAsked: 0, placesStayed: 0, heldWeighed: 0, cooledForPlace: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
@@ -4499,7 +4499,9 @@ async function keeperOf(options, taking){
         for (let k = 0, place = arena.placeWanted?.() ?? null; k < PLACES_AT_ONCE && place !== null;
             k++, place = arena.placeWanted?.() ?? null)
         {
-            clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
+            const cooledWas = counts.cooled;
+            clearPlace(place.at, place.bytes, !place.gently, arena.homesEnd?.());
+            counts.cooledForPlace += counts.cooled - cooledWas;
             const stays = arena.taken?.(place.at) ?? false;
             counts.placesAsked++;
             counts.placesStayed += stays ? 1 : 0;
@@ -4554,6 +4556,32 @@ async function keeperOf(options, taking){
     };
 
     /**
+     * The memory held, by the part of its names before the first '/': how many, their bytes, the
+     * bytes they take as they lie, and the most those were.
+     *
+     * @type {Map<string, { holds: number, bytes: number, placedBytes: number, mostBytes: number }>}
+     */
+    const heldBy = new Map();
+    /**
+     * One held more, or less, its numbers below zero.
+     *
+     * @param {string} name @param {number} length @param {number} takes
+     */
+    const countHeld = (name, length, takes)=>{
+        const space = name.slice(0, (name.indexOf('/') + 1 || name.length + 1) - 1);
+        let one = heldBy.get(space);
+        if (one === undefined)
+        {
+            one = { holds: 0, bytes: 0, placedBytes: 0, mostBytes: 0 };
+            heldBy.set(space, one);
+        }
+        one.holds += takes > 0 ? 1 : -1;
+        one.bytes += length;
+        one.placedBytes += takes;
+        one.mostBytes = Math.max(one.mostBytes, one.placedBytes);
+    };
+
+    /**
      * Record `id`'s body is at `segment` and `offset` from now on.
      *
      * @param {number} id @param {number} segment @param {number} offset @param {number} length
@@ -4580,6 +4608,7 @@ async function keeperOf(options, taking){
             countAlone(id, length);
         }
         set(id, R_OFFSET, placeWord(one.base + offset));
+        (flags & F_HELD) !== 0 && countHeld(nameOf(id), length, takes);
         // A segment knows whose its bodies are: its blocks' owners, or its one.
         if (one.buddy === null)
         {
@@ -4628,6 +4657,12 @@ async function keeperOf(options, taking){
      */
     const giveBack = (id, placing = false)=>{
         giveUpOutgoing(id);
+        if ((get(id, R_FLAGS) & F_HELD) !== 0)
+        {
+            const at = get(id, R_SEGMENT);
+            countHeld(nameOf(id), -get(id, R_LENGTH), -(at >= 0 && segmentAt(at).buddy === null
+                ? segmentAt(at).size : grainsOf(get(id, R_LENGTH))));
+        }
         hotCount !== null && hotCount.leave(id, get(id, R_LENGTH));
         giveRoom(get(id, R_SEGMENT), offsetIn(id), get(id, R_LENGTH));
         set(id, R_SEGMENT, -1);
@@ -9015,6 +9050,8 @@ async function keeperOf(options, taking){
                 // no contiguous pages, where the account had the budget.
                 rangesRefused,
                 refusedBytes: Math.abs(refusedBytes),
+                // The memory held, by the first part of its names.
+                held: Object.fromEntries([...heldBy].map(([name, one])=>[name, { ...one }])),
                 // The piece of the memory the disk's pieces go through.
                 ioScratchBytes,
                 writerReservations: writers.size,

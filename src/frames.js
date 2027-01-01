@@ -368,9 +368,10 @@ const BROUGHT_SPARE = 256;
 const STRAY_MS = 20;
 const STRAYS_AT_ONCE = 16;
 /**
- * The longest between two asks for the home of one frame astray, in ms: a home the cache keeps,
- * memory held there by whoever will not let go of it soon, is asked for twice as late each time.
- * Its page given back whole is seen at the next look all the same, with nobody asked.
+ * The longest between two asks for the homes of frames astray, in ms: after one the cache keeps,
+ * memory held there or bodies with nowhere to go, the next is asked for twice as late each time,
+ * whichever frame's. A page given back whole is seen at the next look all the same, with nobody
+ * asked, and has them asked for at once again.
  */
 const ASK_MOST_MS = 2000;
 /** In `W_TICKET`: no reader has to be waited for. */
@@ -2060,13 +2061,14 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** Of those, the ones unmapped for the move, waiting for quiet. @type {Set<number>} */
     const homeward = new Set();
     let strayedAt = 0;
+    /** When a home is asked of the cache again, and how long after the last time: one for all. */
+    let asksAt = 0;
+    let askWait = 0;
     /**
-     * Of those, whose home was asked of the cache and is its still: when it is asked for again,
-     * and how long after the last time that is.
-     *
-     * @type {Map<number, { at: number, wait: number }>}
+     * Whether the RAM has pages to spare. Short of them a frame stays where it is, read by the
+     * table: what the cache would move for it has nowhere to go.
      */
-    const askedFor = new Map();
+    const roomToMove = ()=>pages.free() > Math.min(BROUGHT_SPARE, ram >>> 5);
     /**
      * A few frames astray whose homes are free again moved there: unmapped as one put out is, and
      * copied once no thread can be reading it. A page of the cache's there is asked for.
@@ -2111,7 +2113,6 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             strays.delete(frame);
             if (homes() === 0 || (stateOf(frame) & KIND) !== RESIDENT || pageOf(frame) === home)
             {
-                askedFor.delete(frame);
                 continue;
             }
             // Behind the others for the next look.
@@ -2124,17 +2125,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             if (!pages.taken(home) && locked(leaveForMove, frame))
             {
                 homeward.add(frame);
+                askWait = 0;
+                asksAt = 0;
             }
             else if (pages.movable(home))
             {
-                // Each ask has the keeper look through all it holds: a program of two such frames
-                // had its thread do that alone.
-                const asked = askedFor.get(frame);
-                if (asked === undefined || now >= asked.at)
+                // Each ask has the keeper look through what it holds: a program of hundreds of
+                // such frames in a full RAM had its thread do that alone.
+                if (now >= asksAt && roomToMove())
                 {
-                    const wait = Math.min(ASK_MOST_MS, 2 * (asked?.wait ?? STRAY_MS));
-                    askedFor.set(frame, { at: now + wait, wait });
-                    pages.clearHomes(home, 1, 0);
+                    pages.clearHomes(home, 1, 0, true);
+                    // Not known yet where the keeper is another thread's: seen at the next look.
+                    if (pages.taken(home))
+                    {
+                        askWait = Math.min(ASK_MOST_MS, 2 * Math.max(STRAY_MS, askWait));
+                        asksAt = now + askWait;
+                    }
                 }
             }
             else

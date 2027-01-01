@@ -1411,6 +1411,92 @@ async()=>{
     run.close();
 });
 
+test('hundreds of frames away from homes of memory held, the RAM full: none is asked for and no'
+    + ' body is let go of; with room one is asked for at a time; let go of, all are home', async()=>{
+    const s = await windowed({ hot: 160 * MIB, flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    assert.equal(space.map(0, 4 * F), 'ok');
+    for (let n = 0; n < 8; n++)
+    {
+        assert.ok(reader.put(`code/${n}`, new Uint8Array(MIB).fill(n)));
+    }
+    // What is held for good first where no home is, then at homes: those of 320 frames and more.
+    /** @type {{ name: string, at: number }[]} */
+    const held = [];
+    /** @type {number[]} */
+    const others = [];
+    for (let one = run.pages.take(); one !== null; one = run.pages.take())
+    {
+        run.pages.placed(one.page);
+        others.push(one.page);
+        if (one.page * F >= s.home && one.page * F < s.home + 64 * MIB)
+        {
+            run.pages.give(/** @type {number} */ (others.pop()));
+            break;
+        }
+    }
+    for (let n = 0; held.length < 20; n++)
+    {
+        const one = reader.hold(`uniforms/${n}`, MIB);
+        assert.ok(one !== null);
+        one.byteOffset >= s.home && held.push({ name: `uniforms/${n}`, at: one.byteOffset });
+    }
+    const figures = ()=>/** @type {any} */ (keeper.figures());
+    assert.ok(figures().held.uniforms.placedBytes >= 20 * MIB, JSON.stringify(figures().held));
+    others.splice(0, 320).forEach(page=>run.pages.give(page));
+    const frames = held.flatMap(({ at })=>Array.from({ length: 16 }, (_, k)=>
+        Math.floor((at - s.home) / F) + k));
+    for (const frame of frames)
+    {
+        for (let asks = 0; asks < 200 && space.map(frame * F, F) !== 'ok'; asks++)
+        {
+            space.settle();
+        }
+    }
+    const away = ()=>frames.filter(frame=>frameAt(s.table, frame) !== s.home + frame * F).length;
+    assert.ok(away() >= 300, `${away()} astray`);
+    let now = performance.now();
+    /** @param {number} seconds @param {() => boolean} [done] */
+    const plays = (seconds, done = ()=>false)=>replacing(performance, 'now', ()=>now, async()=>{
+        for (let slice = 0; slice < seconds * 200 && !done(); slice++)
+        {
+            now += 5;
+            space.settle();
+            slice % 16 === 0 && await new Promise(resolve=>setImmediate(resolve));
+        }
+    });
+    // Full: as the program fills it.
+    for (let one = run.pages.take(); one !== null; one = run.pages.take())
+    {
+        run.pages.placed(one.page);
+        others.push(one.page);
+    }
+    let before = figures();
+    await plays(20);
+    assert.equal(figures().placesAsked - before.placesAsked, 0, 'full: none asked for');
+    others.splice(0, 100).forEach(page=>run.pages.give(page));
+    before = figures();
+    await plays(20);
+    const asked = figures().placesAsked - before.placesAsked;
+    assert.ok(asked >= 2 && asked <= 8 + 20_000 / 2000, `asked ${asked} times in 20 s`);
+    assert.equal(figures().cooledForPlace, 0);
+    for (let n = 0; n < 8; n++)
+    {
+        assert.equal(reader.look(`code/${n}`), 'hot');
+    }
+    held.forEach(({ name })=>reader.abandon(name));
+    await plays(60, ()=>away() === 0);
+    assert.equal(away(), 0, 'home');
+    for (const name of Object.keys(figures().held))
+    {
+        const { holds, mostBytes } = figures().held[name];
+        assert.ok(holds >= 0 && mostBytes >= 20 * MIB, `${name}: ${holds}, ${mostBytes}`);
+    }
+    run.close();
+});
+
 test('a place that does not wait has no body leave for it: it lies past the program', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
     const { run, space } = s;

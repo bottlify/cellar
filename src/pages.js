@@ -377,8 +377,11 @@ const LOW_KEPT = 256;
 const PLACE_SHIFT = 18;
 const PLACE_PAGE = (1 << PLACE_SHIFT) - 1;
 const PLACE_MOST = (1 << 32 - PLACE_SHIFT - 1) - 1;
+/** Of a place's word: its bodies are moved where there is room, and none is let go of for it. */
+const PLACE_GENTLY = 1 << 31;
 /** @param {number} index @param {number} length */
-const placeAsked = (index, length)=>(length << PLACE_SHIFT) | (index + 1);
+const placeAsked = (index, length, gently = false)=>(length << PLACE_SHIFT) | (index + 1)
+    | (gently ? PLACE_GENTLY : 0);
 
 /** The most spaces an account has words for: the places a frame's page word names. */
 const SPACES_MOST = 1 << 16;
@@ -614,12 +617,13 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     program's part grew by since this was asked last, for the keeper to move its bodies out of
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
  *     0 in an account without
- * @property {() => ({ page: number, length: number } | null)} placeWanted  {@internal} the pages
- *     `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
+ * @property {() => ({ page: number, length: number, gently?: boolean } | null)} placeWanted
+ *     {@internal} the pages `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
  * @property {(page: number) => boolean} homeStays  {@internal} whether the keeper said of page
  *     `page`, asked for last (`clearHomes`), that it holds memory there (`Reader.hold`), which
  *     never moves
- * @property {(place: { page: number, length: number }, stays?: boolean) => void} placeCleared
+ * @property {(place: { page: number, length: number, gently?: boolean }, stays?: boolean)
+ *     => void} placeCleared
  *     {@internal}
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
@@ -969,9 +973,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {(page: number, length?: number) => ({ page: number, given: number[] } | null)}
  *     takeHome  homes, by the space that has them alone: as `takeAt`, null where one is taken
  *     still or the RAM has no page more
- * @property {(page: number, length: number, ms: number) => void} clearHomes  the cache's bodies
+ * @property {(page: number, length: number, ms: number, gently?: boolean) => void} clearHomes
+ *     the cache's bodies
  *     moved out of the `length` pages from `page`, by the keeper, waited for up to `ms`: 0, asked
- *     for alone
+ *     for alone. `gently`: only those there is other room for, none let go of
  */
 
 /**
@@ -3546,23 +3551,24 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 const word = Atomics.load(head, slot);
                 if (word !== 0)
                 {
-                    return { page: first + (word & PLACE_PAGE) - 1, length: word >>> PLACE_SHIFT };
+                    return { page: first + (word & PLACE_PAGE) - 1,
+                        length: word >>> PLACE_SHIFT & PLACE_MOST, gently: word < 0 };
                 }
             }
             return null;
         },
         homesEnd: ()=>(homes.count > 0 ? first + edgeNow() : 0),
         homeStays: page=>Atomics.load(head, H_STAYS) === page + 1,
-        placeCleared({ page, length }, stays = false){
+        placeCleared({ page, length, gently }, stays = false){
             stays && Atomics.store(head, H_STAYS, page + 1);
-            const slot = placeOfWord(placeAsked(page - first, length));
+            const slot = placeOfWord(placeAsked(page - first, length, gently));
             if (slot >= 0 && Atomics.exchange(head, slot, 0) !== 0)
             {
                 self.ringRoom();
             }
         },
-        clearHomes(page, length, ms){
-            const word = placeAsked(page - first, Math.min(length, PLACE_MOST));
+        clearHomes(page, length, ms, gently = false){
+            const word = placeAsked(page - first, Math.min(length, PLACE_MOST), gently);
             const until = performance.now() + ms;
             let asked = false;
             for (;;)
@@ -5185,13 +5191,13 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
         placeWanted(){
             const place = pages.placeWanted();
             return place === null ? null : { at: place.page * PAGE_BYTES,
-                bytes: place.length * PAGE_BYTES };
+                bytes: place.length * PAGE_BYTES, gently: place.gently };
         },
         homesFrom: pages.homesAt * PAGE_BYTES,
         beside: bytes=>pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES))),
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
-        placeCleared: ({ at, bytes }, stays)=>pages.placeCleared({ page: at / PAGE_BYTES,
-            length: bytes / PAGE_BYTES }, stays),
+        placeCleared: ({ at, bytes, gently }, stays)=>pages.placeCleared({ page: at / PAGE_BYTES,
+            length: bytes / PAGE_BYTES, gently }, stays),
         keeperRun: (generation, says, free, most)=>pages.keeperRun(generation, says, free, most),
         chooseRun: (generation, offset)=>pages.chooseRun(generation, offset / PAGE_BYTES,
             true) >= 0,
