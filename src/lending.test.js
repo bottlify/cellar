@@ -921,22 +921,13 @@ test('a borrower whose thread sees the memory as it was before the lender\'s gre
     // its old buffer, until it is interrupted or grows it itself (`grow(0)`).
     const memory = arena.memory;
     let seen = memory.buffer;
-    const stale = new Proxy(memory, { get(target, key){
-        if (key === 'buffer')
-        {
-            return seen;
-        }
-        if (key === 'grow')
-        {
-            return (/** @type {number} */ pages)=>{
-                const was = target.grow(pages);
-                seen = target.buffer;
-                return was;
-            };
-        }
-        const value = Reflect.get(target, key, target);
-        return typeof value === 'function' ? value.bind(target) : value;
-    } });
+    const stale = structuredClone(memory);
+    Object.defineProperties(stale, { buffer: { get: ()=>seen },
+        grow: { value(/** @type {number} */ pages){
+            const was = memory.grow(pages);
+            seen = memory.buffer;
+            return was;
+        } } });
     const borrower = openBorrower({ ...lending, memory: stale }, {},
         { identity: table.join() });
     const lender = openLender(lending, {}, { identity: table.join() });

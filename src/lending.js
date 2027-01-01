@@ -218,7 +218,7 @@ const GIVEN_UP = 35;
 const HELD_MOST = 36;
 const LONGEST = 37;
 const HEAD_WORDS = 38;
-const LENDING_LAYOUT = 0x4c454e4e;
+const LENDING_LAYOUT = 0x4c454e4f;
 /** How long a claim waits for a read to bring room before it takes that held for lends ahead. */
 const HELD_MS = 250;
 const clock = globalThis.performance ?? Date;

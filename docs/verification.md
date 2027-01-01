@@ -32,3 +32,7 @@ The two benchmarks print their raw rounds as JSON: each round's p50, the median 
 - The speed gate compares this machine with a fixed reference; it is not a portable number. A workload the machine moved is named, not passed.
 - The package gate imports the tarball; it does not run the editor or a browser. The browser gate and the editor test are separate.
 - The editor is another project's; Cellar verifies the primitives and the platform call, not a codec or a frame pipeline.
+
+## The crate
+
+What `rust/` decides, `src/buddy-plain.js` decides in JavaScript, and `src/kernel.test.js` holds one to the other: the same random work on both, every byte of the lists and around them compared after each step, for 32-bit addresses and 64-bit ones; then a thread of each at once over one memory, taking turns under a lock. A trap under a lock is thrown to the caller as any error is, and the lock is left. `node scripts/build-rust.mjs` builds `src/kernel-wasm.js`, which is kept in the tree and carries the SHA-256 of its sources: a test fails where it is behind them.

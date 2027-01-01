@@ -6,7 +6,7 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { buddyBytes, createBuddy, GRAIN, UNIT } from './buddy.js';
+import { buddyBytes, createBuddy as openBuddy, GRAIN, UNIT } from './buddy.js';
 
 /**
  * The buddy allocator written plainly, free blocks as sets of offsets by
@@ -108,7 +108,25 @@ function plainBuddy(bytes){
     };
 }
 
-test('the buddy places, joins and reports as the plain allocator does, over random work', ()=>{
+/** What a side has its lists in: a buffer, or a shared memory, which the crate reaches. */
+const SIDES = { JavaScript: (/** @type {number} */ bytes)=>new SharedArrayBuffer(bytes),
+    Rust: (/** @type {number} */ bytes)=>new WebAssembly.Memory({
+        initial: Math.ceil(bytes / 65536), maximum: Math.ceil(bytes / 65536), shared: true }) };
+/** The side a test is on. @type {(bytes: number) => any} */
+let memoryOf = SIDES.JavaScript;
+/** @param {any} memory @returns {ArrayBufferLike} */
+const bytesOf = memory=>memory.buffer ?? memory;
+/** @type {typeof openBuddy} */
+const createBuddy = (bytes, store)=>openBuddy(bytes,
+    store ?? { memory: memoryOf(buddyBytes(bytes)), at: 0, fresh: true });
+/** A test on both sides, which each ends before the next begins. @param {string} name @param {() => void} run */
+const check = (name, run)=>Object.entries(SIDES).forEach(([side, memory])=>
+    test(`${name}, in ${side}`, ()=>{
+        memoryOf = memory;
+        run();
+    }));
+
+check('the buddy places, joins and reports as the plain allocator does, over random work', ()=>{
     for (const bytes of [UNIT, 16 * UNIT, 256 * UNIT])
     {
         for (let seed = 1; seed <= 20; seed++)
@@ -169,7 +187,7 @@ test('the buddy places, joins and reports as the plain allocator does, over rand
     }
 });
 
-test('small bodies lie several to a page, a body takes its length rounded to a grain, and the'
+check('small bodies lie several to a page, a body takes its length rounded to a grain, and the'
     + ' page is whole once they go',
 ()=>{
     const buddy = createBuddy(8 * UNIT);
@@ -195,7 +213,7 @@ test('small bodies lie several to a page, a body takes its length rounded to a g
         'the page is whole again, beside the end the 9000 left');
 });
 
-test('a body is placed below a bound where a block there holds it, and refused where none does',
+check('a body is placed below a bound where a block there holds it, and refused where none does',
     ()=>{
         const buddy = createBuddy(64 * 1024);
         // The first quarter and a block past the half taken, the second quarter freed.
@@ -212,10 +230,10 @@ test('a body is placed below a bound where a block there holds it, and refused w
         assert.equal(buddy.place(8192), 24 * 1024, 'unbounded, the smallest block that holds it');
     });
 
-test('lists kept in a store: a second opening of it sees and changes the same blocks', ()=>{
+check('lists kept in a store: a second opening of it sees and changes the same blocks', ()=>{
     const bytes = 64 * GRAIN;
-    const buffer = new SharedArrayBuffer(64 + buddyBytes(bytes) + 64);
-    const guard = new Uint8Array(buffer);
+    const buffer = memoryOf(64 + buddyBytes(bytes) + 64);
+    const guard = new Uint8Array(bytesOf(buffer));
     guard.fill(0xee);
     const one = createBuddy(bytes, { memory: buffer, at: 64, fresh: true });
     const two = createBuddy(bytes, { memory: buffer, at: 64, fresh: false });
@@ -238,9 +256,9 @@ test('lists kept in a store: a second opening of it sees and changes the same bl
     assert.equal(guard[64 + buddyBytes(bytes)], 0xee, 'nor after it');
 });
 
-test('a body placed with its owner names it from the store that makes it a body: no instant has'
+check('a body placed with its owner names it from the store that makes it a body: no instant has'
     + ' a body with none', ()=>{
-    const buffer = new SharedArrayBuffer(buddyBytes(UNIT));
+    const buffer = memoryOf(buddyBytes(UNIT));
     const buddy = createBuddy(UNIT, { memory: buffer, at: 0, fresh: true });
     // A copy of the store taken at each change would show it; the body's own word is
     // written before its order, so the first copy that sees a body sees its owner.
@@ -253,7 +271,7 @@ test('a body placed with its owner names it from the store that makes it a body:
     assert.deepEqual(other.ownersWithin(offset, 256), [7], 'another opening of the store sees it');
 });
 
-test('lists made again from the bodies placed: placed where they lay, the free blocks are the'
+check('lists made again from the bodies placed: placed where they lay, the free blocks are the'
     + ' same, and a place where no free block holds a body is refused', ()=>{
     let seed = 7;
     const random = (/** @type {number} */ below)=>{
@@ -308,7 +326,7 @@ test('lists made again from the bodies placed: placed where they lay, the free b
     assert.equal(buddy.placeAt(0, 0), false);
 });
 
-test('a body grows in place inside its block over free grains, never past it or over another,'
+check('a body grows in place inside its block over free grains, never past it or over another,'
     + ' and every grain comes back joined', ()=>{
     const buddy = createBuddy(64 * 1024);
     // 3 grains, in a block of 4: its fourth grain free.
@@ -340,11 +358,11 @@ test('a body grows in place inside its block over free grains, never past it or 
     assert.equal(buddy.largest(), 64 * 1024, 'one free block again');
 });
 
-test('lists grown to a larger segment keep every body and free block, the room past them free',
+check('lists grown to a larger segment keep every body and free block, the room past them free',
     ()=>{
         const small = 64 * 1024;
         const size = 4 * small;
-        const memory = new ArrayBuffer(buddyBytes(small) + buddyBytes(size) + 8);
+        const memory = memoryOf(buddyBytes(small) + buddyBytes(size) + 8);
         const at = Math.ceil(buddyBytes(small) / 8) * 8;
         const buddy = createBuddy(small, { memory, at: 0, fresh: true });
         /** The same bodies in a buddy of `size` from its making: the grown one must place as it does. */
@@ -378,28 +396,28 @@ test('lists grown to a larger segment keep every body and free block, the room p
         assert.throws(()=>whole.grown(size, { memory, at: 0 }), RangeError);
     });
 
-test('lists another wrote over are said where they are not whole, not walked for ever', ()=>{
+check('lists another wrote over are said where they are not whole, not walked for ever', ()=>{
     const size = 64 * 1024;
-    const memory = new SharedArrayBuffer(buddyBytes(size));
+    const memory = memoryOf(buddyBytes(size));
     const buddy = createBuddy(size, { memory, at: 0, fresh: true });
     const offsets = [3000, 600, 9000].map((length, owner)=>buddy.place(length, size, owner));
-    const whole = new Uint8Array(memory).slice();
+    const whole = new Uint8Array(bytesOf(memory)).slice();
     // As a page of them zeroed by its next taker leaves them: a body placed, of no length.
     for (const length of [0, -1, 4000])
     {
-        const words = new Int32Array(memory);
-        const lengths = words.length - 3 - size / GRAIN - size / GRAIN / 4;
+        const words = new Int32Array(bytesOf(memory));
+        const lengths = buddyBytes(size) / 4 - 4 - size / GRAIN - size / GRAIN / 4;
         words[lengths + offsets[1] / GRAIN] = length;
         assert.throws(()=>buddy.ownersWithin(0, size), new RegExp(
             `room lists are not whole at ${offsets[1]} of ${size} bytes: mark 32, length ${length},`
             + ' owner 1'));
         assert.throws(()=>buddy.end(), /not whole/);
-        new Uint8Array(memory).set(whole);
+        new Uint8Array(bytesOf(memory)).set(whole);
     }
     assert.deepEqual(buddy.ownersWithin(0, size), [0, 1, 2]);
 });
 
-test('room in a hole: in a span that holds something, never the one named, ending within reach, the'
+check('room in a hole: in a span that holds something, never the one named, ending within reach,'
     + ' free bytes of each span as they are', ()=>{
     const SPAN = 65536;
     const buddy = createBuddy(4 * SPAN);
@@ -417,14 +435,14 @@ test('room in a hole: in a span that holds something, never the one named, endin
     assert.equal(buddy.placeInHole(30000, SPAN, 4 * SPAN, SPAN, 3 * SPAN), 32768);
 });
 
-test('marks lie in the memory a byte a grain as before, and an offset outside the segment is'
+check('marks lie in the memory a byte a grain as before, and an offset outside the segment is'
     + ' refused, not read of what lies after its lists', ()=>{
     const bytes = 8 * UNIT;
     const at = 64;
-    const buffer = new SharedArrayBuffer(at + buddyBytes(bytes) + 64);
-    new Uint8Array(buffer).fill(0x20);
+    const buffer = memoryOf(at + buddyBytes(bytes) + 64);
+    new Uint8Array(bytesOf(buffer)).fill(0x20);
     const buddy = createBuddy(bytes, { memory: buffer, at, fresh: true });
-    const marks = new Int8Array(buffer, at + buddyBytes(bytes) - bytes / GRAIN, bytes / GRAIN);
+    const marks = new Int8Array(bytesOf(buffer), at + buddyBytes(bytes) - bytes / GRAIN, bytes / GRAIN);
     assert.equal(buddy.place(3 * GRAIN), 0);
     assert.deepEqual([...marks.subarray(0, 9)], [0x20, -1, -1, 0x40, 0x42, -1, -1, -1, 0x43]);
     for (const offset of [bytes, bytes + GRAIN, -GRAIN, GRAIN / 2])
@@ -438,11 +456,11 @@ test('marks lie in the memory a byte a grain as before, and an offset outside th
     }
     buddy.give(0, 3 * GRAIN);
     assert.equal(buddy.largest(), bytes);
-    assert.ok(new Uint8Array(buffer, at + buddyBytes(bytes)).every(byte=>byte === 0x20));
-    assert.ok(new Uint8Array(buffer, 0, at).every(byte=>byte === 0x20));
+    assert.ok(new Uint8Array(bytesOf(buffer), at + buddyBytes(bytes)).every(byte=>byte === 0x20));
+    assert.ok(new Uint8Array(bytesOf(buffer), 0, at).every(byte=>byte === 0x20));
 });
 
-test('bodies asked for in a page inside a larger free block are none; the lists are whole', ()=>{
+check('bodies asked for in a page inside a larger free block are none; the lists are whole', ()=>{
     const SPAN = 65536;
     const buddy = createBuddy(8 * SPAN);
     for (let owner = 0; owner < 8; owner++)

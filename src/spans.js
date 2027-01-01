@@ -60,7 +60,7 @@ const FIRST_SLAB = 8;
 const HEAD_BYTES = 128;
 /** The word of a first run's head that says how long its steps grow, in bytes. */
 export const SPANS_STEP = 31;
-const SPANS_LAYOUT = 0x53504e02;
+const SPANS_LAYOUT = 0x53504e03;
 /**
  * The sizes a packed value takes, each a multiple of 8: a slab's room divided
  * into 61 slots of 8 down to 2 of 240, so no class wastes more than a slot's

@@ -1,0 +1,11 @@
+# What of Cellar is words in and words out, as a crate: linked into another module over the run's
+# memory, or built with `module` as the one the JavaScript calls (`scripts/build-rust.mjs`).
+[package]
+name = "cellar"
+version = "0.0.0"
+edition = "2021"
+license = "MPL-2.0"
+publish = false
+
+[features]
+module = []

@@ -59,6 +59,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Changed
 
+- **Room is placed in Rust.** Which block a body, a span or a copy of a lend lies in is decided by a WebAssembly module of 8 KB, over the same words as before; its source is the package's `rust/`, a crate another module over the run's memory can link and call with no JavaScript between. It is compiled as a thread first places something, in step. A page whose Content Security Policy lets no WebAssembly be compiled (`'wasm-unsafe-eval'`), a `SharedArrayBuffer` and a memory of one thread's have the JavaScript, `src/buddy-plain.js`, as before.
 - **A wait for room lasts as long as somebody is making it.** `withRoom`, an urgent `reserve` or `hold`, a `place` and a frame's fault used to give up after a second whatever was under way. They wait now while a giver makes progress, and are refused at once where nobody can give; so a take refused at once before may wait up to a second for the cache's answer, on a thread that may block. A run of pages is bounded by 5 s. The reasons are those of 2.0.0.
 - **The keeper gives at once.** It answers a thread short of pages from its event loop and inside its waits; before, only at its sweep, a second apart. What a dropped body leaves is had at once too.
 - **Room costs the cache less.** Pages no body lies in are given first, then bodies are moved together to empty pages, and only then does the least recently read body leave, with those that share its pages and no longer with its whole segment.

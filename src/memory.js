@@ -67,7 +67,7 @@ import { PLACE_GRAIN, PLACE_REACH } from './shared.js';
 import { RUN_MAGIC, markRun } from './same-memory.js';
 
 const MAGIC = RUN_MAGIC;
-const LAYOUT = 7;
+const LAYOUT = 8;
 /**
  * Where the homes of a space's frames begin (`window`): room below them for what never moves, as
  * the tables a translator keeps for a process, 85 MiB of one host's. The same place for every run

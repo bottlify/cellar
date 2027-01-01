@@ -1,0 +1,58 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+//! The crate as a module of its own: what JavaScript calls by name.
+
+use super::buddy::Lists;
+#[cfg(target_arch = "wasm32")]
+use core::arch::wasm32 as wasm;
+#[cfg(target_arch = "wasm64")]
+use core::arch::wasm64 as wasm;
+
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    wasm::unreachable()
+}
+
+macro_rules! buddy {
+    ($($name:ident = $method:ident($($argument:ident: $kind:ty),*) $(-> $answer:ty)?;)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(at: u32, top: u32, $($argument: $kind),*) $(-> $answer)? {
+            Lists { at, top }.$method($($argument),*)
+        }
+    )*};
+}
+
+buddy! {
+    buddy_fresh = fresh();
+    buddy_grown = grown(into: u32, wider: u32);
+    buddy_place = place(length: f64, below: f64, owner: i32) -> i32;
+    buddy_place_at = place_at(offset: f64, length: f64, owner: i32) -> i32;
+    buddy_grow = grow(offset: f64, length: f64, below: f64) -> i32;
+    buddy_give = give(offset: f64, length: f64) -> i32;
+    buddy_first_in = first_in(from: u32, span: u32) -> i32;
+    buddy_body_after = body_after(body: u32, to: u32) -> i32;
+    buddy_body_from = body_from(from: u32) -> i32;
+    buddy_end = end() -> i32;
+    buddy_mark = mark_at(offset: f64) -> i32;
+    buddy_bare = bare(offset: f64, span: u32) -> i32;
+    buddy_withdraw = withdraw(unit: u32, below: f64) -> i32;
+    buddy_withdraw_at = withdraw_at(offset: f64, unit: u32) -> i32;
+    buddy_restore = restore(offset: f64) -> i32;
+    buddy_formable = formable(length: f64, span: u32, below: f64, past: u32) -> i32;
+    buddy_free_spans = free_spans(unit: u32, below: f64) -> i32;
+    buddy_free_after = free_after(order: u32, block: i32) -> i32;
+    buddy_place_in_hole = place_in_hole(length: f64, unit: u32, below: f64, except: f64, to: f64) -> i32;
+    buddy_largest = largest(below: f64) -> f64;
+    buddy_own = own(grain: u32, owner: i32);
+    buddy_owner_of = owner_of(grain: u32) -> i32;
+    buddy_length_of = length_of(grain: u32) -> i32;
+    buddy_bodies = bodies() -> i32;
+    buddy_used = bytes_used() -> i32;
+    buddy_asked = bytes_asked() -> i32;
+    buddy_freed = freed_most() -> i32;
+    buddy_weighed = weighed();
+}
