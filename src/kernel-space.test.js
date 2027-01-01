@@ -300,7 +300,7 @@ test('a thread holds and reads frames by the crate while this one puts them out 
     const mine = s.identities.join();
     const worker = new Worker(new URL('./kernel-space.worker.fixture.js', import.meta.url),
         { workerData: { role: 'holder', memory: s.memory, told: s.told, lockAs: mine.id,
-            fence: mine.fence, count: 400_000, spread: FRAMES } });
+            fence: mine.fence, stop: s.out + 4, spread: FRAMES } });
     const end = { held: -1 };
     worker.once('message', said=>{
         end.held = said;
@@ -310,6 +310,8 @@ test('a thread holds and reads frames by the crate while this one puts them out 
     const until = performance.now() + 20_000;
     while (end.held === -1 && performance.now() < until)
     {
+        // It holds till enough was put out under it, however the cores are shared.
+        out >= 500 && Atomics.store(s.words, s.out + 4, 1);
         for (let k = 0; k < 20; k++)
         {
             const frame = random(FRAMES);
@@ -320,7 +322,7 @@ test('a thread holds and reads frames by the crate while this one puts them out 
         await new Promise(resolve=>setImmediate(resolve));
     }
     await worker.terminate();
-    assert.ok(end.held > 1000 && out > 200, `${end.held} held, ${out} put out`);
+    assert.ok(end.held > 1000 && out >= 500, `${end.held} held, ${out} put out`);
     assert.equal(s.space.figures().pinsNow, 0);
     assert.equal(s.space.figures().pinned, 0);
 });
