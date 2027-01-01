@@ -152,6 +152,7 @@ test('a reader holds as many records as its place has entries, and says so past 
 const CHANGES = /** @type {const} */ (['store', 'add', 'sub', 'and', 'or', 'xor', 'exchange',
     'compareExchange']);
 const STOPPED = new Error('stopped by the probe');
+const { Instance } = WebAssembly;
 /** @type {Record<string, Function>} */
 const real = Object.fromEntries([...CHANGES, 'load'].map(name=>[name,
     /** @type {any} */ (Atomics)[name]]));
@@ -183,8 +184,29 @@ test.before(()=>{
         };
         /** @type {any} */ (Atomics)[name] = stopping;
     }
+    // The crate's calls that change a record, one change each: a thread dead makes none either.
+    WebAssembly.Instance = /** @type {any} */ (function(/** @type {WebAssembly.Module} */ module,
+        /** @type {WebAssembly.Imports} */ imports)
+    {
+        const exports = Object.fromEntries(Object.entries(new Instance(module, imports).exports)
+            .map(([name, call])=>[name, !name.startsWith('cache_') ? call
+                : (/** @type {number[]} */ ...args)=>{
+                    if (probe.on && probe.dead)
+                    {
+                        return 0;
+                    }
+                    if (probe.on && probe.left-- === 0)
+                    {
+                        probe.dead = true;
+                        throw STOPPED;
+                    }
+                    return /** @type {Function} */ (call)(...args);
+                }]));
+        return { exports };
+    });
 });
 test.after(()=>{
+    WebAssembly.Instance = Instance;
     for (const [name, value] of Object.entries(real))
     {
         /** @type {any} */ (Atomics)[name] = value;
