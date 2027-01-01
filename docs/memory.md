@@ -409,7 +409,7 @@ none in time, none holds a page, or the thread may not wait, it throws `NoRoom` 
 A segment is a run of pages, asked as one ([A run of pages](#a-run-of-pages)). The keeper's index
 grows in the same RAM, and ahead of need, as a page put out cannot wait for it inside a space's
 give: its first chunk of records is taken at open, and each part takes its next range while room
-is left - the records their next chunk (4096 records, a run of pages) once a quarter of the last is
+is left - the records their next chunk (4096 records, a run of pages) once half of the last is
 left, the names a room twice as large once a quarter of theirs is, the table twice the slots at
 half full - asked again at each name while the memory refuses, the room left serving meanwhile.
 A range the memory refuses the index is asked of the spaces as a run (`Arena.ask`), not waited
