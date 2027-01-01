@@ -1016,6 +1016,9 @@ async function keeperOf(options, taking){
         // Pages of a segment given back and wanted again, and of them those another had by then.
         recalled: 0, recallMet: 0,
         gaveForDemand: 0, freeGivenBytes: 0, moved: 0, movedBytes: 0, clearedLow: 0,
+        // Homes that frames wait for and the cache has: asked for, and its still after; and how
+        // often what it holds for good was weighed.
+        placesAsked: 0, placesStayed: 0, heldWeighed: 0,
         released: 0, releasedBytes: 0, strayPacks: 0, segmentBytesPeak: 0, roomAsked: 0,
         roomMade: 0, roomRefused: 0,
         roomFreedBytes: 0, sweepRecords: 0, droppedRead: 0, dropMarked: 0, diskFull: 0,
@@ -4113,6 +4116,31 @@ async function keeperOf(options, taking){
 
     /** The arena takes the lists back with their segments, including their last page. */
     const segmentStorage = ()=>heldBytes + listsHeld(liveSegments) + listsHeld(heldSegments);
+    /** Moves on as a body is placed or its room given. */
+    let roomMoves = 0;
+    /** What held memory was weighed at last, at which `roomMoves` and storage. */
+    const heldWeight = { moves: -1, storage: -1, bytes: 0 };
+    /**
+     * The bytes of the segments of held memory that no demand has: all but the pages no held body
+     * lies in (`giveFree`). Weighed again only once something of it changed: each segment's free
+     * blocks are walked for it, and a run may hold hundreds.
+     */
+    const heldThatStays = ()=>{
+        const storage = segmentStorage();
+        if (heldWeight.moves !== roomMoves || heldWeight.storage !== storage)
+        {
+            let bytes = listsHeld(heldSegments);
+            for (let i = 0; i < heldSegments.length; i++)
+            {
+                bytes += heldIn(heldSegments[i]) - freeIn(heldSegments[i]);
+            }
+            heldWeight.moves = roomMoves;
+            heldWeight.storage = storage;
+            heldWeight.bytes = bytes;
+            counts.heldWeighed++;
+        }
+        return heldWeight.bytes;
+    };
     /** The storage held when the run's memory last found the keeper could give less than it said. */
     let spareRefusedAt = -1;
     /**
@@ -4121,6 +4149,7 @@ async function keeperOf(options, taking){
      * weighed as it does.
      */
     const roomChanged = ()=>{
+        roomMoves++;
         spareRefusedAt = -1;
         // None said is no more true, refused or weighed so: else it stood till the next sweep.
         if (spareSaid === 0 && !closed)
@@ -4471,6 +4500,9 @@ async function keeperOf(options, taking){
             k++, place = arena.placeWanted?.() ?? null)
         {
             clearPlace(place.at, place.bytes, true, arena.homesEnd?.());
+            const stays = arena.taken?.(place.at) ?? false;
+            counts.placesAsked++;
+            counts.placesStayed += stays ? 1 : 0;
             arena.placeCleared?.(place, holdsAt(place.at));
         }
         const ahead = arena.homesAhead?.() ?? null;
@@ -4512,12 +4544,7 @@ async function keeperOf(options, taking){
         }
         if (unit > 0 && arena.spare !== undefined)
         {
-            let heldMemory = listsHeld(heldSegments);
-            for (let i = 0; i < heldSegments.length; i++)
-            {
-                // The pages no held body lies in can go, as those of any segment (`giveFree`).
-                heldMemory += heldIn(heldSegments[i]) - freeIn(heldSegments[i]);
-            }
+            const heldMemory = heldThatStays();
             const stays = bytesThatStay();
             spareSaid = segmentStorage() === spareRefusedAt ? 0
                 : Math.max(0, Math.floor((segmentStorage() - heldMemory - stays) / unit));

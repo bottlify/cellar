@@ -367,6 +367,12 @@ const BROUGHT_SPARE = 256;
 /** Between two looks at the frames astray, in ms, and how many are moved home at a time. */
 const STRAY_MS = 20;
 const STRAYS_AT_ONCE = 16;
+/**
+ * The longest between two asks for the home of one frame astray, in ms: a home the cache keeps,
+ * memory held there by whoever will not let go of it soon, is asked for twice as late each time.
+ * Its page given back whole is seen at the next look all the same, with nobody asked.
+ */
+const ASK_MOST_MS = 2000;
 /** In `W_TICKET`: no reader has to be waited for. */
 const NOBODY = 0;
 /** The slot frame `frame`'s entries begin their look at. @param {number} frame */
@@ -2055,6 +2061,13 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     const homeward = new Set();
     let strayedAt = 0;
     /**
+     * Of those, whose home was asked of the cache and is its still: when it is asked for again,
+     * and how long after the last time that is.
+     *
+     * @type {Map<number, { at: number, wait: number }>}
+     */
+    const askedFor = new Map();
+    /**
      * A few frames astray whose homes are free again moved there: unmapped as one put out is, and
      * copied once no thread can be reading it. A page of the cache's there is asked for.
      */
@@ -2098,6 +2111,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             strays.delete(frame);
             if (homes() === 0 || (stateOf(frame) & KIND) !== RESIDENT || pageOf(frame) === home)
             {
+                askedFor.delete(frame);
                 continue;
             }
             // Behind the others for the next look.
@@ -2113,7 +2127,15 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             }
             else if (pages.movable(home))
             {
-                pages.clearHomes(home, 1, 0);
+                // Each ask has the keeper look through all it holds: a program of two such frames
+                // had its thread do that alone.
+                const asked = askedFor.get(frame);
+                if (asked === undefined || now >= asked.at)
+                {
+                    const wait = Math.min(ASK_MOST_MS, 2 * (asked?.wait ?? STRAY_MS));
+                    askedFor.set(frame, { at: now + wait, wait });
+                    pages.clearHomes(home, 1, 0);
+                }
             }
             else
             {

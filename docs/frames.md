@@ -132,6 +132,8 @@ of the space's own on its way back is waited for. What stays - a body being read
 of the run's own, a frame of the space astray there - leaves the frame astray, as a page given a second
 address: elsewhere, flagged, the word at 1; no map is refused for it. It is moved home by a later `settle()`
 once the home is free (`wentHome`), its flag cleared, and the host has the word fall by `becomeWhole()`.
+A home the cache has is asked of it, the first time within 20 ms and then twice as late each time, 2 s at
+most: memory held there (`hold`) may stay for good.
 `figures().away` counts the frames astray now by who has their homes: `frames` of a space, the `cache`, pages
 `placed` for good, pages `taken` and not said what for, and `free` ones, which go home next.
 

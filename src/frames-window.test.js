@@ -1341,6 +1341,76 @@ test('memory held in the cache goes below a program\'s homes though bodies fill 
     run.close();
 });
 
+test('a frame whose home has memory held for good: the cache is asked for it ever more rarely,'
+    + ' looks through what it holds only as that changes, and the frame is home once it is let go',
+async()=>{
+    const s = await windowed({ flagged: true });
+    const { run, space } = s;
+    const keeper = await run.openKeeper({ disk: null });
+    const reader = run.reader({ ...keeper.calls });
+    assert.equal(space.map(0, 4 * F), 'ok');
+    // No page beside the homes: what is held lies at some.
+    /** @type {number[]} */
+    const beside = [];
+    for (let one = run.pages.take(); one !== null; one = run.pages.take())
+    {
+        run.pages.placed(one.page);
+        beside.push(one.page);
+        if (one.page * F >= s.home && one.page * F < s.home + 64 * MIB)
+        {
+            run.pages.give(/** @type {number} */ (beside.pop()));
+            break;
+        }
+    }
+    /** @type {Uint8Array | null} */
+    let held = null;
+    let name = '';
+    for (let n = 0; held === null || held.byteOffset < s.home; n++)
+    {
+        name = `held/for good ${n}`;
+        held = reader.hold(name, MIB);
+        assert.ok(held !== null && n < 64, 'at a home');
+    }
+    for (let n = 0; n < 40; n++)
+    {
+        reader.hold(`held/${n}`, 3000 + n * 500);
+    }
+    // Room for frames elsewhere.
+    beside.splice(0, 8).forEach(page=>run.pages.give(page));
+    const frame = Math.floor((held.byteOffset - s.home) / F) + 2;
+    for (let asks = 0; asks < 200 && space.map(frame * F, 2 * F) !== 'ok'; asks++)
+    {
+        space.settle();
+        await new Promise(resolve=>setTimeout(resolve, 2));
+    }
+    const astray = ()=>[frame, frame + 1].filter(one=>frameAt(s.table, one) !== s.home + one * F);
+    assert.equal(astray().length, 2, 'two frames astray');
+    const figures = ()=>/** @type {any} */ (keeper.figures());
+    const before = figures();
+    let now = performance.now();
+    /** `slices` of 5 ms each, by a clock of the test's, till `done`.
+     * @param {number} slices @param {() => boolean} [done] */
+    const run5ms = (slices, done = ()=>false)=>replacing(performance, 'now', ()=>now, async()=>{
+        for (let slice = 0; slice < slices && !done(); slice++)
+        {
+            now += 5;
+            space.settle();
+            slice % 16 === 0 && await new Promise(resolve=>setImmediate(resolve));
+        }
+    });
+    await run5ms(4000);
+    const after = figures();
+    const asked = after.placesAsked - before.placesAsked;
+    assert.ok(asked >= 2 && asked <= 2 * (8 + 20_000 / 2000), `asked ${asked} times in 20 s`);
+    assert.equal(after.placesStayed - before.placesStayed, asked);
+    assert.ok(after.heldWeighed - before.heldWeighed <= 2,
+        `weighed ${after.heldWeighed - before.heldWeighed} times`);
+    reader.abandon(name);
+    await run5ms(1000, ()=>astray().length === 0);
+    assert.deepEqual(astray(), [], 'home');
+    run.close();
+});
+
 test('a place that does not wait has no body leave for it: it lies past the program', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });
     const { run, space } = s;
