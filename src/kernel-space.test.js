@@ -15,10 +15,15 @@ import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { randomOf } from './buddy-work.fixture.js';
 import { FRAME_BYTES as F, FRAME_TRIMMED, frameBits } from './frame-table.js';
-import { TOLD_BYTES } from './frames.js';
-import { spaceOf } from './frames.fixture.js';
+import { TOLD_BYTES, openFrames } from './frames.js';
+import { FIRST_PAGE, NULL_FRAME, SLOTS, closeTable, layoutOf, spaceOf } from './frames.fixture.js';
+import { lentRun } from './frames-lent.fixture.js';
 import { CHUNK_FRAMES, FRAME_WORDS, KIND, LENT, RESIDENT } from './frame-words.js';
+import { openIdentities } from './identity.js';
 import { gateOver } from './kernel-ring.fixture.js';
+import { newMemory } from './memory64.js';
+import { openPages } from './pages.js';
+import { openQuiet } from './quiet.js';
 
 /** Which of the words told names the chunks' pages. */
 const DIRECTORY = 4;
@@ -44,16 +49,65 @@ const toldSpace = async(frames, ram)=>{
     return { ...s, told: told / 4, out, words, gate: gateOver(s.memory) };
 };
 
-test('a hold is a pin of the frames that lie in a row on their pages: the same words after it and'
-    + ' after its release, whatever state the frames are in', async()=>{
-    const FRAMES = 24;
-    const s = await toldSpace(FRAMES, 16);
+/**
+ * A space of a memory64 whose pages all lie past 4 GiB, its table of 8-byte entries, its page file
+ * a map.
+ *
+ * @param {number} frames @param {number} ram
+ */
+const wideSpace = (frames, ram)=>{
+    const first = 65536 + FIRST_PAGE;
+    const count = ram + 1;
+    const { memory } = newMemory({ bytes: (first + count) * F, most: (first + count) * F });
+    const { identitiesAt, quietAt } = layoutOf(frames, ram);
+    const identity = openIdentities({ memory, at: identitiesAt, count: SLOTS, boundMs: 5 }).join();
+    const pages = openPages({ memory, at: 0, first, count, identity });
+    const quiet = openQuiet({ memory, at: quietAt, slots: SLOTS, identity });
+    const table = new BigInt64Array(memory.buffer, 16384, frames);
+    /** @type {Map<string, Uint8Array>} */
+    const disk = new Map();
+    const space = openFrames({ memory, table, at: 20480, nullFrame: NULL_FRAME, pages, quiet,
+        pageFile: {
+            evict: (name, view)=>Boolean(disk.set(name, view.slice())),
+            restore: (name, view)=>{
+                view.set(/** @type {Uint8Array} */ (disk.get(name)));
+                return true;
+            },
+            drop: name=>{
+                disk.delete(name);
+            },
+        } });
+    closeTable(/** @type {any} */ (table));
+    const told = F - 128;
+    space.tell(told);
+    return { memory, space, table, told: told / 4, out: (told + TOLD_BYTES) / 4,
+        words: new Int32Array(memory.buffer), gate: gateOver(memory),
+        // The low pages' words and the frames' own: what lies between was never written.
+        parts: [new Uint8Array(memory.buffer, 0, 2 * F),
+            new Uint8Array(memory.buffer, first * F, count * F)] };
+};
+
+/**
+ * Random work on a space of `FRAMES` frames, each step's hold the same as JavaScript's pin of what
+ * lies in a row there.
+ *
+ * @param {{ space: import('./frames.js').Frames, table: import('./frame-table.js').FrameTable,
+ *     words: Int32Array, gate: import('./kernel-ring.fixture.js').Gate, told: number,
+ *     out: number }} s
+ * @param {Uint8Array[]} parts  the memory that is compared @param {number} FRAMES
+ * @param {number} steps @param {(frame: number) => void} [also]  a step of a space's own
+ */
+const held = (s, parts, FRAMES, steps, also = ()=>{})=>{
     const { space, gate, told, out, words } = s;
-    const bytes = new Uint8Array(s.memory.buffer);
+    const copy = ()=>parts.map(part=>part.slice());
+    const back = (/** @type {Uint8Array[]} */ was)=>parts.forEach((part, k)=>part.set(was[k]));
+    const same = (/** @type {Uint8Array[]} */ was)=>parts.every((part, k)=>
+        Buffer.compare(part, was[k]) === 0);
     const random = randomOf(5);
-    const seen = { whole: 0, cut: 0, none: 0, trimmed: 0 };
-    for (let step = 0; step < 4000; step++)
+    const seen = { whole: 0, cut: 0, none: 0, trimmed: 0, lent: 0 };
+    for (let step = 0; step < steps; step++)
     {
+        also(random(FRAMES));
         const frame = random(FRAMES);
         const span = 1 + random(3);
         const length = Math.min(span, FRAMES - frame) * F;
@@ -79,6 +133,7 @@ test('a hold is a pin of the frames that lie in a row on their pages: the same w
             const kind = words[states * F / 4 + at % CHUNK_FRAMES * FRAME_WORDS] & KIND;
             const trimmed = (frameBits(s.table, at) & FRAME_TRIMMED) !== 0;
             seen.trimmed += trimmed ? 1 : 0;
+            seen.lent += kind === LENT ? 1 : 0;
             if (kind !== RESIDENT && kind !== LENT || trimmed
                 || run > 0 && space.where(at * F) !== space.where((at - 1) * F) + F)
             {
@@ -86,33 +141,82 @@ test('a hold is a pin of the frames that lie in a row on their pages: the same w
             }
         }
         const expected = Math.min(asked, (first + run) * F - address);
-        const before = bytes.slice();
+        const before = copy();
         const said = `${step}: ${asked} at ${address}`;
         if (run === 0)
         {
             assert.equal(gate.gate_hold(told, address, asked, out, 1), NOT_HERE, said);
-            assert.ok(Buffer.compare(before, bytes) === 0, `${said}: changed by a refusal`);
+            assert.ok(same(before), `${said}: changed by a refusal`);
             seen.none++;
             continue;
         }
         expected === asked ? seen.whole++ : seen.cut++;
         assert.equal(space.pin(address, expected), 'ok', said);
         const place = space.where(address);
-        const pinned = bytes.slice();
+        const pinned = copy();
         space.release(address, expected);
-        const released = bytes.slice();
-        bytes.set(before);
+        const released = copy();
+        back(before);
         assert.equal(gate.gate_hold(told, address, asked, out, 0), expected, said);
         assert.equal(words[out] * F + words[out + 1], place, said);
         words.fill(0, out, out + 2);
-        assert.ok(Buffer.compare(pinned, bytes) === 0, `${said}: held`);
-        bytes.set(before);
+        assert.ok(same(pinned), `${said}: held`);
+        back(before);
         assert.equal(gate.gate_hold(told, address, asked, out, 1), expected, said);
         words.fill(0, out, out + 2);
-        assert.ok(Buffer.compare(released, bytes) === 0, `${said}: released`);
+        assert.ok(same(released), `${said}: released`);
     }
+    return seen;
+};
+
+const SAME = 'a hold is a pin of the frames that lie in a row on their pages: the same words after'
+    + ' it and after its release, ';
+
+test(`${SAME}whatever state the frames are in`, async()=>{
+    const s = await toldSpace(24, 16);
+    const bytes = new Uint8Array(s.memory.buffer);
+    const { lent, ...seen } = held(s, [bytes], 24, 4000);
     assert.equal(s.memory.buffer.byteLength, bytes.length, 'seen whole');
-    assert.ok(Object.values(seen).every(times=>times > 100), JSON.stringify(seen));
+    assert.ok(lent === 0 && Object.values(seen).every(times=>times > 100), JSON.stringify(seen));
+});
+
+test(`${SAME}past 4 GiB of a memory64, by a table of 8-byte entries`, t=>{
+    /** @type {ReturnType<typeof wideSpace>} */
+    let s;
+    try
+    {
+        s = wideSpace(24, 16);
+    }
+    catch (e){
+        t.skip(String(e));
+        return;
+    }
+    const { lent, ...seen } = held(s, s.parts, 24, 4000);
+    assert.ok(lent === 0 && Object.values(seen).every(times=>times > 100), JSON.stringify(seen));
+    assert.ok(s.words.length * 4 > 2 ** 32);
+});
+
+test(`${SAME}where they are lent from a body of the cache`, async()=>{
+    const r = await lentRun({ frames: 24, ram: 64, budget: 4 << 20 });
+    const [{ space, table, read }] = r.spaces;
+    r.putFile('file', 12 * F);
+    assert.equal(space.source(0, 12 * F, r.fileOf('file', 0).source), 'ok');
+    assert.equal(space.map(12 * F, 12 * F), 'ok');
+    const told = F - 128;
+    space.tell(told);
+    const bytes = new Uint8Array(r.memory.buffer);
+    const s = { space, table, told: told / 4, out: (told + TOLD_BYTES) / 4,
+        words: new Int32Array(r.memory.buffer), gate: gateOver(r.memory) };
+    // Lent again as they are read, after the work let go of them.
+    const { lent } = held(s, [bytes], 24, 1500, frame=>{
+        if (frame < 12)
+        {
+            space.source(frame * F, F, r.fileOf('file', 0).source);
+            read(frame * F);
+        }
+    });
+    assert.equal(r.memory.buffer.byteLength, bytes.length, 'seen whole');
+    assert.ok(lent > 300, `${lent} lent`);
 });
 
 test('what the crate leaves to JavaScript, having changed nothing: a frame on the disk, held once'
