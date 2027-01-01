@@ -103,10 +103,11 @@ const copyBytes = (into, source, at, from, count, up)=>{
 };
 
 /**
- * `length` bytes of `source` from `from` copied into `into` at `at`, within the run's
- * memory both lie in, where they do: by the crate where this thread has it open there, else one
- * `copyWithin` over the longer of their buffers, no view made after the first sight of a buffer. False, nothing copied, where they are
- * not of one run's memory or the range passes either view; the caller copies then.
+ * `length` bytes of `source` from `from` copied into `into` at `at`, within the run's memory both
+ * lie in, where they do: by the crate where this thread has it open there, else one `copyWithin`
+ * over the longer of their buffers, no view made after the first sight of a buffer. False, nothing
+ * copied, where they are not of one run's memory or the range passes either view; the caller copies
+ * then.
  *
  * @param {Uint8Array} into @param {number} at @param {Uint8Array} source
  * @param {number} from @param {number} length

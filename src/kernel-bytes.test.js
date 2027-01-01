@@ -73,9 +73,47 @@ for (const wide of [false, true])
             assert.equal(Buffer.compare(all, expected), 0, `${step}: ${length} at ${one + at}`);
         }
         assert.equal(copyWithinRun(all, LENGTH - 3, all, 0, 4), false, 'past a view');
+        // The last bytes of the memory, and none at its very end.
+        const last = new Uint8Array(buffer, pages * PAGE - 8, 8);
+        last.set([1, 2, 3, 4, 5, 6, 7, 8]);
+        assert.equal(copyWithinRun(last, 3, last, 0, 5), true);
+        assert.deepEqual([...last], [1, 2, 3, 1, 2, 3, 4, 5]);
+        zero(last, 7, 1);
+        for (const empty of [()=>copyWithinRun(last, 8, last, 8, 0), ()=>zero(last, 8, 0)])
+        {
+            empty();
+            assert.deepEqual([...last], [1, 2, 3, 1, 2, 3, 4, 0]);
+        }
         assert.throws(()=>zero(all, LENGTH - 3, 4), RangeError);
     });
 }
+
+test('the crate moves bytes between a view made before the memory grew and one past that, and'
+    + ' zeroes what it grew by', ()=>{
+    const { memory } = newMemory({ bytes: 2 * PAGE, most: 8 * PAGE });
+    const before = new Uint8Array(bufferReaching(memory, 2 * PAGE), PAGE, PAGE);
+    assert.ok(kernelOver(memory));
+    memory.grow(5);
+    const buffer = bufferReaching(memory, 7 * PAGE);
+    const after = new Uint8Array(buffer, 6 * PAGE, PAGE);
+    assert.notEqual(before.buffer, buffer);
+    assert.ok(moverOf(before.buffer, buffer));
+    const bytes = Uint8Array.from({ length: PAGE }, (_, k)=>k * 7 + 1);
+    before.set(bytes);
+    assert.equal(copyWithinRun(after, 0, before, 0, PAGE), true);
+    assert.equal(Buffer.compare(after, bytes), 0);
+    before.fill(0);
+    assert.equal(copyWithinRun(before, 1, after, 5, PAGE - 5), true);
+    assert.equal(Buffer.compare(before.subarray(1, PAGE - 4), bytes.subarray(5)), 0);
+    zero(after, 0, PAGE);
+    assert.ok(after.every(byte=>byte === 0));
+    // Of another memory: JavaScript's to refuse.
+    const other = newMemory({ bytes: PAGE, most: PAGE }).memory;
+    assert.ok(kernelOver(other));
+    const theirs = new Uint8Array(bufferReaching(other, PAGE));
+    assert.equal(moverOf(theirs.buffer, buffer), null);
+    assert.equal(copyWithinRun(theirs, 0, after, 0, 8), false);
+});
 
 test('a copy and a zeroing by the crate make nothing', async()=>{
     const { memory } = newMemory({ bytes: 4 * PAGE, most: 4 * PAGE });
