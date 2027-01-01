@@ -10,7 +10,7 @@
 use core::arch::wasm32 as wasm;
 #[cfg(target_arch = "wasm64")]
 use core::arch::wasm64 as wasm;
-use core::ptr::{copy_nonoverlapping, read, write};
+use core::ptr::{copy, copy_nonoverlapping, read, write, write_bytes};
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
 fn word(at: u32) -> *mut i32 {
@@ -45,6 +45,18 @@ pub unsafe fn unit(at: u32, offset: u32) -> u32 {
 
 pub unsafe fn copy_words(from: u32, to: u32, count: u32) {
     copy_nonoverlapping(word(from), word(to), count as usize)
+}
+
+/// `count` words and `past` bytes more, past bytes `to_past` and `from_past` of their words, moved
+/// as `copyWithin` does where the two overlap.
+pub unsafe fn move_bytes(to: u32, to_past: u32, from: u32, from_past: u32, count: u32, past: u32) {
+    let length = count as usize * 4 + past as usize;
+    copy(place(from, from_past), place(to, to_past), length)
+}
+
+/// As many bytes from there on made zeros.
+pub unsafe fn zero_bytes(at: u32, at_past: u32, count: u32, past: u32) {
+    write_bytes(place(at, at_past), 0, count as usize * 4 + past as usize)
 }
 
 fn shared<'a>(at: u32) -> &'a AtomicI32 {

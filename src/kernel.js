@@ -10,6 +10,7 @@
  */
 
 import { KERNEL_32, KERNEL_64 } from './kernel-wasm.js';
+import { movedBy } from './bytes.js';
 import { isShared, memoryKind } from './memory64.js';
 
 /**
@@ -53,6 +54,8 @@ import { isShared, memoryKind } from './memory64.js';
  * @property {(root: number, id: number, nameAt: number, nameLength: number,
  *     epoch: number) => number} cache_enter
  * @property {(root: number, id: number) => void} cache_leave
+ * @property {(to: number, from: number, count: number, past: number) => void} memory_copy
+ * @property {(at: number, count: number, past: number) => void} memory_zero
  */
 
 /**
@@ -89,6 +92,7 @@ const open = memory=>{
     const kernel = /** @type {Kernel} */ (/** @type {unknown} */ (
         new WebAssembly.Instance(module, { env: { memory } }).exports));
     opened.set(memory, kernel);
+    movedBy(memory, kernel);
     return kernel;
 };
 

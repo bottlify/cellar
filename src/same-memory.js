@@ -13,6 +13,7 @@
  * there when the run is made (`markRun`), which no other memory carries.
  */
 
+import { foursOf, moverOf } from './bytes.js';
 import { isShared } from './memory64.js';
 
 /** The head's magic, its first word: a memory Cellar made. */
@@ -87,9 +88,6 @@ export function sameRun(a, b){
     return oneRun(seenOf(a), seenOf(b));
 }
 
-const FOUR_GIB = 2 ** 32;
-/** The whole fours in `bytes`, by a shift, which makes no number, in any memory32. @param {number} bytes */
-const foursOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 2 : Math.floor(bytes / 4));
 /**
  * The few bytes at an end of a copy, from the last one where `up`.
  *
@@ -106,8 +104,8 @@ const copyBytes = (into, source, at, from, count, up)=>{
 
 /**
  * `length` bytes of `source` from `from` copied into `into` at `at`, within the run's
- * memory both lie in, where they do: one `copyWithin` over the longer of their buffers,
- * no view made after the first sight of a buffer. False, nothing copied, where they are
+ * memory both lie in, where they do: by the crate where this thread has it open there, else one
+ * `copyWithin` over the longer of their buffers, no view made after the first sight of a buffer. False, nothing copied, where they are
  * not of one run's memory or the range passes either view; the caller copies then.
  *
  * @param {Uint8Array} into @param {number} at @param {Uint8Array} source
@@ -122,6 +120,18 @@ export function copyWithinRun(into, at, source, from, length){
         return false;
     }
     const { buffer } = into;
+    const mover = moverOf(buffer, source.buffer);
+    if (mover !== null)
+    {
+        const to = into.byteOffset;
+        const start = source.byteOffset;
+        const toPast = (to & 3) + (at & 3);
+        const past = (start & 3) + (from & 3);
+        mover.memory_copy(foursOf(to) + foursOf(at) + (toPast >>> 2),
+            foursOf(start) + foursOf(from) + (past >>> 2), foursOf(length),
+            toPast & 3 | (past & 3) << 2 | (length & 3) << 4);
+        return true;
+    }
     const one = seenOf(buffer);
     const other = buffer === source.buffer ? one : seenOf(source.buffer);
     if (!oneRun(one, other))

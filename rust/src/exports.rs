@@ -8,6 +8,7 @@
 
 use super::buddy::Lists;
 use super::cache::{Found, Index};
+use super::words;
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;
 #[cfg(target_arch = "wasm64")]
@@ -83,4 +84,18 @@ pub unsafe extern "C" fn cache_enter(
 #[no_mangle]
 pub unsafe extern "C" fn cache_leave(root: u32, id: u32) {
     Index::known(root).leave_record(id)
+}
+
+/// Bytes of the memory moved (`copyWithinRun`), the places and the length by their words, and in
+/// `past` the bytes past those: two bits for where to, where from and the length, in that order. A
+/// place told in bytes is a number past the small ones, which JavaScript may make on its heap.
+#[no_mangle]
+pub unsafe extern "C" fn memory_copy(to: u32, from: u32, count: u32, past: u32) {
+    words::move_bytes(to, past & 3, from, past >> 2 & 3, count, past >> 4 & 3)
+}
+
+/// Bytes of the memory made zeros (`zero`): two bits of `past` for where, and two for the length.
+#[no_mangle]
+pub unsafe extern "C" fn memory_zero(at: u32, count: u32, past: u32) {
+    words::zero_bytes(at, past & 3, count, past >> 2 & 3)
 }

@@ -106,6 +106,29 @@ export function reaches(memory, end){
  */
 /** @type {WeakMap<object, Reached>} */
 const reached = new WeakMap();
+/** The memory each buffer handed out is of. @type {WeakMap<object, object>} */
+const memories = new WeakMap();
+/** @typedef {Pick<import('./kernel.js').Kernel, 'memory_copy' | 'memory_zero'>} Mover */
+/** @type {WeakMap<object, Mover>} */
+const movers = new WeakMap();
+/**
+ * The bytes of `memory` are copied and zeroed by the crate from now on. Told by `kernel.js`, so
+ * that a thread that has no other use for the crate does not carry it.
+ *
+ * @param {object} memory @param {Mover} mover
+ */
+export const movedBy = (memory, mover)=>void movers.set(memory, mover);
+/**
+ * What moves the bytes of two buffers of one memory, null where they are none this thread was
+ * handed, or of two.
+ *
+ * @param {object} buffer @param {object} [other] @returns {Mover | null}
+ */
+export const moverOf = (buffer, other = buffer)=>{
+    const memory = memories.get(buffer);
+    return memory === undefined || other !== buffer && memories.get(other) !== memory ? null
+        : movers.get(memory) ?? null;
+};
 
 /** @param {Reached} known @param {number} i  one let go of, left out from now on */
 const leaveOut = ({ buffers, others, lengths }, i)=>{
@@ -210,6 +233,7 @@ export function bufferTo(memory, end){
     known ?? reached.set(memory, those);
     (long || those.lengths.length === 0) && addBuffer(those, buffer);
     those.known.add(buffer);
+    memories.set(buffer, memory);
     return buffer;
 }
 
@@ -480,6 +504,8 @@ const views = new WeakMap();
 const FOUR_GIB = 2 ** 32;
 /** The whole eights in `bytes`, by a shift, which makes no number, in any memory32. @param {number} bytes */
 const eightsOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 3 : Math.floor(bytes / 8));
+/** The whole fours in `bytes`, so too. @param {number} bytes */
+export const foursOf = bytes=>(bytes < FOUR_GIB ? bytes >>> 2 : Math.floor(bytes / 4));
 
 /**
  * Zeroes `length` bytes from `at` of `bytes` - a buffer, or a Uint8Array of
@@ -504,6 +530,14 @@ export function zero(bytes, at, length){
     whole('bytes', 'a length', length, 0, size - at);
     const buffer = view ? bytes.buffer : bytes;
     const base = view ? bytes.byteOffset : 0;
+    const mover = moverOf(buffer);
+    if (mover !== null)
+    {
+        const over = (base & 3) + (at & 3);
+        mover.memory_zero(foursOf(base) + foursOf(at) + (over >>> 2), foursOf(length),
+            over & 3 | (length & 3) << 2);
+        return;
+    }
     // The bytes before the first eight-byte boundary, the eights, and the bytes after them.
     const past = (base & 7) + (at & 7);
     const head = Math.min(length, -past & 7);

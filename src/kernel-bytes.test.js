@@ -1,0 +1,97 @@
+/*
+ * Copyright © 2026 Bottlify Project
+ * Licensed under the Mozilla Public License, version 2.0
+ * See LICENSE for details
+ */
+
+/**
+ * Bytes of a memory copied and zeroed by the crate against `copyWithin` and `fill`: of a memory32,
+ * and of a memory64 past 4 GiB, whatever the ends and however the two overlap.
+ */
+
+import { test } from './test.fixture.js';
+import assert from 'node:assert/strict';
+import { bytesPerCall } from './allocation.fixture.js';
+import { randomOf } from './buddy-work.fixture.js';
+import { bufferReaching, moverOf, zero } from './bytes.js';
+import { kernelOver } from './kernel.js';
+import { newMemory } from './memory64.js';
+import { copyWithinRun } from './same-memory.js';
+
+const PAGE = 65536;
+const LENGTH = 4096;
+
+for (const wide of [false, true])
+{
+    const where = wide ? ', past 4 GiB of a memory64' : '';
+    test(`the crate moves and zeroes the bytes JavaScript would${where}`, t=>{
+        const pages = wide ? PAGE + 2 : 2;
+        /** @type {WebAssembly.Memory} */
+        let memory;
+        try
+        {
+            memory = newMemory({ bytes: pages * PAGE, most: pages * PAGE }).memory;
+        }
+        catch (e){
+            t.skip(String(e));
+            return;
+        }
+        const buffer = bufferReaching(memory, pages * PAGE);
+        const base = (pages - 1) * PAGE;
+        const all = new Uint8Array(buffer, base, LENGTH);
+        assert.equal(moverOf(buffer), null, 'by JavaScript until the crate is open there');
+        assert.ok(kernelOver(memory));
+        assert.ok(moverOf(buffer), 'and by the crate from then on');
+        const random = randomOf(7);
+        const expected = new Uint8Array(LENGTH);
+        for (let step = 0; step < 20_000; step++)
+        {
+            if (step % 200 === 0)
+            {
+                all.forEach((_, k)=>{
+                    all[k] = random(255) + 1;
+                });
+            }
+            expected.set(all);
+            // Views of their own, each from wherever, as a caller's are.
+            const [one, two] = [random(64), random(64)];
+            const into = new Uint8Array(buffer, base + one, LENGTH - one);
+            const source = new Uint8Array(buffer, base + two, LENGTH - two);
+            const length = random(random(2) === 0 ? 24 : 1000);
+            const at = random(LENGTH - one - length);
+            const from = random(LENGTH - two - length);
+            if (random(4) === 0)
+            {
+                zero(into, at, length);
+                expected.fill(0, one + at, one + at + length);
+            }
+            else
+            {
+                assert.equal(copyWithinRun(into, at, source, from, length), true);
+                expected.copyWithin(one + at, two + from, two + from + length);
+            }
+            assert.equal(Buffer.compare(all, expected), 0, `${step}: ${length} at ${one + at}`);
+        }
+        assert.equal(copyWithinRun(all, LENGTH - 3, all, 0, 4), false, 'past a view');
+        assert.throws(()=>zero(all, LENGTH - 3, 4), RangeError);
+    });
+}
+
+test('a copy and a zeroing by the crate make nothing', async()=>{
+    const { memory } = newMemory({ bytes: 4 * PAGE, most: 4 * PAGE });
+    const all = new Uint8Array(bufferReaching(memory, 4 * PAGE));
+    assert.ok(kernelOver(memory));
+    let n = 0;
+    for (const [what, body] of /** @type {[string, () => undefined][]} */ ([
+        ['copy', ()=>void copyWithinRun(all, n++ & 1023, all, 70_001, 250)],
+        ['zeroing', ()=>void zero(all, n++ & 1023, 250)]]))
+    {
+        for (let call = 0; call < 20_000; call++)
+        {
+            body();
+        }
+        await new Promise(resolve=>setTimeout(resolve, 20));
+        const bytes = await bytesPerCall(body, { calls: 4000 });
+        assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a ${what}`);
+    }
+});
