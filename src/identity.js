@@ -849,6 +849,17 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
     return self;
 }
 
+/** @type {WeakMap<object, { word: number, mine: number }>} */
+const fences = new WeakMap();
+/**
+ * The word that is a thread's while it is not said gone, by its number in the memory, and what it
+ * then is: for a module of wasm that looks as `identity.check` does.
+ *
+ * @param {object} identity
+ */
+export const fenceOf = identity=>/** @type {{ word: number, mine: number }} */ (
+    fences.get(identity));
+
 /**
  * A thread's identity.
  *
@@ -858,20 +869,13 @@ export function openIdentities({ memory, at, count, boundMs: bound = GONE_BOUND_
 function identityOf(words, place, mine, identities){
     const word = HEAD_WORDS + place;
     const id = (((mine >>> 2) & GENERATION_MASK) << PLACE_BITS) | place;
-    return {
+    const identity = {
         /** The id: what this thread writes where it holds something. */
         id,
         /** Its place in the table, 1 to its count: an index of per-thread words. */
         place,
         /** The table it is a place of. @type {Identities} */
         identities,
-        /**
-         * The word that is this thread's while it is not said gone, by its number in the memory,
-         * and what it then is: for a module of wasm that looks as `check` does.
-         *
-         * @internal
-         */
-        fence: { word: words.byteOffset / 4 + word, mine },
         /** Throws `Fenced` where this thread was said gone: one load. */
         check(){
             if (Atomics.load(words, word) !== mine)
@@ -903,6 +907,8 @@ function identityOf(words, place, mine, identities){
             return identities.part(id);
         },
     };
+    fences.set(identity, { word: words.byteOffset / 4 + word, mine });
+    return identity;
 }
 
 /** @typedef {ReturnType<typeof openIdentities>} Identities */

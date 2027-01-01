@@ -54,7 +54,8 @@ import { BINDING_LOCK, KIND_EVICTING, KIND_WRITING, PAGE_BYTES, ROOM_AGAIN, ROOM
     bindingJournal, framedBy, namedMark, pagesAccountBytes } from './pages.js';
 import * as frameWords from './frame-words.js';
 import { isShared, memoryKind } from './memory64.js';
-import { GONE_BOUND_MS, LockHeld, lockForRepair, lockOwned, unlockOwned } from './identity.js';
+import { GONE_BOUND_MS, LockHeld, fenceOf, lockForRepair, lockOwned, unlockOwned }
+    from './identity.js';
 import { bufferReaching, bufferTo, bytesOptions, isBufferOf, lengthOf,
     reaches, viewReaching, zero }
     from './bytes.js';
@@ -7874,9 +7875,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const first = whole('frames', 'a place to tell', to) / 4;
             whole('frames', 'a place to tell, in words,', first);
             const told = bufferTo(memory, to + TOLD_BYTES);
+            const fence = fenceOf(identity);
             new Int32Array(told, to, TOLD_BYTES / 4).set([HEAD, table.byteOffset / 4,
                 entryBytes / 4, count, HEAD + DIR, HEAD + EPOCH_AT, HEAD + C('pins'),
-                HEAD + C('releases'), id, identity.fence.word, identity.fence.mine]);
+                HEAD + C('releases'), id, fence.word, fence.mine]);
         },
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),

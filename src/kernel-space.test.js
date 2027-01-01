@@ -19,7 +19,7 @@ import { TOLD_BYTES, openFrames } from './frames.js';
 import { FIRST_PAGE, NULL_FRAME, SLOTS, closeTable, layoutOf, spaceOf } from './frames.fixture.js';
 import { lentRun } from './frames-lent.fixture.js';
 import { CHUNK_FRAMES, FRAME_WORDS, KIND, LENT, RESIDENT } from './frame-words.js';
-import { openIdentities } from './identity.js';
+import { fenceOf, openIdentities } from './identity.js';
 import { gateOver } from './kernel-ring.fixture.js';
 import { newMemory } from './memory64.js';
 import { openPages } from './pages.js';
@@ -300,7 +300,7 @@ test('a thread holds and reads frames by the crate while this one puts them out 
     const mine = s.identities.join();
     const worker = new Worker(new URL('./kernel-space.worker.fixture.js', import.meta.url),
         { workerData: { role: 'holder', memory: s.memory, told: s.told, lockAs: mine.id,
-            fence: mine.fence, stop: s.out + 4, spread: FRAMES } });
+            fence: fenceOf(mine), stop: s.out + 4, spread: FRAMES } });
     const end = { held: -1 };
     worker.once('message', said=>{
         end.held = said;
