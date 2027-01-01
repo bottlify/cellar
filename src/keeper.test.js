@@ -3193,7 +3193,7 @@ async()=>{
     assert.equal(keeper.figures().cold, count, 'the rest at the sweeps after');
 });
 
-test('records and their let-go bits are taken a chunk at a time, the next ahead while a quarter'
+test('records and their let-go bits are taken a chunk at a time, the next ahead while half'
     + ' of the last is left, never the most from the start', async()=>{
     const keeper = await openTestKeeper({ budget: 16 << 20, segmentBytes: 1 << 20 });
     const reader = createReader({ shared: keeper.shared, keeper: {
@@ -3206,8 +3206,8 @@ test('records and their let-go bits are taken a chunk at a time, the next ahead 
         const opened = keeper.figures().indexBytes;
         assert.ok(opened >= chunkBytes, 'the first chunk taken at open');
         assert.ok(opened < 1 << 20, `${opened} bytes at open, not the most records`);
-        // The record that leaves a quarter of the chunk takes the next one.
-        const ahead = RECORD_CHUNK - RECORD_CHUNK / 4;
+        // The record that leaves half of the chunk takes the next one.
+        const ahead = RECORD_CHUNK / 2;
         for (let n = 0; n < ahead; n++)
         {
             assert.equal(reader.put(`n/${n}`, Uint8Array.of(n & 255)), true);

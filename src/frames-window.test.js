@@ -1296,6 +1296,41 @@ test('what never moves goes below the homes of a program that is on, the cache\'
     run.close();
 });
 
+test('the index\'s next records lie below a program\'s homes, asked for before memory held has'
+    + ' filled what is there', async()=>{
+    const s = await windowed({ hot: 256 * MIB, window: 2 ** 31, count: 3072, flagged: true });
+    const keeper = await s.run.openKeeper({ disk: null });
+    const reader = s.run.reader({ ...keeper.calls });
+    assert.equal(s.space.map(0, 64 * F), 'ok');
+    /** The pages of the cache's among the homes. */
+    const among = ()=>Array.from({ length: s.run.pages.homes }, (_, k)=>s.run.pages.holderOf(
+        s.run.pages.homesAt + k)).filter(({ by })=>by === 'cache').length;
+    let held = 0;
+    // 2,600 records, which fill most of their first range, and half of what is there.
+    for (; held < 2600; held++)
+    {
+        assert.ok(reader.hold(`held/${held}`, 8000));
+    }
+    assert.equal(among(), 0);
+    // The rest of it in one piece each, so the index grows by none of them.
+    const left = s.run.pages.homesAt - s.run.pages.first;
+    for (let n = 0; n < left && among() === 0; n++)
+    {
+        assert.ok(reader.hold(`long/${n}`, 4 * F));
+    }
+    const were = among();
+    assert.ok(were > 0, 'what is there is full');
+    const control = keeper.figures().controlBytes;
+    for (; held < 3300; held++)
+    {
+        assert.ok(reader.put(`b/${held}`, new Uint8Array(8)));
+    }
+    // Its names and its table grow by less than a range of records takes.
+    const grown = keeper.figures().controlBytes - control;
+    assert.ok(grown < 4 * F, `the records had their room, ${grown} more taken`);
+    s.run.close();
+});
+
 test('memory held in the cache goes below a program\'s homes though bodies fill what is there: they'
     + ' leave for it, and the program comes to nothing that stays', async()=>{
     const s = await windowed({ hot: 512 * MIB, window: 2 ** 31, count: 6144, flagged: true });

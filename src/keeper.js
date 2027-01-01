@@ -124,11 +124,16 @@ const FIRST_TABLE = 1024;
 /** The names' room at first, in units: 64 KiB. */
 const FIRST_NAMES = 1 << 15;
 /**
- * The part of the records and of the names' room the index keeps ahead: their
- * next range is asked for once less than a quarter is left (`newRecord`,
- * `nameRoom`), as the table's is at half its slots.
+ * The part of the names' room the index keeps ahead: the next range is asked for once less than a
+ * quarter is left (`nameRoom`), as the table's is at half its slots.
  */
 const AHEAD = 4;
+/**
+ * How many records it keeps ahead (`newRecord`), half a chunk: theirs never moves, and asked for
+ * later, once memory held had filled what lies below a program's homes, it lay on homes the
+ * program came to.
+ */
+const RECORDS_AHEAD = RECORD_CHUNK / 2;
 /**
  * Units of names no record names any more past which the keeper packs the
  * names together, where they are as many as the names held too: a pack
@@ -1392,10 +1397,10 @@ async function keeperOf(options, taking){
         {
             return -1;
         }
-        // The next chunk taken ahead, while a quarter of the records is left: a
+        // The next chunk taken ahead, while half of the records are left: a
         // page put out, which may not wait, takes a record of room made before the
         // RAM filled. Refused, it is asked again at the next record.
-        if (id === count && id + RECORD_CHUNK / AHEAD >= chunks.length * RECORD_CHUNK
+        if (id === count && id + RECORDS_AHEAD >= chunks.length * RECORD_CHUNK
             && chunks.length < MAX_RECORDS / RECORD_CHUNK)
         {
             addChunk();

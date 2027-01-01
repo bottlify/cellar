@@ -114,6 +114,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- The cache's index asks for its next records while half of the last range is left, where it was a quarter. They never
+  move, and asked for once held memory had filled what lies below a program's homes, they lay on homes it came to.
 - A run of pages made for a thread is had at once in an account with homes and a floor for the cache. Where the
   floor left no other page free, its own asker was told there was none, and slept a second at a time beside it.
 - A call of words in place is answered though a record sent before it waits for room: the room may be
