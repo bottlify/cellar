@@ -7,6 +7,7 @@
 /** A thread of `kernel-space.test.js`: it holds frames by the crate alone. */
 
 import { parentPort, workerData } from 'node:worker_threads';
+import { TOLD_BYTES } from './frames.js';
 import { gateOver } from './kernel-ring.fixture.js';
 
 const { role, memory, told, turn, lockAs, fence, stop, spread } = workerData;
@@ -19,8 +20,8 @@ else
 {
     // The same space, told as this thread's: `tell` of an opening here would write the same.
     const words = new Int32Array(memory.buffer);
-    const own = told + 16;
-    words.copyWithin(own, told, told + 11);
+    const own = told + 32;
+    words.copyWithin(own, told, told + TOLD_BYTES / 4);
     words.set([lockAs, fence.word, fence.mine], own + 8);
     let held = 0;
     while (held >= 0 && Atomics.load(words, stop) === 0)

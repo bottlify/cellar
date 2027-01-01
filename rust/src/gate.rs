@@ -212,6 +212,15 @@ pub unsafe extern "C" fn gate_hold(
     }
 }
 
+/// The trimmed frame of `address` said used: 1, or why not.
+#[no_mangle]
+pub unsafe extern "C" fn gate_touch(told: u32, address: f64) -> i32 {
+    match Space::at(told).touch(address) {
+        Err(refusal) => why(refusal),
+        Ok(()) => 1,
+    }
+}
+
 /// The byte at `address` held, `turn` said 1 and waited on till JavaScript moves it on, and let go
 /// of: what `release` said.
 #[no_mangle]

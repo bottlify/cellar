@@ -71,6 +71,11 @@ pub unsafe fn or(at: u32, bits: i32) -> i32 {
 }
 
 /// What the word was.
+pub unsafe fn and(at: u32, bits: i32) -> i32 {
+    shared(at).fetch_and(bits, SeqCst)
+}
+
+/// What the word was.
 pub unsafe fn compare_exchange(at: u32, seen: i32, value: i32) -> i32 {
     match shared(at).compare_exchange(seen, value, SeqCst, SeqCst) {
         Ok(was) | Err(was) => was,

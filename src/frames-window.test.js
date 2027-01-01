@@ -12,14 +12,15 @@
 
 import assert from 'node:assert/strict';
 import { replacing, test } from './test.fixture.js';
-import { FRAME_BYTES, FRAME_CHECK, deltaOf, frameAt, frameBits, isUnmapped, mapFrame }
-    from './frame-table.js';
+import { FRAME_BYTES, FRAME_CHECK, FRAME_TRIMMED, deltaOf, frameAt, frameBits, isUnmapped,
+    mapFrame } from './frame-table.js';
 import { serveWhileWaiting } from './bell.js';
 import { allocatedWhere, bytesPerCall } from './allocation.fixture.js';
 import { createLendingMemory, lendingBytes, openBorrower, openLender } from './lending.js';
 import { memoryDisk } from './disk.fixture.js';
 import { createMemory } from './memory.js';
-import { framesBytes, openFrames } from './frames.js';
+import { TOLD_BYTES, framesBytes, openFrames } from './frames.js';
+import { gateOver } from './kernel-ring.fixture.js';
 import { openPages } from './pages.js';
 import { openQuiet, quietBytes } from './quiet.js';
 import { bodyOf } from './cache.fixture.js';
@@ -1752,3 +1753,51 @@ test('a page joined at a second address as the window is called whole: its reade
         rightFor(s, 8);
         run.close();
     });
+
+test('a frame of the window the clock trimmed, said used by the crate: its pages\' flags as `fault`'
+    + ' leaves them, at home or astray', async()=>{
+    const s = await windowed({ hot: 16 * MIB, count: 192, flagged: true });
+    const { run, space, table } = s;
+    const told = run.place(TOLD_BYTES);
+    space.tell(told);
+    const gate = gateOver(run.memory);
+    const all = new Uint8Array(run.memory.buffer);
+    const maps = (/** @type {number} */ frame)=>{
+        for (let asks = 0; space.map(frame * F, F) === 'later' && asks < 1000; asks++)
+        {
+            space.settle();
+        }
+    };
+    for (let frame = 0; frame < 90; frame++)
+    {
+        maps(frame);
+    }
+    // Others have the rest: from here on its frames go, and come back where there is room.
+    s.others();
+    const random = numbers();
+    const seen = { home: 0, astray: 0 };
+    for (let step = 0; step < 400; step++)
+    {
+        const first = random(170);
+        random(5) === 0 ? space.unmap(first * F, F) : maps(first);
+        space.trim(1 + random(60));
+        for (let tries = 0; tries < 3; tries++)
+        {
+            const frame = random(170);
+            if ((frameBits(table, frame) & FRAME_TRIMMED) === 0)
+            {
+                continue;
+            }
+            const before = all.slice();
+            assert.equal(gate.gate_touch(told / 4, frame * F), 1);
+            const after = all.slice();
+            all.set(before);
+            assert.equal(space.fault(frame), 'ok');
+            assert.equal(Buffer.compare(all, after), 0, `${step}: ${frame}`);
+            frameAt(table, frame) === s.home + frame * F ? seen.home++ : seen.astray++;
+        }
+        space.settle();
+    }
+    assert.ok(seen.home > 20 && seen.astray > 20, JSON.stringify(seen));
+    run.close();
+});

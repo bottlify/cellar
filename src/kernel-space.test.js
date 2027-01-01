@@ -7,14 +7,15 @@
 /**
  * A program's bytes held by the crate (`rust/src/space.rs`) against `pin`, `where` and `release`:
  * the same words after either, what it leaves to JavaScript, and a thread that holds while another
- * puts the same frames out to the disk.
+ * puts the same frames out to the disk; and a trimmed frame said used against `fault`.
  */
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
 import { Worker } from 'node:worker_threads';
 import { randomOf } from './buddy-work.fixture.js';
-import { FRAME_BYTES as F, FRAME_TRIMMED, frameBits } from './frame-table.js';
+import { FRAME_BYTES as F, FRAME_CLOSED, FRAME_TRIMMED, frameBits, markFrameClosed }
+    from './frame-table.js';
 import { TOLD_BYTES, openFrames } from './frames.js';
 import { FIRST_PAGE, NULL_FRAME, SLOTS, closeTable, layoutOf, spaceOf } from './frames.fixture.js';
 import { lentRun } from './frames-lent.fixture.js';
@@ -42,7 +43,7 @@ const toldSpace = async(frames, ram)=>{
     }
     s.space.unmap(0, ram * F);
     s.space.settle();
-    const told = F - 128;
+    const told = F - 256;
     s.space.tell(told);
     const words = new Int32Array(s.memory.buffer);
     const out = (told + TOLD_BYTES) / 4;
@@ -78,7 +79,7 @@ const wideSpace = (frames, ram)=>{
             },
         } });
     closeTable(/** @type {any} */ (table));
-    const told = F - 128;
+    const told = F - 256;
     space.tell(told);
     return { memory, space, table, told: told / 4, out: (told + TOLD_BYTES) / 4,
         words: new Int32Array(memory.buffer), gate: gateOver(memory),
@@ -202,7 +203,7 @@ test(`${SAME}where they are lent from a body of the cache`, async()=>{
     r.putFile('file', 12 * F);
     assert.equal(space.source(0, 12 * F, r.fileOf('file', 0).source), 'ok');
     assert.equal(space.map(12 * F, 12 * F), 'ok');
-    const told = F - 128;
+    const told = F - 256;
     space.tell(told);
     const bytes = new Uint8Array(r.memory.buffer);
     const s = { space, table, told: told / 4, out: (told + TOLD_BYTES) / 4,
@@ -217,6 +218,83 @@ test(`${SAME}where they are lent from a body of the cache`, async()=>{
     });
     assert.equal(r.memory.buffer.byteLength, bytes.length, 'seen whole');
     assert.ok(lent > 300, `${lent} lent`);
+});
+
+/**
+ * Random work on a space, each frame the clock trimmed said used by either side: the same words.
+ *
+ * @param {{ space: import('./frames.js').Frames, table: import('./frame-table.js').FrameTable,
+ *     gate: import('./kernel-ring.fixture.js').Gate, told: number }} s
+ * @param {Uint8Array[]} parts  the memory that is compared @param {number} FRAMES
+ * @param {number} steps @param {(first: number, count: number) => void} [also]  work of its own
+ */
+const touched = ({ space, table, gate, told }, parts, FRAMES, steps, also = ()=>{})=>{
+    const copy = ()=>parts.map(part=>part.slice());
+    const same = (/** @type {Uint8Array[]} */ was)=>parts.every((part, k)=>
+        Buffer.compare(part, was[k]) === 0);
+    const random = randomOf(9);
+    const seen = { used: 0, closed: 0, left: 0 };
+    for (let step = 0; step < steps; step++)
+    {
+        const first = random(FRAMES);
+        const count = Math.min(1 + random(3), FRAMES - first);
+        switch (random(9))
+        {
+            case 0: case 1: space.map(first * F, count * F); break;
+            case 2: case 3: case 4: space.trim(1 + random(6)); break;
+            case 5: case 6:
+                space.locked(()=>markFrameClosed(table, NULL_FRAME, first, random(3) > 0));
+                break;
+            case 7: space.unmap(first * F, count * F); break;
+            default: also(first, count);
+        }
+        space.settle();
+        for (let frame = 0; frame < FRAMES; frame++)
+        {
+            const bits = frameBits(table, frame);
+            const before = copy();
+            const said = gate.gate_touch(told, frame * F + random(F));
+            if ((bits & FRAME_TRIMMED) === 0)
+            {
+                assert.equal(said, NOT_HERE);
+                assert.ok(same(before), `${step}: ${frame} changed by a refusal`);
+                seen.left++;
+                continue;
+            }
+            assert.equal(said, 1, `${step}: ${frame}`);
+            const after = copy();
+            parts.forEach((part, k)=>part.set(before[k]));
+            assert.equal(space.fault(frame), 'ok');
+            assert.ok(same(after), `${step}: ${frame}, of bits ${bits}`);
+            (bits & FRAME_CLOSED) === 0 ? seen.used++ : seen.closed++;
+        }
+    }
+    return seen;
+};
+
+const TOUCHED = 'a trimmed frame said used by the crate is as one faulted: the same words after, ';
+
+test(`${TOUCHED}by a table of 4-byte entries, a page of it closed or none`, async()=>{
+    const s = await toldSpace(24, 16);
+    const seen = touched(s, [new Uint8Array(s.memory.buffer)], 24, 600, (first, count)=>
+        void s.space.evictNow(first * F, count * F));
+    assert.ok(Object.values(seen).every(times=>times > 50), JSON.stringify(seen));
+});
+
+test(`${TOUCHED}past 4 GiB of a memory64, by a table of 8-byte entries`, t=>{
+    /** @type {ReturnType<typeof wideSpace>} */
+    let s;
+    try
+    {
+        s = wideSpace(24, 16);
+    }
+    catch (e){
+        t.skip(String(e));
+        return;
+    }
+    const seen = touched(s, s.parts, 24, 600, (first, count)=>
+        void s.space.evictNow(first * F, count * F));
+    assert.ok(Object.values(seen).every(times=>times > 50), JSON.stringify(seen));
 });
 
 test('what the crate leaves to JavaScript, having changed nothing: a frame on the disk, held once'

@@ -116,7 +116,7 @@ const OWN = 256;
 const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
 const PIN_SHIFT = 9;
 /** The bytes `tell` writes. */
-export const TOLD_BYTES = 44;
+export const TOLD_BYTES = 68;
 /** The most pins a frame holds: one more would reach the word's sign. */
 export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 
@@ -7865,8 +7865,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         /**
          * Says at byte `to` of the memory, `TOLD_BYTES` from a multiple of 4, where this
          * space's words lie and whose opening this is: what a module of Rust that links the crate
-         * holds a program's bytes by (`rust/src/space.rs`), on this thread, with no call out.
-         * Holds are pins, as `pin`'s are; what it is refused is `pin`'s to do.
+         * holds a program's bytes by (`rust/src/space.rs`), on this thread, with no call out, and
+         * says a trimmed frame used. Holds are pins, as `pin`'s are; what it is refused is `pin`'s
+         * to do, or `fault`'s.
          *
          * @param {number} to
          */
@@ -7878,7 +7879,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             const fence = fenceOf(identity);
             new Int32Array(told, to, TOLD_BYTES / 4).set([HEAD, table.byteOffset / 4,
                 entryBytes / 4, count, HEAD + DIR, HEAD + EPOCH_AT, HEAD + C('pins'),
-                HEAD + C('releases'), id, fence.word, fence.mine]);
+                HEAD + C('releases'), id, fence.word, fence.mine, HEAD + C('touched'),
+                HEAD + LAYOUT,
+                HEAD + WINDOW_AT, (pageFlags?.byteOffset ?? 0) / 4, Math.imul(awayBit, 0x01010101),
+                pages.homesAt]);
         },
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),

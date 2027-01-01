@@ -5,11 +5,11 @@
  */
 
 //! A program's bytes read and written where they lie (`frames.js`'s `pin`, `where`, `runEnd` and
-//! `release`), for frames that are on their pages. All else is JavaScript's: a frame on the disk,
+//! `release`), for frames that are on their pages, and a trimmed one said used. All else is JavaScript's: a frame on the disk,
 //! one never backed, one the clock trimmed, a lock held long. A call says so, having changed
 //! nothing, and its caller has JavaScript pin the range, after which it holds it from here.
 
-use super::words::{add, compare_exchange, get, load, notify, pause, store};
+use super::words::{add, and, compare_exchange, get, load, notify, or, pause, store};
 
 /// The words of the space's head, by their place from its first.
 const LOCK: u32 = 1;
@@ -32,6 +32,16 @@ const MOST_PINS: i32 = i32::MAX >> PIN_SHIFT;
 const PAGE_MASK: i32 = (1 << 30) - 1;
 /// An entry of the table says its frame was trimmed.
 const TRIMMED: i32 = 16;
+/// The entry's other bits (`frame-table.js`).
+const CHECK: i32 = 1;
+const SEAM: i32 = 2;
+const CLOSED: i32 = 4;
+const ENTRY_BITS: i32 = 0xffff;
+/// The window's words (`frames.js`): its state, and how many frames it has.
+const WINDOW_AWAY: i32 = 1;
+const WINDOW_FRAMES: u32 = 1;
+/// The words of page flags a frame has.
+const FRAME_FLAGS: u32 = 4;
 const PAGE_BYTES: f64 = 65536.0;
 const PAGE_WORDS: u32 = 16384;
 /// Looks at a lock held around a few stores, before JavaScript is asked, which knows who holds it.
@@ -56,6 +66,14 @@ const COUNTED_RELEASES: u32 = 7;
 const ID: u32 = 8;
 const FENCE: u32 = 9;
 const MINE: u32 = 10;
+const COUNTED_TOUCHES: u32 = 11;
+const LAYOUT: u32 = 12;
+const WINDOW: u32 = 13;
+/// The page flags its plain readers test, 0 with none, and their bits that say a page is away.
+const FLAGS: u32 = 14;
+const AWAY: u32 = 15;
+/// The page frame 0 is at home on.
+const HOMES: u32 = 16;
 
 /// Bytes held where they lie, until `release`: those from the address asked for that follow one
 /// another, which may be fewer than were asked for.
@@ -225,5 +243,85 @@ impl Space {
         }
         add(self.word(COUNTED_RELEASES), held.frames as i32);
         Ok(())
+    }
+
+    /// The entry of `frame`: whether the next frame does not follow it, said again (`markSeams`).
+    #[inline(always)]
+    unsafe fn seam(self, frame: u32) {
+        let step = self.word(ENTRY);
+        let at = self.word(TABLE) + frame * step;
+        let entry = load(at);
+        let last = frame + 1 == self.word(COUNT);
+        let next = if last { CHECK } else { load(at + step) };
+        let apart = next & CHECK != 0
+            || (next ^ entry) & !ENTRY_BITS != 0
+            || step == 2 && load(at + 3) != load(at + 1);
+        let marked = if apart { entry | SEAM } else { entry & !SEAM };
+        if marked != entry {
+            store(at, marked);
+        }
+    }
+
+    /// The frame `address` lies in, trimmed by the clock and on its page, said used: what
+    /// `fault` does for it, for an access that goes on. Every other frame is `NotHere`.
+    #[inline(always)]
+    pub unsafe fn touch(self, address: f64) -> Result<(), Refusal> {
+        let count = self.word(COUNT);
+        if !(address >= 0.0 && address < count as f64 * PAGE_BYTES) {
+            return Err(Refusal::NotHere);
+        }
+        let frame = (address / PAGE_BYTES) as u32;
+        let step = self.word(ENTRY);
+        let at = self.word(TABLE) + frame * step;
+        if load(at) & TRIMMED == 0 {
+            return Err(Refusal::NotHere);
+        }
+        self.lock()?;
+        let its = self.frame(frame);
+        let kind = if its == 0 { 0 } else { load(its) & KIND };
+        let entry = load(at);
+        if kind != RESIDENT && kind != LENT || entry & TRIMMED == 0 {
+            self.unlock();
+            return Err(Refusal::NotHere);
+        }
+        // Odd while the table is edited.
+        let layout = self.word(LAYOUT);
+        if load(layout) & 1 == 0 {
+            add(layout, 1);
+        }
+        if frame > 0 {
+            or(at - step, SEAM);
+        }
+        let checked = if entry & CLOSED != 0 { CHECK } else { 0 };
+        store(at, entry & !(TRIMMED | CHECK) | checked | SEAM);
+        if frame > 0 {
+            self.seam(frame - 1);
+        }
+        self.seam(frame);
+        self.there(frame, (load(its + PAGE) & PAGE_MASK) as u32);
+        add(layout, 1);
+        add(self.word(COUNTED_TOUCHES), 1);
+        self.unlock();
+        Ok(())
+    }
+
+    /// The pages of a frame on `page` said there to the window's plain readers, after its entry
+    /// says so; one on another page than its home is away to them still.
+    #[inline(always)]
+    unsafe fn there(self, frame: u32, page: u32) {
+        let flags = self.word(FLAGS);
+        let window = self.word(WINDOW);
+        if flags == 0 || frame >= load(window + WINDOW_FRAMES) as u32 {
+            return;
+        }
+        if load(window) == WINDOW_AWAY && page != self.word(HOMES) + frame {
+            return;
+        }
+        let away = self.word(AWAY) as i32;
+        for at in flags + frame * FRAME_FLAGS..flags + (frame + 1) * FRAME_FLAGS {
+            if load(at) & away != 0 {
+                and(at, !away);
+            }
+        }
     }
 }
