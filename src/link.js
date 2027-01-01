@@ -191,11 +191,13 @@ const CALLS_METHODS_AT = 4;
 /** The bytes of each side's place to gather a record that came in parts in (`gather`). */
 const GATHER = 6;
 /**
- * Whether the link's bells are its own, in its range (`OWN_BELLS`), and so where its
- * place says (`linkMemoryAt`): a link handed a bell waits on a word the place does not name.
+ * Whether both bells lie in the link's memory (`BELLS_HERE`), where its words say (`BELLS_AT`,
+ * side a's first, in steps of `doorbellBytes`): its own, or one handed to a side. A link handed
+ * a bell of another memory waits on a word that no place names (`linkMemoryAt`).
  */
 const BELLS = 7;
-const OWN_BELLS = 1;
+const BELLS_HERE = 1;
+const BELLS_AT = 12;
 /**
  * Each side's number, two words a side, side a's first (`drawNumber`): what a wait of
  * this thread on that side finds its server here by (`serveHere`), whatever views of the
@@ -213,7 +215,7 @@ export const sideNumber = (words, side)=>String(numberOf(words, NUMBERS + 2 * si
 const LINE_WORDS = 16;
 const HEAD_WORDS = LINE_WORDS;
 /** A word that no zeroed or foreign memory holds: "LNK" and the layout's version. */
-const LINK_LAYOUT = 0x4c4e4b0a;
+const LINK_LAYOUT = 0x4c4e4b0b;
 /**
  * A side's calls in place, from a line of their own: the calls it made and those
  * the other side answered, counts that wrap at 2^32; then its slots, call `n` in
@@ -1050,8 +1052,8 @@ const endsAt = (memory, at, shape, forA, forB)=>{
  * gather in one after another), or of a buffer of its own, laid out the same: the memory a view
  * names by range. A side's doorbell is what it waits on; one handed in may be
  * shared with whatever else the same thread waits for, so one wait serves them all.
- * A link of its own bells is opened by its place too (`linkMemoryAt`); one handed
- * a bell is handed whole, as its ends.
+ * A link is opened by its place too (`linkMemoryAt`), a bell handed to it where it lies in the
+ * same memory; one handed a bell of another is handed whole, as its ends.
  *
  * @param {LinkOptions} [options]
  * @returns {{ a: LinkEnd, b: LinkEnd }}
@@ -1075,7 +1077,12 @@ export function createLinkMemory(options = {}){
     head[WORDS] = words;
     head[SLOTS] = slots;
     head[GATHER] = parts.gather.bytes;
-    head[BELLS] = bellA === undefined && bellB === undefined ? OWN_BELLS : 0;
+    const bells = [forA, forB];
+    head[BELLS] = bells.every(bell=>bell.index * 4 % doorbellBytes() === 0
+        && (bell.buffer === block.buffer || isBufferOf(memory, bell.buffer))) ? BELLS_HERE : 0;
+    head[BELLS] === BELLS_HERE && bells.forEach((bell, side)=>{
+        head[BELLS_AT + side] = bell.index * 4 / doorbellBytes();
+    });
     drawNumber(head, NUMBERS);
     drawNumber(head, NUMBERS + 2);
     for (const k of [0, 1])
@@ -1092,12 +1099,12 @@ export function createLinkMemory(options = {}){
 
 /**
  * The memory of a link another thread made at byte `at` of `memory`
- * (`createLinkMemory` with its own bells), its shape read from the memory - its rings'
+ * (`createLinkMemory`), its shape read from the memory - its rings'
  * capacity, its calls in place, its stashes, its places to gather in: a thread handed
  * only the place opens either side of it, as a value call can hand a place and not
  * views. Each side is open once at a time (`openLink`): a second opening of a side
  * is refused while the first holds it. Throws where no link lies there, or where the
- * link was made with bells handed to it, which the place does not say.
+ * link was handed a bell of another memory, which no place of this one says.
  *
  * @param {WebAssembly.Memory | SharedArrayBuffer} memory @param {number} at
  * @returns {{ a: LinkEnd, b: LinkEnd }}
@@ -1116,10 +1123,10 @@ export function linkMemoryAt(memory, at){
     {
         throw new WrongLayout('link', { at });
     }
-    if (head[BELLS] !== OWN_BELLS)
+    if (head[BELLS] !== BELLS_HERE)
     {
-        throw new WrongLayout('link', { at, detail: 'made with bells handed to it: its ends'
-            + ' are handed whole' });
+        throw new WrongLayout('link', { at, detail: 'made with bells of another memory: its'
+            + ' ends are handed whole' });
     }
     const words = head[WORDS];
     const slots = head[SLOTS];
@@ -1130,9 +1137,14 @@ export function linkMemoryAt(memory, at){
     {
         throw new WrongLayout('link', { at, detail: 'its range lies past the memory' });
     }
-    const parts = partsOf(shape);
-    return endsAt(memory, at, shape, { buffer, index: (at + parts.bellA) / 4 },
-        { buffer, index: (at + parts.bellB) / 4 });
+    /** @param {0 | 1} side @returns {import('./bell.js').DoorbellMemory} */
+    const bellOf = side=>{
+        const place = (head[BELLS_AT + side] >>> 0) * doorbellBytes();
+        // A bell may lie past what this thread has seen of the memory.
+        return { buffer: /** @type {SharedArrayBuffer} */ (bufferReaching(
+            /** @type {any} */ (memory), place + doorbellBytes())), index: place / 4 };
+    };
+    return endsAt(memory, at, shape, bellOf(0), bellOf(1));
 }
 
 /** A side's words of calls in place. @param {number} size @param {number} slots */

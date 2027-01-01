@@ -6,8 +6,8 @@
 
 /**
  * A link opened by its place (`linkMemoryAt`): its shape read back from the
- * memory, each side open once at a time, and a place where no link of its own
- * bells lies refused.
+ * memory, each side open once at a time, its bells where they were handed to it, and a place where
+ * no link lies, or one whose bells lie in another memory, refused.
  */
 
 import assert from 'node:assert/strict';
@@ -85,17 +85,49 @@ test('one thread opens side a through one posted copy of the memory and side b t
     }
 });
 
-test('a place with no link of its own bells is refused by name', ()=>{
+test('links whose sides are handed one bell are opened by their places: a thread asleep on that'
+    + ' bell is woken by either', async()=>{
+    const bytes = linkBytes({ capacity: 4096, stash: 4096 });
+    const first = 65536 * 3;
+    const memory = new WebAssembly.Memory({ initial: 4 + Math.ceil(2 * bytes / 65536), maximum: 64,
+        shared: true });
+    const bell = createDoorbell({ memory, at: first - 64 });
+    const places = [first, first + bytes];
+    places.forEach((at, k)=>createLinkMemory({ capacity: 4096, stash: 4096, memory, at,
+        ...k === 0 ? { bellA: bell } : { bellB: bell } }));
+    // As another thread has it: another object over the same memory.
+    const theirs = structuredClone(memory);
+    const here = [linkMemoryAt(memory, places[0]).a, linkMemoryAt(memory, places[1]).b]
+        .map(end=>openLink(end, { here: { add: (/** @type {number} */ n)=>n + 1 } }));
+    const there = [linkMemoryAt(theirs, places[0]).b, linkMemoryAt(theirs, places[1]).a]
+        .map(end=>openLink(end));
+    assert.deepEqual(here.map(link=>link.bell.memory.index), [bell.index, bell.index]);
+    assert.notEqual(there[0].bell.memory.index, there[1].bell.memory.index,
+        'the sides handed none have their own');
+    for (const k of [0, 1])
+    {
+        const seen = here[0].bell.seen();
+        const asleep = here[0].bell.waitAsync(seen, 5000);
+        const answer = there[k].call('here', 'add', [41], 5000);
+        assert.equal(await asleep, 'woke', `a record of link ${k} rings the one bell`);
+        here.forEach(link=>link.pump());
+        there[k].pump();
+        assert.equal(await answer, 42);
+    }
+    [...here, ...there].forEach(link=>link.close());
+});
+
+test('a place with no link, or one whose bells lie elsewhere, is refused by name', ()=>{
     const memory = new SharedArrayBuffer(2 * linkBytes({ capacity: 4096 }) + AT);
     assert.throws(()=>linkMemoryAt(memory, AT), WrongLayout, 'zeros: no ring there');
     assert.throws(()=>linkMemoryAt(memory, 30), /a place of 30/);
     createRingMemory({ capacity: 4096, memory, at: AT });
     assert.throws(()=>linkMemoryAt(memory, AT), /not a link/, 'a ring alone is no link');
-    // A link handed its bells: they lie where the place does not say.
+    // A link handed bells of another memory: they lie where no place of this one says.
     const bells = new SharedArrayBuffer(128);
     createLinkMemory({ capacity: 4096, memory, at: AT, bellA: createDoorbell({ memory: bells }),
         bellB: createDoorbell({ memory: bells, at: 64 }) });
-    assert.throws(()=>linkMemoryAt(memory, AT), /bells handed to it/);
+    assert.throws(()=>linkMemoryAt(memory, AT), /bells of another memory/);
     createLinkMemory({ capacity: 4096, memory, at: AT });
     assert.equal(linkMemoryAt(memory, AT).a.out.data.length, 4096);
     // One whose range runs past the memory.

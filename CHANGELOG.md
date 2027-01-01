@@ -9,7 +9,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 ### When you upgrade
 
 - **All of a doorbell's place is Cellar's.** `createDoorbell({ memory, at })` takes `doorbellBytes()`, 64, and uses four words of them where it used two. A host that kept words of its own in the rest finds them written over. Two words a host laid out itself and opens with `openDoorbell` are used as before, and nothing past them.
-- **Use one version on every thread of a run.** The layouts of the run's memory, the pages' account, a space of frames, a lending and a table of identities have changed. An older build that opens one throws `WrongLayout`. A host that places these itself asks their sizes anew (`identitiesBytes` and the others).
+- **Use one version on every thread of a run.** The layouts of the run's memory, the pages' account, a space of frames, a lending, a link and a table of identities have changed. An older build that opens one throws `WrongLayout`. A host that places these itself asks their sizes anew (`identitiesBytes` and the others).
 - **A saved cache is read and written anew.** The first 2.1.0 run reads an index 2.0.0 saved. 2.0.0 reads none that 2.1.0 wrote.
 - **`run.limit` can be lower on a small disk.** The commit limit counts half of the disk's room for the page file, where it counted all of it, so that files a program writes have room beside it. This shows where the disk has less than four times the RAM.
 - **`keeper.figures()` copied has no `entered`.** `{ ...figures }` and `JSON.stringify(figures)` leave it out; `figures.entered` answers as before. It walks every record, and the rest of the report no longer does.
@@ -34,6 +34,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **`sameRun(a, b)`** says whether two buffers are one run's memory.
 - **`copyWithinRun`** copies between views of one shared memory made before and after it grew, and `zero` clears a range eight bytes at a time.
 - **A loop that waits and makes nothing of its own.** `bell.waitOver(seen, timeoutMs, quit)`, `bell.turnThen(then)` and a ring's `waitBellThen(seen, timeoutMs, then, fail)` and a link's `idleThen(ready, then, fail, timeoutMs)` go on with a function the caller keeps, where `waitAsync`, `turn` and `waitBellAsync` answer a promise ([Bell](docs/bell.md)).
+- **One bell for many links, opened by their places.** `linkMemoryAt(memory, at)` opens a link made with `bellA` or `bellB` too where that bell lies in the same memory: a thread with several links waits on one word. It was refused ([Link](docs/link.md)).
 - **Frames.** `frames.own` takes `{ past, refusal }`: charge past the commit limit, or be told of a refusal. `frames.uncharged()` answers one number of the report. `pageFile.byFrame`, optional, is told frames by number, for a page file on another thread; `frameName` makes a frame's name from them.
 
 ### New: the cache
