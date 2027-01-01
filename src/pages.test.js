@@ -1705,6 +1705,31 @@ test('homes for one space\'s frames: others take below them, then from the far e
     assert.equal(pages.holdHomes(space), false, 'an ended space has none');
 });
 
+test('a run made for its asker is had at once where the cache\'s floor leaves that run alone and'
+    + ' not a page more, with homes and without', ()=>{
+    for (const homes of [{ at: 21, count: 80 }, undefined])
+    {
+        const pages = openPages({ memory: memoryOf(101), at: 0, first: 1, count: 100,
+            identity: identity(), floored: true, ...homes ? { homes } : {} });
+        for (let page = 1; page <= 100; page++)
+        {
+            pages.takeAt(page, 1);
+        }
+        pages.setFloor(10);
+        // Ten free are the cache's; the two of the run, its asker's.
+        for (const page of [5, 6, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100])
+        {
+            pages.give(page);
+        }
+        const asked = pages.askRun(2);
+        assert.equal(pages.chooseRun(asked, 5), 5);
+        assert.equal(pages.takeRun(3), null);
+        assert.equal(pages.takeRun(2)?.page, 5);
+        assert.equal(pages.runAsks(asked), false, 'let go of as it is taken');
+        assert.equal(pages.takeRun(2), null, 'what is left is the floor\'s');
+    }
+});
+
 test('homes wanted that the cache has a page of: asked of the keeper, a word for each asker,'
     + ' answered on its thread at once, and not waited for past the time given', ()=>{
     const memory = memoryOf(101);

@@ -114,6 +114,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- A run of pages made for a thread is had at once in an account with homes and a floor for the cache. Where the
+  floor left no other page free, its own asker was told there was none, and slept a second at a time beside it.
 - A call of words in place is answered though a record sent before it waits for room: the room may be
   the asker's to give back, and it sleeps till it is answered. Two threads slept so for ever. What the
   handler of such a call sends waits for no room either, and its failure crosses in the slot then.

@@ -2744,7 +2744,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     const besideHomes = (length, unit, kind)=>{
         if (chargesNeed(length))
         {
-            return null;
+            // The run kept is not among those pages: made for who asked it, it is had all the same.
+            return keptTo - keptFrom === length ? lowestRun(keptFrom, keptTo, length, unit) : null;
         }
         const edge = edgeNow();
         const moves = kind === 'moves';
