@@ -8,6 +8,7 @@
 //! it. A record's bytes are `seed`, then one more each.
 
 use super::ring::{Record, Refusal, Ring};
+use super::space::{self, Space};
 use super::words::{byte, get, set, set_byte};
 
 fn code(refusal: Refusal) -> i32 {
@@ -173,4 +174,89 @@ pub unsafe extern "C" fn gate_turns(control: u32, count: i32, length: u32) -> i3
         }
     }
     sum
+}
+
+fn why(refusal: space::Refusal) -> i32 {
+    match refusal {
+        space::Refusal::NotHere => 0,
+        space::Refusal::Busy => -1,
+        space::Refusal::Fenced => -2,
+        space::Refusal::Moved => -3,
+    }
+}
+
+/// The bytes at `address` held, told at `out` - the page, the offset in it - and let go of where
+/// `lets_go`: how many.
+#[no_mangle]
+pub unsafe extern "C" fn gate_hold(
+    told: u32,
+    address: f64,
+    length: u32,
+    out: u32,
+    lets_go: i32,
+) -> i32 {
+    let space = Space::at(told);
+    match space.hold(address, length) {
+        Err(refusal) => why(refusal),
+        Ok(held) => {
+            set(out, held.page as i32);
+            set(out + 1, held.offset as i32);
+            if lets_go != 0 {
+                if let Err(refusal) = space.release(held) {
+                    return why(refusal);
+                }
+            }
+            held.bytes as i32
+        }
+    }
+}
+
+/// The byte at `address` held, `turn` said 1 and waited on till JavaScript moves it on, and let go
+/// of: what `release` said.
+#[no_mangle]
+pub unsafe extern "C" fn gate_hold_across(told: u32, address: f64, turn: u32, waits: i64) -> i32 {
+    let space = Space::at(told);
+    match space.hold(address, 1) {
+        Err(refusal) => why(refusal),
+        Ok(held) => {
+            set(turn, 1);
+            super::words::notify(turn);
+            super::words::sleep(turn, 1, waits);
+            match space.release(held) {
+                Err(refusal) => why(refusal),
+                Ok(()) => 1,
+            }
+        }
+    }
+}
+
+/// A thread that holds `count` ranges of `spread` frames, each frame's first word its number, and
+/// looks at every frame it got: how many it held, or -8 at one that is another's.
+#[no_mangle]
+pub unsafe extern "C" fn gate_holder(told: u32, count: i32, spread: u32, asked: u32) -> i32 {
+    let space = Space::at(told);
+    let mut held_ever = 0;
+    let mut random = 1u32;
+    for _ in 0..count {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        let frame = (random >> 8) % spread;
+        let address = frame as f64 * 65536.0;
+        if let Ok(held) = space.hold(address, asked * 65536) {
+            for look in 0..4 * held.bytes / 65536 {
+                let k = look % (held.bytes / 65536);
+                if get(held.word() + k * 16384) != (frame + k) as i32 {
+                    return -8;
+                }
+            }
+            held_ever += 1;
+            loop {
+                match space.release(held) {
+                    Ok(()) => break,
+                    Err(space::Refusal::Busy) => {}
+                    Err(_) => return -7,
+                }
+            }
+        }
+    }
+    held_ever
 }

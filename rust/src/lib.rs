@@ -23,6 +23,7 @@
 pub mod bell;
 pub mod buddy;
 pub mod ring;
+pub mod space;
 pub mod words;
 
 #[cfg(feature = "module")]

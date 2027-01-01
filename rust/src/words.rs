@@ -67,6 +67,11 @@ pub unsafe fn compare_exchange(at: u32, seen: i32, value: i32) -> i32 {
     }
 }
 
+/// Between two looks at a word another thread is about to change.
+pub fn pause() {
+    core::hint::spin_loop()
+}
+
 /// Wakes every wait on the word, in wasm or in JavaScript, asleep or on an event loop: how many.
 pub unsafe fn notify(at: u32) -> u32 {
     wasm::memory_atomic_notify(word(at), u32::MAX)

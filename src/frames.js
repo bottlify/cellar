@@ -114,6 +114,8 @@ const LOST = 32;
 const OWN = 256;
 const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
 const PIN_SHIFT = 9;
+/** The bytes `tell` writes. */
+export const TOLD_BYTES = 44;
 /** The most pins a frame holds: one more would reach the word's sign. */
 export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 
@@ -7859,6 +7861,23 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
          * @param {number} address @param {number} end @param {number} [epoch]
          */
         runEnd: (address, end, epoch)=>runEnd(address, end, epoch !== undefined),
+        /**
+         * Says at byte `to` of the memory, `TOLD_BYTES` from a multiple of 4, where this
+         * space's words lie and whose opening this is: what a module of Rust that links the crate
+         * holds a program's bytes by (`rust/src/space.rs`), on this thread, with no call out.
+         * Holds are pins, as `pin`'s are; what it is refused is `pin`'s to do.
+         *
+         * @param {number} to
+         */
+        tell(to){
+            check();
+            const first = whole('frames', 'a place to tell', to) / 4;
+            whole('frames', 'a place to tell, in words,', first);
+            const told = bufferTo(memory, to + TOLD_BYTES);
+            new Int32Array(told, to, TOLD_BYTES / 4).set([HEAD, table.byteOffset / 4,
+                entryBytes / 4, count, HEAD + DIR, HEAD + EPOCH_AT, HEAD + C('pins'),
+                HEAD + C('releases'), id, identity.fence.word, identity.fence.mine]);
+        },
         /** The detaches made so far: what a pin's holder reads as it pins, for `where` and `release`. */
         epoch: ()=>Atomics.load(words, EPOCH_AT),
         /** Odd while editing the table. Compare even values inside quiet. */

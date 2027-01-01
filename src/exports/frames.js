@@ -5,4 +5,5 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { DETACHED_MOST, MOST_PINS, frameName, framesBytes, openFrames } from '../frames.js';
+export { DETACHED_MOST, MOST_PINS, TOLD_BYTES, frameName, framesBytes, openFrames }
+    from '../frames.js';

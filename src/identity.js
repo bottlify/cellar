@@ -865,6 +865,13 @@ function identityOf(words, place, mine, identities){
         place,
         /** The table it is a place of. @type {Identities} */
         identities,
+        /**
+         * The word that is this thread's while it is not said gone, by its number in the memory,
+         * and what it then is: for a module of wasm that looks as `check` does.
+         *
+         * @internal
+         */
+        fence: { word: words.byteOffset / 4 + word, mine },
         /** Throws `Fenced` where this thread was said gone: one load. */
         check(){
             if (Atomics.load(words, word) !== mine)

@@ -17,6 +17,11 @@ import { memoryKind } from './memory64.js';
  * @property {(control: number, count: number, most: number) => number} gate_writer
  * @property {(control: number, count: number, most: number) => number} gate_reader
  * @property {(control: number, count: number, length: number) => number} gate_turns
+ * @property {(told: number, address: number, length: number, out: number,
+ *     letsGo: number) => number} gate_hold
+ * @property {(told: number, address: number, turn: number, waits: bigint) => number}
+ *     gate_hold_across
+ * @property {(told: number, count: number, spread: number, asked: number) => number} gate_holder
  */
 
 /** @param {WebAssembly.Memory} memory @returns {Gate} */
