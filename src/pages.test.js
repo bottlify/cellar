@@ -16,8 +16,9 @@ import assert from 'node:assert/strict';
 import { WrongLayout, isBufferOf } from './bytes.js';
 import { test } from './test.fixture.js';
 import { Worker } from 'node:worker_threads';
-import { FRAMED, PAGE_BYTES, SWAPPED, bindingJournal, framedBy, openPages, pageArena,
+import { FRAMED, PAGE_BYTES, SWAPPED, bindingJournal, framedBy, namedMark, openPages, pageArena,
     pagesAccountBytes } from './pages.js';
+import { bytesPerCall } from './allocation.fixture.js';
 import { openKeeper } from './keeper.js';
 import { buddyBytes } from './buddy.js';
 import { Fenced, LockHeld, identitiesBytes, openIdentities } from './identity.js';
@@ -1839,4 +1840,18 @@ test('the cache takes of its floor with no moment in which a program could have 
     arena.give(at, 32 * PAGE_BYTES);
     assert.deepEqual([pages.figures().cached, program.take()], [0, null]);
     run.close();
+});
+
+test('the mark of a name asked again makes nothing, and is another name\'s after that', async()=>{
+    const [gl, calls] = [namedMark('gl'), namedMark('calls')];
+    assert.notEqual(gl, calls);
+    assert.deepEqual([namedMark('gl'), namedMark('calls'), namedMark('gl')], [gl, calls, gl]);
+    assert.throws(()=>namedMark(''), RangeError);
+    const body = ()=>void namedMark('gl');
+    for (let call = 0; call < 20_000; call++)
+    {
+        body();
+    }
+    const bytes = await bytesPerCall(body, { calls: 4000 });
+    assert.ok(bytes < 1, `${bytes.toFixed(2)} bytes a name`);
 });

@@ -422,8 +422,16 @@ const MARK_MOST = 2 ** 31 - SPACES_MOST;
 export const NAMED = 2 ** 30;
 const LETTERS = 27;
 const NAME_MOST = 6;
+/** The name asked last and its mark: one who places at every frame has one name, and a name read
+ * by its letters makes some 200 bytes. */
+let lastName = '';
+let lastMark = 0;
 /** The mark of pages placed under `name`, one to six letters from a to z. @param {string} name */
 export const namedMark = name=>{
+    if (name === lastName && lastMark !== 0)
+    {
+        return lastMark;
+    }
     if (typeof name !== 'string' || !/^[a-z]+$/.test(name) || name.length > NAME_MOST)
     {
         throw new RangeError(`pages: a name is 1 to ${NAME_MOST} letters from a to z, not`
@@ -434,7 +442,9 @@ export const namedMark = name=>{
     {
         word = word * LETTERS + name.charCodeAt(i) - 96;
     }
-    return -(NAMED + word);
+    lastName = name;
+    lastMark = -(NAMED + word);
+    return lastMark;
 };
 /** The name in mark `mark`, '' where it is no name's. @param {number} mark */
 const nameIn = mark=>{
