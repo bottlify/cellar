@@ -1412,7 +1412,8 @@ async()=>{
 });
 
 test('hundreds of frames away from homes of memory held, the RAM full: none is asked for and no'
-    + ' body is let go of; with room one is asked for at a time; let go of, all are home', async()=>{
+    + ' body is let go of; with room one is asked for at a time; let go of, all are home',
+async()=>{
     const s = await windowed({ hot: 160 * MIB, flagged: true });
     const { run, space } = s;
     const keeper = await run.openKeeper({ disk: null });

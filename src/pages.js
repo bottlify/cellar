@@ -618,7 +618,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  * @property {() => number} homesEnd  {@internal} the page past the program's part of the homes,
  *     0 in an account without
  * @property {() => ({ page: number, length: number, gently?: boolean } | null)} placeWanted
- *     {@internal} the pages `clearHomes` waits for, and `placeCleared` that the keeper did what it can of them
+ *     {@internal} the pages `clearHomes` waits for, and `placeCleared` that the keeper did what
+ *     it can of them
  * @property {(page: number) => boolean} homeStays  {@internal} whether the keeper said of page
  *     `page`, asked for last (`clearHomes`), that it holds memory there (`Reader.hold`), which
  *     never moves

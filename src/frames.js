@@ -2065,6 +2065,11 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     let asksAt = 0;
     let askWait = 0;
     /**
+     * Whether so few are astray that the window may soon be whole again: that is worth a body of
+     * the cache's. Of hundreds one more at home gains nothing but its own reads.
+     */
+    const nearlyWhole = ()=>strays.size <= STRAYS_AT_ONCE;
+    /**
      * Whether the RAM has pages to spare. Short of them a frame stays where it is, read by the
      * table: what the cache would move for it has nowhere to go.
      */
@@ -2132,9 +2137,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 // Each ask has the keeper look through what it holds: a program of hundreds of
                 // such frames in a full RAM had its thread do that alone.
-                if (now >= asksAt && roomToMove())
+                if (now >= asksAt && (nearlyWhole() || roomToMove()))
                 {
-                    pages.clearHomes(home, 1, 0, true);
+                    pages.clearHomes(home, 1, 0, !nearlyWhole());
                     // Not known yet where the keeper is another thread's: seen at the next look.
                     if (pages.taken(home))
                     {

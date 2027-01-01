@@ -1723,7 +1723,7 @@ test('homes wanted that the cache has a page of: asked of the keeper, a word for
         place !== null && pages.placeCleared(place);
     });
     pages.clearHomes(40, 7, 1000);
-    assert.deepEqual(asked.filter(one=>one !== null), [{ page: 40, length: 7 }]);
+    assert.deepEqual(asked.filter(one=>one !== null), [{ page: 40, length: 7, gently: false }]);
     assert.equal(pages.placeWanted(), null);
     // Not waited for, and nobody answers yet: each stands in a word of its own, one asked twice in
     // one, and one more than there are words is not asked.

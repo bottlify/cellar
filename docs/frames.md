@@ -133,8 +133,9 @@ of the run's own, a frame of the space astray there - leaves the frame astray, a
 address: elsewhere, flagged, the word at 1; no map is refused for it. It is moved home by a later `settle()`
 once the home is free (`wentHome`), its flag cleared, and the host has the word fall by `becomeWhole()`.
 A home the cache has is asked of it, one at a time, and after one that stays its twice as late each time,
-2 s at most: memory held there (`hold`) may stay for good. Bodies are moved for it where there is room, none
-is let go of, and in a RAM with no pages to spare none is asked for: the frame is read where it lies.
+2 s at most: memory held there (`hold`) may stay for good. With a few frames astray, 16 at most, a body with
+nowhere to go is let go of for one, as the window is whole once they are home. With more, bodies are only moved,
+and in a RAM with no pages to spare none is asked for: a frame is read where it lies.
 `figures().away` counts the frames astray now by who has their homes: `frames` of a space, the `cache`, pages
 `placed` for good, pages `taken` and not said what for, and `free` ones, which go home next.
 
