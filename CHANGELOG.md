@@ -154,6 +154,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - An `ask`, a `tell` and a `pump` of named methods or of words alone make nothing on the heap: 304, 64
   and some 200 bytes a call before. A `call` makes its promise alone. A wait that serves
   (`serveWhileWaiting`) reads the clock once in some turns, by how long they take.
+- `space.pinFrames(first, count)` and `space.releaseFrames(first, count)` are `pin` and `release` by number
+  of frame: an address past 2^30 is no small integer to V8, and each call handed one made a number.
 - `space.map(from, length, { row: true })` takes pages in a row before pages given back in pieces,
   which come first where the RAM has no window, and `space.inRow(from, length)` says whether a range
   lies so: a thread's stack is read across its frames' edges.

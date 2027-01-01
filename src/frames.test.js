@@ -509,6 +509,18 @@ test('a touch, a pin and its release, and a view of a resident run make nothing 
             return undefined;
         }, { calls: 4000, empty });
         assert.ok(pinned < 16, `${pinned.toFixed(1)} bytes a pin and release: ${allocatedWhere()}`);
+        const byNumber = await bytesPerCall(()=>{
+            if (s.space.pinFrames(0, 1) !== 'ok' || !s.space.releaseFrames(0, 1))
+            {
+                throw new Error('not pinned and released');
+            }
+            return undefined;
+        }, { calls: 4000, empty });
+        assert.ok(byNumber < 1, `${byNumber.toFixed(1)} bytes by number: ${allocatedWhere()}`);
+        assert.equal(s.space.releaseFrames(0, 1), false, 'a frame with no pin');
+        assert.throws(()=>s.space.pinFrames(0, 0), RangeError);
+        assert.throws(()=>s.space.pinFrames(-1, 1), RangeError);
+        assert.throws(()=>s.space.releaseFrames(2 ** 30, 1), RangeError);
         /** @type {unknown} */
         let shown = null;
         const viewed = await bytesPerCall(()=>{
