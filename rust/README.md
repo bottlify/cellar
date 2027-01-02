@@ -63,6 +63,8 @@ Hold for as long as the bytes are read, not longer: a frame held never leaves fo
 
 A place is one word, the bytes written before it since the first, on from 0 past 2^32. `now()` is the place past all there is room taken for, `after(end)` the one past a writer's own record, and `passed(place)` whether the reader is done with all before it: what a record names may be given back, or written over, then. A program's own code asks it by one load: `place - READ` is 0, or more than the tape's bytes. `wait(place, nanoseconds)` sleeps for it.
 
+Records may be read far behind, on a third thread: `whole_from` finds a run of them, whoever does hands it on by any way of its own, and the reader says `read_through(from, to)` once it is done with it. `turn(limit, to)` then says where the next run begins, and keeps `limit`, the writers' word of how many bytes there are: in the next round they write as far as the reader is in the one before. False beside it is no room for the longest record: `moved(seen, nanoseconds)` sleeps till the reader moves. A writer there reads the head and then the limit, one at a time.
+
 ## A sleep
 
 `Bell(word)`: take `count()`, look at what you wait for, then `wait(count, nanoseconds)`. What changes it calls `ring()` after. Only in a worker: on a page's own thread a wait is a trap. `bell.rs` wakes a thread asleep in Rust, in `Atomics.wait` and in `Atomics.waitAsync` alike.

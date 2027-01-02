@@ -9,7 +9,14 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { gateOver } from './kernel-ring.fixture.js';
 
-const { role, memory, at, who, count, ahead, stop } = workerData;
+const { role, memory, at, who, count, ahead, stop, bytes, lags } = workerData;
 const gate = gateOver(memory);
-parentPort?.postMessage(role === 'writer' ? gate.gate_tape_writer(at, who, count)
-    : gate.gate_tape_reader(at, count, ahead, stop));
+/** @type {Record<string, () => number>} */
+const ROLES = {
+    writer: ()=>gate.gate_tape_writer(at, who, count),
+    reader: ()=>gate.gate_tape_reader(at, count, ahead, stop),
+    'far writer': ()=>gate.gate_far_writer(at, who, count, bytes),
+    hand: ()=>gate.gate_far_hand(at, count, bytes),
+    'far reader': ()=>gate.gate_far_reader(at, count, bytes, lags),
+};
+parentPort?.postMessage(ROLES[role]());

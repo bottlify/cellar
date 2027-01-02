@@ -11,7 +11,7 @@ use super::cache::Index;
 use super::ring::{Record, Refusal, Ring};
 use super::space::{self, Space};
 use super::tape::{self, Tape};
-use super::words::{byte, get, load, set, set_byte, store};
+use super::words::{byte, compare_exchange, get, load, set, set_byte, store};
 
 fn code(refusal: Refusal) -> i32 {
     match refusal {
@@ -485,4 +485,137 @@ pub unsafe extern "C" fn gate_tape_place(at: u32, place: u32, asks: i32) -> u32 
     } else {
         tape(at).now()
     }
+}
+
+/// A tape read far behind: as `tape`, but that its fifth word is the writers' limit and its bytes
+/// are told. Words 12 and 13: the runs handed on, and read; the last 32 of them after the bytes.
+unsafe fn far_tape(at: u32, bytes: u32) -> Tape {
+    Tape { bytes, ..tape(at) }
+}
+
+/// A writer there: `gate_tape_writer`'s records, each only as far as the limit says. Below zero
+/// what was wrong: -1 no zeros there, -2 past its record's place and it was not read.
+#[no_mangle]
+pub unsafe extern "C" fn gate_far_writer(at: u32, who: u32, count: u32, bytes: u32) -> i32 {
+    let tape = far_tape(at, bytes);
+    let mut slept = 0;
+    for n in 0..count {
+        let words = 2 + spoken(who, n, 7) as u32 % 39;
+        let first = loop {
+            let seen = tape.seen();
+            // One at a time, and the head before the limit, as `Tape::turn` asks.
+            while compare_exchange(at + 14, 0, 1) != 0 {
+                core::hint::spin_loop();
+            }
+            let head = load(at);
+            let fits = head as u32 + words * 4 <= load(at + 5) as u32;
+            let mine = fits && compare_exchange(at, head, head + words as i32 * 4) == head;
+            store(at + 14, 0);
+            if mine {
+                break tape.data + head as u32 / 4;
+            }
+            if !fits {
+                slept += !tape.moved(seen, 1_000_000) as i32;
+            }
+        };
+        for k in 0..words {
+            if load(first + k) != 0 {
+                return -1;
+            }
+        }
+        store(first, (who << 24 | n) as i32);
+        for k in 2..words {
+            set(first + k, spoken(who, n, k));
+        }
+        let after = tape.after((first - tape.data + words) * 4);
+        tape.whole(first, words * 4);
+        if tape.passed(after) && load(at + 8 + who) as u32 <= n {
+            return -2;
+        }
+    }
+    slept
+}
+
+/// Who hands the runs on, till `count` records were. How often the longest had no room after one.
+#[no_mangle]
+pub unsafe extern "C" fn gate_far_hand(at: u32, count: u32, bytes: u32) -> i32 {
+    let tape = far_tape(at, bytes);
+    let queue = at + 16 + bytes / 4;
+    let (mut from, mut records, mut stood) = (0, 0, 0);
+    while records < count {
+        let (end, broken) = tape.whole_from(from);
+        if broken {
+            return -1;
+        }
+        if end != from {
+            let handed = load(at + 12) as u32;
+            while handed.wrapping_sub(load(at + 13) as u32) >= 32 {
+                core::hint::spin_loop();
+            }
+            let mut next = from;
+            while let Ok(record) = tape.next(next) {
+                if record.end > end {
+                    break;
+                }
+                records += 1;
+                next = record.end;
+            }
+            set(queue + handed % 32 * 2, from as i32);
+            set(queue + handed % 32 * 2 + 1, end as i32);
+            store(at + 12, handed as i32 + 1);
+        }
+        loop {
+            let seen = tape.seen();
+            let (on, room) = tape.turn(at + 5, end);
+            from = on;
+            // One who took room before the end is not handed on yet: no start over till it is.
+            if room || load(tape.head) as u32 != on {
+                break;
+            }
+            stood += 1;
+            tape.moved(seen, 1_000_000);
+        }
+    }
+    stood
+}
+
+/// The far reader, `lags` looks slower at each run. -2 a word is another's, -3 out of order.
+#[no_mangle]
+pub unsafe extern "C" fn gate_far_reader(at: u32, count: u32, bytes: u32, lags: u32) -> i32 {
+    let tape = far_tape(at, bytes);
+    let queue = at + 16 + bytes / 4;
+    let mut read = 0;
+    while read < count {
+        let taken = load(at + 13) as u32;
+        if load(at + 12) as u32 == taken {
+            core::hint::spin_loop();
+            continue;
+        }
+        let from = get(queue + taken % 32 * 2) as u32;
+        let end = get(queue + taken % 32 * 2 + 1) as u32;
+        for _ in 0..lags {
+            load(at + 12);
+        }
+        let mut next = from;
+        while next < end {
+            let word = tape.data + next / 4;
+            let said = get(word) as u32;
+            let (who, n) = (said >> 24, said & 0xff_ffff);
+            let words = get(word + 1) as u32 / 4;
+            for k in 2..words {
+                if get(word + k) != spoken(who, n, k) {
+                    return -2;
+                }
+            }
+            if words < 2 || load(at + 8 + who) as u32 != n {
+                return -3;
+            }
+            store(at + 8 + who, n as i32 + 1);
+            read += 1;
+            next += words * 4;
+        }
+        tape.read_through(from, end);
+        store(at + 13, taken as i32 + 1);
+    }
+    read as i32
 }

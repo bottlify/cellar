@@ -12,6 +12,10 @@
 //! A place among them is one word: the bytes written before it since the first, past 2^32 on from
 //! 0. What a record names may be given back, or written over, once the reader is past the place it
 //! was let go of at, which a program's own code finds out by one load and a compare (`passed`).
+//!
+//! The records may be read far behind: one thread hands on runs of them, in order, and another reads
+//! each where it lies (`read_through`). The writers go on in the next round meanwhile, up to where
+//! the reader is in the one before (`turn`): their own limit, the bytes there are to them, says so.
 
 use super::bell::sleep_counted;
 use super::words::{compare_exchange, get, load, notify, pause, store, zero_bytes, Woken};
@@ -24,6 +28,8 @@ const BASE: u32 = 1;
 const SLEEPS: u32 = 2;
 const CLEARED: u32 = 3;
 const STARTING: i32 = 1;
+/// And of those read far behind: how long the round before this one was.
+const BEFORE: u32 = CLEARED;
 /// A record's words: what it is, its length in bytes with these two, and then its own.
 const LENGTH: u32 = 1;
 const LEAST: u32 = 8;
@@ -137,6 +143,65 @@ impl Tape {
             notify(marks + READ);
         }
         at
+    }
+
+    /// The far reader's: a run of whole records, from byte `from` to `to`, is done with. All before
+    /// it was, and nothing else of these words is its.
+    pub unsafe fn read_through(self, from: u32, to: u32) {
+        // Zeros first: who sees the place past them writes there.
+        zero_bytes(self.data + from / 4, 0, (to - from) / 4, 0);
+        let read = load(self.marks + READ);
+        store(self.marks + READ, read.wrapping_add((to - from) as i32));
+        if load(self.marks + SLEEPS) != 0 {
+            notify(self.marks + READ);
+        }
+    }
+
+    /// Who hands runs on, all before byte `to` handed on: where it goes on from, `to` or the start,
+    /// and whether the longest record has room after it. `limit` is the writers' word of how many
+    /// bytes there are. With no room it waits for the reader (`moved`), and asks again. A writer
+    /// reads the head and then the limit, and no other takes room between that and its own taking:
+    /// one thread's, or under a lock, else it may come to the same head a round later.
+    pub unsafe fn turn(self, limit: u32, to: u32) -> (u32, bool) {
+        let marks = self.marks;
+        let base = load(marks + BASE);
+        // Where the reader is in this round; below zero, how far from the end of the one before.
+        let behind = load(marks + READ).wrapping_sub(base);
+        if to > self.bytes - self.slack {
+            if behind < self.slack as i32 || load(self.head) as u32 != to {
+                return (to, false);
+            }
+            store(marks + BASE, base | STARTING);
+            // Before the head goes back: no writer finds more room there than was read.
+            store(limit, behind);
+            if compare_exchange(self.head, to as i32, 0) != to as i32 {
+                store(limit, self.bytes as i32);
+                store(marks + BASE, base);
+                return (to, false);
+            }
+            store(marks + BEFORE, to as i32);
+            store(marks + BASE, base.wrapping_add(to as i32));
+            return (0, true);
+        }
+        let most = if behind < 0 {
+            (load(marks + BEFORE) + behind) as u32
+        } else {
+            self.bytes
+        };
+        if load(limit) as u32 != most {
+            store(limit, most as i32);
+        }
+        (to, to + self.slack <= most)
+    }
+
+    /// Sleeps till the reader is past where `seen` says it was, at most `nanoseconds`.
+    pub unsafe fn moved(self, seen: i32, nanoseconds: i64) -> bool {
+        sleep_counted(self.marks + READ, self.marks + SLEEPS, seen, nanoseconds) != Woken::TimedOut
+    }
+
+    /// What `moved` is asked with, read before `turn`.
+    pub unsafe fn seen(self) -> i32 {
+        load(self.marks + READ)
     }
 
     /// The place past every record there is room taken for by now.

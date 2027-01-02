@@ -27,7 +27,7 @@ const AT = 1024;
 const taped = (bytes, wide)=>{
     const { memory } = newMemory({ bytes: 65536 * 4, most: 65536 * (wide ? 65536 + 4 : 4) });
     const all = new Int32Array(memory.buffer);
-    const words = all.subarray(AT, AT + FIRST + bytes / 4);
+    const words = all.subarray(AT, AT + FIRST + bytes / 4 + 64);
     words[BYTES] = bytes;
     words[SLACK] = LONGEST;
     /** @type {Worker[]} */
@@ -83,6 +83,40 @@ for (const wide of [false, true])
             assert.equal(words[READ] - words[BASE], words[HEAD], 'all of it read');
             assert.equal(words[SLEEPS], 0);
             assert.ok(words[BASE] > 0 && words[BASE] % 4 === 0, `it starts at ${words[BASE]}`);
+        });
+    }
+}
+
+for (const wide of [false, true])
+{
+    for (const [bytes, lags] of [[1024, 0], [4096, 2000], [64 * 1024, 20_000]])
+    {
+        test(`a tape of ${bytes} bytes read far behind, ${lags} looks a run: its writers go on in`
+            + ` the next round as far as it was read, an address of ${wide ? 64 : 32} bits`,
+        { timeout: 60_000 }, async()=>{
+            const { words, thread, end } = taped(bytes, wide);
+            const count = 20_000;
+            const all = { count: 3 * count, bytes, lags };
+            let late;
+            try
+            {
+                const [, stood, read] = await Promise.race([Promise.all([
+                    Promise.all([0, 1, 2].map(who=>thread({ role: 'far writer', who, count,
+                        bytes }))),
+                    thread({ role: 'hand', ...all }), thread({ role: 'far reader', ...all })]),
+                new Promise((_, reject)=>{
+                    late = setTimeout(reject, 20_000, new Error(`stood: ${words.slice(0, 14)}`));
+                })]);
+                assert.equal(read, 3 * count);
+                assert.ok(stood > 0 || lags === 0, 'the reader was waited for');
+            }
+            finally
+            {
+                clearTimeout(late);
+                await end();
+            }
+            assert.equal(words[READ] - words[BASE], words[HEAD], 'all of it read');
+            assert.ok(words.subarray(FIRST, FIRST + bytes / 4).every(one=>one === 0), 'and zeros');
         });
     }
 }
