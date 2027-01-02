@@ -61,6 +61,9 @@ import { isShared, memoryKind } from './memory64.js';
  * @property {(data: number, bytes: number, head: number, from: number) => number} tape_whole
  * @property {(data: number, bytes: number, head: number, marks: number, slack: number,
  *     to: number) => number} tape_done
+ * @property {(data: number, bytes: number, head: number, marks: number, slack: number,
+ *     limit: number, to: number) => number} tape_turn
+ * @property {(data: number, marks: number, from: number, to: number) => void} tape_read_through
  * @property {(head: number, marks: number) => number} tape_now
  * @property {(bytes: number, marks: number, place: number) => number} tape_passed
  */

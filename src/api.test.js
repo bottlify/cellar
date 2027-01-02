@@ -61,7 +61,7 @@ const ADVANCED = [
     'decodeValue', 'encodeInto', 'encodeValue', 'packFile', 'placeWord', 'readSaved',
     'savedBodyWhole', 'textOf',
     'wordPlace', 'mergeByteChanges', 'createSectionStore', 'createStamps',
-    'openTape', 'TAPE_MARKS_BYTES',
+    'openTape', 'readThrough', 'TAPE_MARKS_BYTES',
     'timerAt', 'turning', 'viewsTo', 'waitForWake', 'createSpin', 'publish', 'ring', 'wake',
     'waitFor', 'waitForAsync',
 ];

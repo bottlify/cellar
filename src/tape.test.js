@@ -11,7 +11,7 @@
 
 import { test } from './test.fixture.js';
 import assert from 'node:assert/strict';
-import { TAPE_MARKS_BYTES, openTape } from './advanced.js';
+import { TAPE_MARKS_BYTES, openTape, readThrough } from './advanced.js';
 import { newMemory } from './memory64.js';
 
 const AT = 4096, HEAD = 64, MARKS = 128, BYTES = 1024, SLACK = 128;
@@ -97,6 +97,57 @@ for (const wide of [false, true])
         assert.equal(openTape(options)?.read(), from);
     });
 }
+
+test('runs handed on and read far behind: the next round is written as far as they were read', ()=>{
+    const LIMIT = 256;
+    const { options, words, ring } = made(false);
+    const tape = openTape({ ...options, limit: LIMIT });
+    assert.ok(tape);
+    words[LIMIT / 4] = BYTES;
+    let seed = 9;
+    /** @param {number} n */
+    const below = n=>((seed = Math.imul(seed, 1103515245) + 12345 >>> 0) >>> 8) % n;
+    /** @type {[number, number, number][]} */
+    const handed = [];
+    let from = 0, number = 0, read = 0, full = 0;
+    for (let step = 0; step < 20_000; step++)
+    {
+        const head = words[HEAD / 4];
+        const length = 8 + 4 * below(28);
+        if (below(3) > 0 && head + length <= words[LIMIT / 4])
+        {
+            const mine = ring.subarray(head / 4, (head + length) / 4);
+            assert.ok(mine.every(one=>one === 0), `step ${step}: not read yet`);
+            mine.fill(++number);
+            mine[1] = length;
+            words[HEAD / 4] = head + length;
+        }
+        if (below(3) === 0)
+        {
+            const end = tape.whole(from);
+            end > from && handed.push([from, end, number]);
+            const next = tape.turn(end);
+            full += next & 1;
+            from = next & ~1;
+        }
+        if (below(5) === 0 && handed.length > 0)
+        {
+            const [[at, end, last]] = handed.splice(0, 1);
+            for (let word = at / 4; word < end / 4; word += ring[word + 1] / 4)
+            {
+                assert.equal(ring[word], ++read, 'every record, in its order');
+            }
+            assert.equal(read, last);
+            const seen = tape.seen();
+            assert.ok(readThrough(options.memory, AT, MARKS, at, end));
+            assert.equal(tape.seen(), seen + end - at);
+            assert.equal(tape.moved(seen, 1000), true);
+        }
+        handed.length === 0 && assert.equal(tape.turn(from) & 1, 0, 'all read: there is room');
+    }
+    assert.ok(full > 100 && tape.seen() > 20 * BYTES, `${full} times full, ${tape.seen()} bytes`);
+    assert.equal(tape.moved(tape.seen(), 5), false);
+});
 
 test('what no writer may have written is broken, past what is whole before it', ()=>{
     for (const [head, length] of [[4, 8], [BYTES + 4, 8], [64, 4], [64, 10], [64, 60], [64, -8]])

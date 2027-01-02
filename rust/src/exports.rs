@@ -172,3 +172,37 @@ pub unsafe extern "C" fn tape_passed(bytes: u32, marks: u32, place: u32) -> i32 
     }
     .passed(place) as i32
 }
+
+/// Where who hands runs on goes on from, and 1 more where the longest record has no room there.
+#[no_mangle]
+pub unsafe extern "C" fn tape_turn(
+    data: u32,
+    bytes: u32,
+    head: u32,
+    marks: u32,
+    slack: u32,
+    limit: u32,
+    to: u32,
+) -> u32 {
+    let (at, room) = Tape {
+        data,
+        bytes,
+        head,
+        marks,
+        slack,
+    }
+    .turn(limit, to);
+    at | !room as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tape_read_through(data: u32, marks: u32, from: u32, to: u32) {
+    Tape {
+        data,
+        bytes: 0,
+        head: 0,
+        marks,
+        slack: 0,
+    }
+    .read_through(from, to)
+}

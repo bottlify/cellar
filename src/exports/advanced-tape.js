@@ -5,4 +5,4 @@
  */
 
 // Why each has a file of its own: ../index.js.
-export { openTape, TAPE_MARKS_BYTES } from '../tape.js';
+export { openTape, readThrough, TAPE_MARKS_BYTES } from '../tape.js';
