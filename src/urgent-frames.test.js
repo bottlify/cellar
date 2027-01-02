@@ -806,8 +806,8 @@ test('a run asked of a keeper none of whose bodies can leave, only copies with n
     run.close();
 });
 
-test('a body of some pages that needs a segment more, the RAM all cold frames: the run made for it is'
-    + ' its own, its lists\' page with it where none has room', async()=>{
+test('a body of some pages that needs a segment more, the RAM all cold frames: the run made for it'
+    + ' is its own, its lists\' page with it where none has room', async()=>{
     for (const lists of ['none yet', 'of another segment'])
     {
         const { run, reader, space } = await fullOfFrames(lists === 'none yet' ? 0 : 1, true,
