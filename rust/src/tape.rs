@@ -9,19 +9,21 @@
 //! its last store, over zeros: so a length read says the record is whole. What was read is made
 //! zeros again, and with all read and little room left the head goes back to the start.
 //!
-//! A place among them (`Place`) is the round, how often that was, and a byte in it: what a record
-//! names may be given back, or written over, once the reader is past the place it was let go of at.
+//! A place among them is one word: the bytes written before it since the first, past 2^32 on from
+//! 0. What a record names may be given back, or written over, once the reader is past the place it
+//! was let go of at, which a program's own code finds out by one load and a compare (`passed`).
 
 use super::bell::sleep_counted;
 use super::words::{compare_exchange, get, load, notify, pause, store, zero_bytes, Woken};
 
-/// The reader's words: the bytes read, twice the rounds and one more while it starts over, how many
-/// sleep on the first, and the bytes made zeros.
+/// The reader's words: the place it is done up to, the place the head counts from, with its lowest
+/// bit set while it starts over, how many sleep on the first, and the bytes made zeros.
 pub const MARKS: u32 = 4;
 const READ: u32 = 0;
-const ROUND: u32 = 1;
+const BASE: u32 = 1;
 const SLEEPS: u32 = 2;
 const CLEARED: u32 = 3;
+const STARTING: i32 = 1;
 /// A record's words: what it is, its length in bytes with these two, and then its own.
 const LENGTH: u32 = 1;
 const LEAST: u32 = 8;
@@ -61,16 +63,10 @@ pub enum Refusal {
     Broken,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Place {
-    pub round: u32,
-    pub at: u32,
-}
-
 impl Tape {
     /// How far the reader is: where it goes on from, its own or the one before it's that ended.
     pub unsafe fn read(self) -> u32 {
-        load(self.marks + READ) as u32
+        load(self.marks + READ).wrapping_sub(load(self.marks + BASE) & !STARTING) as u32
     }
 
     /// The reader's: the record at byte `from`, the first not read or the end of one (`Record.end`).
@@ -108,19 +104,19 @@ impl Tape {
             zero_bytes(self.data + cleared / 4, 0, (to - cleared) / 4, 0);
             store(marks + CLEARED, to as i32);
         }
+        let base = load(marks + BASE) & !STARTING;
+        let place = base.wrapping_add(to as i32);
+        store(marks + READ, place);
         let mut at = to;
-        store(marks + READ, to as i32);
         if over {
-            let round = load(marks + ROUND);
-            store(marks + ROUND, round + 1);
+            store(marks + BASE, base | STARTING);
             // From where it was read alone: another may have taken room since, and the next goes on.
             if compare_exchange(self.head, to as i32, 0) == to as i32 {
                 store(marks + CLEARED, 0);
-                store(marks + READ, 0);
-                store(marks + ROUND, round.wrapping_add(2));
+                store(marks + BASE, place);
                 at = 0;
             } else {
-                store(marks + ROUND, round);
+                store(marks + BASE, base);
             }
         }
         if load(marks + SLEEPS) != 0 {
@@ -129,38 +125,43 @@ impl Tape {
         at
     }
 
-    /// Past every record there is room taken for by now.
-    pub unsafe fn now(self) -> Place {
+    /// The place past every record there is room taken for by now.
+    pub unsafe fn now(self) -> u32 {
         loop {
-            let round = load(self.marks + ROUND);
-            let at = load(self.head) as u32;
-            if round & 1 == 0 && load(self.marks + ROUND) == round {
-                return Place {
-                    round: round as u32,
-                    at,
-                };
+            let base = load(self.marks + BASE);
+            let at = load(self.head);
+            if base & STARTING == 0 && load(self.marks + BASE) == base {
+                return base.wrapping_add(at) as u32;
             }
             pause();
         }
     }
 
-    /// Whether the reader is done with all before `place`.
-    pub unsafe fn passed(self, place: Place) -> bool {
+    /// The place past the record of a writer's own, `end` the byte it ends at, asked before the
+    /// record is whole: no start over goes by it till then. One under way is waited for, as the
+    /// room may be the first of those after it, and what the head counts from not said yet.
+    #[inline(always)]
+    pub unsafe fn after(self, end: u32) -> u32 {
         loop {
-            let round = load(self.marks + ROUND);
-            let read = load(self.marks + READ) as u32;
-            if round & 1 == 0 && load(self.marks + ROUND) == round {
-                // Rounds go past the last number and on from the first.
-                let past = (round as u32).wrapping_sub(place.round) as i32;
-                return past > 0 || past == 0 && read >= place.at;
+            let base = load(self.marks + BASE);
+            if base & STARTING == 0 {
+                return base.wrapping_add(end as i32) as u32;
             }
             pause();
         }
+    }
+
+    /// Whether the reader is done with all before `place`. One not passed is less than the tape
+    /// ahead of it, whatever the count went past since.
+    #[inline(always)]
+    pub unsafe fn passed(self, place: u32) -> bool {
+        let ahead = place.wrapping_sub(load(self.marks + READ) as u32);
+        ahead == 0 || ahead > self.bytes
     }
 
     /// Sleeps till the reader moved on, at most `nanoseconds`, unless it is past `place`: whether
     /// it is. Asked again where not.
-    pub unsafe fn wait(self, place: Place, nanoseconds: i64) -> bool {
+    pub unsafe fn wait(self, place: u32, nanoseconds: i64) -> bool {
         // Read before it is asked: a move after this finds the word another, or this one asleep.
         let seen = load(self.marks + READ);
         if self.passed(place) {

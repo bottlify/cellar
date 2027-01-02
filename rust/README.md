@@ -61,7 +61,7 @@ Hold for as long as the bytes are read, not longer: a frame held never leaves fo
 
 `Tape` reads them where they lie, on one thread, while others write on. A writer takes room by a compare-and-swap of the head, writes, and stores the record's length last, by an atomic store over zeros: two words at least, what it is and its length in bytes, a multiple of 4. `next(from)` is the record there, whole, and `Record.end` where the following begins; `done(to)` says all before it is done with, and answers where to go on from. Say `done` again when there is none to read: with little room left the head then goes back to the start. Four words of the reader's, zeros at first, hold where it is, so that another goes on where one ended.
 
-`now()` is the place past all there is room taken for, and `passed(place)` whether the reader is done with all before it: what a record names may be given back, or written over, then. `wait(place, nanoseconds)` sleeps for it.
+A place is one word, the bytes written before it since the first, on from 0 past 2^32. `now()` is the place past all there is room taken for, `after(end)` the one past a writer's own record, and `passed(place)` whether the reader is done with all before it: what a record names may be given back, or written over, then. A program's own code asks it by one load: `place - READ` is 0, or more than the tape's bytes. `wait(place, nanoseconds)` sleeps for it.
 
 ## A sleep
 

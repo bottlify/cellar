@@ -17,7 +17,7 @@ import { gateOver } from './kernel-ring.fixture.js';
 import { newMemory } from './memory64.js';
 
 /** The words of the tests' tape (`gate.rs`): its head, the reader's, its bytes, slack, and counts. */
-const HEAD = 0, READ = 1, ROUND = 2, SLEEPS = 3, BYTES = 5, SLACK = 6, TAKEN = 7, FIRST = 16;
+const HEAD = 0, READ = 1, BASE = 2, SLEEPS = 3, BYTES = 5, SLACK = 6, TAKEN = 7, FIRST = 16;
 /** More than the longest record, of 40 words. */
 const LONGEST = 164;
 /** Where it lies, in words. */
@@ -80,19 +80,20 @@ for (const wide of [false, true])
                 await end();
             }
             assert.equal(words[TAKEN], 3 * count);
-            assert.equal(words[READ], words[HEAD], 'all of it read');
+            assert.equal(words[READ] - words[BASE], words[HEAD], 'all of it read');
             assert.equal(words[SLEEPS], 0);
-            assert.ok(words[ROUND] >= 2 && words[ROUND] % 2 === 0, `${words[ROUND] / 2} rounds`);
+            assert.ok(words[BASE] > 0 && words[BASE] % 4 === 0, `it starts at ${words[BASE]}`);
         });
     }
 }
 
 test('a place is passed once the reader says so, and for good, over every start over', ()=>{
     const { words, gate } = taped(512, false);
-    // As many rounds as a word holds, and on from the first.
-    words[ROUND] = -4;
-    const out = AT + 900;
-    const passed = (/** @type {number} */ n)=>gate.gate_tape_place(AT, out + 2 * n, 1) === 1;
+    // As many bytes as a word counts, and on from 0.
+    words[BASE] = words[READ] = -1200;
+    /** @type {number[]} */
+    const places = [];
+    const passed = (/** @type {number} */ n)=>gate.gate_tape_place(AT, places[n], 1) === 1;
     for (let n = 0; n < 300; n++)
     {
         // The shortest record, as a writer leaves it.
@@ -101,7 +102,7 @@ test('a place is passed once the reader says so, and for good, over every start 
         words[first] = n;
         words[first + 1] = 8;
         words[HEAD] += 8;
-        gate.gate_tape_place(AT, out + 2 * n, 0);
+        places.push(gate.gate_tape_place(AT, 0, 0));
         assert.equal(passed(n), false, `${n} is not read`);
         assert.equal(gate.gate_tape_reader(AT, n + 1, 0, 0), 1);
         for (let k = 0; k <= n; k++)
@@ -109,7 +110,36 @@ test('a place is passed once the reader says so, and for good, over every start 
             assert.equal(passed(k), true, `${k} is read, by ${n}`);
         }
     }
-    assert.ok(words[ROUND] > 4 && words[ROUND] < 100, `round ${words[ROUND]}`);
+    assert.equal(words[READ], 300 * 8 - 1200);
+    // One of long ago, though the count went half round since and so past it again.
+    for (const ago of [2 ** 31 - 8, 2 ** 31, 2 ** 31 + 8, 2 ** 32 - 520])
+    {
+        assert.equal(gate.gate_tape_place(AT, words[READ] - ago | 0, 1), 1, `${ago} bytes ago`);
+    }
+});
+
+test('a place asked while the tape starts over is counted from where it starts', async()=>{
+    const { words, thread, end } = taped(512, false);
+    // Between the two: the head is back, and what it counts from is not said yet.
+    words[BASE] = 400 | 1;
+    words[READ] = 800;
+    const wrote = thread({ role: 'writer', who: 0, count: 1 });
+    try
+    {
+        while (Atomics.load(words, HEAD) === 0)
+        {
+            await new Promise(resolve=>setTimeout(resolve, 1));
+        }
+        await new Promise(resolve=>setTimeout(resolve, 30));
+        assert.equal(words[FIRST + 1], 0, 'it waits for that, and its record with it');
+        Atomics.store(words, BASE, 800);
+        assert.equal(await thread({ role: 'reader', count: 1 }), 1);
+        assert.ok(await wrote >= 0);
+    }
+    finally
+    {
+        await end();
+    }
 });
 
 test('a head that went back or a length no writer wrote is broken, and nothing is read', ()=>{

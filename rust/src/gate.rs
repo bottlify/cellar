@@ -10,7 +10,7 @@
 use super::cache::Index;
 use super::ring::{Record, Refusal, Ring};
 use super::space::{self, Space};
-use super::tape::{self, Place, Tape};
+use super::tape::{self, Tape};
 use super::words::{byte, get, load, set, set_byte, store};
 
 fn code(refusal: Refusal) -> i32 {
@@ -410,9 +410,15 @@ pub unsafe extern "C" fn gate_tape_writer(at: u32, who: u32, count: u32) -> i32 
         for k in 2..words {
             set(first + k, spoken(who, n, k));
         }
+        let after = tape.after((first - tape.data + words) * 4);
         tape.whole(first, words * 4);
+        // Past its own record alone, and past all there are by now.
+        let now = tape.now();
+        if (tape.passed(after) || tape.passed(now)) && load(at + 8 + who) as u32 <= n {
+            return -2;
+        }
         if n % 64 == 0 {
-            let place = tape.now();
+            let place = if n % 128 == 0 { after } else { now };
             while !tape.wait(place, 1_000_000) {
                 slept += 1;
             }
@@ -471,17 +477,12 @@ pub unsafe extern "C" fn gate_tape_reader(at: u32, count: u32, ahead: u32, stop:
     read as i32
 }
 
-/// The place now into `out` where `place` is 0, else whether the reader is past the one there.
+/// The place now where `asks` is 0, else whether the reader is past `place`.
 #[no_mangle]
-pub unsafe extern "C" fn gate_tape_place(at: u32, out: u32, asks: i32) -> i32 {
+pub unsafe extern "C" fn gate_tape_place(at: u32, place: u32, asks: i32) -> u32 {
     if asks != 0 {
-        return tape(at).passed(Place {
-            round: get(out) as u32,
-            at: get(out + 1) as u32,
-        }) as i32;
+        tape(at).passed(place) as u32
+    } else {
+        tape(at).now()
     }
-    let place = tape(at).now();
-    set(out, place.round as i32);
-    set(out + 1, place.at as i32);
-    1
 }

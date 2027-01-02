@@ -25,7 +25,7 @@ import { memoryKind } from './memory64.js';
  * @property {(told: number, enters: number) => number} gate_section
  * @property {(at: number, who: number, count: number) => number} gate_tape_writer
  * @property {(at: number, count: number, ahead: number, stop: number) => number} gate_tape_reader
- * @property {(at: number, out: number, asks: number) => number} gate_tape_place
+ * @property {(at: number, place: number, asks: number) => number} gate_tape_place
  * @property {(told: number, count: number, spread: number, asked: number) => number} gate_holder
  * @property {(root: number, name: number, length: number, out: number,
  *     letsGo: number) => number} gate_body
