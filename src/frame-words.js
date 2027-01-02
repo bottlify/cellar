@@ -72,7 +72,7 @@ export const COUNTERS = /** @type {const} */ ([
     'locksBroken', 'pinsAtGone', 'discarded', 'discardPinned', 'offered', 'reclaimedLost',
     'sourced', 'filled', 'fillFailed', 'fillLater', 'owned', 'gaveForDemand', 'gaveForRun',
     'wantedOfOthers', 'othersPutOut', 'noPageFile',
-    'ceilingRefused', 'pinsRefused', 'putOutRefused', 'wantsWithdrawn',
+    'ceilingRefused', 'pinsRefused', 'pinsApart', 'putOutRefused', 'wantsWithdrawn',
     'overCommit', 'detached', 'detachRefused', 'movedLooks', 'aliasesLost',
     'lent', 'copiedOnWrite', 'lendNoRoom', 'lentEvicted',
     'zeroFaults', 'fallbackPages', 'alternatePages', 'homeWaits', 'homeWaitUs',

@@ -120,6 +120,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 ### Fixed
 
+- A pin of several frames ends where memory is short. Each frame read back from the disk could have another of the same
+  range go, without end: a program's new thread stood so for good as its stack was held.
 - The cache's index asks for its next records while half of the last range is left, where it was a quarter. They never
   move, and asked for once held memory had filled what lies below a program's homes, they lay on homes it came to.
 - A run of pages made for a thread is had at once in an account with homes and a floor for the cache. Where the

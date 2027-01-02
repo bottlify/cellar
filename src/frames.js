@@ -281,6 +281,8 @@ const RECOUNT = 1 << 22;
 const PIN_LATER = -1;
 const PIN_REFUSED = -2;
 const PIN_DONE = -3;
+/** A range short of room, whose frames had each other go as they came back. */
+const NOT_TOGETHER = -4;
 
 /** How long a thread waits for another's write or read of a frame before it says so. */
 const BUSY_WAIT_MS = 30_000;
@@ -5791,17 +5793,18 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
      * Pins the frames of `[first, first + length)`, each read back first where it is
      * on the disk: `ok` with every one pinned and resident, else none pinned. A
      * frame answered `later` is passed and the rest looked at, so a range answers
-     * `later` only where no frame of it failed. A resident range makes nothing.
+     * `later` only where no frame of it failed. A resident range makes nothing. `NOT_TOGETHER`
+     * where as many looks as twice its frames found one of them away.
      *
-     * @param {number} first @param {number} length @returns {FrameAnswer}
+     * @param {number} first @param {number} length @returns {FrameAnswer | typeof NOT_TOGETHER}
      */
-    const pinFrames = (first, length)=>{
+    const pinTogether = (first, length)=>{
         /** @type {{ waited: number } | undefined} */
         let budget;
         /** Where the look goes on from: the frames before it are resident, or `later`. */
         let from = first;
         let later = false;
-        for (;;)
+        for (let steps = 0; steps <= 2 * length; steps++)
         {
             pinLater = later;
             const blocked = locked(pinLook, from, first, length);
@@ -5866,6 +5869,41 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             {
                 return got;
             }
+        }
+        return NOT_TOGETHER;
+    };
+    /**
+     * `pinTogether`, and where short of room each frame brought back had another of them go, which
+     * could go on for ever: one after another then, each held from there on, all let go of where
+     * one cannot be had.
+     *
+     * @param {number} first @param {number} length @returns {FrameAnswer}
+     */
+    const pinFrames = (first, length)=>{
+        const together = pinTogether(first, length);
+        if (together !== NOT_TOGETHER)
+        {
+            return together;
+        }
+        count1('pinsApart');
+        let held = 0;
+        try
+        {
+            while (held < length)
+            {
+                const one = pinTogether(first + held, 1);
+                if (one !== 'ok')
+                {
+                    return one === NOT_TOGETHER ? 'later' : one;
+                }
+                held++;
+            }
+            held = 0;
+            return 'ok';
+        }
+        finally
+        {
+            held > 0 && releaseFrames(first, held);
         }
     };
     /** `pinFrames` by the crate where they are on their pages, as nearly always; all else is for

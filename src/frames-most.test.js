@@ -105,3 +105,87 @@ test('a disk read that loses the last slot keeps its copy for retry', ()=>{
     assert.equal(space.close({ end: true }), true);
     assert.equal(pages.free(), pages.count);
 });
+
+/** A page file in memory that says it is asked too often, where a call would never end. */
+const countedFile = ()=>{
+    /** @type {Map<string, Uint8Array>} */
+    const kept = new Map();
+    const file = { restores: 0,
+        evict: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
+            kept.set(name, view.slice());
+            return true;
+        },
+        restore: (/** @type {string} */ name, /** @type {Uint8Array} */ view)=>{
+            if (++file.restores > 5000)
+            {
+                throw new Error('a pin reads frames back without end');
+            }
+            view.set(/** @type {Uint8Array} */ (kept.get(name)));
+            return true;
+        },
+        drop: (/** @type {string} */ name)=>void kept.delete(name) };
+    return file;
+};
+
+/** How many pages are left for frames, by whom they are kept from more; and what a pin answers. */
+const SHORT = /** @type {const} */ (['its ceiling', 'another taker of pages'].flatMap(by=>
+    [[6, ['ok']], [5, ['ok']], [4, ['later', 'failed']], [2, ['later', 'failed']]].map(
+        ([room, answers])=>({ by, room, answers }))));
+for (const { by, room, answers } of SHORT)
+{
+    test(`a range of four frames pinned with ${room} pages left by ${by}, one of them pinned: ${
+        answers.join(' or ')}, and never without end`, ()=>{
+        const memory = memoryFor(8, 16);
+        const file = countedFile();
+        const { space, pages, table } = openSpace(memory, 8, 16, file,
+            by === 'its ceiling' ? { most: room } : {});
+        closeTable(table);
+        assert.equal(space.map(0, F), 'ok');
+        const others = [];
+        while (by !== 'its ceiling' && pages.free() > room - 1)
+        {
+            others.push(pages.take()?.page ?? -1);
+        }
+        for (let frame = 0; frame < 8; frame++)
+        {
+            let answer = frame === 0 ? 'ok' : space.map(frame * F, F);
+            for (let tries = 0; answer === 'later' && tries < 20; tries++)
+            {
+                space.settle();
+                answer = space.map(frame * F, F);
+            }
+            assert.equal(answer, 'ok');
+            writeByte(memory, table, space, frame * F + 7, frame + 1);
+        }
+        assert.equal(space.pin(7 * F, F), 'ok');
+        space.evictNow(0, 7 * F);
+        space.settle();
+        // Some of them there: each of the others brought back may have one of these go.
+        for (const frame of [1, 2, 3])
+        {
+            room > 2 && assert.equal(space.fault(frame), 'ok');
+        }
+        const pins = space.figures().pinsNow;
+        let answer = space.pin(0, 4 * F);
+        for (let tries = 0; answer === 'later' && tries < 20; tries++)
+        {
+            space.settle();
+            answer = space.pin(0, 4 * F);
+        }
+        assert.ok(/** @type {readonly string[]} */ (answers).includes(answer), answer);
+        assert.ok(file.restores < 500, `${file.restores} frames read back`);
+        assert.equal(space.figures().pinsNow, pins + (answer === 'ok' ? 4 : 0), 'all or none');
+        if (answer === 'ok')
+        {
+            for (let frame = 0; frame < 4; frame++)
+            {
+                assert.equal(readByte(memory, table, space, frame * F + 7), frame + 1);
+            }
+            assert.ok(space.release(0, 4 * F));
+        }
+        assert.ok(space.release(7 * F, F));
+        others.forEach(page=>pages.give(page));
+        assert.equal(space.close({ end: true }), true);
+        assert.equal(pages.free(), pages.count);
+    });
+}
