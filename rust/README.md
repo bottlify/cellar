@@ -45,6 +45,10 @@ Hold for as long as the bytes are read, not longer: a frame held never leaves fo
 
 `space.touch(address)` is for an access that met a frame marked by the clock: on `Ok` read its entry again and go on.
 
+## A section
+
+`space.enter()` and `space.leave()` are `quiet.enter` and `quiet.leave` of this thread, whose opening is the space's own: what it reads of the frame table between them it may keep until it leaves. Read nothing of the table before, and take nothing of it out. A refusal changed nothing: call JavaScript's `enter`, which says why, or `leave`, which also lets out a thread said gone.
+
 ## A body of the cache
 
 `Index::at(root)` opens the cache's index, `root` the word its root begins at (`keeper.shared.root / 4`), `None` where none lies there. `index.find(name, length)` finds a name by its UTF-16 units at word `name`, `index.enter(found)` holds the body where it lies, hot, and `index.leave(body)` lets it go. A `None` or a refusal is for JavaScript's `reader.with`, which reads it off the disk.

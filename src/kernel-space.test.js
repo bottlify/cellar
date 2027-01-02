@@ -519,3 +519,46 @@ test('a thread holds and reads frames by the crate while this one puts them out 
     assert.equal(s.space.figures().pinsNow, 0);
     assert.equal(s.space.figures().pinned, 0);
 });
+
+test('a section is entered and left by the crate as by `enter` and `leave`, the same words after,'
+    + ' and what it refuses is theirs to say', async()=>{
+    const s = await toldSpace(4, 4);
+    const { quiet, gate, told } = s;
+    const words = new Int32Array(s.memory.buffer, quiet.at, quiet.bytes / 4);
+    const slot = quiet.join();
+    for (let n = 0; n < 6; n++)
+    {
+        // Tickets between: each entry says the era it is made at.
+        n % 2 === 1 && quiet.ticket();
+        quiet.enter(slot);
+        const inside = words.slice();
+        quiet.leave(slot);
+        const outside = words.slice();
+        assert.equal(gate.gate_section(told, 1), 1);
+        assert.deepEqual(words, inside);
+        const ticket = quiet.ticket();
+        assert.equal(quiet.passed(ticket), false, 'one inside holds a ticket back');
+        assert.equal(gate.gate_section(told, 1), NOT_HERE, 'entered twice');
+        assert.throws(()=>quiet.enter(slot), /entered twice/);
+        assert.equal(gate.gate_section(told, 0), 1);
+        assert.deepEqual(words.subarray(1), outside.subarray(1));
+        assert.equal(quiet.passed(ticket), true);
+        assert.equal(gate.gate_section(told, 0), NOT_HERE, 'left twice');
+        assert.throws(()=>quiet.leave(slot), /it was not in/);
+    }
+    quiet.part(slot);
+    assert.equal(gate.gate_section(told, 1), NOT_HERE, 'not joined');
+    quiet.join();
+    // Said gone inside: neither way changes a word, and `leave` lets it out.
+    assert.equal(gate.gate_section(told, 1), 1);
+    const fence = s.words[told + 9];
+    s.words[fence]++;
+    const before = words.slice();
+    assert.equal(gate.gate_section(told, 0), FENCED);
+    assert.deepEqual(words, before);
+    s.words[fence]--;
+    assert.equal(gate.gate_section(told, 0), 1);
+    s.words[fence]++;
+    assert.equal(gate.gate_section(told, 1), FENCED);
+    s.words[fence]--;
+});

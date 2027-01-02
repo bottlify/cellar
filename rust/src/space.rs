@@ -74,6 +74,9 @@ const FLAGS: u32 = 14;
 const AWAY: u32 = 15;
 /// The page frame 0 is at home on.
 const HOMES: u32 = 16;
+/// The era of its quiet words (`quiet.js`), and this thread's own word there, 0 with none.
+const ERA: u32 = 17;
+const SLOT: u32 = 18;
 
 /// Bytes held where they lie, until `release`: those from the address asked for that follow one
 /// another, which may be fewer than were asked for.
@@ -117,6 +120,41 @@ impl Space {
     #[inline(always)]
     unsafe fn word(self, which: u32) -> u32 {
         get(self.told + which) as u32
+    }
+
+    /// Enters a section (`Quiet.enter`): what this thread reads of the table from here on it may
+    /// keep until `leave`. Refused, nothing was changed: JavaScript's `enter` then says why.
+    #[inline(always)]
+    pub unsafe fn enter(self) -> Result<(), Refusal> {
+        let slot = self.word(SLOT);
+        if load(self.word(FENCE)) as u32 != self.word(MINE) {
+            return Err(Refusal::Fenced);
+        }
+        let now = if slot == 0 { 0 } else { load(slot) };
+        // In one step from what it read: a repair that parted the slot meanwhile is not undone.
+        // An era read before another's ticket says this thread older than it is: that one waits.
+        if now == 0
+            || now & 1 != 0
+            || compare_exchange(slot, now, load(self.word(ERA)) << 1 | 1) != now
+        {
+            return Err(Refusal::NotHere);
+        }
+        Ok(())
+    }
+
+    /// Leaves it (`Quiet.leave`). Refused, the thread may be inside still: JavaScript's `leave` is
+    /// to be called, which lets a fenced one out too.
+    #[inline(always)]
+    pub unsafe fn leave(self) -> Result<(), Refusal> {
+        let slot = self.word(SLOT);
+        if load(self.word(FENCE)) as u32 != self.word(MINE) {
+            return Err(Refusal::Fenced);
+        }
+        let now = if slot == 0 { 0 } else { load(slot) };
+        if now & 1 == 0 || compare_exchange(slot, now, now & !1) != now {
+            return Err(Refusal::NotHere);
+        }
+        Ok(())
     }
 
     /// Where a frame's words lie, 0 with none: no frame of its chunk was ever mapped.

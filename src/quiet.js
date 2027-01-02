@@ -126,6 +126,8 @@ export function openQuiet({ memory, at, slots, identity, joins = true }){
         memory,
         at,
         bytes: quietBytes({ slots }),
+        /** {@internal} Where this thread's own word lies, a byte of the memory: 0 with none. */
+        ownAt: own < 0 ? 0 : at + (HEAD_WORDS + own) * 4,
         /** This thread's slot, taken: its identity's place less one. */
         join(){
             check();

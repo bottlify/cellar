@@ -22,6 +22,7 @@ import { memoryKind } from './memory64.js';
  * @property {(told: number, address: number, turn: number, waits: bigint) => number}
  *     gate_hold_across
  * @property {(told: number, address: number) => number} gate_touch
+ * @property {(told: number, enters: number) => number} gate_section
  * @property {(told: number, count: number, spread: number, asked: number) => number} gate_holder
  * @property {(root: number, name: number, length: number, out: number,
  *     letsGo: number) => number} gate_body

@@ -212,6 +212,20 @@ pub unsafe extern "C" fn gate_hold(
     }
 }
 
+/// A section entered where `enters`, else left: 1, or why not.
+#[no_mangle]
+pub unsafe extern "C" fn gate_section(told: u32, enters: i32) -> i32 {
+    let space = Space::at(told);
+    match if enters != 0 {
+        space.enter()
+    } else {
+        space.leave()
+    } {
+        Ok(()) => 1,
+        Err(refusal) => why(refusal),
+    }
+}
+
 /// The trimmed frame of `address` said used: 1, or why not.
 #[no_mangle]
 pub unsafe extern "C" fn gate_touch(told: u32, address: f64) -> i32 {

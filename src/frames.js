@@ -117,7 +117,7 @@ const OWN = 256;
 const FLAGS = OFFERED | LOST | SOURCE | DIRTY | OWN;
 const PIN_SHIFT = 9;
 /** The bytes `tell` writes. */
-export const TOLD_BYTES = 68;
+export const TOLD_BYTES = 76;
 /** The most pins a frame holds: one more would reach the word's sign. */
 export const MOST_PINS = (2 ** 31 - 1) >>> PIN_SHIFT;
 
@@ -8011,7 +8011,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
                 HEAD + C('releases'), id, fence.word, fence.mine, HEAD + C('touched'),
                 HEAD + LAYOUT,
                 HEAD + WINDOW_AT, (pageFlags?.byteOffset ?? 0) / 4, Math.imul(awayBit, 0x01010101),
-                pages.homesAt]);
+                pages.homesAt, quiet.at / 4, (quiet.ownAt ?? 0) / 4]);
         },
         /**
          * `tell`, and this opening's pins are the crate's from then on (`pin`, `release`), where it
