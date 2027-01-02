@@ -2420,10 +2420,9 @@ async function keeperOf(options, taking){
         }
         // Kept off a program's homes, with no pages beside them: a segment that lies there already
         // is filled before one more is begun, which would cut up what is free.
-        // Not what never moves: room below the homes was made for it (`lowRoomFor`).
-        if (list !== heldSegments && avoidEnd > 0
-            && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
-            && arena.beside?.(need + listsOf(coverFor(need))) === false)
+        // What never moves too, off all the homes there are: each body had a page of its own there.
+        if (avoidEnd > 0 && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
+            && arena.beside?.(need + listsOf(coverFor(need)), list === heldSegments) === false)
         {
             return -1;
         }
@@ -3817,6 +3816,25 @@ async function keeperOf(options, taking){
         return stayedAt.has(at) || holdsAt(at);
     };
     /**
+     * Whether a segment of held memory has room for `length` bytes as it is: no body need move for
+     * them. One on a program's homes too, as its page is there already.
+     *
+     * @param {number} length
+     */
+    const heldRoom = length=>{
+        for (let i = ownsSegment(length) ? heldSegments.length : 0; i < heldSegments.length; i++)
+        {
+            const buddy = buddyOf(heldSegments[i]);
+            const offset = buddy.place(length, segmentAt(heldSegments[i]).reach);
+            if (offset >= 0)
+            {
+                buddy.give(offset, length);
+                return true;
+            }
+        }
+        return false;
+    };
+    /**
      * Pages below a program's homes for memory of `length` bytes that will be held, before it is
      * placed: where none are free there, the bodies of the fewest move beside the homes for it, as
      * far as there is room. At the far end of the RAM a program came to it, and one page of its
@@ -3826,7 +3844,7 @@ async function keeperOf(options, taking){
      */
     const lowRoomFor = length=>{
         lowMade = false;
-        if ((arena.homesEnd?.() ?? 0) === 0 || arena.clearableLow === undefined)
+        if ((arena.homesEnd?.() ?? 0) === 0 || arena.clearableLow === undefined || heldRoom(length))
         {
             return;
         }

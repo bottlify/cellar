@@ -1993,3 +1993,44 @@ test('a frame of the window the clock trimmed, said used by the crate: its pages
     assert.ok(seen.home > 20 && seen.astray > 20, JSON.stringify(seen));
     run.close();
 });
+
+test('small bodies held share pages with no room beside a program\'s homes, and give them back',
+    async()=>{
+        // Each was refused every segment that lay on the homes, and given one more there: a page of
+        // its own, and a 64-bit game had 37 MiB of bodies in 708 MiB of the RAM.
+        const s = await windowed();
+        const { run, space } = s;
+        const keeper = await run.openKeeper({ disk: null });
+        const reader = run.reader({ ...keeper.calls });
+        assert.equal(space.map(0, 4 * F), 'ok');
+        const homes = { from: s.home / F, to: (s.home + 64 * MIB) / F };
+        /** @type {number[]} */
+        const inside = [];
+        for (let one = run.pages.take(); one !== null; one = run.pages.take())
+        {
+            run.pages.placed(one.page);
+            one.page >= homes.from && one.page < homes.to && inside.push(one.page);
+        }
+        inside.forEach(page=>run.pages.give(page));
+        const before = run.pages.free();
+        const next = numbers();
+        /** @type {{ name: string, until: number }[]} */
+        let live = [];
+        for (let n = 0; n < 10_000; n++)
+        {
+            const name = `held/${n}`;
+            assert.ok(reader.hold(name, 3072 + next(1024), { urgent: true }), name);
+            live.push({ name, until: n + next(3000) });
+            if (n % 100 === 99)
+            {
+                live.filter(({ until })=>until <= n).forEach(one=>reader.abandon(one.name));
+                live = live.filter(({ until })=>until > n);
+            }
+        }
+        const { placedBytes, segmentBytes } = keeper.figures();
+        assert.ok(placedBytes * 2 >= segmentBytes,
+            `${placedBytes} bytes of bodies in ${segmentBytes}`);
+        live.forEach(({ name })=>reader.abandon(name));
+        keeper.sweep();
+        assert.ok(run.pages.free() >= before - 16, `${run.pages.free()} free of ${before}`);
+    });

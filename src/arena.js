@@ -94,7 +94,7 @@ export const RANGE_UNIT = 4096;
  *     homesTop?: () => number,
  *     overFloor?: () => number, forCache?: () => Arena,
  *     homesFrom?: number,
- *     beside?: (bytes: number) => boolean,
+ *     beside?: (bytes: number, stays?: boolean) => boolean,
  *     homesEnd?: () => number,
  *     placeWanted?: () => ({ at: number, bytes: number, gently?: boolean } | null),
  *     placeCleared?: (place: { at: number, bytes: number, gently?: boolean },

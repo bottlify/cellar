@@ -598,6 +598,8 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     the highest run of `length` free pages starting at a multiple of `unit`, not taken: where
  *     a range that grows in place (`takeAt` after it) meets the lowest pages others take last;
  *     null where none is
+ * @property {(length: number) => boolean} offHomes  {@internal} whether a run of `length` lies
+ *     free off all the homes there are
  * @property {(length: number) => boolean} besideHomes  {@internal} whether a run of `length`
  *     pages is free beside the homes a space's program is on
  * @property {(length: number, unit?: number, among?: boolean) => (number | null)} roomToGrow
@@ -3730,6 +3732,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             return spared(length) ? pastWaiters(anyRun(length, unit, kind), length) : null;
         },
         besideHomes: length=>homes.count === 0 || besideRun(length, 1) >= 0,
+        offHomes: length=>homes.count === 0 || highestIn(0, homesLo, length, 1) >= 0
+            || highestIn(homesLo + homes.count, count, length, 1) >= 0,
         rowRoom(length){
             readKept();
             const half = Math.ceil(length / 2);
@@ -5215,7 +5219,9 @@ export function pageArena(memory, pages, mark = PLACED, cache = false){
                 bytes: place.length * PAGE_BYTES, gently: place.gently };
         },
         homesFrom: pages.homesAt * PAGE_BYTES,
-        beside: bytes=>pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES))),
+        // `stays`: for what never moves, off all the homes there are.
+        beside: (bytes, stays = false)=>(stays ? pages.offHomes(Math.ceil(bytes / PAGE_BYTES))
+            : pages.besideHomes(Math.max(GROW_LEAST, Math.ceil(bytes / PAGE_BYTES)))),
         homesEnd: ()=>pages.homesEnd() * PAGE_BYTES,
         placeCleared: ({ at, bytes, gently }, stays)=>pages.placeCleared({ page: at / PAGE_BYTES,
             length: bytes / PAGE_BYTES, gently }, stays),
