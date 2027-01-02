@@ -1766,19 +1766,31 @@ async function keeperOf(options, taking){
     let oldestKeys = new Float64Array(0);
     let oldestTicks = new Int32Array(0);
     /**
-     * What a shared segment's room lists cover from its take: the whole of it, or where
-     * it reaches the arena's pages, as much as one unit of them holds lists for (2 MiB
-     * of 64 KiB pages). They grow as bodies fill them (`widen`), so a segment the pages
-     * after it hold to a few bodies costs a page of lists, not those of the whole.
+     * What one unit of the arena holds lists for, in a segment that reaches its pages (2 MiB of
+     * 64 KiB pages): what lists past those that share a page (`sharesPage`) cover at the least.
      */
-    let firstCover = segmentBytes;
+    let pageCover = segmentBytes;
     if (reaching)
     {
-        while (firstCover > holdUnit && buddyBytes(firstCover) > holdUnit)
+        while (pageCover > holdUnit && buddyBytes(pageCover) > holdUnit)
         {
-            firstCover /= 2;
+            pageCover /= 2;
         }
     }
+    /**
+     * Whether the room lists of `cover` bytes lie with others' in one page: in a memory that is
+     * full a segment holds a page or two, and a page of lists each doubled what the cache took.
+     *
+     * @param {number} cover
+     */
+    const sharesPage = cover=>reaching && buddyBytes(cover) * 4 <= holdUnit;
+    /**
+     * What a shared segment's room lists cover from its take: the whole of it, or where it reaches
+     * the arena's pages, one of them. They grow as bodies fill them (`widen`).
+     */
+    const firstCover = reaching ? sharesPage(holdUnit) ? holdUnit : pageCover : segmentBytes;
+    /** What lists cover that cover `cover` no more. @param {number} cover */
+    const wider = cover=>(sharesPage(cover * 2) ? cover * 2 : Math.max(cover * 2, pageCover));
     /**
      * What the lists of a segment begun for `need` bytes cover from its take: them all, as longer
      * lists asked beside a run of pages made for it are refused, and the run given back for want
@@ -1790,20 +1802,94 @@ async function keeperOf(options, taking){
         let cover = firstCover;
         while (cover < need && cover < segmentBytes)
         {
-            cover *= 2;
+            cover = wider(cover);
         }
         return cover;
     };
-    /** What room lists covering `cover` bytes hold of the memory. @param {number} cover */
-    const listsOf = cover=>heldOf(buddyBytes(cover));
+    /**
+     * The pages room lists share, each with the room in it, its own lists first there.
+     *
+     * @type {{ at: number, room: import('./buddy.js').Buddy }[]}
+     */
+    const listPages = [];
+    /** The pages of their own that room lists covering `cover` hold. @param {number} cover */
+    const listsOf = cover=>(sharesPage(cover) ? 0 : heldOf(buddyBytes(cover)));
+    /** What lists covering `cover` would take of the memory now. @param {number} cover */
+    const listsNeed = cover=>(!sharesPage(cover) ? heldOf(buddyBytes(cover))
+        : listPages.some(({ room })=>room.largest() >= buddyBytes(cover)) ? 0 : holdUnit);
+    /**
+     * Where room lists covering `cover` may be made, not within `[from, end)`: -1 where the memory
+     * has no room.
+     *
+     * @param {number} cover @param {boolean} [stays]  held memory's @param {number} [from]
+     * @param {number} [end]
+     */
+    const takeLists = (cover, stays = false, from = 0, end = 0)=>{
+        const bytes = buddyBytes(cover);
+        const shares = sharesPage(cover);
+        for (let i = shares ? 0 : listPages.length; i < listPages.length; i++)
+        {
+            const { at, room } = listPages[i];
+            const offset = at < end && at + holdUnit > from ? -1 : room.place(bytes);
+            if (offset >= 0)
+            {
+                return at + offset;
+            }
+        }
+        /** @type {number[]} */
+        const inside = [];
+        let at = takeSegment(shares ? holdUnit : bytes, RANGE_UNIT, undefined, stays);
+        for (; at >= 0 && at < end && at + heldOf(bytes) > from;
+            at = takeSegment(shares ? holdUnit : bytes, RANGE_UNIT, undefined, stays))
+        {
+            inside.push(at);
+        }
+        for (const range of inside)
+        {
+            arena.give(range, shares ? holdUnit : bytes);
+            sayTaken(-heldOf(bytes));
+        }
+        if (at < 0)
+        {
+            return -1;
+        }
+        controlTaken += heldOf(bytes);
+        if (!shares)
+        {
+            return at;
+        }
+        const room = openLists(at, holdUnit, true);
+        room.place(buddyBytes(holdUnit));
+        listPages.push({ at, room });
+        return at + room.place(bytes);
+    };
+    /** The room lists at `at`, which cover `cover`, let go of. @param {number} at @param {number} cover */
+    const giveLists = (at, cover)=>{
+        if (!sharesPage(cover))
+        {
+            giveRange(at, buddyBytes(cover));
+            return;
+        }
+        const i = listPages.findIndex(one=>at >= one.at && at < one.at + holdUnit);
+        const page = listPages[i];
+        page.room.give(at - page.at, buddyBytes(cover));
+        if (page.room.used() === grainsOf(buddyBytes(holdUnit)))
+        {
+            listPages.splice(i, 1);
+            giveRange(page.at, holdUnit);
+        }
+    };
     /** What the room lists of the segments of `list` hold of the memory. @param {number[]} list */
     const listsHeld = list=>{
         let bytes = 0;
+        let small = 0;
         for (let i = 0; i < list.length; i++)
         {
-            bytes += listsOf(segmentAt(list[i]).cover);
+            const { cover } = segmentAt(list[i]);
+            bytes += listsOf(cover);
+            small += sharesPage(cover) ? grainsOf(buddyBytes(cover)) : 0;
         }
-        return bytes;
+        return bytes + heldOf(small);
     };
     /**
      * The segments of their own held now: as many as the budget holds, not
@@ -1864,14 +1950,7 @@ async function keeperOf(options, taking){
             length: 0, reach: 0, away: 0, recallAt: -1, recallOn: -1, stoppedAt: -1,
             weighed: false,
             owner: -1 });
-        if (buddy === null)
-        {
-            ownHeld.add(at);
-        }
-        else
-        {
-            controlTaken += listsOf(cover);
-        }
+        buddy === null && ownHeld.add(at);
         counts.segmentsMade++;
         settleControl();
         return at;
@@ -2001,7 +2080,7 @@ async function keeperOf(options, taking){
         }
         if (one.lists >= 0)
         {
-            giveRange(one.lists, buddyBytes(one.cover));
+            giveLists(one.lists, one.cover);
         }
         ownHeld.delete(at);
         segments[at] = null;
@@ -2040,13 +2119,13 @@ async function keeperOf(options, taking){
         // so a run the spaces make for its refusal is taken whole (a run kept is taken by
         // no other take). Else the lists first, so they leave the pages after the body
         // free for growth: two pages apart, which the spaces' demand gives as any.
-        const together = reaching && whole > holdUnit;
         const stays = list === heldSegments;
         const cover = coverFor(whole);
-        const listsRoom = listsOf(cover);
+        const together = reaching && whole > holdUnit && !sharesPage(cover);
+        const listsRoom = together ? listsOf(cover) : 0;
         const lists = together
             ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays)
-            : takeSegment(buddyBytes(cover), RANGE_UNIT, undefined, stays);
+            : takeLists(cover, stays);
         const base = lists < 0 ? -1 : together ? lists + listsRoom
             : reaching ? takeSegment(whole, segmentAlign, segmentBytes, stays)
                 : takeSegment(segmentBytes);
@@ -2054,19 +2133,20 @@ async function keeperOf(options, taking){
         {
             if (!together && lists >= 0)
             {
-                arena.give(lists, buddyBytes(cover));
-                sayTaken(-buddyBytes(cover));
+                giveLists(lists, cover);
+                sayTaken(-listsNeed(cover));
             }
             // Both ranges, whichever was refused: with room for that one alone the next
             // take would be refused the other.
             if (!together && reaching && whole > 0)
             {
-                refusedBytes = -(heldOf(buddyBytes(cover)) + heldOf(whole));
+                refusedBytes = -(listsNeed(cover) + heldOf(whole));
             }
             heldBytes -= whole;
             account.give(whole, kind);
             return -1;
         }
+        controlTaken += listsRoom;
         const at = addSegment(base, segmentBytes, lists, cover);
         segmentAt(at).reach = whole;
         const zeroTo = zeroAsked && arena.takesZero === true ? whole : 0;
@@ -2238,8 +2318,8 @@ async function keeperOf(options, taking){
      */
     const widen = at=>{
         const one = segmentAt(at);
-        const cover = one.cover * 2;
-        const lists = takeSegment(buddyBytes(cover), RANGE_UNIT);
+        const cover = wider(one.cover);
+        const lists = takeLists(cover);
         if (lists < 0)
         {
             return false;
@@ -2247,8 +2327,7 @@ async function keeperOf(options, taking){
         const buddy = buddyOf(at);
         memoryBytes = viewReaching(memoryBytes, arena.memory, lists + buddyBytes(cover));
         one.buddy = buddy.grown(cover, { memory: arena.memory, at: lists });
-        giveRange(one.lists, buddyBytes(one.cover));
-        controlTaken += listsOf(cover);
+        giveLists(one.lists, one.cover);
         one.lists = lists;
         one.cover = cover;
         settleControl();
@@ -2340,9 +2419,14 @@ async function keeperOf(options, taking){
     /** The bytes of the memory being cleared (`clearPlace`): no body is placed in a segment there. */
     let avoidFrom = 0;
     let avoidEnd = 0;
-    /** Whether segment `at` reaches into them. @param {number} at */
-    const avoided = at=>avoidEnd > 0 && segmentAt(at).base < avoidEnd
-        && segmentAt(at).base + segmentAt(at).size > avoidFrom;
+    /**
+     * Whether segment `at` reaches into them, or would with its first `bytes` held. Not by what it
+     * may grow to: each body below a program's homes had a segment of its own for that.
+     *
+     * @param {number} at @param {number} [bytes]
+     */
+    const avoided = (at, bytes = segmentAt(at).reach)=>avoidEnd > 0
+        && segmentAt(at).base < avoidEnd && segmentAt(at).base + bytes > avoidFrom;
     /**
      * Room for `length` bytes in a segment of `list`: where it is (a place,
      * `segmentOf`, `offsetOf`), or -1. Within the memory the segments hold
@@ -2398,7 +2482,8 @@ async function keeperOf(options, taking){
             {
                 continue;
             }
-            if (!grow(at, Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length))), offset))
+            const reach = Math.max(segmentAt(at).reach, pageOf(offset + grainsOf(length)));
+            if (avoided(at, heldOf(reach)) || !grow(at, reach, offset))
             {
                 buddyOf(at).give(offset, length);
                 continue;
@@ -2422,7 +2507,7 @@ async function keeperOf(options, taking){
         // is filled before one more is begun, which would cut up what is free.
         // What never moves too, off all the homes there are: each body had a page of its own there.
         if (avoidEnd > 0 && avoidEnd >= (arena.homesEnd?.() ?? Infinity)
-            && arena.beside?.(need + listsOf(coverFor(need)), list === heldSegments) === false)
+            && arena.beside?.(need + listsNeed(coverFor(need)), list === heldSegments) === false)
         {
             return -1;
         }
@@ -3740,27 +3825,15 @@ async function keeperOf(options, taking){
     const moveLists = (at, from, end)=>{
         const one = segmentAt(at);
         const bytes = buddyBytes(one.cover);
-        /** @type {number[]} */
-        const inside = [];
-        let lists = takeSegment(bytes, RANGE_UNIT);
-        for (; lists >= 0 && lists < end && lists + bytes > from;
-            lists = takeSegment(bytes, RANGE_UNIT))
-        {
-            inside.push(lists);
-        }
-        for (const range of inside)
-        {
-            arena.give(range, bytes);
-            sayTaken(-bytes);
-        }
+        const lists = takeLists(one.cover, false, from, end);
         if (lists < 0)
         {
             return;
         }
         memoryBytes = viewReaching(memoryBytes, arena.memory, Math.max(lists, one.lists) + bytes);
         memoryBytes.copyWithin(lists, one.lists, one.lists + bytes);
-        arena.give(one.lists, bytes);
-        sayTaken(-bytes);
+        giveLists(one.lists, one.cover);
+        sayTaken(-listsOf(one.cover));
         one.lists = lists;
         one.buddy = openLists(lists, one.cover, false);
     };
@@ -3849,7 +3922,7 @@ async function keeperOf(options, taking){
             return;
         }
         const need = ownsSegment(length) ? heldOf(length)
-            : heldOf(freshNeed(length)) + listsOf(coverFor(freshNeed(length)));
+            : heldOf(freshNeed(length)) + listsNeed(coverFor(freshNeed(length)));
         // The room lists of a segment begun for what moves may take a page of it: once more then.
         for (let tries = 0; tries < LOW_TRIES; tries++)
         {
@@ -4138,7 +4211,18 @@ async function keeperOf(options, taking){
     };
 
     /** The arena takes the lists back with their segments, including their last page. */
-    const segmentStorage = ()=>heldBytes + listsHeld(liveSegments) + listsHeld(heldSegments);
+    const segmentStorage = ()=>{
+        let bytes = heldBytes + listPages.length * holdUnit;
+        for (let i = 0; i < liveSegments.length; i++)
+        {
+            bytes += listsOf(segmentAt(liveSegments[i]).cover);
+        }
+        for (let i = 0; i < heldSegments.length; i++)
+        {
+            bytes += listsOf(segmentAt(heldSegments[i]).cover);
+        }
+        return bytes;
+    };
     /** Moves on as a body is placed or its room given. */
     let roomMoves = 0;
     /** What held memory was weighed at last, at which `roomMoves` and storage. */
@@ -4254,7 +4338,7 @@ async function keeperOf(options, taking){
             if (allCanLeave(runOwners, inside, spare))
             {
                 rangesOf(at, ranges);
-                if (one.lists >= 0)
+                if (one.lists >= 0 && !sharesPage(one.cover))
                 {
                     ranges.push(one.lists, buddyBytes(one.cover), at);
                 }
@@ -4296,7 +4380,7 @@ async function keeperOf(options, taking){
      */
     const makePlace = (need, spare)=>{
         roomCosts();
-        const bytes = need + listsOf(coverFor(need));
+        const bytes = need + listsNeed(coverFor(need));
         if (reaching && need > holdUnit)
         {
             // Whole segments first, which lie together; else a run's bodies one by one.

@@ -2012,6 +2012,7 @@ test('small bodies held share pages with no room beside a program\'s homes, and 
             one.page >= homes.from && one.page < homes.to && inside.push(one.page);
         }
         inside.forEach(page=>run.pages.give(page));
+        assert.ok(reader.hold('held/first', 3072), 'the index has its pages by then');
         const before = run.pages.free();
         const next = numbers();
         /** @type {{ name: string, until: number }[]} */
@@ -2027,10 +2028,35 @@ test('small bodies held share pages with no room beside a program\'s homes, and 
                 live = live.filter(({ until })=>until > n);
             }
         }
-        const { placedBytes, segmentBytes } = keeper.figures();
-        assert.ok(placedBytes * 2 >= segmentBytes,
-            `${placedBytes} bytes of bodies in ${segmentBytes}`);
+        // By the pages gone, the segments' room lists among them.
+        const { placedBytes } = keeper.figures();
+        const taken = (before - run.pages.free()) * F;
+        assert.ok(placedBytes * 2 >= taken, `${placedBytes} bytes of bodies in ${taken}`);
         live.forEach(({ name })=>reader.abandon(name));
         keeper.sweep();
         assert.ok(run.pages.free() >= before - 16, `${run.pages.free()} free of ${before}`);
     });
+
+test('small bodies held below a program\'s homes fill one segment before the next', async()=>{
+    // A segment counted as on the homes by what it might grow to, so each had one of its own.
+    const s = await windowed();
+    const keeper = await s.run.openKeeper({ disk: null });
+    const reader = s.run.reader({ ...keeper.calls });
+    assert.equal(s.space.map(0, 4 * F), 'ok');
+    // Others' up to 8 MiB below the homes: less than a segment may grow to.
+    /** @type {number[]} */
+    const near = [];
+    for (let one = s.run.pages.take(); one !== null; one = s.run.pages.take())
+    {
+        s.run.pages.placed(one.page);
+        one.page >= (s.home - 8 * MIB) / F && near.push(one.page);
+    }
+    near.forEach(page=>s.run.pages.give(page));
+    for (let n = 0; n < 200; n++)
+    {
+        const body = reader.hold(`held/${n}`, 3584);
+        assert.ok(body !== null && body.byteOffset < s.home, `held/${n}`);
+    }
+    const { segments } = keeper.figures();
+    assert.ok(segments <= 2, `${segments} segments for 800 KiB`);
+});
