@@ -224,6 +224,12 @@ const NOT_THROWN = Symbol('no error');
  * (`findFew`), where its hand would turn far to meet one.
  */
 const FEW_IN = 64;
+/**
+ * So few frames resident and a space puts out none of them for its next: an instruction may need as
+ * many at once - its code, what it reads and writes, its stack, each over an edge - and one put
+ * out for the other, round and round, never ends. Another space's go, where one holds more.
+ */
+const OWN_LEAST = 16;
 const F_PAGE = 2;
 /**
  * In a frame's page word, above its page: the frame was detached and an entry of
@@ -4146,7 +4152,10 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             settle();
             free = roomNow();
         }
-        if (free < wanted)
+        let begunAny = free < wanted && inState(RESIDENT) <= OWN_LEAST
+            && pages.heldByOthers(space) > OWN_LEAST ? putOutAny(wanted - free, place) : 0;
+        free = begunAny > 0 ? roomNow() : free;
+        if (free < wanted && begunAny === 0)
         {
             // Twice round the RAM at most, the first lap trimming what the second evicts;
             // a third takes any frame not pinned, where all were used again meanwhile.
@@ -4225,9 +4234,12 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // None of its own to evict: the run's clock puts out other spaces' cold frames
         // itself, whichever holds them, as a system trims any process's working set -
         // no space waited for that may be asleep.
-        anyFound = 0;
-        const begunAny = pages.heldByOthers(space) > 0 ? putOutAny(wanted - free, place) : 0;
-        free = roomNow();
+        if (begunAny === 0)
+        {
+            anyFound = 0;
+            begunAny = pages.heldByOthers(space) > 0 ? putOutAny(wanted - free, place) : 0;
+            free = roomNow();
+        }
         if (free >= wanted)
         {
             const want = Atomics.exchange(words, H_WANT, 0);

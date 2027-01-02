@@ -116,6 +116,37 @@ async()=>{
     }
 });
 
+test('a space left a few frames beside one that holds the rest of the RAM keeps them: its page'
+    + ' comes of the other\'s, not of its own that it needs next, round and round', async()=>{
+    const { run, spaces: [b, a] } = await runOf([true, true]);
+    try
+    {
+        const mapped = fill(run, a);
+        const NEEDED = 6;
+        for (let frame = 0; frame < NEEDED; frame++)
+        {
+            assert.equal(b.space.map(frame * F, F), 'ok');
+            b.write(frame * F, frame + 1);
+        }
+        for (let round = 0; round < 50; round++)
+        {
+            for (let frame = 0; frame < NEEDED; frame++)
+            {
+                assert.equal(b.read(frame * F), frame + 1);
+            }
+        }
+        assert.equal(b.space.figures().pagesOut, 0, 'its own stay');
+        for (let frame = 0; frame < mapped; frame++)
+        {
+            assert.equal(a.read(frame * F + frame), (frame * 7 + 1) & 255, `A's frame ${frame}`);
+        }
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
 test('a space opened by its place alone is the space its host opened: the same frames, its names'
     + ' and its parts read from its head; a place no space holds is refused', async()=>{
     const { run, spaces: [a] } = await runOf([true]);
