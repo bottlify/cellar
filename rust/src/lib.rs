@@ -25,6 +25,7 @@ pub mod buddy;
 pub mod cache;
 pub mod ring;
 pub mod space;
+pub mod tape;
 pub mod words;
 
 #[cfg(feature = "module")]

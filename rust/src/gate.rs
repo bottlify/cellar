@@ -10,7 +10,8 @@
 use super::cache::Index;
 use super::ring::{Record, Refusal, Ring};
 use super::space::{self, Space};
-use super::words::{byte, get, set, set_byte};
+use super::tape::{self, Place, Tape};
+use super::words::{byte, get, load, set, set_byte, store};
 
 fn code(refusal: Refusal) -> i32 {
     match refusal {
@@ -365,4 +366,122 @@ pub unsafe extern "C" fn gate_names(
         }
     }
     count
+}
+
+/// The tape of the tests: its head's word, its reader's four, the bytes and the slack in two more,
+/// then how many records were read, and the records.
+unsafe fn tape(at: u32) -> Tape {
+    Tape {
+        data: at + 16,
+        bytes: get(at + 5) as u32,
+        head: at,
+        marks: at + 1,
+        slack: get(at + 6) as u32,
+    }
+}
+
+/// A word of record `n` of writer `who`.
+fn spoken(who: u32, n: u32, at: u32) -> i32 {
+    ((who << 24 ^ n.wrapping_mul(0x9e37_79b1)).wrapping_add(at * 31) | 1) as i32
+}
+
+/// A writer's thread: `count` records of 2 to 40 words, each over zeros alone. After each it takes
+/// the place it is at, and finds its record read once the reader is past that. How often it slept,
+/// or below zero what was wrong: -1 no zeros there, -2 past the place and its record not read.
+#[no_mangle]
+pub unsafe extern "C" fn gate_tape_writer(at: u32, who: u32, count: u32) -> i32 {
+    let tape = tape(at);
+    let mut slept = 0;
+    for n in 0..count {
+        let words = 2 + spoken(who, n, 7) as u32 % 39;
+        let first = loop {
+            if let Some(first) = tape.take(words * 4) {
+                break first;
+            }
+            // Full: as a program's call does then, it waits for all there is.
+            slept += !tape.wait(tape.now(), 1_000_000) as i32;
+        };
+        for k in 0..words {
+            if load(first + k) != 0 {
+                return -1;
+            }
+        }
+        store(first, (who << 24 | n) as i32);
+        for k in 2..words {
+            set(first + k, spoken(who, n, k));
+        }
+        tape.whole(first, words * 4);
+        if n % 64 == 0 {
+            let place = tape.now();
+            while !tape.wait(place, 1_000_000) {
+                slept += 1;
+            }
+            if load(at + 8 + who) as u32 <= n {
+                return -2;
+            }
+        }
+    }
+    slept
+}
+
+/// The reader's thread, from where the one before it was: till `count` were read in all, `ahead` of
+/// them before it says so. How many it read, or below zero: -1 broken, -2 a word is another's, -3 a
+/// writer's are not in order. `stop` not 0: it ends in the middle once that many were read.
+#[no_mangle]
+pub unsafe extern "C" fn gate_tape_reader(at: u32, count: u32, ahead: u32, stop: u32) -> i32 {
+    let tape = tape(at);
+    let mut from = tape.read();
+    let mut read = 0;
+    let mut unsaid = 0;
+    while (load(at + 7) as u32) < count {
+        match tape.next(from) {
+            Err(tape::Refusal::Broken) => return -1,
+            Err(tape::Refusal::NotNow) => {
+                from = tape.done(from);
+                unsaid = 0;
+                continue;
+            }
+            Ok(record) => {
+                let said = get(record.word) as u32;
+                let (who, n) = (said >> 24, said & 0xff_ffff);
+                for k in 2..record.words {
+                    if get(record.word + k) != spoken(who, n, k) {
+                        return -2;
+                    }
+                }
+                if load(at + 8 + who) as u32 != n {
+                    return -3;
+                }
+                if stop != 0 && read >= stop && unsaid == 0 {
+                    return read as i32;
+                }
+                store(at + 8 + who, n as i32 + 1);
+                store(at + 7, load(at + 7) + 1);
+                read += 1;
+                unsaid += 1;
+                from = record.end;
+                if unsaid > ahead {
+                    from = tape.done(from);
+                    unsaid = 0;
+                }
+            }
+        }
+    }
+    tape.done(from);
+    read as i32
+}
+
+/// The place now into `out` where `place` is 0, else whether the reader is past the one there.
+#[no_mangle]
+pub unsafe extern "C" fn gate_tape_place(at: u32, out: u32, asks: i32) -> i32 {
+    if asks != 0 {
+        return tape(at).passed(Place {
+            round: get(out) as u32,
+            at: get(out + 1) as u32,
+        }) as i32;
+    }
+    let place = tape(at).now();
+    set(out, place.round as i32);
+    set(out + 1, place.at as i32);
+    1
 }
