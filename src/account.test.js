@@ -66,6 +66,9 @@ test('each holder\'s part is counted apart, moved, and given back whole by relea
     process.move(1 * MIB, 'guest', RUN_HOLDER);
     assert.equal(process.heldBy('guest'), 2 * MIB);
     assert.equal(run.heldBy('guest'), 1 * MIB);
+    assert.equal(run.used(), run.figures().used, 'of every kind, by all');
+    assert.equal(process.used(), run.used());
+    assert.ok(run.used() >= 3 * MIB);
     assert.throws(()=>process.give(10 * MIB, 'engine'), RangeError,
         'no more than its holder holds');
     assert.equal(run.figures().used, 4 * MIB, 'and nothing given');

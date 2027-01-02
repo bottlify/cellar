@@ -27,6 +27,7 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 - **Room made by a thread with no frames.** `await run.givesRoom(pageFile)` lets a thread that has no space of its own put out others' cold frames when it needs a page.
 - **Spans that grow.** `run.spans(bytes, { most })` takes a step of `bytes`, and others as they fill, up to `most`; each is given back once it was empty some seconds. Any thread places in any of them.
 - **Who holds a page.** `run.pages.holderOf(page)` says whether it is free, a space's, the cache's, or placed by the host; `run.pages.named(name)` gives the host's pages a name for that report.
+- **What an account holds, with no report made.** `account.used()` answers the bytes of every kind, for one who asks each frame ([Account](docs/account.md)).
 - **Places by name.** `run.place(bytes, { name })` and `run.spans(bytes, { name })` name the pages they take, which `pages.holderOf` answers on any thread.
 - **A memory made whole.** `createMemory({ memory: { whole: true } })` makes it as long as it may ever be, and it never grows. `run.growIfRoom(at, bytes)` is `grow` that answers -1 where there is no room after the range.
 - **Cellar's own pages have names too:** `small` for small ranges, `link` for a worker's link, `states` for the words of a space's frames.

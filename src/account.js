@@ -194,6 +194,7 @@ export function createAccountMemory({ limit, kinds, memory, at }){
  *     sum, so that what is held over the limit is paid from them too
  * @property {(kind: string) => number} bound  the most `kind` may hold: its
  *     ceiling, or the limit; Infinity for neither
+ * @property {() => number} used  the bytes held of every kind by all, with no report made
  * @property {() => AccountReport} figures
  */
 
@@ -528,6 +529,7 @@ export function openAccount(memory, { holder = RUN_HOLDER, room = null, onRefuse
                 + K_CEILING));
             return units === NONE ? Infinity : units * ACCOUNT_UNIT;
         },
+        used: ()=>load(USED) * ACCOUNT_UNIT,
         figures(){
             /** @type {AccountReport['kinds']} */
             const kinds = {};
