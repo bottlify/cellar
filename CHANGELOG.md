@@ -123,7 +123,8 @@ This section is for 2.1.0. No name of 2.0.0 is removed or changed in meaning, an
 
 - A space left a few frames beside one that holds the rest of the RAM keeps them. It put out its own for its next page,
   the one an instruction needed beside it, and brought that back for the other, without end: a program beside another
-  stood so at 20,000 frames in two seconds. Up to 16 frames stay, and the page comes of the other space.
+  stood so at 20,000 frames in two seconds. With 16 frames or fewer, and others holding more, its page comes of theirs. `figures()` counts such
+  rounds: `cameStraightBack`, and `cameBackMost` in a second.
 - A pin of several frames ends where memory is short. Each frame read back from the disk could have another of the same
   range go, without end: a program's new thread stood so for good as its stack was held.
 - The cache's index asks for its next records while half of the last range is left, where it was a quarter. They never

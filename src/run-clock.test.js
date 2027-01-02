@@ -147,6 +147,89 @@ test('a space left a few frames beside one that holds the rest of the RAM keeps 
     }
 });
 
+test('two spaces with a few frames each, and no more to be had, come to as many as each needs:'
+    + ' the second is not left with one, nor takes what the first needs again and again', async()=>{
+    const { run, spaces: [b, a] } = await runOf([true, true]);
+    try
+    {
+        const LEFT = 14;
+        const NEEDED = 5;
+        while (run.pages.free() > LEFT)
+        {
+            run.place(F);
+        }
+        // All that is left is the first's, more than it goes on to need.
+        for (let frame = 0; run.pages.free() > 0; frame++)
+        {
+            assert.equal(a.space.map(frame * F, F), 'ok');
+        }
+        for (const one of [a, b])
+        {
+            for (let frame = 0; frame < NEEDED; frame++)
+            {
+                assert.equal(one.space.map(frame * F, F), 'ok');
+                one.write(frame * F, frame + 1);
+            }
+        }
+        const out = ()=>a.space.figures().pagesOut + b.space.figures().pagesOut;
+        const round = ()=>{
+            for (const one of [a, b])
+            {
+                for (let frame = 0; frame < NEEDED; frame++)
+                {
+                    assert.equal(one.read(frame * F), frame + 1);
+                }
+            }
+        };
+        for (let k = 0; k < 10; k++)
+        {
+            round();
+        }
+        const settled = out();
+        for (let k = 0; k < 40; k++)
+        {
+            round();
+        }
+        assert.equal(out(), settled, 'each has its own by then');
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
+test('a space that goes round for pages it has not says so: frames put out and straight back, and'
+    + ' the most of them in a second', async()=>{
+    const { run, spaces: [b] } = await runOf([true]);
+    try
+    {
+        while (run.pages.free() > 5)
+        {
+            run.place(F);
+        }
+        for (let frame = 0; frame < 8; frame++)
+        {
+            assert.equal(b.space.map(frame * F, F), 'ok');
+        }
+        const before = b.space.figures();
+        for (let k = 0; k < 20; k++)
+        {
+            for (let frame = 0; frame < 8; frame++)
+            {
+                b.read(frame * F);
+            }
+        }
+        const { cameStraightBack, cameBackMost, pagesIn } = b.space.figures();
+        assert.ok(cameStraightBack - before.cameStraightBack > 100, `${cameStraightBack}`);
+        assert.ok(cameStraightBack <= pagesIn);
+        assert.ok(cameBackMost > 50 && cameBackMost <= cameStraightBack, `${cameBackMost}`);
+    }
+    finally
+    {
+        run.close();
+    }
+});
+
 test('a space opened by its place alone is the space its host opened: the same frames, its names'
     + ' and its parts read from its head; a place no space holds is refused', async()=>{
     const { run, spaces: [a] } = await runOf([true]);

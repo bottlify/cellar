@@ -1114,8 +1114,9 @@ async()=>{
     a.space.settle();
     assert.equal(a.pages.free(), 0);
     const aOut = a.space.figures().pagesOut;
+    const byB = b.space.figures().othersPutOut;
     assert.equal(b.space.map(20 * F, F), 'ok', 'b puts out a frame of a\'s itself');
-    assert.equal(b.space.figures().othersPutOut, 1);
+    assert.equal(b.space.figures().othersPutOut, byB + 1);
     assert.equal(a.space.figures().pagesOut, aOut + 1, 'a\'s frame on the disk');
     assert.equal(a.pages.figures().demand, 0, 'nothing asked of a');
     for (let frame = 0; frame < 5; frame++)
@@ -1191,10 +1192,12 @@ test('the demand across three spaces: only a space over its share gives, at its 
     assert.equal(b.space.figures().held, 6, 'b down to its share');
     assert.equal(c.pages.figures().demand, 0, 'the demand met');
     assert.equal(c.space.map(0, 2 * F), 'ok', 'c maps what b gave');
-    // The third: no space over its share any more, so c makes room from its own.
-    const before = c.space.figures().evictions;
+    // The third: no space over its share any more, and c has fewer frames than the others: it
+    // puts out one of theirs itself, and keeps the two a step of it may need beside the next.
+    const before = c.space.figures();
     assert.equal(c.space.map(2 * F, F), 'ok');
-    assert.ok(c.space.figures().evictions > before, 'c evicted its own');
+    assert.ok(c.space.figures().othersPutOut > before.othersPutOut, 'another\'s went');
+    assert.equal(c.space.figures().resident, before.resident + 1, 'its own stay');
     assert.equal(c.pages.figures().demand, 0);
     // c ended: its want and its word off the account.
     const host = s.identities.join();

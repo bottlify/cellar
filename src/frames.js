@@ -227,9 +227,12 @@ const FEW_IN = 64;
 /**
  * So few frames resident and a space puts out none of them for its next: an instruction may need as
  * many at once - its code, what it reads and writes, its stack, each over an edge - and one put
- * out for the other, round and round, never ends. Another space's go, where one holds more.
+ * out for the other, round and round, never ends. Others' go, where they hold more than it.
  */
 const OWN_LEAST = 16;
+/** How many of the frames an opening put out last it knows, and how soon one is straight back. */
+const WENT_KEPT = 64;
+const STRAIGHT_MS = 1000;
 const F_PAGE = 2;
 /**
  * In a frame's page word, above its page: the frame was detached and an entry of
@@ -2652,6 +2655,41 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
     };
 
+    /** The frames this opening put out last, and when. */
+    const wentFrames = new Int32Array(WENT_KEPT).fill(-1);
+    const wentTimes = new Float64Array(WENT_KEPT);
+    let wentAt = 0;
+    /** Those it brought back within `STRAIGHT_MS` in the second that began at `backSince`. */
+    let backSince = 0;
+    let backNow = 0;
+    /**
+     * Frame `frame` is read back: counted where this opening put it out just now. Many a second and
+     * the space has not the pages its steps need, and goes round for them (`OWN_LEAST`).
+     *
+     * @param {number} frame
+     */
+    const straightBack = frame=>{
+        const where = wentFrames.indexOf(frame);
+        const now = where < 0 ? 0 : performance.now();
+        if (where < 0 || now - wentTimes[where] > STRAIGHT_MS)
+        {
+            return;
+        }
+        wentFrames[where] = -1;
+        count1('cameStraightBack');
+        backNow = now - backSince > STRAIGHT_MS ? 1 : backNow + 1;
+        backSince = backNow === 1 ? now : backSince;
+        raiseMost(backNow);
+    };
+    /** The most in a second of any opening. @param {number} came */
+    const raiseMost = came=>{
+        const index = C('cameBackMost');
+        let was = Atomics.load(words, index);
+        while (was < came && Atomics.compareExchange(words, index, was, came) !== was)
+        {
+            was = Atomics.load(words, index);
+        }
+    };
     /**
      * Frame `frame` unmapped for eviction, where it is resident and not pinned: its
      * page written out once quiet (`writeOut`), by the first thread with a page file
@@ -2681,6 +2719,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         kindTo(frame, EVICTING);
         waiting(pageOf(frame));
         count1('evictions');
+        wentAt = (wentAt + 1) % WENT_KEPT;
+        wentFrames[wentAt] = frame;
+        wentTimes[wentAt] = performance.now();
         return true;
     };
     /**
@@ -4153,7 +4194,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
             free = roomNow();
         }
         let begunAny = free < wanted && inState(RESIDENT) <= OWN_LEAST
-            && pages.heldByOthers(space) > OWN_LEAST ? putOutAny(wanted - free, place) : 0;
+            && pages.heldByOthers(space) > inState(RESIDENT) ? putOutAny(wanted - free, place) : 0;
         free = begunAny > 0 ? roomNow() : free;
         if (free < wanted && begunAny === 0)
         {
@@ -4736,6 +4777,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         // this thread drops below, after the lock is let go.
         advanceGeneration(frame);
         count1(filling ? 'filled' : 'pagesIn');
+        filling || straightBack(frame);
         return READ_DONE;
     };
     /**

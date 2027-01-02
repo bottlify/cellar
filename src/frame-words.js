@@ -76,7 +76,7 @@ export const COUNTERS = /** @type {const} */ ([
     'overCommit', 'detached', 'detachRefused', 'movedLooks', 'aliasesLost',
     'lent', 'copiedOnWrite', 'lendNoRoom', 'lentEvicted',
     'zeroFaults', 'fallbackPages', 'alternatePages', 'homeWaits', 'homeWaitUs',
-    'homeWaitMostUs', 'wentHome', 'movedAside']);
+    'homeWaitMostUs', 'wentHome', 'movedAside', 'cameStraightBack', 'cameBackMost']);
 export const C_AT = K_AT + LENT + 1;
 /** The directory: for each chunk the page its frames' words lie in, 0 for none. */
 export const D_AT = C_AT + COUNTERS.length;
@@ -114,7 +114,7 @@ export const END_STEP = 3;
 export const H_COUNT = 0;
 // Publish the version and the count in one store. Older readers cannot
 // mistake the negative tagged value for a count, even by account place.
-export const FRAME_LAYOUT = -0x4d000000;
+export const FRAME_LAYOUT = -0x4e000000;
 /** @param {Int32Array} words */
 export function frameCount(words){
     const tag = Atomics.load(words, H_COUNT);
