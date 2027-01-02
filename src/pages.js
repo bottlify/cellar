@@ -8,8 +8,9 @@
  * pages - one memory's 64 KiB pages handed out to every thread from one account
  * kept in the memory itself, the memory as long as the highest page given.
  *
- * The account is a lock word, its count of pages and two bit sets at a place of
- * the memory the host names: the pages given now, and the pages given once. Any
+ * The account is a lock word, its count of pages and three bit sets at a place of
+ * the memory the host names: the pages given now, the pages given once, and those
+ * of them zeroed since (`zeroAhead`). Any
  * thread that holds the memory opens the same account and takes from it with
  * Atomics, so two
  * threads never take one page. Pages are taken from the bottom, single or in
@@ -19,7 +20,8 @@
  * made again once it reaches past them (`buffer` says the memory's now).
  *
  * A page given before comes back with `given` set: its bytes are whoever held it
- * last, and the taker zeroes it where that matters. A memory just made is zero,
+ * last, and the taker zeroes it where that matters. One zeroed while it was free comes
+ * as one never given: its mark goes with the take. A memory just made is zero,
  * so a new account needs no writing; one reused is zeroed by whoever reuses it
  * (`pagesAccountBytes` says how much).
  *
@@ -61,6 +63,9 @@ import { MOST_PLACES, breakOwned, lockOwned, unlockOwned } from './identity.js';
 import { openQuiet } from './quiet.js';
 import { WATCH_BYTES, isSigned, lateWriteOf, signPage } from './left-pages.js';
 
+/** Fewer pages free than this and none is taken to be zeroed: a take must find each. */
+const ZEROED_BESIDE = 64;
+
 /** A page: what a wasm memory grows by, and what the account hands out. */
 export const PAGE_BYTES = 65536;
 
@@ -74,7 +79,7 @@ const H_LOCK = 0;
 const H_COUNT = 1;
 // Tells apart builds whose words of the account lie elsewhere: moved, as they are. With the
 // tag before this one a thread would read another's words as its own.
-const PAGES_LAYOUT = -0x50b60000;
+const PAGES_LAYOUT = -0x50b70000;
 const H_SPACES = 2;
 const H_BROKEN = 3;
 const H_RECLAIMED = 4;
@@ -500,7 +505,7 @@ export const ROOM_PINNED = 3;
 /**
  * The bytes the account of `count` pages and `room` pages of address room after
  * them takes: its head with a word for each of `spaces` spaces of frames (a process
- * each; 64 by default), two bit sets of whole words, a word a page (free, its
+ * each; 64 by default), three bit sets of whole words, a word a page (free, its
  * taker's, or placed), and a word a page of the room (the page of the account that
  * pays for it, once it is reached).
  *
@@ -510,7 +515,7 @@ export const pagesAccountBytes = options=>{
     const { count, spaces = SPACES, room = 0 } = bytesOptions('pagesAccountBytes',
         '{ count, spaces, room }', options);
     return (bindingJournal(spaces) + 3 + PLACES + LONG_WORDS + HERE * HERE_WORDS
-        + 2 * Math.ceil((count + room) / 32)
+        + 3 * Math.ceil((count + room) / 32)
         + count + 2 * room) * 4;
 };
 
@@ -633,6 +638,10 @@ const noneHeld = said=>new RoomRefused(`${said}; no space of frames holds a page
  *     {@internal}
  * @property {() => number} longestSeen  {@internal} the longest free run the last `highestRun`
  *     that found none met: no run longer is there to look for, but the one kept
+ * @property {(most: number) => number} zeroAhead  zeroes `most` free pages at most of those given
+ *     before, on this thread, so that whoever takes them writes no zeros: how many it did, fewer
+ *     than `most` where no more are to be done, or a thread waits for pages, or few are free. For
+ *     a thread with nothing to do, a little at a time: a page takes it about 7 us
  * @property {(page: number, length: number) => ({ page: number, given: number[] } | null)}
  *     takeAt  the `length` pages from `page`, where all are free: as `takeRun` answers;
  *     null where one is taken, they lie outside the account, or the memory would not grow
@@ -1164,16 +1173,18 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
     }
     const used = new Int32Array(buffer, at + HEAD_WORDS * 4, words);
     const once = new Int32Array(buffer, at + (HEAD_WORDS + words) * 4, words);
+    /** Those given once that were zeroed since, none of them written after: free, all of them. */
+    const zeroed = new Int32Array(buffer, at + (HEAD_WORDS + 2 * words) * 4, words);
     /**
      * Each page's word: 0 free, its taker's id while not placed, PLACED (-1) or an
      * owner's mark (-2 or less: whose placed page it is) once placed.
      */
-    const takers = new Int32Array(buffer, at + (HEAD_WORDS + 2 * words) * 4, total);
+    const takers = new Int32Array(buffer, at + (HEAD_WORDS + 3 * words) * 4, total);
     /**
      * Each room page's word: `CHARGED` while it is (`H_CHARGED`), and `TOUCHED` from its first
      * charge on, for good: the memory never lets go of a page written.
      */
-    const charges = new Int32Array(buffer, at + (HEAD_WORDS + 2 * words + total) * 4,
+    const charges = new Int32Array(buffer, at + (HEAD_WORDS + 3 * words + total) * 4,
         room);
     const id = identity.id;
     /** Whether pages free by their words may be owed to charges. */
@@ -1359,6 +1370,17 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
         }
         return was;
+    };
+    /**
+     * Whether page `index`, claimed by this opening and given before, was zeroed since; its mark
+     * is off after, whatever becomes of the take.
+     *
+     * @param {number} index
+     */
+    const tookZeroed = index=>{
+        const bit = 1 << (index & 31);
+        return (Atomics.load(zeroed, index >>> 5) & bit) !== 0
+            && (Atomics.and(zeroed, index >>> 5, ~bit) & bit) !== 0;
     };
     /** Whether `index` was given once (charged, in the room). @param {number} index */
     const wasGiven = index=>(Atomics.load(once, index >>> 5) & 1 << (index & 31)) !== 0;
@@ -2166,6 +2188,8 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             unlockOwned(head, H_LOCK, identity);
         }
     };
+    /** Of the run last claimed, the pages given before that were zeroed since. */
+    let zeroedOfRun = 0;
     /**
      * The `length` pages from index `start` claimed whole, the memory grown to them: the
      * run; null where one was taken (another thread's, meanwhile), false where the memory
@@ -2200,13 +2224,21 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
             }
             /** @type {number[]} */
             const given = [];
+            zeroedOfRun = 0;
             for (let index = start; index < start + length; index++)
             {
                 if (index < count)
                 {
                     if (givenOnce(index))
                     {
-                        given.push(first + index);
+                        if (tookZeroed(index))
+                        {
+                            zeroedOfRun++;
+                        }
+                        else
+                        {
+                            given.push(first + index);
+                        }
                     }
                 }
                 // A room page charged under a reservation before: zeroed, then its bit
@@ -3691,12 +3723,51 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                                 unclaim(free, counted);
                             }
                         }
-                        const got = held ? { page: first + free, given: givenOnce(free) } : null;
+                        const got = held ? { page: first + free,
+                            given: givenOnce(free) && !tookZeroed(free) } : null;
                         return waited ? pastWaiters(got, 1) : got;
                     }
                 }
             }
             return null;
+        },
+        zeroAhead(most){
+            check();
+            whole('pages', 'pages to zero', most);
+            let done = 0;
+            for (let word = 0; word << 5 < count && done < most; word++)
+            {
+                readKept();
+                for (let bits = givenBits(word) & ~Atomics.load(zeroed, word);
+                    bits !== 0 && done < most; bits &= bits - 1)
+                {
+                    if (anyWaits() || (done & 15) === 0 && freeNow() < ZEROED_BESIDE)
+                    {
+                        return done;
+                    }
+                    const index = word * 32 + 31 - Math.clz32(bits & -bits);
+                    if (claim(index))
+                    {
+                        try
+                        {
+                            // Looked at as a take does where late writes are watched for.
+                            givenOnce(index);
+                            const byte = (first + index) * PAGE_BYTES;
+                            memoryBytes = viewReaching(memoryBytes, memory, byte + PAGE_BYTES);
+                            zero(memoryBytes, byte, PAGE_BYTES);
+                            Atomics.or(zeroed, word, 1 << (index & 31));
+                            done++;
+                        }
+                        finally
+                        {
+                            unclaim(index, false);
+                        }
+                        // One that looked for a page meanwhile may sleep for want of this one.
+                        anyWaits() && self.ringRoom();
+                    }
+                }
+            }
+            return done;
         },
         takeAt(page, length){
             check();
@@ -3770,7 +3841,7 @@ export function openPages({ memory, at, first = 0, count, identity, spaces = SPA
                 }
                 got.push({ ...run, length: long });
                 left -= long;
-                fresh -= long - run.given.length;
+                fresh -= long - run.given.length - zeroedOfRun;
                 next = first + start + long;
             }
             return got;

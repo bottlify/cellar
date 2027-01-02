@@ -2343,6 +2343,22 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         return now - lostSince < HOME_PATIENCE_MS;
     };
     /**
+     * The `length` pages of a run one by one, whether each was given before: those it says are in
+     * their order, so each is looked for where the last was met.
+     *
+     * @param {{ page: number, given: boolean }[]} got  added to
+     * @param {{ page: number, given: number[] }} run @param {number} length
+     */
+    const addEach = (got, { page, given }, length)=>{
+        for (let k = 0, met = 0; k < length; k++)
+        {
+            const was = given[met] === page + k;
+            met += was ? 1 : 0;
+            got.push({ page: page + k, given: was });
+        }
+        return got;
+    };
+    /**
      * The homes of the `length` frames from `first`, taken: as many from the first on as are to
      * be had. None where the first is its frame's still (`homeBusy`), or the RAM has no page more.
      * `homeLost` where that one is another's now, a page shared and still held there.
@@ -2355,8 +2371,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const run = pages.takeHome(start, length);
         if (run !== null)
         {
-            return Array.from({ length }, (_, k)=>({ page: start + k,
-                given: run.given.includes(start + k) }));
+            return addEach([], run, length);
         }
         clearHomes(start, length);
         /** @type {{ page: number, given: boolean }[]} */
@@ -2411,8 +2426,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         const run = length > 1 ? pages.takeAt(start, length) : null;
         if (run !== null)
         {
-            return Array.from({ length }, (_, k)=>({ page: start + k,
-                given: run.given.includes(start + k) }));
+            return addEach([], run, length);
         }
         /** @type {{ page: number, given: boolean }[]} */
         const got = [];
@@ -2462,16 +2476,9 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
     /** The pages of `runs`, one by one.
      * @param {{ page: number, given: number[], length: number }[]} runs */
     const pagesOf = runs=>{
+        /** @type {{ page: number, given: boolean }[]} */
         const got = [];
-        for (const { page, given, length } of runs)
-        {
-            for (let k = 0, met = 0; k < length; k++)
-            {
-                const was = given[met] === page + k;
-                met += was ? 1 : 0;
-                got.push({ page: page + k, given: was });
-            }
-        }
+        runs.forEach(run=>addEach(got, run, run.length));
         return got;
     };
     /** A map under way asks for its pages in a row (`map`'s `row`). */
@@ -2619,8 +2626,7 @@ function framesOf({ memory, table, at, nullFrame, base = 0, pages, quiet,
         }
         if (run !== null)
         {
-            return Array.from({ length }, (_, k)=>({ page: run.page + k,
-                given: run.given.includes(run.page + k) }));
+            return addEach([], run, length);
         }
         return takeSingles(length);
     };

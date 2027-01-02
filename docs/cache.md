@@ -258,7 +258,7 @@ The rule is exported for a program's own views: `viewReaching(view, memory, end)
 ## Pages of one memory
 
 `openPages({ memory, at, first, count })` opens an account of pages `[first, first + count)` of a
-shared `WebAssembly.Memory` (one not shared is refused at open: a grow detaches its buffer), 64 KiB each, kept as a lock word and two bit sets at byte `at` of the same
+shared `WebAssembly.Memory` (one not shared is refused at open: a grow detaches its buffer), 64 KiB each, kept as a lock word and three bit sets at byte `at` of the same
 memory (`pagesAccountBytes({ count, spaces })` long, outside those pages, in what the memory holds already; `spaces`, the spaces of frames it keeps four words for - a process each, the pages its frames hold, its commit charge, the word's epoch and where the space's head lies - is chosen when it is made, 64 by default, and every opening says the same; its commit limit, in pages, is set by `setLimit` (`createMemory` sets it), none until then: [Frames](frames.md#commit)).
 Every thread that holds the memory opens it the same way and takes from it with Atomics, so no
 page is taken twice. `take()` takes the lowest free page, `takeRun(length)` the lowest run of
@@ -272,6 +272,12 @@ counts what was given, never the most the memory may hold. A thread's views made
 grew are made again once it reaches past them. A page given before comes back marked (`given`): its
 bytes are the last holder's, and the taker zeroes it where that matters. A memory just made is
 zero, so a new account needs nothing written.
+
+`zeroAhead(most)` zeroes at most `most` of the free pages given before, and answers how many: a
+take of one later answers it as never given, and nobody writes its zeros while a program waits.
+It is for a thread with nothing to do, a little at a time (a page takes about 7 us): it does
+nothing while a thread waits for pages or few are free, takes each page as any taker does while it
+writes there, and holds none after. What the memory holds is as it was.
 
 A thread can end at any point, between any two of its stores (a worker terminated), so nothing it
 holds is left nobody's. Each page has a word that is its truth, changed in one atomic step: 0
