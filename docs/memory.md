@@ -241,7 +241,8 @@ at under that space's lock by that space's own look - trimmed at a first lap, pu
 once at a third - and put out by the same put-out its own clock makes (`beginEvict`, written once
 quiet through the asking thread's page file, under the space's own names). A space's lock and its
 frames' states keep its own faults and maps safe from a put-out by any thread, as from its own
-threads. A space short of pages runs it once its own clock found nothing (`othersPutOut`); a taker
+threads. A space short of pages runs it once its own clock found nothing, or first, where it has 16 frames
+or fewer and the others hold more than it (`othersPutOut`); a taker
 that is no space runs it through the way its thread's page file gives, and makes a run asked of every space's frames at once,
 reading their words (`runFor` over every space, refused for all at once where none can be made).
 Where the asking thread has no page file and only frames that must be written could go, the map is
