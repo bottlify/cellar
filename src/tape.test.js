@@ -111,6 +111,23 @@ test('what no writer may have written is broken, past what is whole before it', 
     }
 });
 
+test('a reader that goes on from a head that went back clears nothing outside its own', ()=>{
+    const { tape, words, ring } = made(false);
+    for (let at = 0; at < 800; at += 8)
+    {
+        ring[at / 4 + 1] = 8;
+    }
+    words[HEAD / 4] = 800;
+    const around = [AT / 4 - 1, (AT + BYTES) / 4, words.length - 1];
+    around.forEach(at=>void (words[at] = 77));
+    assert.equal(tape.done(tape.whole(0)), 800);
+    words[(MARKS + 12) / 4] = 800;
+    words[HEAD / 4] = 400;
+    assert.equal(tape.done(400), 400);
+    assert.equal(tape.read(), 400);
+    assert.deepEqual(around.map(at=>words[at]), [77, 77, 77]);
+});
+
 test('no place that is no word\'s, and none where the crate does not reach', ()=>{
     const { options } = made(false);
     for (const wrong of [{ at: AT + 2 }, { head: 1 }, { marks: -4 }, { slack: BYTES + 1 },

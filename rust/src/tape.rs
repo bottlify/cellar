@@ -111,7 +111,8 @@ impl Tape {
     /// Said again with none to read, before it sleeps: one written since may have filled the rest.
     pub unsafe fn done(self, to: u32) -> u32 {
         let marks = self.marks;
-        let cleared = get(marks + CLEARED) as u32;
+        // Less than it where a head went back, and the reader with it.
+        let cleared = (get(marks + CLEARED) as u32).min(to);
         let over = to > self.bytes - self.slack && load(self.head) as u32 == to;
         if over || to - cleared >= CLEARED_AT_ONCE {
             zero_bytes(self.data + cleared / 4, 0, (to - cleared) / 4, 0);
