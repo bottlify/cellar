@@ -58,6 +58,11 @@ import { isShared, memoryKind } from './memory64.js';
  * @property {(at: number, count: number, past: number) => void} memory_zero
  * @property {(told: number, first: number, count: number) => number} space_pin
  * @property {(told: number, first: number, count: number, epoch: number) => number} space_unpin
+ * @property {(data: number, bytes: number, head: number, from: number) => number} tape_whole
+ * @property {(data: number, bytes: number, head: number, marks: number, slack: number,
+ *     to: number) => number} tape_done
+ * @property {(head: number, marks: number) => number} tape_now
+ * @property {(bytes: number, marks: number, place: number) => number} tape_passed
  */
 
 /**

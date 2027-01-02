@@ -23,6 +23,7 @@ export * from './exports/advanced-text.js';
 export * from './exports/advanced-merge.js';
 export * from './exports/advanced-sections.js';
 export * from './exports/advanced-stamps.js';
+export * from './exports/advanced-tape.js';
 export * from './exports/advanced-bell.js';
 export * from './exports/advanced-wake.js';
 export * from './exports/advanced-views.js';

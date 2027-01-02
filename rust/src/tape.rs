@@ -94,6 +94,19 @@ impl Tape {
         })
     }
 
+    /// The reader's: the byte after the last whole record of those from byte `from` on, one after
+    /// another, and whether what follows is broken, not only unwritten.
+    #[inline(always)]
+    pub unsafe fn whole_from(self, from: u32) -> (u32, bool) {
+        let mut at = from;
+        loop {
+            match self.next(at) {
+                Ok(record) => at = record.end,
+                Err(why) => return (at, why == Refusal::Broken),
+            }
+        }
+    }
+
     /// The reader's: all before byte `to` is done with. Where it goes on from: `to`, or the start.
     /// Said again with none to read, before it sleeps: one written since may have filled the rest.
     pub unsafe fn done(self, to: u32) -> u32 {

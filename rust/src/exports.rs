@@ -9,6 +9,7 @@
 use super::buddy::Lists;
 use super::cache::{Found, Index};
 use super::space::Space;
+use super::tape::Tape;
 use super::words;
 #[cfg(target_arch = "wasm32")]
 use core::arch::wasm32 as wasm;
@@ -111,4 +112,63 @@ pub unsafe extern "C" fn space_pin(told: u32, first: u32, count: u32) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn space_unpin(told: u32, first: u32, count: u32, epoch: i32) -> i32 {
     Space::at(told).unpin_all(first, count, epoch).is_ok() as i32
+}
+
+/// A program's records (`tape.js`), the numbers of their first word, of the head's and of the
+/// reader's first. Where the whole ones from byte `from` on end, and 1 more where what follows them is
+/// broken.
+#[no_mangle]
+pub unsafe extern "C" fn tape_whole(data: u32, bytes: u32, head: u32, from: u32) -> u32 {
+    let (end, broken) = Tape {
+        data,
+        bytes,
+        head,
+        marks: 0,
+        slack: 0,
+    }
+    .whole_from(from);
+    end | broken as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tape_done(
+    data: u32,
+    bytes: u32,
+    head: u32,
+    marks: u32,
+    slack: u32,
+    to: u32,
+) -> u32 {
+    Tape {
+        data,
+        bytes,
+        head,
+        marks,
+        slack,
+    }
+    .done(to)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tape_now(head: u32, marks: u32) -> u32 {
+    Tape {
+        data: 0,
+        bytes: 0,
+        head,
+        marks,
+        slack: 0,
+    }
+    .now()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn tape_passed(bytes: u32, marks: u32, place: u32) -> i32 {
+    Tape {
+        data: 0,
+        bytes,
+        head: 0,
+        marks,
+        slack: 0,
+    }
+    .passed(place) as i32
 }
