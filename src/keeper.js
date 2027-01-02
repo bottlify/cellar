@@ -2350,7 +2350,9 @@ async function keeperOf(options, taking){
         while (offset < 0 && one.cover < segmentBytes && mayTake(pageOf(length)))
         {
             const { reach } = one;
-            if (buddyOf(at).end() !== 0
+            // Lists that cover less than a page of them does grow for next to nothing, and a page
+            // of the segment taken for each would fill the gap before a body of many pages.
+            if (one.cover >= pageCover && buddyOf(at).end() !== 0
                 && !grow(at, Math.min(reach + holdUnit, segmentBytes)))
             {
                 break;

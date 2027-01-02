@@ -806,8 +806,8 @@ test('a run asked of a keeper none of whose bodies can leave, only copies with n
     run.close();
 });
 
-test('an urgent reserve that needs a segment of its own, its lists and its page apart, the RAM all'
-    + ' cold frames: both are asked, and a try that rings its own bell does not keep the wait'
+test('an urgent reserve that needs a segment of its own, its lists in a page there is, the RAM all'
+    + ' cold frames: its page is asked, and a try that rings its own bell does not keep the wait'
     + ' from sleeping', async()=>{
     const { run, reader, space } = await fullOfFrames(1, true, 16 * MIB);
     const stay = reserveFlags({ onlyCopy: true, disk: 'never' });
@@ -829,7 +829,7 @@ test('an urgent reserve that needs a segment of its own, its lists and its page 
         assert.equal(body?.length, 4096);
         assert.ok(performance.now() - started < 500, 'not a second waited');
         assert.ok(looks < 100, `${looks} looks`);
-        assert.ok(free === 0 && space.figures().pagesOut >= 2, 'a page for each of its ranges');
+        assert.ok(free === 0 && space.figures().pagesOut >= 1, 'a page for it');
         reader.abandon('needed');
     }
     finally
