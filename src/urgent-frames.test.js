@@ -806,6 +806,28 @@ test('a run asked of a keeper none of whose bodies can leave, only copies with n
     run.close();
 });
 
+test('a body of some pages that needs a segment more, the RAM all cold frames: the run made for it is'
+    + ' its own, its lists\' page with it where none has room', async()=>{
+    for (const lists of ['none yet', 'of another segment'])
+    {
+        const { run, reader, space } = await fullOfFrames(lists === 'none yet' ? 0 : 1, true,
+            16 * MIB);
+        /** The runs asked of the spaces, by how long. @type {number[]} */
+        const runs = [];
+        const { askRun } = run.pages;
+        // Held memory has segments of its own: none is there to grow.
+        const body = replacing(run.pages, 'askRun', (/** @type {number} */ length)=>{
+            runs.push(length);
+            return askRun(length);
+        }, ()=>reader.hold('run', 4 * 65536, { urgent: true }));
+        const said = `${lists}: runs of ${runs} asked, ${space.figures().pagesOut} pages out`;
+        assert.equal(body?.length, 4 * 65536, said);
+        assert.equal(runs.at(-1), lists === 'none yet' ? 5 : 4, said);
+        assert.ok(space.figures().pagesOut <= 6, said);
+        run.close();
+    }
+});
+
 test('an urgent reserve that needs a segment of its own, its lists in a page there is, the RAM all'
     + ' cold frames: its page is asked, and a try that rings its own bell does not keep the wait'
     + ' from sleeping', async()=>{

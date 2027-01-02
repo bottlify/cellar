@@ -1858,10 +1858,14 @@ async function keeperOf(options, taking){
         {
             return at;
         }
+        openListPage(at);
+        return at + listPages[listPages.length - 1].room.place(bytes);
+    };
+    /** The page at `at` for lists to share from now on. @param {number} at */
+    const openListPage = at=>{
         const room = openLists(at, holdUnit, true);
         room.place(buddyBytes(holdUnit));
         listPages.push({ at, room });
-        return at + room.place(bytes);
     };
     /** The room lists at `at`, which cover `cover`, let go of. @param {number} at @param {number} cover */
     const giveLists = (at, cover)=>{
@@ -2121,12 +2125,19 @@ async function keeperOf(options, taking){
         // free for growth: two pages apart, which the spaces' demand gives as any.
         const stays = list === heldSegments;
         const cover = coverFor(whole);
-        const together = reaching && whole > holdUnit && !sharesPage(cover);
-        const listsRoom = together ? listsOf(cover) : 0;
-        const lists = together
-            ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays)
+        const together = reaching && whole > holdUnit;
+        // None where a page of others' lists has room for them.
+        const listsRoom = together ? listsNeed(cover) : 0;
+        const range = together
+            ? takeSegment(listsRoom + whole, segmentAlign, listsRoom + segmentBytes, stays) : -1;
+        if (range >= 0 && listsRoom > 0)
+        {
+            controlTaken += listsRoom;
+            sharesPage(cover) && openListPage(range);
+        }
+        const lists = together && (range < 0 || !sharesPage(cover)) ? range
             : takeLists(cover, stays);
-        const base = lists < 0 ? -1 : together ? lists + listsRoom
+        const base = lists < 0 ? -1 : together ? range + listsRoom
             : reaching ? takeSegment(whole, segmentAlign, segmentBytes, stays)
                 : takeSegment(segmentBytes);
         if (base < 0)
@@ -2146,7 +2157,6 @@ async function keeperOf(options, taking){
             account.give(whole, kind);
             return -1;
         }
-        controlTaken += listsRoom;
         const at = addSegment(base, segmentBytes, lists, cover);
         segmentAt(at).reach = whole;
         const zeroTo = zeroAsked && arena.takesZero === true ? whole : 0;
