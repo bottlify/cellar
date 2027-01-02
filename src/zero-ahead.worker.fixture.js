@@ -10,7 +10,8 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { openMemory } from './memory.js';
 import { PAGE_BYTES } from './pages.js';
 
-const { memory, stop, seed } = workerData;
+const { memory, stop, seed } = /** @type {{ memory: WebAssembly.Memory, stop: Int32Array,
+ *     seed: number }} */ (workerData);
 const run = openMemory(memory);
 const said = { torn: 0, clean: 0, refused: 0 };
 /** @type {number[]} */
