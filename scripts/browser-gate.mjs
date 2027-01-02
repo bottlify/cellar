@@ -39,6 +39,9 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const GROUP = process.platform !== 'win32';
 /** The longest any one DevTools call - a case, a worklet - may take: past it, it fails by name. */
 const CALL_LIMIT_MS = 120_000;
+/** How long after its race code broken on purpose may take to answer, and how often it is raced. */
+const BROKEN_LATE_MS = 30_000;
+const BROKEN_RACES = 3;
 const mustMeasure = process.env.CELLAR_EXPECT_REORDERING === '1';
 const raceMs = Number(process.env.CELLAR_ORDERING_MS ?? RACE_MS);
 
@@ -328,6 +331,38 @@ try
                     ?? got.exceptionDetails.text}` };
         }
     };
+    /**
+     * The verdict on code broken on purpose, on the page: what it writes over another's words may
+     * have a thread of its own go round for ever, and says nothing of the code it was made from.
+     * One that has not answered long after its race goes with its page, and is raced again.
+     *
+     * @param {{ module: string, cases: string, name: string, arg: number }} task
+     * @returns {ReturnType<typeof gate>}
+     */
+    const gateBroken = async task=>{
+        for (let race = 1; ; race++)
+        {
+            /** @type {ReturnType<typeof setTimeout> | undefined} */
+            let late;
+            const verdict = gate(task, false);
+            // Answered by nobody once its page went.
+            verdict.catch(()=>{});
+            const answered = await Promise.race([verdict, new Promise(resolve=>{
+                late = setTimeout(resolve, task.arg + BROKEN_LATE_MS, null);
+            })]);
+            clearTimeout(late);
+            if (answered !== null)
+            {
+                return answered;
+            }
+            console.log(`  "${task.name}": broken on purpose, it stood in race ${race}`);
+            await cdp('Page.reload');
+            if (race === BROKEN_RACES)
+            {
+                return { said: [], fail: `stood in each of ${race} races` };
+            }
+        }
+    };
     const report = (/** @type {string} */ name, /** @type {string} */ where, /** @type {any} */ verdict,
         /** @type {boolean} */ mayLeave)=>
     {
@@ -389,8 +424,8 @@ try
             {
                 continue;
             }
-            controls[name] = await gate({ ...ordering, cases: 'mutantControls', name, arg: ms },
-                false);
+            controls[name] = await gateBroken({ ...ordering, cases: 'mutantControls', name,
+                arg: ms });
             const wrong = controls[name].fail ?? (controls[name].torn === undefined
                 ? 'it counted no torn copies' : undefined);
             failures += wrong === undefined ? 0 : 1;
@@ -407,9 +442,8 @@ try
             let verdict;
             for (;;)
             {
-                verdict = await gate({ module: `/mutant/${n}/ordering.cases.fixture.js`,
-                    cases: 'orderingCases', name: mutant.case, arg: mutantCases[mutant.case].ms },
-                false);
+                verdict = await gateBroken({ module: `/mutant/${n}/ordering.cases.fixture.js`,
+                    cases: 'orderingCases', name: mutant.case, arg: mutantCases[mutant.case].ms });
                 if (++races >= MUTANT_RACES || !raceAgain(mutant, verdict, controls[mutant.case]))
                 {
                     break;
