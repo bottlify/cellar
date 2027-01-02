@@ -128,9 +128,8 @@ const countedFile = ()=>{
 };
 
 /** How many pages are left for frames, by whom they are kept from more; and what a pin answers. */
-const SHORT = /** @type {const} */ (['its ceiling', 'another taker of pages'].flatMap(by=>
-    [[6, ['ok']], [5, ['ok']], [4, ['later', 'failed']], [2, ['later', 'failed']]].map(
-        ([room, answers])=>({ by, room, answers }))));
+const SHORT = ['its ceiling', 'another taker of pages'].flatMap(by=>[6, 5, 4, 2].map(room=>({
+    by, room, answers: room > 4 ? ['ok'] : ['later', 'failed'] })));
 for (const { by, room, answers } of SHORT)
 {
     test(`a range of four frames pinned with ${room} pages left by ${by}, one of them pinned: ${
@@ -141,8 +140,9 @@ for (const { by, room, answers } of SHORT)
             by === 'its ceiling' ? { most: room } : {});
         closeTable(table);
         assert.equal(space.map(0, F), 'ok');
+        /** @type {number[]} */
         const others = [];
-        while (by !== 'its ceiling' && pages.free() > room - 1)
+        for (let n = by === 'its ceiling' ? 0 : pages.free() - room + 1; n > 0; n--)
         {
             others.push(pages.take()?.page ?? -1);
         }
@@ -172,7 +172,7 @@ for (const { by, room, answers } of SHORT)
             space.settle();
             answer = space.pin(0, 4 * F);
         }
-        assert.ok(/** @type {readonly string[]} */ (answers).includes(answer), answer);
+        assert.ok(answers.includes(answer), answer);
         assert.ok(file.restores < 500, `${file.restores} frames read back`);
         assert.equal(space.figures().pinsNow, pins + (answer === 'ok' ? 4 : 0), 'all or none');
         if (answer === 'ok')
